@@ -691,8 +691,9 @@ impl Window {
                 PageEvent::Console(level, text) => self.emit("console", vec![level.into(), text.into()]),
                 PageEvent::Download(url, name, content) => self.emit("download", vec![url.into(), name.into(), content]),
                 PageEvent::Navigate(url, post) => {
-                    let post = post.map_or(vec![], |p| vec![p.content_type.into(), Data::Bytes(p.body)]);
-                    self.emit("navigate", [vec![url.into()], post].concat());
+                    let mut args = vec![url.into()];
+                    args.extend(post.into_iter().flat_map(|p| [p.content_type.into(), Data::Bytes(p.body)]));
+                    self.emit("navigate", args);
                 }
                 PageEvent::Open(url, name) => self.emit("open", vec![url.into(), name.into()]),
                 PageEvent::Message(channel, m, call) => {

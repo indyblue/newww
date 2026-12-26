@@ -8,6 +8,11 @@ use nw_js::{Args, Context, Object, Value};
 use nw_node::events::{EventInit, fire};
 use std::rc::Rc;
 
+/// Attributes of buttons that refer to an element, in the order of `Extra::refers`.
+const REFERENCES: [&str; 2] = ["popovertarget", "commandfor"];
+const POPOVER_TARGET: usize = 0;
+const COMMAND_FOR: usize = 1;
+
 /// An open popover.
 #[derive(Clone, Copy)]
 pub struct Popover {
@@ -147,8 +152,13 @@ impl Shared {
         }
     }
 
-    /// Click on a button with `popovertarget`. Returns whether it had one.
-    pub fn invoke_popover(self: &Rc<Self>, ctx: &mut Context, button: NodeId) -> bool {
+    /// Click on a button with `commandfor` or `popovertarget`. Returns whether it had one.
+    pub fn invoke_target(self: &Rc<Self>, ctx: &mut Context, button: NodeId) -> bool {
+        if let Some(target) = self.referred(button, COMMAND_FOR) {
+            let command = self.attr(button, "command").unwrap_or_default();
+            self.run_command(ctx, button, target, &command);
+            return true;
+        }
         let Some(target) = self.popover_target(button) else { return false };
         let want = match self.attr(button, "popovertargetaction").unwrap_or_default().to_ascii_lowercase().as_str() {
             "show" => Want::Show,
@@ -163,9 +173,54 @@ impl Shared {
         true
     }
     fn popover_target(&self, button: NodeId) -> Option<NodeId> {
-        let name = self.attr(button, "popovertarget")?;
-        let doc = self.doc();
-        doc.element_by_id_near(button, &name).filter(|&t| doc.attr(t, "popover").is_some())
+        self.referred(button, POPOVER_TARGET).filter(|&t| self.doc().attr(t, "popover").is_some())
+    }
+    /// The element that an attribute with an id refers to. One that a script set directly leaves
+    /// the attribute empty.
+    fn referred(&self, button: NodeId, attribute: usize) -> Option<NodeId> {
+        let name = self.attr(button, REFERENCES[attribute])?;
+        if !name.is_empty() {
+            return self.doc().element_by_id_near(button, &name);
+        }
+        let set = self.existing(button)?.host::<NodeHost>()?.extra().refers[attribute].clone()?;
+        Some(set.host::<NodeHost>()?.id).filter(|&t| self.doc().is_connected(t))
+    }
+    fn run_command(self: &Rc<Self>, ctx: &mut Context, button: NodeId, target: NodeId, command: &str) {
+        let known = command.to_ascii_lowercase();
+        let (popover, dialog) = (kind(self, target).is_some(), self.doc().element(target).is_some_and(|e| e.is("dialog")));
+        let fits = match known.as_str() {
+            "show-popover" | "hide-popover" | "toggle-popover" => popover,
+            "show-modal" | "close" | "request-close" => dialog,
+            _ => known.starts_with("--"),
+        };
+        if !fits {
+            return;
+        }
+        let (source, on) = (self.wrap(button), self.wrap(target));
+        let init = EventInit { cancelable: true, ..Default::default() };
+        if !fire(ctx, &on, "CommandEvent", "command", init, &[("command", js_str(command)), ("source", source.into())]) {
+            return;
+        }
+        let open = self.is_popover_open(target);
+        match known.as_str() {
+            "show-popover" | "toggle-popover" if !open => drop(self.show_popover(ctx, target, Some(button))),
+            "hide-popover" | "toggle-popover" if open => self.hide_popover(ctx, target, true),
+            "show-modal" | "close" | "request-close" => {
+                let is_open = self.attr(target, "open").is_some();
+                let method = match known.as_str() {
+                    "show-modal" => "showModal",
+                    "close" => "close",
+                    _ => "requestClose",
+                };
+                if is_open == (method == "showModal") {
+                    return;
+                }
+                if let Err(e) = ctx.invoke(&on.into(), method, &[]) {
+                    nw_node::event_loop::report_uncaught(ctx, &e);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -235,16 +290,32 @@ pub fn define(ctx: &mut Context, proto: &Object) {
         })],
     );
 }
+fn reference(ctx: &mut Context, this: &Value, attribute: usize) -> R {
+    let h = this_element(ctx, this)?;
+    let found = h.s.referred(h.id, attribute);
+    Ok(found.map_or(Value::Null, |t| h.s.wrap(t).into()))
+}
+fn set_reference(ctx: &mut Context, this: &Value, args: &[Value], attribute: usize) -> R {
+    let h = this_element(ctx, this)?;
+    let to = args.at(0).as_object().filter(|_| node_of(args.at(0)).is_some());
+    if to.is_none() && !args.at(0).is_nullish() {
+        return Err(ctx.type_error("Failed to convert value to 'Element'."));
+    }
+    h.s.set_attr(ctx, h.id, REFERENCES[attribute], to.map(|_| ""));
+    let old = std::mem::replace(&mut h.extra().refers[attribute], to.cloned());
+    drop(old);
+    Ok(U)
+}
 /// Members of buttons and inputs.
 pub fn define_invoker(ctx: &mut Context, proto: &Object) {
     crate::reflect::define(ctx, proto, "e:popoverTargetAction~toggle");
-    getters(
+    crate::reflect::define(ctx, proto, "s:command");
+    accessors(
         ctx,
         proto,
-        &[("popoverTargetElement", |ctx, this, _| {
-            let h = this_element(ctx, this)?;
-            let target = h.s.popover_target(h.id);
-            Ok(target.map_or(Value::Null, |t| h.s.wrap(t).into()))
-        })],
+        &[
+            ("popoverTargetElement", |ctx, this, _| reference(ctx, this, POPOVER_TARGET), |ctx, this, args| set_reference(ctx, this, args, POPOVER_TARGET)),
+            ("commandForElement", |ctx, this, _| reference(ctx, this, COMMAND_FOR), |ctx, this, args| set_reference(ctx, this, args, COMMAND_FOR)),
+        ],
     );
 }

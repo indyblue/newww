@@ -465,7 +465,7 @@ fn picture(ctx: &mut Context, v: &Value) -> JsResult<Option<(Arc<Image>, f32, f3
             let inner = ctx.get(o, key)?;
             if let Some(c) = inner.as_object().and_then(|o| o.host::<Context2d>()) {
                 let i = c.c.borrow_mut().image();
-                return Ok(Some((i.clone(), i.w as f32, i.h as f32)).filter(|_| i.w > 0 && i.h > 0));
+                return Ok((i.w > 0 && i.h > 0).then(|| (i.clone(), i.w as f32, i.h as f32)));
             }
         }
     }

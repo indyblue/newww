@@ -102,11 +102,12 @@ class TextTrackList extends EventTarget {
   add(t) { this.#added.push(t); return t; }
   get #all() { return [...[...this.#el.querySelectorAll('track')].map(t => t.track), ...this.#added]; }
   get length() { return this.#all.length; }
-  [Symbol.iterator]() { return this.#all[Symbol.iterator](); }
+  static at(l, i) { return #el in l ? l.#all[i] : undefined; }
   getTrackById(id) { return this.#all.find(t => t.id === id) ?? null; }
 }
+TextTrackList.prototype[Symbol.iterator] = Array.prototype.values;
 // Pages read the list by index.
-Object.setPrototypeOf(TextTrackList.prototype, new Proxy(EventTarget.prototype, { get(t, k, r) { return typeof k === 'string' && /^\d+$/.test(k) ? [...r][k] : Reflect.get(t, k, r); } }));
+Object.setPrototypeOf(TextTrackList.prototype, new Proxy(EventTarget.prototype, { get(t, k, r) { return typeof k === 'string' && /^\d+$/.test(k) ? TextTrackList.at(r, k) : Reflect.get(t, k, r); } }));
 class TimeRanges {
   length = 0;
   start() { throw new DOMException('There is no such range.', 'IndexSizeError'); }

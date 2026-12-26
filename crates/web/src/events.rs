@@ -58,6 +58,7 @@ pub fn define(ctx: &mut Context) {
     class("HashChangeEvent", "Event", &[("oldURL", Str("")), ("newURL", Str(""))]);
     class("PageTransitionEvent", "Event", &[("persisted", Bool(false))]);
     let leaving = class("BeforeUnloadEvent", "Event", &[]);
+    class("CommandEvent", "Event", &[("command", Str("")), ("source", Null)]);
     class("ToggleEvent", "Event", &[("oldState", Str("")), ("newState", Str(""))]);
     class("MediaQueryListEvent", "Event", &[("media", Str("")), ("matches", Bool(false))]);
 
@@ -302,7 +303,7 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
     if disabled {
         return;
     }
-    if matches!(name.as_str(), "button" | "input") && (ty == "button" || s.doc().form_owner(id).is_none()) && s.invoke_popover(ctx, id) {
+    if matches!(name.as_str(), "button" | "input") && (ty == "button" || s.doc().form_owner(id).is_none()) && s.invoke_target(ctx, id) {
         return;
     }
     match (name.as_str(), ty) {
