@@ -13,8 +13,9 @@ use crate::main_process::{AppInfo, MainHandle};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+type Respond = Box<dyn FnOnce(Result<Data, String>) + Send>;
 /// Where the result of an [`Op`] goes.
-pub struct Answer(Option<Box<dyn FnOnce(Result<Data, String>) + Send>>);
+pub struct Answer(Option<Respond>);
 
 impl Answer {
     pub fn new(f: impl FnOnce(Result<Data, String>) + Send + 'static) -> Answer {
@@ -119,7 +120,7 @@ pub fn channel_pair() -> (UiHandle, UiThread) {
 impl UiThread {
     /// Runs the UI if the main process asks for one; returns when the program should end.
     pub fn run(self) {
-        while let Ok(Boot::Ui(main, info)) = self.boot.recv() {
+        if let Ok(Boot::Ui(main, info)) = self.boot.recv() {
             let headless = info.headless;
             let ui = window::Windows::new(self.handle.clone(), main);
             if headless {
@@ -128,7 +129,6 @@ impl UiThread {
                 eprintln!("newww: cannot open windows: {e}\nUse --headless to run without a display.");
                 std::process::exit(1);
             }
-            return;
         }
     }
 }

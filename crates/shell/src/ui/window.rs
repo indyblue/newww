@@ -520,7 +520,8 @@ impl Window {
             let due = self.last_frame + FRAME;
             deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
-        if !self.settling.is_empty() && self.page.is_settled() && !self.redraw {
+        // With a menu open, the page may be waiting for the choice.
+        if !self.settling.is_empty() && !self.redraw && (self.menu.is_some() || self.page.is_settled()) {
             self.settling.drain(..).for_each(|a| a.send(Ok(Data::Null)));
         }
         deadline

@@ -65,7 +65,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [ ] Clean dev build in 60s or less
 - [ ] Default crate downloads 25 MB or less
 - [ ] Offline build works after `cargo fetch`
-- [ ] README: how to run, limits, test262 results, `unsafe` list, crate list
+- [x] README: how to run, limits, test262 results, `unsafe` list, crate list
 
 ## Later
 - [ ] TypeScript/JSX via `oxc`, behind an off-by-default feature
