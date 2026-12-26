@@ -143,6 +143,8 @@ Menu.setApplicationMenu(
         { type: 'separator' },
         { label: 'Import…', accelerator: 'CmdOrCtrl+O', click: importTodos },
         { label: 'Export…', accelerator: 'CmdOrCtrl+S', click: exportTodos },
+        // Asks for a printer or a PDF file. How it looks is up to `@media print` in style.css.
+        { label: 'Print…', accelerator: 'CmdOrCtrl+P', click: () => win.webContents.print({ pageSize: 'A4' }) },
         { label: 'Share on Network…', click: toggleSharing },
         { type: 'separator' },
         { role: 'quit' },

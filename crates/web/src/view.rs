@@ -60,6 +60,10 @@ pub trait Layout {
     fn paint(&self, _doc: &Document, _styles: &StyleEngine, _options: &PaintOptions) -> DisplayList {
         DisplayList::default()
     }
+    /// All of the page, and its size.
+    fn paint_whole(&self, _doc: &Document, _styles: &StyleEngine, _options: &PaintOptions) -> (DisplayList, (f32, f32)) {
+        Default::default()
+    }
     fn hit_test(&self, _doc: &Document, _styles: &StyleEngine, _x: f32, _y: f32) -> Option<Hit> {
         None
     }
@@ -441,6 +445,21 @@ impl Shared {
             self.view.resized.set(true);
         }
         self.restyle_soon();
+    }
+    /// Runs `f` with the page laid out for something else than the window, which scripts do not notice.
+    pub fn with_media<T>(&self, media: MediaContext, css: &str, f: impl FnOnce(&dyn Layout, &Document) -> T) -> T {
+        let sheet = nw_dom::stylesheet::StyleSheet::parse(css, nw_dom::stylesheet::Origin::Author);
+        let sheet = self.styles.borrow_mut().add_sheet(sheet);
+        let old = self.view.media.replace(media);
+        self.view.stale.set(true);
+        let result = self.with_layout(f);
+        self.view.media.set(old);
+        self.view.stale.set(true);
+        // While transitions are still off, so that none leads back.
+        self.update_layout();
+        self.styles.borrow_mut().remove_sheet(sheet);
+        self.restyle_soon();
+        result
     }
     fn media_changed(&self, ctx: &mut Context) {
         let media = self.view.media.get();
