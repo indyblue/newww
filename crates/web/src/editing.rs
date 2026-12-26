@@ -172,8 +172,11 @@ pub fn line_at(value: &str, at: u32, multiline: bool) -> (u32, u32) {
 // ---------------------------------------------------------------------------------------------
 // Editing text controls
 
-/// Fires `beforeinput`; false when canceled.
+/// Fires `beforeinput`; false when canceled. Changes that a listener makes itself are not announced.
 pub fn before_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data: Option<&str>) -> bool {
+    if s.input.announcing.replace(true) {
+        return true;
+    }
     let init = EventInit { bubbles: true, cancelable: true, composed: true };
     let fields = [
         ("inputType", js_str(kind)),
@@ -181,7 +184,9 @@ pub fn before_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, d
         ("isComposing", s.input.composing.get().into()),
         ("view", ctx.global().into()),
     ];
-    fire(ctx, &s.wrap(id), "InputEvent", "beforeinput", init, &fields) && s.doc().get(id).is_some()
+    let go = fire(ctx, &s.wrap(id), "InputEvent", "beforeinput", init, &fields);
+    s.input.announcing.set(false);
+    go && s.doc().get(id).is_some()
 }
 pub fn after_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data: Option<&str>) {
     s.input.edited.set(true);
@@ -370,6 +375,16 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, k: &Key) -> bool {
             "y" => "redo",
             _ => "",
         };
+        let style = match k.key.to_ascii_lowercase().as_str() {
+            "b" => "bold",
+            "i" => "italic",
+            "u" => "underline",
+            _ => "",
+        };
+        if !style.is_empty() && !m.shift && !s.doc().element(id).is_some_and(is_text_control) && !crate::rich::is_plain(s, id) {
+            crate::rich::format(ctx, s, style, "");
+            return true;
+        }
         if !cmd.is_empty() {
             return run(ctx, s, id, cmd);
         }
@@ -599,10 +614,14 @@ fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
 
 /// `document.execCommand` and shell menu items.
 pub fn command(ctx: &mut Context, s: &Rc<Shared>, cmd: &str, value: &str) -> bool {
-    let target = {
+    if crate::rich::FORMATS.contains(&cmd) {
+        return crate::rich::format(ctx, s, cmd, value);
+    }
+    // The focus may be on a button of a toolbar meanwhile.
+    let target = crate::rich::editing_host(s).or_else(|| {
         let doc = s.doc();
         doc.focused().or_else(|| doc.body())
-    };
+    });
     let Some(id) = target else { return false };
     match cmd {
         "inserttext" => insert(ctx, s, id, value, "insertText"),

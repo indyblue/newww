@@ -88,6 +88,10 @@ pub struct State {
     pub composing: Cell<bool>,
     /// Length of the unfinished text before the caret.
     pub composed: Cell<u32>,
+    /// A `beforeinput` event is under way.
+    pub announcing: Cell<bool>,
+    /// `execCommand` is running.
+    pub commanding: Cell<bool>,
     /// Elements whose `click()` is running.
     clicking: RefCell<Vec<NodeId>>,
     /// Pressed with the space key.
