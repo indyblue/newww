@@ -524,7 +524,7 @@ impl Object {
     }
 
     /// Own keys in ordinary storage: indexes, then strings, then symbols. No private names.
-    pub(crate) fn raw_keys(&self) -> Vec<PropKey> {
+    pub fn raw_keys(&self) -> Vec<PropKey> {
         let d = self.0.d.borrow();
         let mut out = Vec::with_capacity(d.slots.len());
         match &d.elems {

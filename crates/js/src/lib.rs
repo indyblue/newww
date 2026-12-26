@@ -33,6 +33,7 @@ pub mod typed;
 pub mod value;
 
 pub use bytecode::{ScopeKind, Source};
+pub use builtins::set_time_zone;
 pub use atom::{Atom, PropKey};
 pub use context::{Context, I, K, Realm, RejectionEvent, Sym, ToKey};
 pub use object::{Desc, Exotic, Host, Kind, Object, Prop, Slot};
