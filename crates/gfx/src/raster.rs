@@ -347,6 +347,8 @@ impl RRow {
 }
 
 const SUB: usize = 8;
+/// No canvas reaches beyond this, so absurdly large shapes need no detail there.
+const FAR: (i32, i32) = (-2048, 32768);
 
 /// Computes coverage of a device-space rounded rect in row `y`. Returns false if the row is empty.
 pub fn rrect_row(rr: &RRect, y: i32, out: &mut RRow) -> bool {
@@ -388,6 +390,11 @@ pub fn rrect_row(rr: &RRect, y: i32, out: &mut RRow) -> bool {
     let m0 = max(l).ceil() as i32;
     let m1 = min(rt).floor() as i32;
     let k = 255.0 * step;
+    if x1 <= FAR.0 || x0 >= FAR.1 {
+        return false;
+    }
+    let (x0, x1) = (x0.max(FAR.0), x1.min(FAR.1));
+    let (m0, m1) = (m0.max(x0), m1.min(x1));
     out.x0 = x0;
     let cell = |x: i32| {
         let xf = x as f32;

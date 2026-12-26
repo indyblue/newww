@@ -661,7 +661,7 @@ impl<'a> Painter<'a> {
         let bg = style.background.color != nw_dom::color::Color::TRANSPARENT || style.background.layers().next().is_some();
         let bd = &style.border;
         let has_border = bd.width != Sides::all(0.0) || bd.image_source != Image::None;
-        if !bg && !has_border && bd.shadow.is_empty() && b.kind != Kind::Table {
+        if !style.misc.column_rule_style.is_visible() && !bg && !has_border && bd.shadow.is_empty() && b.kind != Kind::Table {
             return;
         }
         self.state(own);
@@ -708,6 +708,9 @@ impl<'a> Painter<'a> {
         if b.kind == Kind::Table {
             self.columns(id);
         }
+        if style.misc.column_rule_style.is_visible() && style.misc.column_rule_width > 0.0 {
+            self.column_rules(b, &f);
+        }
         self.shadows(style, &shape.inset(f.border.top, f.border.right, f.border.bottom, f.border.left), true);
         if b.cell_border.is_none() && has_border && !matches!(b.kind, Kind::Row | Kind::RowGroup) && !self.border_image(style, &f) {
             self.border(style, &f, 15);
@@ -748,6 +751,22 @@ impl<'a> Painter<'a> {
             self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(r)));
             self.background(&t[id].style, f);
             self.list.push(Cmd::PopClip);
+        }
+    }
+
+    fn column_rules(&mut self, b: &LBox, f: &Frame) {
+        let (m, r) = (&b.style.misc, f.area(GeometryBox::ContentBox));
+        let Some((n, w, gap)) = crate::columns::columns_of(b, r.w).filter(|_| m.column_rule_style.is_visible()) else { return };
+        // Only between columns that have something in them.
+        let right = b.children.iter().map(|&c| self.t[c].d.x).fold(b.d.lines.as_ref().map_or(0.0, |l| l.lines.iter().map(|l| l.x0).fold(0.0, f32::max)), f32::max);
+        for i in 1..n {
+            let x = i as f32 * (w + gap) - gap / 2.0;
+            if x > right.max(b.children.iter().filter_map(|&c| self.t[c].d.lines.as_ref()).map(|l| l.w).fold(0.0, f32::max)) {
+                break;
+            }
+            let rule = Rect { x: r.x + x - m.column_rule_width / 2.0, y: r.y, w: m.column_rule_width, h: r.h };
+            let c = convert::color(&b.style, m.column_rule_color);
+            self.list.push(Cmd::Border(Box::new(gfx::Border { outer: rule.into(), widths: [0.0, 0.0, 0.0, rule.w], colors: [c; 4], styles: [border_style(m.column_rule_style); 4] })));
         }
     }
 
@@ -814,7 +833,7 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn shadows(&mut self, style: &ComputedStyle, shape: &RRect, inner: bool) {
+    pub(crate) fn shadows(&mut self, style: &ComputedStyle, shape: &RRect, inner: bool) {
         for s in style.border.shadow.iter().rev().filter(|s| s.inset == inner) {
             let color = convert::color(style, s.color);
             if color.a > 0 {
@@ -991,6 +1010,7 @@ impl<'a> Painter<'a> {
                         let r = Rect { x, y, w: f.w, h: f.h };
                         self.inline_decor(bx, r, *first, *last, g.inner);
                     }
+                    FragKind::Around => {}
                     FragKind::Text { start, end, run, .. } => {
                         if self.probe.is_some() {
                             // Text fills its line for the purpose of clicking.
@@ -1019,7 +1039,7 @@ impl<'a> Painter<'a> {
             // Outlines of inline boxes go above the text.
             if self.probe.is_none() {
                 for f in frags {
-                    let FragKind::Box { .. } = &f.kind else { continue };
+                    let (FragKind::Box { .. } | FragKind::Around) = &f.kind else { continue };
                     let fb = &t[b.inline_boxes[f.bx as usize]];
                     if fb.style.border.outline_width > 0.0 && self.shown(fb) {
                         let off = self.s.geo[b.inline_boxes[f.bx as usize].ix()].off;

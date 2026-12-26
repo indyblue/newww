@@ -260,6 +260,8 @@ impl LBox {
             // The root element, and the viewport itself.
             || self.parent == BoxId::ROOT
             || self.legend.is_some()
+            || self.style.misc.column_count.is_some()
+            || self.style.misc.column_width.is_some()
             || self.inline_level
             || self.center
             || self.floats()
@@ -527,6 +529,9 @@ impl<'a> Builder<'a> {
         x.item = item;
         x.top_layer = top;
         x.inline_abs = !el.is_html() || is_inline_tag(el.local_name());
+        if el.is("input") && x.kind == Kind::Inline {
+            x.kind = Kind::Block;
+        }
         if crate::controls::is_button(el) {
             if x.kind == Kind::Inline {
                 x.kind = Kind::Block;
@@ -561,7 +566,14 @@ impl<'a> Builder<'a> {
     }
 
     fn natural(&self, b: BoxId, id: NodeId) -> Natural {
-        let Kind::Replaced(r) = &self.tree[b].kind else { return Natural::default() };
+        let Kind::Replaced(r) = &self.tree[b].kind else {
+            if self.tree[b].kind != Kind::Control(crate::controls::Control::Range) {
+                return Natural::default();
+            }
+            // A slider without native look is as tall as the track the page drew.
+            let h = |p| self.styles.pseudo_style(id, p)?.layout.height.length().filter(|l| !l.has_percent()).map(|l| l.resolve(0.0));
+            return Natural { h: h(PseudoElement::SliderTrack).or(h(PseudoElement::SliderThumb)), ..Natural::default() };
+        };
         let fixed = |w: f32, h: f32| Natural { w: Some(w), h: Some(h), ratio: (w > 0.0 && h > 0.0).then_some(w / h) };
         let attr = |a: &str| self.doc.attr(id, a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
         match r {
@@ -928,7 +940,10 @@ pub(crate) fn same_layout(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> bool 
     }
     if !Rc::ptr_eq(&a.misc, &b.misc) {
         let (x, y) = (&a.misc, &b.misc);
-        if x.text_overflow != y.text_overflow
+        if x.column_count != y.column_count
+            || x.column_width != y.column_width
+            || x.column_fill != y.column_fill
+            || x.text_overflow != y.text_overflow
             || x.line_clamp != y.line_clamp
             || x.unicode_bidi != y.unicode_bidi
             || x.table_layout != y.table_layout

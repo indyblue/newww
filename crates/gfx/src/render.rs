@@ -58,6 +58,15 @@ impl Canvas {
 /// Paints `list` at `scale` device pixels per CSS pixel. Only `damage` is touched; `None` means all.
 /// Large areas are split into bands rendered in parallel.
 pub fn render(list: &DisplayList, canvas: &mut Canvas, scale: f32, damage: Option<IRect>) {
+    render_in(list, canvas, scale, damage, true);
+}
+
+/// Paints on top of what is there, in device pixels.
+pub(crate) fn render_over(list: &DisplayList, canvas: &mut Canvas) {
+    render_in(list, canvas, 1.0, None, false);
+}
+
+fn render_in(list: &DisplayList, canvas: &mut Canvas, scale: f32, damage: Option<IRect>, clear: bool) {
     let area = damage.unwrap_or(canvas.rect()).intersect(&canvas.rect());
     if area.is_empty() {
         return;
@@ -90,7 +99,7 @@ pub fn render(list: &DisplayList, canvas: &mut Canvas, scale: f32, damage: Optio
         let band = IRect::new(0, y0, w as i32, y0 + (px.len() / w) as i32);
         let clip = band.intersect(&area);
         if margin == 0 {
-            for row in px.chunks_exact_mut(w) {
+            for row in px.chunks_exact_mut(w).filter(|_| clear) {
                 row[clip.x0 as usize..clip.x1 as usize].fill(0);
             }
             Renderer::new(list, &prep, base, px, band, clip).run();
@@ -732,7 +741,7 @@ impl<'l, 'a> Renderer<'l, 'a> {
     fn shadow(&mut self, s: &Shadow, bounds: &IRect, ctm: &Affine, snap: bool) {
         let sh = Shader::Solid(s.color.premul());
         let k = ctm.mean_scale();
-        let sigma = s.blur * 0.5 * k;
+        let sigma = (s.blur * 0.5 * k).min(blur::MAX_SIGMA);
         if !ctm.is_scale_translate() {
             // Rotated boxes are rare: approximate with a blurred path mask.
             if s.inset {
@@ -1219,6 +1228,8 @@ struct NinePatch {
 
 impl NinePatch {
     fn new(shape: &RRect, sigma: f32) -> Self {
+        // Bounds the size of the mask.
+        let shape = &RRect { radii: Radii(shape.radii.0.map(|r| (r.0.min(1024.0), r.1.min(1024.0)))), ..*shape };
         static CACHE: LazyLock<ShadowCache> = LazyLock::new(Default::default);
         let r = snap_rect(&shape.rect, true);
         let e = blur::extent(sigma);

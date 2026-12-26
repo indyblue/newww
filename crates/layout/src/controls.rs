@@ -89,7 +89,8 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
         "input" => {
             let cols = num("size", 20);
             match input_type(el) {
-                "checkbox" | "radio" if bare => Kind::Block,
+                // An ordinary box, which may even have `::before`.
+                "checkbox" | "radio" if bare => return None,
                 "checkbox" => Kind::Control(Control::Checkbox),
                 "radio" => Kind::Control(Control::Radio),
                 "range" => Kind::Control(Control::Range),
@@ -302,6 +303,15 @@ impl Builder<'_> {
     }
 }
 
+/// Space that drop-downs keep around their label whatever the author's padding. The user agent
+/// stylesheet includes it in its own padding.
+fn select_pad(style: &ComputedStyle) -> (f32, f32) {
+    let p = &style.layout.padding;
+    let px = |v: &LengthPercentage, w: f32| *v == LengthPercentage::Px(w);
+    let own = px(&p.top, 1.0) && px(&p.bottom, 1.0) && px(&p.left, 2.0) && px(&p.right, 2.0);
+    if own || style.misc.appearance == Appearance::None { (0.0, 0.0) } else { (4.0, 1.0) }
+}
+
 /// Room for the arrow of a drop-down or the icon of a date field.
 pub(crate) fn trailing_room(c: &Control, style: &ComputedStyle) -> f32 {
     match c {
@@ -324,7 +334,7 @@ impl Layouter<'_> {
             Control::Select(labels) => {
                 let font = self.font(&style);
                 let w = labels.iter().map(|l| nw_gfx::shape_line(self.fonts, &font, l, None).1).fold(0.0, f32::max);
-                w.ceil() + trailing_room(c, &style)
+                w.ceil() + trailing_room(c, &style) + 2.0 * select_pad(&style).0
             }
             Control::List { .. } => self.t[id].children.clone().into_iter().map(|k| self.contribution(k).1).fold(20.0, f32::max) + 12.0,
             Control::Checkbox | Control::Radio => 13.0,
@@ -354,17 +364,19 @@ impl Layouter<'_> {
                 let k = self.t[id].children[0];
                 let room = trailing_room(c, &style).min(w);
                 let rtl = style.text.direction == Direction::Rtl;
-                let cw = w - room;
+                let (px, py) = if matches!(c, Control::Select(_)) { select_pad(&style) } else { (0.0, 0.0) };
+                let cw = (w - room - 2.0 * px).max(0.0);
                 let out = self.sized(k, cw, None, (w, h), perform);
                 if perform {
                     let d = &mut self.t[k].d;
-                    (d.x, d.y) = (off.0 + if rtl { room } else { 0.0 }, off.1);
+                    (d.x, d.y) = (off.0 + px + if rtl { room } else { 0.0 }, off.1 + py);
                 }
                 let height = match c {
                     Control::TextArea { rows, .. } if style.misc.field_sizing != FieldSizing::Content => *rows as f32 * self.line_height(&style),
-                    _ => out.size.height,
+                    _ => out.size.height + 2.0 * py,
                 };
-                Flow { h: height, first: out.baselines.first, last: out.baselines.last, trailing: CollapsibleMarginSet::ZERO }
+                let base = |b: Option<f32>| b.map(|b| b + py);
+                Flow { h: height, first: base(out.baselines.first), last: base(out.baselines.last), trailing: CollapsibleMarginSet::ZERO }
             }
             Control::List { rows } => {
                 let mut y = 0.0;
@@ -381,6 +393,7 @@ impl Layouter<'_> {
                 plain(row * *rows as f32)
             }
             Control::Checkbox | Control::Radio => plain(13.0),
+            Control::Range if style.misc.appearance == Appearance::None => plain(self.t[id].natural.h.unwrap_or(16.0)),
             Control::Range => plain(16.0),
             Control::Progress | Control::Meter => plain(style.font.size),
             Control::Color => plain(21.0),
