@@ -503,7 +503,7 @@ impl StyleEngine {
             let old = self.media.replace(*media);
             self.rules_dirty |= old.is_none() || self.rules.media_flipped(media);
             let resized = old.is_some_and(|o| (o.width, o.height) != (media.width, media.height));
-            if resized && self.deps.intersects(Deps::VIEWPORT | Deps::CONTAINER) || old.is_some_and(|o| o.dark != media.dark) {
+            if resized && self.deps.intersects(Deps::VIEWPORT | Deps::CONTAINER) || old.is_some_and(|o| (o.dark, o.scale) != (media.dark, media.scale)) {
                 deep = Need::Cascade;
             }
         }
@@ -832,6 +832,7 @@ impl StyleEngine {
             pseudo: s.pseudo,
             env,
             dark: self.media.is_some_and(|m| m.dark),
+            scale: self.media.map_or(1.0, |m| m.scale),
             vars: vars.unwrap_or_default(),
         });
         let Output { style, important, inherits, deps } = output;
@@ -927,6 +928,7 @@ impl StyleEngine {
                     pseudo: s.pseudo,
                     env,
                     dark: media.is_some_and(|m| m.dark),
+                    scale: media.map_or(1.0, |m| m.scale),
                     vars: &[],
                 };
                 keyframe_values(cascader, &inputs, block, &recomputed.style)

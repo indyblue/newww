@@ -251,10 +251,12 @@ pub(crate) fn css(doc: &Document, id: NodeId) -> String {
         if let Some(v) = e.attr("cellspacing").and_then(dimension) {
             put("border-spacing", &v);
         }
+        let color = e.attr("bordercolor").and_then(color);
         if let Some(v) = e.attr("border").map(|b| dimension(b).unwrap_or("1px".into())).filter(|v| v != "0px") {
-            put("border", &format!("{v} outset"));
+            put("border-width", &v);
+            put("border-style", if color.is_some() { "solid" } else { "outset" });
         }
-        if let Some(c) = e.attr("bordercolor").and_then(color) {
+        if let Some(c) = color {
             put("border-color", &c);
         }
     }
@@ -269,7 +271,8 @@ pub(crate) fn css(doc: &Document, id: NodeId) -> String {
             }
             let ruled = table.attr("border").is_some_and(|b| dimension(b).is_none_or(|v| v != "0px"));
             if ruled {
-                put("border", "1px inset");
+                put("border", if table.has_attr("bordercolor") { "1px solid" } else { "1px inset" });
+                put("border-color", "inherit");
             }
         }
     }

@@ -32,6 +32,8 @@ pub(crate) struct Inputs<'a> {
     pub env: Env,
     /// The user prefers a dark color scheme.
     pub dark: bool,
+    /// Device pixels per CSS pixel.
+    pub scale: f32,
     /// Animated custom properties, overriding the declared ones.
     pub vars: &'a [(Str, Str)],
 }
@@ -501,10 +503,12 @@ fn adjust(i: &Inputs, style: &mut ComputedStyle, winners: &[Winner]) {
     let set = |id: L| {
         winners.iter().any(|w| w.id == id && !matches!(w.declaration.value, DeclaredValue::Wide(CssWide::Initial | CssWide::Unset | CssWide::Revert)))
     };
+    // Lines are whole device pixels, and at least one.
+    let snap = |v: f32| if v > 0.0 { (v * i.scale + 1e-3).floor().max(1.0) / i.scale } else { v };
     let width = |id: L, style: BorderStyle, v: f32| match () {
         _ if !style.is_visible() => 0.0,
-        _ if !set(id) => 3.0,
-        _ => v,
+        _ if !set(id) => snap(3.0),
+        _ => snap(v),
     };
     let b = &style.border;
     let widths = Sides {

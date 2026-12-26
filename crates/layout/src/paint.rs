@@ -721,6 +721,10 @@ impl<'a> Painter<'a> {
         let b = &self.t[id];
         let th = self.theme(b);
         let mut c = convert::color(&b.style, b.style.background.color);
+        // Drop-downs look like fields until the page styles them.
+        if matches!(b.kind, Kind::Control(controls::Control::Select(_))) && [Color::rgb(239, 239, 239), Color::rgb(107, 107, 107)].contains(&c) {
+            c = th.field;
+        }
         if self.doc.element(b.node).is_some_and(controls::is_button) || matches!(b.kind, Kind::Control(controls::Control::Color)) {
             let st = self.doc.element(b.node).map(|e| e.state()).unwrap_or_default();
             if !self.doc.is_disabled(b.node) {

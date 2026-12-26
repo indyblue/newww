@@ -88,22 +88,23 @@ th { font-weight: bold; }
 thead, tbody, tfoot, tr { border-color: inherit; }
 
 input, select, button, textarea {
-  display: inline-block; margin: 0; font: 400 13.3333px system-ui; color: FieldText; letter-spacing: normal; word-spacing: normal;
+  display: inline-block; margin: 0; font: 400 13.3333px Arial; color: FieldText; letter-spacing: normal; word-spacing: normal;
   text-transform: none; text-indent: 0; text-shadow: none; text-align: start; line-height: normal; cursor: default;
 }
 input, textarea { appearance: auto; background-color: Field; border: 2px inset light-dark(#767676, #858585); padding: 1px 2px; cursor: text; }
 input { overflow: clip; }
 textarea { font-family: monospace; white-space: pre-wrap; overflow-wrap: break-word; resize: vertical; overflow: auto; padding: 2px; border-width: 1px; border-style: solid; }
-textarea { resize: both; vertical-align: text-bottom; }
+textarea { resize: both; }
 input:is([type="checkbox" i], [type="radio" i]) {
   box-sizing: border-box; width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: initial; background-color: initial; cursor: default;
 }
 input[type="radio" i] { margin: 3px 3px 0 5px; }
-input[type="range" i] { width: 129px; height: 16px; margin: 2px; padding: 0; border: initial; background-color: initial; cursor: default; box-sizing: border-box; color: light-dark(#101010, #fff); }
+input[type="range" i] { width: 129px; margin: 2px; padding: 0; border: initial; background-color: initial; cursor: default; box-sizing: border-box; color: light-dark(#101010, #fff); }
 input[type="color" i] { width: 50px; height: 27px; box-sizing: border-box; background-color: ButtonFace; border: 1px solid light-dark(#767676, #858585); cursor: default; }
 input[type="file" i] { border: initial; background-color: initial; padding: initial; cursor: default; color: CanvasText; }
 input[type="image" i] { border: initial; background-color: initial; padding: initial; cursor: pointer; }
 input[type="search" i] { box-sizing: border-box; }
+input:is([type="date" i], [type="time" i], [type="month" i], [type="week" i], [type="datetime-local" i]) { font-family: monospace; }
 button, input:is([type="button" i], [type="submit" i], [type="reset" i]), ::file-selector-button {
   appearance: auto; box-sizing: border-box; text-align: center; cursor: default; color: ButtonText; background-color: ButtonFace;
   border: 2px outset ButtonBorder; padding: 1px 6px; align-items: flex-start; white-space: pre;
@@ -111,10 +112,10 @@ button, input:is([type="button" i], [type="submit" i], [type="reset" i]), ::file
 button { white-space-collapse: collapse; text-wrap-mode: wrap; }
 ::file-selector-button { margin-inline-end: 4px; font: inherit; }
 select {
-  appearance: auto; box-sizing: border-box; background-color: Field; border: 1px solid light-dark(#767676, #858585); white-space: pre; align-items: center;
-  border-radius: 0; padding: 1px 2px;
+  appearance: auto; box-sizing: border-box; background-color: ButtonFace; border: 1px solid light-dark(#767676, #858585); white-space: pre; align-items: center;
+  border-radius: 0; padding: 0;
 }
-select:is([multiple], [size]:not([size="1"], [size="0"])) { overflow: hidden scroll; vertical-align: text-bottom; padding: 0; }
+select:is([multiple], [size]:not([size="1"], [size="0"])) { overflow: hidden scroll; vertical-align: text-bottom; padding: 0; background-color: Field; }
 option { padding: 0 2px 1px; white-space: nowrap; min-height: 1.2em; }
 optgroup { font-weight: bolder; }
 optgroup > option { padding-inline-start: 20px; font-weight: normal; }
