@@ -530,14 +530,14 @@ fn web_fonts() {
 @font-face { font-family: Parts; src: url(yes.ttf); unicode-range: U+0-FF; }
 @font-face { font-family: Broken; src: url(broken); }
 span { font: 50px Used, monospace } </style><span id=a>aa</span><span id=b style="font-family: Parts, monospace">a</span>
-<script>window.log = []; const width = id => document.getElementById(id).getBoundingClientRect().width;
+<script>window.log = []; window.first = [...document.fonts].length; const width = id => document.getElementById(id).getBoundingClientRect().width;
 document.fonts.addEventListener('loadingdone', e => log.push('done ' + e.fontfaces.length));
 document.fonts.ready.then(f => log.push('ready ' + width('a') + ' ' + width('b') + ' ' + (f === document.fonts)));</script>"#,
     )]);
     let mut page = Page::new(Options::default());
     page.load(&format!("{base}/"));
     wait_for(&mut page, "globalThis.log && log.some(l => l.startsWith('ready'))");
-    assert_eq!(string(&mut page, "log.join()"), "done 2,ready 200 100 true");
+    assert_eq!(string(&mut page, "first + ':' + log.join()"), "5:done 2,ready 200 100 true");
     assert_eq!(
         string(&mut page, "[...document.fonts].map(f => f.family + ' ' + f.status + ' ' + f.unicodeRange).join()"),
         "Used loaded U+0-10FFFF,Unused unloaded U+0-10FFFF,Parts unloaded U+400-4FF,Parts loaded U+0-FF,Broken unloaded U+0-10FFFF"
@@ -977,6 +977,17 @@ fn frames() {
     let [blue, lime, red, white] = show(&mut page);
     assert_eq!([lime, white], [0x00ff00, 0xffffff]);
     assert!(blue != red && blue != lime && red != lime && blue != white, "{blue:x} {red:x}");
+    // `scrolling=no` keeps the user from scrolling, but not scripts.
+    for (attribute, moved) in [("no", 0.0), ("", 30.0)] {
+        page.eval(&format!("b.scrolling = '{attribute}'; b.contentDocument.body.style.height = '300px'; b.contentWindow.scrollTo(0, 0)")).ok().unwrap();
+        show(&mut page);
+        page.wheel(50.0, 200.0, 0.0, 30.0, Modifiers::default());
+        std::thread::sleep(Duration::from_millis(300));
+        show(&mut page);
+        assert_eq!(page.eval("b.contentWindow.scrollY").ok().and_then(|v| v.as_f64()), Some(moved), "{attribute}");
+    }
+    page.eval("b.contentWindow.scrollTo(0, 0); b.contentDocument.body.style.height = '100px'").ok().unwrap();
+    show(&mut page);
     // Only what changed is painted again.
     page.eval("b.contentDocument.body.style.background = 'white'").ok().unwrap();
     assert_eq!(show(&mut page)[1], 0xffffff);
@@ -1134,5 +1145,58 @@ fn pages_go_away() {
     if count(&pages) != before {
         let left = pages.iter().map(|p| (p.0, -count(&[*p]) + count(&[*p])));
         panic!("objects left: {:?}", left.collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn view_transitions() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 200.0, height: 100.0, ..Default::default() }, ..Default::default() });
+    page.load_html(
+        "<!DOCTYPE html><style>body{margin:0;background:red} #a{position:absolute;left:0;top:0;width:40px;height:40px;background:lime;view-transition-name:box;view-transition-class:c d}
+        #a.moved{left:100px} ::view-transition-group(*){animation-duration:100s;animation-delay:-50s;animation-play-state:paused;animation-timing-function:linear} ::view-transition-group(box){--mine:1} ::view-transition-old(*.d):only-child{--mine:2}</style>
+        <div id=a></div><script>go = () => { t = document.startViewTransition(() => { a.classList.add('moved'); document.body.style.background = 'blue' }); t.ready.then(() => log = 'ready', e => log = e.name); t.finished.then(() => log += ' finished'); return 0 }; log = ''</script>",
+        "file:///t.html",
+    );
+    let mut canvas = nw_gfx::Canvas::new(200, 100);
+    let mut show = |page: &mut Page| {
+        for _ in 0..4 {
+            page.turn();
+            if page.wants_frame() {
+                page.run_frame();
+            }
+            page.frame(&mut canvas, false);
+        }
+        [(20, 20), (70, 20), (120, 20), (150, 80)].map(|(x, y)| canvas.data[y * 200 + x] & 0xffffff)
+    };
+    let (red, lime, blue) = (0x0000ff, 0x00ff00, 0xff0000);
+    assert_eq!(show(&mut page), [lime, red, red, red]);
+    page.eval("go()").ok().unwrap();
+    let start = Instant::now();
+    while string(&mut page, "log") != "ready" {
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?} {}", settle(&mut page), string(&mut page, "log + document.visibilityState + document.querySelectorAll('nw-transition *').length"));
+        show(&mut page);
+    }
+    // Half of the way
+    page.eval("q = s => document.querySelector(s)").ok().unwrap();
+    let now = show(&mut page);
+    let mixed = |c: u32| (c & 0xff, c >> 8 & 0xff, c >> 16);
+    assert_eq!((now[0], now[2]), (now[3], now[3]), "{now:x?}");
+    assert_eq!(now[1], lime, "{now:x?}");
+    let (r, g, b) = mixed(now[3]);
+    assert!(r.abs_diff(128) < 3 && b.abs_diff(128) < 3 && g == 0, "{now:x?}");
+    let mine = "getComputedStyle(q('[nw-part=group][name=box]')).getPropertyValue('--mine') + getComputedStyle(q('[nw-part=old][name=box]')).getPropertyValue('--mine')";
+    // Inherited from the group, as there are two pictures
+    assert_eq!(string(&mut page, mine), "11");
+    // Scripts can animate the parts.
+    page.eval("document.documentElement.animate({ opacity: [0, 0] }, { duration: 1e6, pseudoElement: '::view-transition-group(box)' })").ok().unwrap();
+    assert_eq!(show(&mut page)[1], now[3]);
+    page.eval("t.skipTransition()").ok().unwrap();
+    assert_eq!(show(&mut page), [blue, blue, lime, blue]);
+    assert_eq!(string(&mut page, "log + ' ' + document.querySelectorAll('nw-transition').length"), "ready finished 0");
+    // One that runs to its end
+    page.eval("log = ''; document.head.append(Object.assign(document.createElement('style'), { textContent: '::view-transition-group(*){animation:.05s -nw-transition-move}' })); go()").ok().unwrap();
+    while string(&mut page, "log") != "ready finished" {
+        assert!(start.elapsed() < Duration::from_secs(20), "{}", string(&mut page, "log"));
+        show(&mut page);
     }
 }

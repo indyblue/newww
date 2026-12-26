@@ -107,7 +107,7 @@ class DocumentTimeline {
 const timeline = new DocumentTimeline();
 
 class Animation extends EventTarget {
-  #id = nextId++; #effect = null; #start = null; #hold = null; #rate = 1; #paused = false; #done = false; #ready; #finished;
+  #id = nextId++; #effect = null; #place = []; #start = null; #hold = null; #rate = 1; #paused = false; #done = false; #ready; #finished;
   id = ''; replaceState = 'active';
   constructor(effect = null, line = timeline) {
     super();
@@ -194,19 +194,20 @@ class Animation extends EventTarget {
   _attach() {
     const e = this.#effect;
     if (!e?.target || this.currentTime === null) return;
-    // View transitions show no pseudo-elements here, so these only take their time.
-    if (e.pseudoElement?.startsWith('::view-transition')) return this.#refresh();
-    native.setEffect(e.target, e.pseudoElement, this.#id, e._css(), String(e.getTiming().easing));
-    if (!onElement.has(e.target)) onElement.set(e.target, new Set());
-    onElement.get(e.target).add(this);
+    this.#place = e.pseudoElement?.startsWith('::view-transition') ? [native.transitionPart(e.pseudoElement), null] : [e.target, e.pseudoElement];
+    const [target, pseudo] = this.#place;
+    if (!target) return this.#refresh();
+    native.setEffect(target, pseudo, this.#id, e._css(), String(e.getTiming().easing));
+    if (!onElement.has(target)) onElement.set(target, new Set());
+    onElement.get(target).add(this);
     this.#refresh();
   }
   _detach() {
     active.delete(this);
-    const e = this.#effect;
-    if (!e?.target || !onElement.get(e.target)?.has(this)) return;
-    native.removeEffect(e.target, e.pseudoElement, this.#id);
-    onElement.get(e.target)?.delete(this);
+    const [target, pseudo] = this.#place;
+    if (!onElement.get(target)?.has(this)) return;
+    native.removeEffect(target, pseudo, this.#id);
+    onElement.get(target).delete(this);
   }
   #refresh() {
     if (this.playState === 'running') active.add(this);
@@ -219,7 +220,8 @@ class Animation extends EventTarget {
     const over = !this.#paused && this.#over(t);
     if (over) this.#hold = this.#rate > 0 ? Math.max(t, this.#end) === Infinity ? t : this.#end : 0;
     const phase = e?._phase(over ? this.#hold : t);
-    if (onElement.get(e?.target)?.has(this)) native.setProgress(e.target, e.pseudoElement, this.#id, phase ? phase.progress : null);
+    const [target, pseudo] = this.#place;
+    if (e && onElement.get(target)?.has(this)) native.setProgress(target, pseudo, this.#id, phase ? phase.progress : null);
     if (this.#paused || over) active.delete(this);
     if (over && !this.#done) {
       this.#done = true;

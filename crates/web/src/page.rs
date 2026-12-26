@@ -720,6 +720,8 @@ impl Page {
             scrollbars: true,
             base: o.background,
             dark: self.media.dark,
+            only: None,
+            hidden: s.moving.borrow().clone(),
         };
         let mut list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
         if let Some((x, y)) = drag {

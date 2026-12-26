@@ -195,6 +195,9 @@ fn decode(bytes: &[u8], fragment: Option<&str>) -> Result<(nw_layout::Picture, F
 }
 
 impl nw_layout::Resources for Resources {
+    fn scrolls(&self) -> bool {
+        self.hooks.outer.as_ref().is_none_or(|o| !o.fixed.get())
+    }
     fn image(&self, url: &str) -> Option<nw_layout::Picture> {
         let known = self.images.borrow().get(url).cloned();
         let mut absolute = None;

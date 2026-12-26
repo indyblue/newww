@@ -46,11 +46,15 @@ pub struct PaintOptions {
     pub base: Color,
     /// The user prefers dark colors.
     pub dark: bool,
+    /// Paints this stacking context, and nothing around it.
+    pub only: Option<NodeId>,
+    /// Stacking contexts to leave out, unless it is that one.
+    pub hidden: Vec<NodeId>,
 }
 
 impl Default for PaintOptions {
     fn default() -> Self {
-        Self { selection: None, highlights: Vec::new(), caret: None, caret_visible: true, scrollbars: true, base: Color::WHITE, dark: false }
+        Self { selection: None, highlights: Vec::new(), caret: None, caret_visible: true, scrollbars: true, base: Color::WHITE, dark: false, only: None, hidden: Vec::new() }
     }
 }
 
@@ -221,6 +225,12 @@ impl<'a> Painter<'a> {
         if self.t.boxes.is_empty() {
             return;
         }
+        if let Some(only) = self.opts.only {
+            if let Some(&id) = self.t.by_node.get(&only) {
+                self.context(id);
+            }
+            return;
+        }
         self.canvas();
         let root = BoxId::ROOT;
         self.lists(root, true);
@@ -375,6 +385,9 @@ impl<'a> Painter<'a> {
         let stacking = b.stacking() && b.kind != Kind::Inline;
         let own = self.s.geo[id.ix()].own;
         let e = &b.style.effects;
+        if self.opts.hidden.contains(&b.node) && self.opts.only != Some(b.node) {
+            return;
+        }
         if e.opacity <= 0.0 && self.probe.is_none() {
             return;
         }

@@ -20,7 +20,7 @@ mod widgets;
 pub use paint::{Hit, PaintOptions, Position, ScrollbarHit, TextRange};
 pub use query::{SvgBox, Used};
 
-use nw_dom::values::ContainerType;
+use nw_dom::values::{ContainerType, Overflow};
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};
 use nw_gfx::{FontContext, Image};
 use std::cell::RefCell;
@@ -71,6 +71,10 @@ pub trait Resources {
     /// Current pixels of a `<canvas>` or `<video>`.
     fn node_image(&self, _node: NodeId) -> Option<Arc<Image>> {
         None
+    }
+    /// Whether the user can scroll the page.
+    fn scrolls(&self) -> bool {
+        true
     }
     /// A font file for `@font-face`, by absolute URL.
     fn font(&self, _url: &str) -> FontFile {
@@ -296,6 +300,9 @@ impl LayoutEngine {
         }
         (self.viewport, self.scale, self.lang) = (viewport, scale, lang);
         boxes::Builder::update(&mut self.tree, doc, styles, res);
+        if !res.scrolls() {
+            self.tree.viewport_overflow = (Overflow::Hidden, Overflow::Hidden);
+        }
         *self.scene.get_mut() = None;
         flow::Layouter {
             t: &mut self.tree,

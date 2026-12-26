@@ -29,6 +29,8 @@ pub struct Outer {
     pub element: NodeId,
     /// `None` without a `sandbox` attribute.
     sandbox: RefCell<Option<String>>,
+    /// `scrolling=no`
+    pub fixed: Cell<bool>,
 }
 impl Outer {
     pub fn allows(&self, what: &str) -> bool {
@@ -234,7 +236,7 @@ impl Shared {
         if depth >= MAX_DEPTH {
             return;
         }
-        let outer = Outer { s: Rc::downgrade(self), element: id, sandbox: RefCell::new(self.attr(id, "sandbox")) };
+        let outer = Outer { s: Rc::downgrade(self), element: id, sandbox: RefCell::new(self.attr(id, "sandbox")), fixed: Cell::default() };
         let page = Page::embedded(ctx, self, outer);
         let pending = self.frame_source(id);
         let frame = Frame {
@@ -431,6 +433,13 @@ impl Page {
         s.update_layout();
         for f in all {
             let size = s.content_rect(f.element).map_or((0.0, 0.0), |r| (r.w, r.h));
+            if let Some(o) = &f.hooks.outer {
+                let fixed = |v: String| ["no", "off", "noscroll"].iter().any(|k| v.eq_ignore_ascii_case(k));
+                let now = s.attr(f.element, "scrolling").is_some_and(fixed);
+                if o.fixed.replace(now) != now && let Some(inside) = f.shared() {
+                    inside.view.stale.set(true);
+                }
+            }
             let mut page = f.page.borrow_mut();
             let media = MediaContext { width: size.0, height: size.1, ..own };
             if page.media() != media {

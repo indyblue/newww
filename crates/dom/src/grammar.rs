@@ -186,6 +186,27 @@ scalar_grammars! {
     SvgOpacity: f32 = |p, cx| number_or_percent(p, cx).map(|v| v.clamp(0.0, 1.0)), |v, out| write_num(out, *v), mix;
     PositiveInt: u32 = |p, cx| u32::try_from(integer(p, cx)?).ok().filter(|v| *v > 0).ok_or_else(ParseError::unexpected_token), |v, out| write_num(out, *v as f32),
         |a, b, t| Some(lerp(*a as f32, *b as f32, t).round().max(1.0) as u32);
+    /// `auto` or `rect()`, with or without commas.
+    Clip: ClipPath = |p, cx| {
+        if ident(p, "auto") {
+            return Ok(ClipPath::None);
+        }
+        p.expect_function_matching("rect")?;
+        let [top, right, bottom, left] = p.parse_nested_block(|p| -> Res<[LengthPercentage; 4]> {
+            let mut v = [0.0, 1.0, 1.0, 0.0].map(LengthPercentage::Percent);
+            for (i, v) in v.iter_mut().enumerate() {
+                if i > 0 {
+                    let _ = p.try_parse(|p| p.expect_comma());
+                }
+                if !ident(p, "auto") {
+                    *v = LengthPercentage::parse(p, cx)?;
+                }
+            }
+            Ok(v)
+        })?;
+        let sides = Sides { top, right: right.measured_from_end(), bottom: bottom.measured_from_end(), left };
+        Ok(ClipPath::Shape(Rc::new(BasicShape::Inset { sides, radius: Default::default() }), GeometryBox::BorderBox))
+    }, |v, out| if *v == ClipPath::None { out.push_str("auto") } else { v.write(out) }, |_, _, _| None;
     /// `none` or space-separated container names.
     Names: Rc<[Str]> = |p, _cx| if ident(p, "none") { Ok(Rc::new([])) } else { space_list(p, custom_ident).map(Into::into) },
         |v, out| if v.is_empty() { out.push_str("none") } else { join(out, v, " ", |s, out| write_ident(out, s)) }, |_, _, _| None;

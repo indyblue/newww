@@ -349,7 +349,7 @@ fn with_state(ctx: &mut Context, this: &Value, f: impl FnOnce(&mut Canvas2d)) ->
 /// An `ImageBitmap`; empty once closed.
 struct Bitmap(RefCell<Option<Arc<Image>>>);
 impl Host for Bitmap {}
-fn new_bitmap(ctx: &mut Context, image: Arc<Image>) -> Value {
+pub fn new_bitmap(ctx: &mut Context, image: Arc<Image>) -> Value {
     make(ctx, "ImageBitmap", Bitmap(Some(image).into())).unwrap_or(Value::Null)
 }
 /// (number, number) as the size of a canvas

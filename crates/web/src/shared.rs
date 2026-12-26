@@ -115,6 +115,8 @@ pub struct Shared {
     pub styles: RefCell<StyleEngine>,
     /// `slotchange` events are on their way.
     pub slots_queued: Cell<bool>,
+    /// What a view transition shows instead of the page itself.
+    pub moving: RefCell<Vec<NodeId>>,
     pub hooks: Rc<Embedder>,
     pub resources: Rc<crate::layout::Resources>,
     pub location: crate::location::Location,
@@ -176,6 +178,7 @@ impl Shared {
             custom: Default::default(),
             styles: RefCell::new(StyleEngine::new()),
             slots_queued: Cell::default(),
+            moving: RefCell::default(),
             hooks: setup.hooks,
             resources: setup.resources,
             location: crate::location::Location::new(setup.url),

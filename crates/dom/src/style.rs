@@ -546,6 +546,11 @@ pub struct EffectsStyle {
     pub backdrop_filter: Rc<[FilterOp]>,
     pub mix_blend_mode: BlendMode,
     pub isolation: Isolation,
+    /// `view-transition-name`; empty for `none`
+    pub transition_name: Rc<[Str]>,
+    pub transition_class: Rc<[Str]>,
+    /// The old `clip`, which ends up in `clip_path` where it applies
+    pub clip: ClipPath,
     pub clip_path: ClipPath,
     pub mask_images: Rc<[Image]>,
     pub mask_position_x: Rc<[LengthPercentage]>,
@@ -577,6 +582,9 @@ impl Default for EffectsStyle {
             backdrop_filter: Rc::new([]),
             mix_blend_mode: Default::default(),
             isolation: Default::default(),
+            transition_name: Rc::new([]),
+            transition_class: Rc::new([]),
+            clip: Default::default(),
             clip_path: Default::default(),
             mask_images: Rc::new([Image::None]),
             mask_position_x: Rc::new([LengthPercentage::Percent(0.0)]),

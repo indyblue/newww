@@ -58,6 +58,12 @@ pub const NATIVE: Methods = &[
         let list = list.into_iter().map(|(t, n, left)| (t, n, left - late)).filter(|a| a.2 > 0.0).map(|(transition, name, left)| ctx.new_array(vec![transition.into(), js_str(&name), left.into()]).into()).collect();
         Ok(ctx.new_array(list).into())
     }),
+    // The element behind one of `::view-transition…`
+    ("transitionPart", 1, |ctx, _, args| {
+        let (s, pseudo) = (shared(ctx), str_arg(ctx, args, 0)?);
+        let id = nw_dom::selector::transition_part(&s.doc(), &pseudo);
+        Ok(id.map_or(Value::Null, |id| s.wrap(id).into()))
+    }),
     // Calls `tick` before the next frame.
     ("requestFrame", 0, |ctx, _, _| {
         let s = shared(ctx);

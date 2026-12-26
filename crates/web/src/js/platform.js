@@ -1,21 +1,5 @@
-// Small platform APIs: view transitions without the animation, `navigator.locks`,
+// Small platform APIs: `navigator.locks`,
 // `navigator.permissions`, `navigator.sendBeacon`.
-class ViewTransition {
-  constructor(update, types) {
-    this.types = new Set(types);
-    this.updateCallbackDone = Promise.resolve().then(update).then(() => {});
-    this.ready = this.updateCallbackDone.then(() => {});
-    this.finished = this.updateCallbackDone.then(() => new Promise(r => requestAnimationFrame(() => r())));
-    // Whoever waits for one of them hears about an error; nobody has to wait for all.
-    for (const p of [this.ready, this.finished]) p.catch(() => {});
-  }
-  skipTransition() {}
-}
-function startViewTransition(arg) {
-  const update = typeof arg === 'function' ? arg : arg?.update ?? (() => {});
-  return new ViewTransition(update, typeof arg === 'function' ? [] : arg?.types ?? []);
-}
-
 function sendBeacon(url, data) {
   const type = data instanceof Blob ? data.type : undefined;
   fetch(url, { method: 'POST', body: data ?? undefined, keepalive: true, ...type ? { headers: { 'content-type': type } } : {} }).catch(() => {});
@@ -120,4 +104,4 @@ const media = {
   buffered: () => new TimeRanges(), played: () => new TimeRanges(), seekable: () => new TimeRanges(),
 };
 
-return { ...media, TextTrack, TextTrackList, TimeRanges, timing, navigation: () => ({ type: 0, redirectCount: 0 }), startViewTransition, sendBeacon, permissions: () => permissions, locks: () => locks, ViewTransition, PermissionStatus };
+return { ...media, TextTrack, TextTrackList, TimeRanges, timing, navigation: () => ({ type: 0, redirectCount: 0 }), sendBeacon, permissions: () => permissions, locks: () => locks, PermissionStatus };

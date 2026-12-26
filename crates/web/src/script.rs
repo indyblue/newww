@@ -34,7 +34,8 @@ const PARTS: &[(&str, &str, &str)] = &[
         "indexedDB IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList",
     ),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
-    ("platform", include_str!("js/platform.js"), "ViewTransition PermissionStatus TextTrack TextTrackList TimeRanges"),
+    ("transition", include_str!("js/transition.js"), "ViewTransition"),
+    ("platform", include_str!("js/platform.js"), "PermissionStatus TextTrack TextTrackList TimeRanges"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
     // Only for pages that are debugged.
     ("socket", include_str!("js/socket.js"), "WebSocket"),
@@ -72,6 +73,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
         "format" => methods(ctx, &native, crate::rich::NATIVE),
         "indexeddb" => methods(ctx, &native, crate::indexeddb::NATIVE),
         "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
+        "transition" => methods(ctx, &native, crate::transition::NATIVE),
         _ => {}
     }
     let exports = ctx.call(&f.into(), &U, &[native.into()])?;
@@ -338,5 +340,5 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     members(ctx, &s.proto("Document"), "xpath", "createExpression createNSResolver evaluate", "");
     members(ctx, &s.proto("Document"), "animate", "getAnimations", "timeline");
     members(ctx, &s.proto("HTMLCanvasElement"), "bitmap", "transferControlToOffscreen", "");
-    members(ctx, &s.proto("Document"), "platform", "startViewTransition", "");
+    members(ctx, &s.proto("Document"), "transition", "startViewTransition", "");
 }

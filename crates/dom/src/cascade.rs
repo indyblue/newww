@@ -552,6 +552,10 @@ fn adjust(i: &Inputs, style: &mut ComputedStyle, winners: &[Winner]) {
         let l = Rc::make_mut(&mut style.layout);
         (l.display, l.float, (l.overflow_x, l.overflow_y)) = (display, float, overflow);
     }
+    if out_of_flow && style.effects.clip != ClipPath::None && style.effects.clip_path == ClipPath::None {
+        let e = Rc::make_mut(&mut style.effects);
+        e.clip_path = e.clip.clone();
+    }
 
     let parent = &i.parent.text;
     let align = match style.text.align {

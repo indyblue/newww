@@ -122,7 +122,7 @@ class FontFaceSet extends EventTarget {
     });
     for (const [key, face] of this.#rules) if (!seen.has(key)) face._index = -1;
     this.#rules = seen;
-    const busy = [...this].some(f => f._status === 'loading');
+    const busy = this.#all().some(f => f._status === 'loading');
     if (busy && !this.#busy) {
       this.#busy = true;
       if (this.#ready.done) this.#ready = Promise.withResolvers();
@@ -161,8 +161,9 @@ class FontFaceSet extends EventTarget {
   }
   delete(face) { const was = this.#own.delete(face); if (was) face._use(false); return was; }
   clear() { for (const f of [...this.#own]) this.delete(f); }
-  values() { return [...this.#rules.values(), ...this.#own][Symbol.iterator](); }
-  keys() { this._sync(); return this.values(); }
+  #all() { return [...this.#rules.values(), ...this.#own]; }
+  values() { this._sync(); return this.#all()[Symbol.iterator](); }
+  keys() { return this.values(); }
   *entries() { for (const f of this.keys()) yield [f, f]; }
   [Symbol.iterator]() { return this.values(); }
   forEach(f, self) { for (const x of this.keys()) f.call(self, x, x, this); }
@@ -173,7 +174,7 @@ class FontFaceSet extends EventTarget {
     this._sync();
     const out = [];
     for (const name of families) {
-      const all = [...this].filter(f => f._facts && plain(f.family) === plain(name));
+      const all = this.#all().filter(f => f._facts && plain(f.family) === plain(name));
       const away = f => { const [, a, b, s] = f._facts; return (s !== slanted) * 1e4 + Math.max(a - weight, weight - b, 0); };
       const best = Math.min(...all.map(away));
       const covers = r => !r.length || [...text].some(c => { const n = c.codePointAt(0); for (let i = 0; i < r.length; i += 2) if (n >= r[i] && n <= r[i + 1]) return true; });
