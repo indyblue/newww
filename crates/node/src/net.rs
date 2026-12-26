@@ -623,7 +623,7 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         ("connectPath", 2, |ctx, _, args| {
             let path = string_arg(ctx, args.at(0))?;
             let id = start(ctx)?;
-            let s = UnixStream::connect(&path).map_err(|e| io_error(ctx, &e, "connect", Some(&path)))?;
+            let s = unix_connect(&path).map_err(|e| io_error(ctx, &e, "connect", Some(&path)))?;
             Ok(open(ctx, id, args.at(1).clone(), |tx| Command::Connect(Stream::Unix(s), tx)))
         }),
         // (address, port, callback) -> [handle, address, port, family]
@@ -753,6 +753,15 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             .into())
         }),
     ]))
+}
+/// A leading zero byte means a name outside of the file system, which only Linux has.
+fn unix_connect(path: &str) -> io::Result<UnixStream> {
+    #[cfg(target_os = "linux")]
+    if let Some(name) = path.strip_prefix('\0') {
+        use std::os::linux::net::SocketAddrExt;
+        return UnixStream::connect_addr(&std::os::unix::net::SocketAddr::from_abstract_name(name)?);
+    }
+    UnixStream::connect(path)
 }
 fn address(ctx: &mut Context, ip: &str, port: u16) -> JsResult<SocketAddr> {
     match crate::http_client::resolve(ip, port).ok().and_then(|l| l.first().copied()) {

@@ -1033,34 +1033,37 @@ const shell = {
   beep: () => process.stdout.write('\x07'),
 };
 
-/** Shown by the desktop through `notify-send`. */
+/** Shown by the desktop. */
 class Notification extends EventEmitter {
-  #child;
+  #id;
+  #gone = false;
   constructor(options = {}) {
     super();
-    Object.assign(this, { title: '', body: '', silent: false, urgency: 'normal' }, options);
+    Object.assign(this, { title: '', body: '', silent: false, urgency: 'normal', actions: [] }, options);
   }
   static isSupported() {
     return process.platform === 'linux';
   }
-  show() {
-    const args = ['--app-name', app.name, '--urgency', this.urgency, '--action', 'default=Open'];
-    if (this.icon) args.push('--icon', imageFile(this.icon));
-    const failed = (why) => this.emit('failed', {}, String(why).trim());
-    const child = (this.#child = require('child_process').spawn('notify-send', [...args, '--', String(this.title), String(this.body)]));
-    let picked = '', problem = '';
-    child.stdout.on('data', (d) => (picked += d));
-    child.stderr.on('data', (d) => (problem += d));
-    child.on('error', (e) => failed(e.message));
-    child.on('spawn', () => this.emit('show', {}));
-    child.on('close', (code) => {
-      if (code) return failed(problem);
-      if (picked.trim() === 'default') this.emit('click', {});
+  /** Showing it again replaces it. */
+  async show() {
+    this.#gone = false;
+    const onAction = (key) => (key === 'default' ? this.emit('click', {}) : this.emit('action', {}, +key));
+    const onClose = () => {
+      this.#id = undefined;
       this.emit('close', {});
-    });
+    };
+    try {
+      this.#id = await require('newww/notifier').show(this, { id: this.#id, icon: imageFile(this.icon), onAction, onClose });
+    } catch (e) {
+      this.emit('failed', {}, e.message);
+      return;
+    }
+    this.emit('show', {});
+    if (this.#gone) this.close();
   }
   close() {
-    this.#child?.kill();
+    this.#gone = true;
+    if (this.#id !== undefined) require('newww/notifier').close(this.#id).catch(() => {});
   }
 }
 
@@ -1087,5 +1090,8 @@ module.exports = {
   screen,
   nativeTheme,
   Notification,
+  get Tray() {
+    return require('newww/tray').Tray;
+  },
 };
 require('newww/remote').serve(ipcMain, module.exports);
