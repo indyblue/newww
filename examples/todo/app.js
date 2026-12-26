@@ -58,6 +58,13 @@ function dueLabel(due) {
 
 // ---------------------------------------------------------------- parts
 
+/** A component that is only rendered again when a prop changed. Matters for long lists. */
+const memo = (component) =>
+  function Memo(props) {
+    this.shouldComponentUpdate = (next) => Object.keys(next).some((key) => next[key] !== this.props[key]);
+    return h(component, props);
+  };
+
 function Progress({ done, total }) {
   const length = 2 * Math.PI * 19;
   const part = total ? done / total : 0;
@@ -82,7 +89,7 @@ function Composer({ onAdd, inputRef }) {
   </form>`;
 }
 
-function Todo({ todo, dispatch, onRemove, dragging, setDragging }) {
+const Todo = memo(({ todo, dispatch, onRemove, dragging, setDragging }) => {
   const [draft, setDraft] = useState(null);
   const input = useRef();
   const editing = draft !== null;
@@ -136,7 +143,7 @@ function Todo({ todo, dispatch, onRemove, dragging, setDragging }) {
       <svg viewBox="0 0 16 16" width="15" height="15"><path d="M4 4 12 12 M12 4 4 12" /></svg>
     </button>
   </li>`;
-}
+});
 
 function Toast({ children, onAction, onClose }) {
   useEffect(() => {
@@ -212,10 +219,12 @@ function App({ initial }) {
     () => todos.filter((t) => FILTERS[filter].test(t) && t.text.toLowerCase().includes(query.toLowerCase())),
     [todos, filter, query],
   );
-  const remove = (todo) => {
-    setRemoved({ todo, index: todos.indexOf(todo) });
+  const latest = useRef();
+  latest.current = todos;
+  const remove = useCallback((todo) => {
+    setRemoved({ todo, index: latest.current.indexOf(todo) });
     dispatch({ type: 'remove', id: todo.id });
-  };
+  }, []);
   const undo = () => {
     dispatch({ type: 'insert', ...removed });
     setRemoved(null);
