@@ -334,7 +334,7 @@ fn invalid_controls(ctx: &mut Context, s: &Rc<Shared>, form: NodeId) -> Vec<Node
 }
 fn report(ctx: &mut Context, s: &Rc<Shared>, invalid: &[NodeId]) {
     if let Some(&first) = invalid.first() {
-        if crate::input::is_focusable(&s.doc(), first) {
+        if s.can_focus(first) {
             s.set_focus(ctx, Some(first), true);
         }
         let message = check(ctx, s, first).1;
@@ -731,9 +731,11 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let validity = class(ctx, "ValidityState", None, 0, illegal);
     s.classes.borrow_mut().insert("ValidityState", validity.1);
     let input = s.proto("HTMLInputElement");
+    crate::popover::define_invoker(ctx, &input);
     let textarea = s.proto("HTMLTextAreaElement");
     let select = s.proto("HTMLSelectElement");
     let button = s.proto("HTMLButtonElement");
+    crate::popover::define_invoker(ctx, &button);
     let option = s.proto("HTMLOptionElement");
     let output = s.proto("HTMLOutputElement");
     let fieldset = s.proto("HTMLFieldSetElement");

@@ -202,8 +202,8 @@ impl Shared {
             .collect();
         // Positive indexes first, the rest in document order; the sort is stable.
         list.sort_by_key(|(i, _)| if *i == 0 { i64::MAX } else { *i });
-        let hidden = |n: &NodeId| self.styles.borrow().style_of(*n).is_none() && self.view.laid_out.get();
-        list.into_iter().map(|x| x.1).filter(|n| !hidden(n)).collect()
+        drop(doc);
+        list.into_iter().map(|x| x.1).filter(|&n| self.can_focus(n)).collect()
     }
 
     /// Tab or Shift+Tab.
@@ -369,6 +369,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
             }
             let f = mouse_fields(ctx, s, number, count);
             let compat = fire(ctx, &target, "PointerEvent", "pointerdown", COMPOSED, &pointer_fields(&f, true));
+            s.hide_popovers(ctx, Some(id));
             s.input.compat.set(compat);
             let go = disabled || !compat || fire(ctx, &target, "MouseEvent", "mousedown", COMPOSED, &f);
             if go && !disabled && s.doc().get(id).is_some() {
@@ -704,11 +705,11 @@ fn key_default(ctx: &mut Context, s: &Rc<Shared>, k: &Key) -> bool {
         return true;
     }
     if k.key == "Escape" {
-        let Some(d) = s.modal() else { return false };
-        let init = EventInit { cancelable: true, ..Default::default() };
-        if fire(ctx, &s.wrap(d), "Event", "cancel", init, &[]) {
-            s.close_dialog(ctx, d, None);
+        if s.close_top_popover(ctx) {
+            return true;
         }
+        let Some(d) = s.modal() else { return false };
+        s.request_close(ctx, d, None);
         return true;
     }
     let focused = s.doc().focused();

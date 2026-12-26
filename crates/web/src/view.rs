@@ -187,6 +187,15 @@ impl Shared {
             styles.update(&mut doc, &self.view.media.get());
         }
     }
+    /// Whether the user or a script can focus the element now.
+    pub fn can_focus(&self, id: NodeId) -> bool {
+        if !crate::input::is_focusable(&self.doc(), id) || self.modal().is_some_and(|m| !self.doc().contains(m, id)) {
+            return false;
+        }
+        self.update_styles();
+        let styles = self.styles.borrow();
+        styles.style_of(id).is_some_and(|s| s.layout.display != nw_dom::values::Display::None && s.inherited.visibility == nw_dom::values::Visibility::Visible)
+    }
     /// Brings layout up to date if anything changed.
     pub fn update_layout(&self) {
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
