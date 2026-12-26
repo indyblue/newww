@@ -38,6 +38,7 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents` (fi
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
 - `node:sqlite` is there in builds with `--features sqlite`, which need a C compiler.
+- `<audio>`, `new Audio()` and the simple part of Web Audio (gain, oscillator, buffers, analyser) play in builds with `--features audio`: MP3, AAC/M4A, FLAC, Ogg Vorbis and WAV, through PulseAudio or PipeWire. Files are loaded as a whole before they play. Without the feature, media elements fail as with an unknown format, and there is no `AudioContext`. `<video>` shows nothing.
 - `WebAssembly` is there in builds with `--features wasm`, in the main process and in pages. It is interpreted, and has no SIMD or threads.
 - `webContents.printToPDF` writes vector PDFs with selectable text and working links; `print()` and `window.print()` ask for a printer (through CUPS) or a file.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
@@ -61,6 +62,7 @@ Breakpoints, stepping, exceptions, variables and the console work. Elements, sty
 | `crates/layout`, `crates/gfx` | Layout and text; painting, fonts, images, SVG |
 | `crates/web` | DOM bindings for scripts, events, forms, editing |
 | `crates/inspect` | Debugging server for the Chrome DevTools Protocol |
+| `crates/audio` | Decodes, mixes and plays sound, only with the `audio` feature. Knows nothing of JS |
 | `crates/transpile` | TypeScript and JSX through `oxc`, only with the `typescript` feature |
 | `crates/shell` | The `newww` program: windows, menus, dialogs, processes, command line |
 | `crates/test262` | Conformance test runner |
