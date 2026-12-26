@@ -41,6 +41,10 @@ pub struct Extra {
     pub refers: [Option<Object>; 2],
     /// Custom element state: set once the constructor ran.
     pub custom: Option<Rc<crate::custom::Definition>>,
+    /// Whether `connectedCallback` was the last to run, not `disconnectedCallback`.
+    pub custom_connected: bool,
+    /// The form a custom element knows it belongs to, and whether it is disabled.
+    pub form_state: (Option<NodeId>, bool),
     pub validity_message: String,
     /// `internals.setFormValue()`: names, unless that of the element, and values.
     pub form_value: Vec<(Option<String>, String)>,

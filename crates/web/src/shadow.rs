@@ -269,6 +269,21 @@ pub fn form_callback(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, name: &str, 
     }
 }
 
+/// Tells a custom element which form it belongs to and whether it is disabled, if that changed.
+pub fn update_form_state(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
+    let Some(o) = s.doc().get(id).and_then(|_| s.existing(id)) else { return };
+    let control = s.doc().element(id).is_some_and(|e| e.state().contains(ElementState::FORM_CONTROL));
+    let Some(h) = o.host::<NodeHost>().filter(|_| control) else { return };
+    let now = (s.doc().form_owner(id), s.doc().is_disabled(id));
+    let was = std::mem::replace(&mut h.extra().form_state, now);
+    if was.0 != now.0 {
+        form_callback(ctx, s, id, "formAssociatedCallback", &[node_value(s, now.0)]);
+    }
+    if was.1 != now.1 {
+        form_callback(ctx, s, id, "formDisabledCallback", &[now.1.into()]);
+    }
+}
+
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: &Object) {
     let fragment = s.proto("DocumentFragment");
     let Ok(Value::Object(ctor)) = ctx.get(&fragment, nw_js::K::constructor) else { return };

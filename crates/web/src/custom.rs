@@ -115,6 +115,15 @@ impl Shared {
         self.wrap(id)
     }
 
+    fn connected(&self, ctx: &mut Context, o: &Object, def: &Definition) {
+        o.host::<NodeHost>().expect("a node").extra().custom_connected = true;
+        callback(ctx, &def.connected, o, &[]);
+    }
+    fn disconnected(&self, ctx: &mut Context, o: &Object, def: &Definition) {
+        if std::mem::take(&mut o.host::<NodeHost>().expect("a node").extra().custom_connected) {
+            callback(ctx, &def.disconnected, o, &[]);
+        }
+    }
     fn custom_of(&self, id: NodeId) -> Option<(Object, Rc<Definition>)> {
         let o = self.existing(id)?;
         let def = o.host::<NodeHost>()?.extra.borrow().as_ref()?.custom.clone()?;
@@ -142,8 +151,9 @@ impl Shared {
             callback(ctx, &def.attribute_changed, &o, &[js_str(&a.name.local), Value::Null, js_str(&a.value), Value::Null]);
         }
         if self.doc().is_connected(id) {
-            callback(ctx, &def.connected, &o, &[]);
+            self.connected(ctx, &o, &def);
         }
+        crate::shadow::update_form_state(ctx, self, id);
     }
 
     /// Upgrades custom elements in new, not yet inserted nodes.
@@ -181,13 +191,10 @@ impl Shared {
         }
         for id in customs {
             match self.custom_of(id) {
-                Some((o, def)) => callback(ctx, &def.connected, &o, &[]),
+                Some((o, def)) => self.connected(ctx, &o, &def),
                 None => self.upgrade(ctx, id),
             }
-            let form = self.doc().get(id).and_then(|_| self.doc().form_owner(id));
-            if form.is_some() {
-                crate::shadow::form_callback(ctx, self, id, "formAssociatedCallback", &[node_value(self, form)]);
-            }
+            crate::shadow::update_form_state(ctx, self, id);
         }
         for id in scripts {
             self.resource_inserted(ctx, id);
@@ -205,7 +212,8 @@ impl Shared {
             let all: Vec<_> = std::iter::once(root).chain(self.doc().composed_descendants(root)).collect();
             for id in all {
                 if let Some((o, def)) = self.custom_of(id) {
-                    callback(ctx, &def.disconnected, &o, &[]);
+                    self.disconnected(ctx, &o, &def);
+                    crate::shadow::update_form_state(ctx, self, id);
                 }
             }
         }
@@ -217,13 +225,15 @@ impl Shared {
             return;
         }
         let all: Vec<_> = std::iter::once(node).chain(self.doc().composed_descendants(node)).collect();
-        for (o, def) in all.into_iter().filter_map(|id| self.custom_of(id)) {
+        for id in all {
+            let Some((o, def)) = self.custom_of(id) else { continue };
             if def.moved.is_some() {
                 callback(ctx, &def.moved, &o, &[]);
             } else {
-                callback(ctx, &def.disconnected, &o, &[]);
-                callback(ctx, &def.connected, &o, &[]);
+                self.disconnected(ctx, &o, &def);
+                self.connected(ctx, &o, &def);
             }
+            crate::shadow::update_form_state(ctx, self, id);
         }
     }
 
@@ -235,11 +245,10 @@ impl Shared {
             let v = |v: Option<&str>| v.map_or(Value::Null, js_str);
             callback(ctx, &def.attribute_changed, &o, &[js_str(&name.local), v(old), v(new), Value::Null]);
         }
-        if &*name.local == "disabled" && !self.custom.is_empty() {
+        if matches!(&*name.local, "disabled" | "form") && !self.custom.is_empty() {
             let inside = if self.doc().element(id).is_some_and(|e| e.is("fieldset")) { crate::forms::controls(&self.doc(), id) } else { vec![] };
             for c in std::iter::once(id).chain(inside) {
-                let disabled = self.doc().get(c).is_some() && self.doc().is_disabled(c);
-                crate::shadow::form_callback(ctx, self, c, "formDisabledCallback", &[disabled.into()]);
+                crate::shadow::update_form_state(ctx, self, c);
             }
         }
         if name.ns.is_empty() {

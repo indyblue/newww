@@ -95,15 +95,26 @@ pub fn named_item(h: &NodeHost, key: &PropKey) -> Option<Object> {
             match key {
                 PropKey::Index(i) => controls(&doc, h.id).get(*i as usize).copied()?,
                 PropKey::Atom(a) if a.is_string() && !a.as_str().is_empty() => {
-                    let name = a.as_str().to_string();
-                    let named = |n: NodeId| doc.element(n).is_some_and(|e| e.id().is_some_and(|i| **i == *name) || e.attr("name") == Some(&name));
-                    controls(&doc, h.id).into_iter().find(|&n| named(n))?
+                    drop(doc);
+                    return controls_named(&h.s, h.id, &a.as_str().to_string());
                 }
                 _ => return None,
             }
         }
     };
     Some(h.s.wrap(id))
+}
+pub fn is_named(doc: &Document, id: NodeId, name: &str) -> bool {
+    doc.element(id).is_some_and(|e| e.id().is_some_and(|i| **i == *name) || e.is_html() && e.attr("name") == Some(name))
+}
+/// The control with a name or ID, or a list of them if there are several.
+pub fn controls_named(s: &Rc<Shared>, owner: NodeId, name: &str) -> Option<Object> {
+    let found = Query::ControlsNamed(name.to_owned()).run(&s.doc(), owner);
+    match found[..] {
+        [] => None,
+        [one] => Some(s.wrap(one)),
+        _ => Some(collection::live(s, &s.wrap(owner).into(), Query::ControlsNamed(name.to_owned()))),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

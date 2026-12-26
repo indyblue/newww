@@ -190,3 +190,11 @@ test('timers with code', async () => {
   await sleep(10);
   eq([window.timed, window.sum], [1, 3]);
 });
+test('controls that share a name', () => {
+  const form = mount('<form><input type=radio name=c value=red><input type=radio name=c value=blue checked><input name=one value=1></form>').firstChild;
+  const { elements } = form;
+  eq([elements.c instanceof RadioNodeList, elements.c.length, elements.c.value, form.c.value, elements.namedItem('c').value], [true, 2, 'blue', 'blue', 'blue']);
+  elements.c.value = 'red';
+  eq([form.querySelector(':checked').value, new FormData(form).get('c')], ['red', 'red']);
+  eq([elements.one.value, elements.none], ['1', undefined]);
+});

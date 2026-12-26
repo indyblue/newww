@@ -192,4 +192,24 @@ test('form-associated custom elements', () => {
   ok(s.matches(':state(busy)'));
   s.i.states.delete('busy');
   ok(!s.matches(':state(busy)'));
+  log.length = 0;
+  const field = s;
+  fs.disabled = true;
+  field.remove();
+  f.append(field);
+  eq(log.join(), 'disabled true,form undefined,disabled false,form f');
+});
+test('elements that never were in the document do not leave it', () => {
+  const log = [];
+  customElements.define('s-loose', class extends HTMLElement {
+    connectedCallback() { log.push('in'); }
+    disconnectedCallback() { log.push('out'); }
+  });
+  const root = document.createElement('div').attachShadow({ mode: 'open' }), e = document.createElement('s-loose');
+  root.append(e);
+  e.remove();
+  eq(log, []);
+  mount('').append(e);
+  e.remove();
+  eq(log, ['in', 'out']);
 });

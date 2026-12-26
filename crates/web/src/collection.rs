@@ -24,6 +24,8 @@ pub enum Query {
     SelectedOptions,
     /// Controls of a form or fieldset.
     Controls,
+    /// Those of them with a name or ID.
+    ControlsNamed(String),
     Labels,
     /// Rows of a table in display order.
     Rows,
@@ -31,9 +33,9 @@ pub enum Query {
 
 impl Query {
     fn is_node_list(&self) -> bool {
-        matches!(self, Query::ChildNodes | Query::Name(_) | Query::Labels)
+        matches!(self, Query::ChildNodes | Query::Name(_) | Query::Labels | Query::ControlsNamed(_))
     }
-    fn run(&self, doc: &Document, owner: NodeId) -> Vec<NodeId> {
+    pub fn run(&self, doc: &Document, owner: NodeId) -> Vec<NodeId> {
         match self {
             Query::ChildNodes => doc.children(owner).collect(),
             Query::Children => doc.child_elements(owner).collect(),
@@ -55,6 +57,7 @@ impl Query {
                 doc.options(owner).into_iter().filter(|&o| doc.element(o).unwrap().state().contains(ElementState::CHECKED)).collect()
             }
             Query::Controls => crate::forms::controls(doc, owner),
+            Query::ControlsNamed(name) => crate::forms::controls(doc, owner).into_iter().filter(|&n| crate::forms::is_named(doc, n, name)).collect(),
             Query::Labels => crate::forms::labels(doc, owner),
             Query::Rows => {
                 let section = |tag: &'static str| {
@@ -141,13 +144,13 @@ impl Collection {
         if name.is_empty() || !self.has_names() {
             return None;
         }
+        if let Source::Live { owner, query: Query::Controls, .. } = &self.kind {
+            return crate::forms::controls_named(&self.s, node_of(&owner.into())?.id, name);
+        }
         let id = {
             let doc = self.s.doc();
             let ids = self.ids()?;
-            ids.iter().copied().find(|&n| {
-                let e = doc.element(n).unwrap();
-                e.id().is_some_and(|i| **i == *name) || e.is_html() && e.attr("name") == Some(name)
-            })?
+            ids.iter().copied().find(|&n| crate::forms::is_named(&doc, n, name))?
         };
         Some(self.s.wrap(id))
     }
@@ -209,6 +212,7 @@ pub fn live(s: &Rc<Shared>, owner: &Value, query: Query) -> Object {
     let class = match query {
         Query::Options => "HTMLOptionsCollection",
         Query::Controls => "HTMLFormControlsCollection",
+        Query::ControlsNamed(_) => "RadioNodeList",
         ref q if q.is_node_list() => "NodeList",
         _ => "HTMLCollection",
     };
@@ -259,11 +263,38 @@ fn options_owner(ctx: &mut Context, this: &Value) -> JsResult<Value> {
     }
 }
 
+/// The radio buttons of a `RadioNodeList` with their values.
+fn radios(ctx: &mut Context, this: &Value) -> JsResult<Vec<(Rc<Shared>, NodeId, String)>> {
+    let c = this_collection(ctx, this)?;
+    let ids = c.ids().map(|ids| ids.clone()).unwrap_or_default();
+    let is_radio = |id: &NodeId| c.s.doc().element(*id).is_some_and(|e| e.is("input") && crate::forms::control_type(e) == "radio");
+    Ok(ids.into_iter().filter(is_radio).map(|id| (c.s.clone(), id, c.s.value(id))).collect())
+}
+
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let list = class(ctx, "NodeList", None, 0, illegal);
     getters(ctx, &list.1, &[("length", length)]);
     methods(ctx, &list.1, &[("item", 1, item)]);
     array_like(ctx, &list.1, true);
+    let radio = class(ctx, "RadioNodeList", Some((&list.0, &list.1)), 0, illegal);
+    accessors(
+        ctx,
+        &radio.1,
+        &[(
+            "value",
+            |ctx, this, _| {
+                let checked = |s: &Shared, id| s.doc().element(id).is_some_and(|e| e.state().contains(ElementState::CHECKED));
+                Ok(js_str(&radios(ctx, this)?.into_iter().find(|(s, id, _)| checked(s, *id)).map_or(String::new(), |r| r.2)))
+            },
+            |ctx, this, args| {
+                let v = string(ctx, args.at(0))?;
+                if let Some((s, id, _)) = radios(ctx, this)?.into_iter().find(|r| r.2 == v) {
+                    ctx.put(&s.wrap(id), "checked", true)?;
+                }
+                Ok(U)
+            },
+        )],
+    );
     let html = class(ctx, "HTMLCollection", None, 0, illegal);
     getters(ctx, &html.1, &[("length", length)]);
     methods(ctx, &html.1, &[("item", 1, item), ("namedItem", 1, named_item)]);
@@ -311,6 +342,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     );
     let mut classes = s.classes.borrow_mut();
     classes.insert("NodeList", list.1);
+    classes.insert("RadioNodeList", radio.1);
     classes.insert("HTMLCollection", html.1);
     classes.insert("HTMLFormControlsCollection", controls.1);
     classes.insert("HTMLOptionsCollection", options.1);
