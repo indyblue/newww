@@ -561,6 +561,7 @@ impl Compiler<'_> {
             self.emit(Op::PopHandler);
             self.emit(Op::Jump(after));
             self.bind_label(catch);
+            self.reset_completion();
             self.push_scope();
             self.declare_lexicals(&h.scope, false);
             match &h.param {
@@ -1623,6 +1624,12 @@ impl Compiler<'_> {
                 if !r.dynamic.is_empty() {
                     self.bind_label(end);
                 }
+            }
+            // The chain may end inside this call, so nothing may be below it on the stack.
+            ExprKind::Call { .. } if !self.chains.is_empty() => {
+                self.expr(e)?;
+                self.emit(Op::Undef);
+                self.emit(Op::Swap);
             }
             _ => {
                 self.emit(Op::Undef);

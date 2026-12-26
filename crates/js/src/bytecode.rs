@@ -529,10 +529,14 @@ impl FunctionCode {
     pub(crate) fn is_constructor(&self) -> bool {
         self.is_ctor
     }
+    /// Source offset of an instruction.
+    pub(crate) fn offset(&self, pc: usize) -> u32 {
+        let i = self.lines.partition_point(|l| l.0 as usize <= pc);
+        if i == 0 { self.span.start } else { self.lines[i - 1].1 }
+    }
     /// 1-based line and column for an instruction.
     pub(crate) fn position(&self, pc: usize) -> (u32, u32) {
-        let i = self.lines.partition_point(|l| l.0 as usize <= pc);
-        let pos = if i == 0 { self.span.start } else { self.lines[i - 1].1 };
+        let pos = self.offset(pc);
         self.source.line_col(pos)
     }
     /// Source text for `Function.prototype.toString`.
