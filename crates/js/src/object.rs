@@ -22,7 +22,6 @@ pub struct Object(pub(crate) Rc<ObjInner>);
 
 pub struct ObjInner {
     pub(crate) header: Header,
-    pub(crate) flags: Cell<u8>,
     pub(crate) kind: Kind,
     pub(crate) d: RefCell<ObjData>,
 }
@@ -252,9 +251,10 @@ impl Object {
             Kind::MappedArguments(_) => INDEX_EXOTIC,
             _ => 0,
         };
+        let header = Header::default();
+        header.flags.set(flags);
         let o = Object(Rc::new(ObjInner {
-            header: Header::default(),
-            flags: Cell::new(flags),
+            header,
             kind,
             d: RefCell::new(ObjData { shape, slots, elems: Elems::Dense(elems), proto }),
         }));
@@ -277,10 +277,10 @@ impl Object {
     }
     #[inline]
     pub(crate) fn has_flag(&self, f: u8) -> bool {
-        self.0.flags.get() & f != 0
+        self.0.header.flags.get() & f != 0
     }
     pub(crate) fn set_flag(&self, f: u8) {
-        self.0.flags.set(self.0.flags.get() | f);
+        self.0.header.flags.set(self.0.header.flags.get() | f);
     }
     pub fn is_htmldda(&self) -> bool {
         self.has_flag(HTMLDDA)

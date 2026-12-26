@@ -42,8 +42,7 @@ impl VarCell {
 #[derive(Default)]
 pub(crate) struct Header {
     slot: Cell<u32>,
-    refs: Cell<u32>,
-    epoch: Cell<u32>,
+    pub(crate) flags: Cell<u8>,
     /// Entry in `Heap::weak` (weak collection values or finalizers).
     has_weak: Cell<bool>,
 }
@@ -256,11 +255,16 @@ enum Mode {
 /// reference they own exactly once.
 pub struct Tracer {
     mode: Mode,
+    /// Tells apart the cells seen in each phase.
     epoch: u32,
+    /// By registry slot: references found while counting, then `MARKED` or something else.
+    objects: Vec<u32>,
     work: Vec<Object>,
     cells: Vec<CellRef>,
     marked_any: bool,
 }
+
+const MARKED: u32 = u32::MAX;
 
 impl Tracer {
     pub fn value(&mut self, v: &Value) {
@@ -272,12 +276,12 @@ impl Tracer {
         vs.iter().for_each(|v| self.value(v));
     }
     pub fn object(&mut self, o: &Object) {
-        let h = &o.0.header;
+        let Some(entry) = self.objects.get_mut(o.0.header.slot.get() as usize) else { return };
         match self.mode {
-            Mode::Count => h.refs.set(h.refs.get() + 1),
+            Mode::Count => *entry += 1,
             Mode::Mark => {
-                if h.epoch.get() != self.epoch {
-                    h.epoch.set(self.epoch);
+                if *entry != MARKED {
+                    *entry = MARKED;
                     self.marked_any = true;
                     self.work.push(o.clone());
                 }
@@ -306,7 +310,7 @@ impl Tracer {
     }
     /// During `HostRoots::mark` and `sweep`: whether the object is known to be alive.
     pub fn is_marked(&self, o: &Object) -> bool {
-        o.0.header.epoch.get() == self.epoch
+        self.objects.get(o.0.header.slot.get() as usize) == Some(&MARKED)
     }
     fn drain(&mut self) {
         while let Some(o) = self.work.pop() {
@@ -366,11 +370,11 @@ pub fn collect() {
     let mut t = Tracer {
         mode: Mode::Count,
         epoch: next_epoch(),
+        objects: vec![0; HEAP.with(|h| h.objects.borrow().all.len())],
         work: Vec::new(),
         cells: Vec::new(),
         marked_any: false,
     };
-    objs.iter().for_each(|o| o.0.header.refs.set(0));
     for o in &objs {
         o.trace(&mut t);
         trace_weak(o, &mut t);
@@ -382,7 +386,7 @@ pub fn collect() {
     let cells = std::mem::take(&mut t.cells);
     for o in &objs {
         // One reference is ours.
-        if Rc::strong_count(&o.0) - 1 > o.0.header.refs.get() as usize {
+        if Rc::strong_count(&o.0) - 1 > t.objects[o.0.header.slot.get() as usize] as usize {
             t.object(o);
         }
     }
@@ -411,7 +415,7 @@ pub fn collect() {
     }
     // Hold everything until all garbage is cleared, then let reference counts do the rest.
     let (alive, dead): (Vec<_>, Vec<_>) =
-        objs.into_iter().partition(|o| o.0.header.epoch.get() == t.epoch);
+        objs.into_iter().partition(|o| t.is_marked(o));
     let live = alive.len();
     // Reference counts free the rest, so look less often when there are few cycles.
     let growth = if dead.len() < live / 8 { 4 } else { 2 };
