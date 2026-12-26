@@ -22,20 +22,25 @@ async function startBus() {
   return { stop: () => (daemon.kill(), fs.rmSync(dir, { recursive: true, force: true })) };
 }
 
-/** Runs `tests`, functions by name, and ends the app. Those in `lonely` run before there is a bus. */
-async function run({ lonely = {}, ...tests }) {
-  let failed = 0;
-  const all = async (list) => {
-    for (const [name, test] of Object.entries(list)) {
-      try {
-        await test();
-      } catch (e) {
-        failed++;
-        console.error(`FAIL ${name}:`, e);
-      }
-    }
-  };
+let failed = 0;
+async function all(tests) {
   await app.whenReady();
+  for (const [name, test] of Object.entries(tests)) {
+    try {
+      await test();
+    } catch (e) {
+      failed++;
+      console.error(`FAIL ${name}:`, e);
+    }
+  }
+}
+/** Runs `tests`, functions by name, and ends the app. */
+async function runAll(tests) {
+  await all(tests);
+  app.exit(failed ? 1 : 0);
+}
+/** The same with a bus. Those in `lonely` run before there is one. */
+async function run({ lonely = {}, ...tests }) {
   await all(lonely);
   const bus = await startBus();
   if (bus) await all(tests);
@@ -44,4 +49,4 @@ async function run({ lonely = {}, ...tests }) {
   app.exit(failed ? 1 : 0);
 }
 
-module.exports = { sleep, within, run };
+module.exports = { sleep, within, run, runAll };

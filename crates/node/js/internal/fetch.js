@@ -264,16 +264,36 @@ function mime(url) {
   return types[/\.(\w+)(?:[?#]|$)/.exec(url)?.[1]?.toLowerCase()] ?? 'application/octet-stream';
 }
 
-async function fetch(input, init) {
+let policy;
+function fetch(input, init) {
+  if (policy === undefined) {
+    const name = http.policy();
+    policy = name && require(name);
+  }
+  return fetchWith(policy, input, init);
+}
+/** `policy` is described in `fetch.rs`. */
+async function fetchWith(policy, input, init) {
   const req = new Request(input, init);
   const { signal } = req;
   signal.throwIfAborted();
   if (/^(data|blob|file):/.test(req.url)) return local(req);
   const body = req._body === null ? null : await req._take();
   signal.throwIfAborted();
-  const headers = [];
-  if (!req.headers.has('accept-language')) headers.push('accept-language', '*');
-  for (const [k, v] of req.headers) headers.push(k, v);
+  const sent = { url: req.url, headers: [...req.headers] };
+  if (!req.headers.has('accept-language')) sent.headers.unshift(['accept-language', '*']);
+  if (policy && !req.headers.has('user-agent')) sent.headers.push(['user-agent', policy.userAgent]);
+  const cookies = policy?.cookies(req) ?? false;
+  const hooks = policy?.hooks(req, body, cookies);
+  if (hooks) {
+    await hooks.before(sent);
+    signal.throwIfAborted();
+  }
+  const response = transfer(req, sent, body, cookies);
+  return hooks ? response.then((r) => hooks.received(r, Response), (e) => { hooks.failed(e); throw e; }) : response;
+}
+function transfer(req, sent, body, cookies) {
+  const { signal } = req;
   return new Promise((resolve, reject) => {
     let transfer, controller;
     const onAbort = () => {
@@ -282,7 +302,7 @@ async function fetch(input, init) {
       controller?.error(signal.reason);
     };
     const done = () => signal.removeEventListener('abort', onAbort);
-    transfer = http.start(req.method, req.url, headers, body, req.redirect, (err, status, statusText, flat, url, redirected) => {
+    transfer = http.start(req.method, sent.url, sent.headers.flat(), body, req.redirect, cookies, (err, status, statusText, flat, url, redirected) => {
       if (err) { done(); return reject(err); }
       const h = new Headers();
       for (let i = 0; i < flat.length; i += 2) { try { h.append(flat[i], flat[i + 1]); } catch { /* not a valid header: drop it */ } }
@@ -304,4 +324,4 @@ async function fetch(input, init) {
     signal.addEventListener('abort', onAbort);
   });
 }
-module.exports = { fetch, Headers, Request, Response };
+module.exports = { fetch, fetchWith, Headers, Request, Response };

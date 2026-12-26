@@ -88,7 +88,7 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// Opens the connection. Returns it with anything the server sent early, and the protocol.
-fn handshake(url: &Url, protocols: &str, cancel: &Cancel) -> io::Result<(Duplex, Vec<u8>, String)> {
+fn handshake(url: &Url, protocols: &str, cookies: bool, cancel: &Cancel) -> io::Result<(Duplex, Vec<u8>, String)> {
     let host = url.host.clone().unwrap_or_default();
     let mut s = Stream::open(&host, url.port_or_default(), url.scheme == "wss", cancel)?;
     let key = crate::encoding::base64_encode(&random::<16>(), false);
@@ -101,9 +101,12 @@ fn handshake(url: &Url, protocols: &str, cancel: &Cancel) -> io::Result<(Duplex,
     if !protocols.is_empty() {
         headers.push(("sec-websocket-protocol".into(), protocols.into()));
     }
-    http::write_request(&mut s, &Request { method: "GET".into(), url: url.clone(), headers, body: None })?;
+    http::write_request(&mut s, &Request { method: "GET".into(), url: url.clone(), headers, body: None, cookies })?;
     let mut r = BufReader::new(s);
     let head = http::read_head(&mut r)?;
+    if cookies {
+        crate::cookies::store(url, &head.headers);
+    }
     let want = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
     let accept = http::header(&head.headers, "sec-websocket-accept");
     if head.status != 101 || accept != Some(crate::encoding::base64_encode(want.as_ref(), false).as_str()) {
@@ -202,6 +205,7 @@ fn read_frames(mut r: impl BufRead, out: &mpsc::Sender<Out>, tx: &Sender<Event>)
     }
 }
 
+/// Contexts with a [`crate::fetch::Policy`] use the cookies of the app.
 /// `(url, protocols, callback(event, ...))` where event is open, text, binary, sent or close.
 fn connect(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     let (url, protocols) = (string_arg(ctx, args.at(0))?, string_arg(ctx, args.at(1))?);
@@ -231,9 +235,10 @@ fn connect(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     id.set(tx.id());
     let (out, rx) = mpsc::channel();
     let cancel = Cancel::default();
+    let cookies = ctx.data::<crate::fetch::Policy>().is_some();
     let sock = Socket { out: out.clone(), cancel: cancel.clone() };
     std::thread::spawn(move || {
-        let (d, early, protocol) = match handshake(&url, &protocols, &cancel) {
+        let (d, early, protocol) = match handshake(&url, &protocols, cookies, &cancel) {
             Ok(r) => r,
             Err(e) => return tx.send(Event::Closed(1006, String::new(), false, Some(e.to_string()))),
         };

@@ -107,6 +107,10 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         ("newww/ports", include_str!("../js/ports.js")),
         ("newww/port-bridge", include_str!("../js/port_bridge.js")),
         ("newww/utility", include_str!("../js/utility.js")),
+        ("newww/request", include_str!("../js/request.js")),
+        ("newww/session", include_str!("../js/session.js")),
+        ("newww/stubs", include_str!("../js/stubs.js")),
+        ("newww/net-request", include_str!("../js/net_request.js")),
     ] {
         nw_node::builtin::register_module(ctx, name, source);
     }
@@ -244,6 +248,10 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 }
                 Ok(Value::Undefined)
             }),
+            ("userAgent", 0, crate::session::get_user_agent),
+            ("setUserAgent", 1, crate::session::set_user_agent),
+            ("requestHandlers", 0, crate::session::get_handlers),
+            ("setRequestHandlers", 1, crate::session::set_handlers),
             ("quit", 0, |ctx, _, _| {
                 bridge(ctx)?.ui.quit();
                 Ok(Value::Undefined)

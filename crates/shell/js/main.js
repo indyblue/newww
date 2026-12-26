@@ -6,7 +6,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const ui = native('ui');
-const { protocol, net, session, load } = require('newww/net');
+const { protocol, net, load } = require('newww/net');
 process._become('browser');
 
 // ---------------------------------------------------------------- app
@@ -98,6 +98,8 @@ class App extends EventEmitter {
     relaunch = [execPath, args.map(String)];
   }
   exit(code = 0) {
+    // The last window must not make the app quit with another code.
+    quitting = true;
     for (const w of [...windows.values()]) w.destroy();
     app.emit('quit', {}, code);
     if (relaunch) ui.relaunch(...relaunch);
@@ -358,7 +360,7 @@ class WebContents extends EventEmitter {
     return windows.get(id)?.webContents;
   }
   get session() {
-    return session.defaultSession;
+    return require('newww/session').session.defaultSession;
   }
   getURL() {
     return this.#url;
@@ -887,6 +889,7 @@ ui.onEvent((id, name, ...args) => {
     if (name === 'ready') {
       ready = true;
       if (args[0].length) displays = args[0];
+      native('cookies').open(path.join(app.getPath('sessionData'), 'cookies.txt'));
       app.emit('will-finish-launching');
       readyResolve();
       app.emit('ready', {}, {});
@@ -1234,7 +1237,6 @@ module.exports = {
   webContents: WebContents,
   protocol,
   net,
-  session,
   nativeImage,
   globalShortcut,
   ipcMain,
@@ -1256,5 +1258,7 @@ for (const [file, names] of Object.entries({
   power: ['powerMonitor', 'powerSaveBlocker'],
   ports: ['MessageChannelMain', 'MessagePortMain'],
   utility: ['utilityProcess'],
+  session: ['session'],
+  stubs: ['crashReporter', 'autoUpdater', 'systemPreferences', 'desktopCapturer', 'netLog', 'contentTracing'],
 })) for (const name of names) Object.defineProperty(module.exports, name, { get: () => require('newww/' + file)[name], enumerable: true });
 require('newww/remote').serve(ipcMain, module.exports);

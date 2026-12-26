@@ -286,13 +286,125 @@ declare module 'newww' {
   export const net: {
     /** `fetch` that also knows `file:` and handled schemes. */
     fetch(input: string | URL | Request, options?: RequestInit): Promise<Response>;
+    /** Older form of `fetch`. Without `credentials` or `useSessionCookies` it knows no cookies. */
+    request(options: string | ClientRequestOptions, listener?: (response: IncomingMessage) => void): ClientRequest;
     isOnline(): boolean;
   };
+  export interface ClientRequestOptions {
+    url?: string;
+    method?: string;
+    headers?: Record<string, string | string[]>;
+    credentials?: 'include' | 'omit' | 'same-origin';
+    useSessionCookies?: boolean;
+    redirect?: 'follow' | 'manual' | 'error';
+    protocol?: string;
+    host?: string;
+    hostname?: string;
+    port?: number;
+    path?: string;
+  }
+  export interface IncomingMessage extends import('stream').Readable {
+    statusCode: number;
+    statusMessage: string;
+    headers: Record<string, string | string[]>;
+    rawHeaders: string[];
+    httpVersion: string;
+  }
+  export interface ClientRequest extends import('stream').Writable {
+    setHeader(name: string, value: string): void;
+    getHeader(name: string): string | undefined;
+    removeHeader(name: string): void;
+    /** Only while `redirect` is emitted. */
+    followRedirect(): void;
+    abort(): void;
+    on(event: 'response', listener: (response: IncomingMessage) => void): this;
+    on(event: 'redirect', listener: (statusCode: number, method: string, url: string, headers: Record<string, string[]>) => void): this;
+    on(event: string, listener: (...args: any[]) => void): this;
+  }
+
+  export interface Cookie {
+    name: string;
+    value: string;
+    /** With a dot in front unless `hostOnly`. */
+    domain?: string;
+    hostOnly?: boolean;
+    path?: string;
+    secure?: boolean;
+    httpOnly?: boolean;
+    session?: boolean;
+    /** In seconds since 1970. */
+    expirationDate?: number;
+    /** Kept, but not enforced. */
+    sameSite: 'unspecified' | 'no_restriction' | 'lax' | 'strict';
+  }
+  /** Those of `net.fetch` and of `fetch` and `WebSocket` in windows. Not of `document.cookie`, nor of Node's `fetch`. */
+  export interface Cookies extends EventEmitter {
+    get(filter: { url?: string; name?: string; domain?: string; path?: string; secure?: boolean; session?: boolean; httpOnly?: boolean }): Promise<Cookie[]>;
+    set(details: Partial<Omit<Cookie, 'hostOnly' | 'session'>> & { url: string }): Promise<void>;
+    remove(url: string, name: string): Promise<void>;
+    flushStore(): Promise<void>;
+    on(event: 'changed', listener: (event: object, cookie: Cookie, cause: string, removed: boolean) => void): this;
+  }
+  export interface RequestFilter {
+    /** Patterns such as `https://*.example.com/*`. */
+    urls: string[];
+    excludeUrls?: string[];
+    types?: string[];
+  }
+  export interface RequestDetails {
+    id: number;
+    url: string;
+    method: string;
+    resourceType: 'xhr';
+    timestamp: number;
+    /** Missing for requests of the main process. */
+    webContentsId?: number;
+    webContents?: WebContents;
+  }
+  type RequestEvent<Details, Answer> = {
+    (filter: RequestFilter, listener: ((details: RequestDetails & Details, callback: (answer: Answer) => void) => void) | null): void;
+    (listener: ((details: RequestDetails & Details, callback: (answer: Answer) => void) => void) | null): void;
+  };
+  type RequestNews<Details> = {
+    (filter: RequestFilter, listener: ((details: RequestDetails & Details) => void) | null): void;
+    (listener: ((details: RequestDetails & Details) => void) | null): void;
+  };
+  type ResponseDetails = { statusCode: number; statusLine: string; responseHeaders: Record<string, string[]> };
+  /** For `fetch` in windows and `net`: once for each request, not for each redirect. */
+  export interface WebRequest {
+    onBeforeRequest: RequestEvent<{ uploadData?: { type: 'rawData'; bytes: Buffer }[] }, { cancel?: boolean; redirectURL?: string }>;
+    onBeforeSendHeaders: RequestEvent<{ requestHeaders: Record<string, string> }, { cancel?: boolean; requestHeaders?: Record<string, string | string[]> }>;
+    onSendHeaders: RequestNews<{ requestHeaders: Record<string, string | string[]> }>;
+    /** The status cannot be changed. */
+    onHeadersReceived: RequestEvent<ResponseDetails, { cancel?: boolean; responseHeaders?: Record<string, string | string[]> }>;
+    onResponseStarted: RequestNews<ResponseDetails>;
+    /** Once the headers are there. */
+    onCompleted: RequestNews<ResponseDetails>;
+    onErrorOccurred: RequestNews<{ error: string }>;
+  }
   export interface Session extends EventEmitter {
+    readonly cookies: Cookies;
+    readonly webRequest: WebRequest;
     protocol: typeof protocol;
     fetch: (typeof net)['fetch'];
+    readonly storagePath: string;
+    getUserAgent(): string;
+    /** For `net` and windows opened from now on. */
+    setUserAgent(userAgent: string): void;
+    /** Cookies and `localStorage`; with an `origin` only cookies. */
+    clearStorageData(options?: { origin?: string; storages?: string[] }): Promise<void>;
+    clearData(options?: { origins?: string[]; dataTypes?: string[] }): Promise<void>;
+    /** Nothing is cached, so this only answers. */
+    clearCache(): Promise<void>;
+    getCacheSize(): Promise<number>;
+    /** Rejects proxies: there is no support for them. */
+    setProxy(config: { mode?: string; proxyRules?: string; pacScript?: string }): Promise<void>;
+    resolveProxy(url: string): Promise<string>;
+    flushStorageData(): void;
+    isPersistent(): boolean;
   }
-  export const session: { defaultSession: Session };
+  /** There is only one session. */
+  export const session: { defaultSession: Session; fromPartition(partition: string): Session };
   /** On X11 these work in all programs, elsewhere only in the app's own windows. */
   export const globalShortcut: {
     /** False if another program has the keys. */
@@ -468,6 +580,33 @@ declare module 'newww' {
     readonly port1: MessagePortMain;
     readonly port2: MessagePortMain;
   }
+
+  // These exist so that apps start. They reject, or send `error`, with `ERR_NOT_SUPPORTED`.
+
+  /** Collects nothing; `start` warns about that. */
+  export const crashReporter: {
+    start(options?: { submitURL?: string; uploadToServer?: boolean; extra?: Record<string, string> }): void;
+    getLastCrashReport(): null;
+    getUploadedReports(): never[];
+    getUploadToServer(): boolean;
+    setUploadToServer(upload: boolean): void;
+    addExtraParameter(key: string, value: string): void;
+    removeExtraParameter(key: string): void;
+    getParameters(): Record<string, string>;
+  };
+  /** `checkForUpdates` always ends with `error`. */
+  export const autoUpdater: EventEmitter & {
+    setFeedURL(options: { url: string } | string): void;
+    getFeedURL(): string;
+    checkForUpdates(): void;
+    quitAndInstall(): void;
+  };
+  export const systemPreferences: EventEmitter & {
+    getAnimationSettings(): { shouldRenderRichAnimation: boolean; scrollAnimationsEnabledBySystem: boolean; prefersReducedMotion: boolean };
+  };
+  export const desktopCapturer: { getSources(options: object): Promise<never> };
+  export const netLog: { readonly currentlyLogging: boolean; startLogging(path: string): Promise<never>; stopLogging(): Promise<never> };
+  export const contentTracing: { getCategories(): Promise<string[]>; startRecording(options: object): Promise<never>; stopRecording(path?: string): Promise<never> };
 
   /** A script of the app in a process of its own, with all of Node. */
   export class UtilityProcess extends EventEmitter {

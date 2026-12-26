@@ -41,6 +41,11 @@ fn system() {
 }
 
 #[test]
+fn session() {
+    run_alone("session");
+}
+
+#[test]
 fn todo() {
     run("examples/todo/test.js", "examples/todo");
 }
