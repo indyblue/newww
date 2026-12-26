@@ -7,7 +7,7 @@ use crate::object::*;
 use crate::shape::*;
 use crate::string::JsStr;
 use crate::value::{JsResult, Value};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 /// CanonicalNumericIndexString for typed arrays: Some(None) is numeric but not a valid index.
 fn canonical_numeric(key: &PropKey) -> Option<Option<usize>> {
@@ -138,10 +138,15 @@ impl Context {
         }
     }
 
-    /// Creates the lazily allocated `prototype` object of a function.
+    /// Creates a property left for its first use: the `prototype` of a function, or a global.
     #[cold]
     pub(crate) fn materialize(&mut self, o: &Object, key: &PropKey) {
-        let Kind::Function(f) = o.kind() else { return };
+        let Kind::Function(f) = o.kind() else {
+            let realm = self.realms.iter().filter_map(Weak::upgrade).find(|r| r.global() == *o);
+            let realm = realm.unwrap_or_else(|| self.realm.clone());
+            let v = self.with_realm(&realm, |ctx| crate::builtins::lazy_global(ctx, key));
+            return o.raw_put(key, Slot::Value(v), HIDDEN);
+        };
         let realm = f.realm.clone();
         let gen_parent = match (f.code.is_generator, f.code.is_async) {
             (true, false) => Some(I::GeneratorP),
@@ -217,15 +222,7 @@ impl Context {
                 let w = if l.writable.get() { WRITABLE } else { 0 };
                 return Ok(Some(Prop::data(l.len.get(), w)));
             }
-            (Kind::Array(_) | Kind::Ordinary, _) => {}
-            (Kind::Function(_), _) => {
-                let p = o.raw_get(key);
-                if matches!(p, Some(Prop { slot: Slot::Value(Value::Uninit), .. })) {
-                    self.materialize(o, key);
-                    return Ok(o.raw_get(key));
-                }
-                return Ok(p);
-            }
+            (Kind::Array(_) | Kind::Ordinary | Kind::Function(_), _) => {}
             (Kind::String(s), PropKey::Index(i)) if (*i as usize) < s.len() => {
                 return Ok(Some(Prop::data(JsStr::from_unit(s.at(*i as usize)), ENUMERABLE)));
             }
@@ -264,7 +261,12 @@ impl Context {
             }
             _ => {}
         }
-        Ok(o.raw_get(key))
+        let p = o.raw_get(key);
+        if matches!(p, Some(Prop { slot: Slot::Value(Value::Uninit), .. })) {
+            self.materialize(o, key);
+            return Ok(o.raw_get(key));
+        }
+        Ok(p)
     }
 
     pub fn has_own(&mut self, o: &Object, key: impl ToKey) -> JsResult<bool> {
@@ -800,7 +802,11 @@ impl Context {
             if let Value::Object(p) = self.get(nt, K::prototype)? {
                 return Ok(p);
             }
-            return Ok(self.function_realm(nt)?.intr(default));
+            let realm = self.function_realm(nt)?;
+            if realm.try_intr(default).is_none() {
+                self.with_realm(&realm, crate::builtins::lazy_intl);
+            }
+            return Ok(realm.intr(default));
         }
         Ok(self.intr(default))
     }

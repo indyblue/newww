@@ -41,3 +41,21 @@ fn siblings() {
     drop(b);
     assert!(a.eval(b"other.list.length", "a").is_ok());
 }
+
+#[test]
+fn lazy_globals_of_other_realms() {
+    let mut a = Context::new();
+    let realm = a.new_realm();
+    let other = realm.global();
+    let g = a.global();
+    a.def(&g, "other", other, HIDDEN);
+    let mut check = |code: &str| {
+        let v = a.eval(code.as_bytes(), "a").unwrap_or_else(|e| panic!("{code}: {}", a.describe_error(&e)));
+        assert!(v.truthy(), "{code}");
+    };
+    // The class asks the other realm for its prototype before anyone read `Intl` there.
+    check("var made = Reflect.construct(Intl.Collator, [], Object.assign(other.Function(), { prototype: null })); true");
+    check("Object.getPrototypeOf(made) === other.Intl.Collator.prototype && other.Intl !== Intl");
+    check("Object.getOwnPropertyDescriptor(other, 'Intl').value === other.Intl");
+    check("Intl = 1; Intl === 1 && delete globalThis.Intl && typeof Intl === 'undefined'");
+}

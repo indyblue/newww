@@ -910,7 +910,7 @@ impl Windows {
         Windows {
             handle,
             main,
-            fonts: FontContext::new(),
+            fonts: FontContext::scan(),
             all: BTreeMap::new(),
             scale: 1.0,
             dark: false,

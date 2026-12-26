@@ -240,12 +240,12 @@ for (const e of ['utf8', 'latin1', 'ascii', 'hex', 'base64', 'base64url', 'ucs2'
 }
 for (const k of Reflect.ownKeys(methods)) Object.defineProperty(P, k, { value: methods[k], writable: true, configurable: true, enumerable: typeof k === 'string' });
 
-const { Blob, File, resolveObjectURL } = require('internal/blob');
 function SlowBuffer(size) { return Buffer.allocUnsafe(size); }
 module.exports = {
-  Buffer, SlowBuffer, Blob, File, resolveObjectURL, atob, btoa,
+  Buffer, SlowBuffer, atob, btoa,
   INSPECT_MAX_BYTES: 50, kMaxLength: MAX, kStringMaxLength: 2 ** 30 - 1, constants: { MAX_LENGTH: MAX, MAX_STRING_LENGTH: 2 ** 30 - 1 },
   isUtf8: (b) => n.isUtf8(b),
   isAscii: (b) => new Uint8Array(b.buffer ?? b, b.byteOffset, b.byteLength).every((x) => x < 128),
   transcode: (b, from, to) => Buffer.from(b.toString(from), to),
 };
+for (const name of ['Blob', 'File', 'resolveObjectURL']) require('internal/lazy')(module.exports, name, () => require('internal/blob')[name]);

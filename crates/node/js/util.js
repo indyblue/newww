@@ -1,5 +1,4 @@
 'use strict';
-const { inspect, format, formatWithOptions, stripVTControlCharacters, codes } = require('internal/inspect');
 const { codedError, invalidArgType, invalidArgValue, checkFunction, checkString } = require('internal/errors');
 const types = require('util/types');
 const custom = Symbol.for('nodejs.util.promisify.custom');
@@ -62,7 +61,7 @@ function deprecate(f, msg, code) {
 const sections = () => (process.env.NODE_DEBUG ?? '').split(',').filter(Boolean).map((s) => new RegExp(`^${s.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`, 'i'));
 function debuglog(name, cb) {
   const enabled = sections().some((r) => r.test(name));
-  const log = (...args) => { if (enabled) process.stderr.write(`${name.toUpperCase()} ${process.pid}: ${format(...args)}\n`); };
+  const log = (...args) => { if (enabled) process.stderr.write(`${name.toUpperCase()} ${process.pid}: ${module.exports.format(...args)}\n`); };
   Object.defineProperty(log, 'enabled', { get: () => enabled });
   cb?.(log);
   return log;
@@ -70,6 +69,7 @@ function debuglog(name, cb) {
 function styleText(style, text, { validateStream = true, stream = process.stdout } = {}) {
   checkString(text, 'text');
   if (validateStream && (!stream?.isTTY || process.env.NO_COLOR)) return text;
+  const { codes } = require('internal/inspect');
   let open = '', close = '';
   for (const s of [].concat(style)) {
     if (!codes[s]) throw invalidArgValue('format', s, `must be one of: ${Object.keys(codes).map((k) => `'${k}'`).join(', ')}`);
@@ -137,7 +137,7 @@ function parseEnv(text) {
   return out;
 }
 module.exports = {
-  inspect, format, formatWithOptions, stripVTControlCharacters, types, promisify, callbackify, inherits, deprecate, debuglog, debug: debuglog, styleText, parseArgs, parseEnv,
+  types, promisify, callbackify, inherits, deprecate, debuglog, debug: debuglog, styleText, parseArgs, parseEnv,
   TextEncoder, TextDecoder,
   isDeepStrictEqual: (a, b) => require('internal/deep_equal').equal(a, b, true),
   isArray: Array.isArray,
@@ -153,4 +153,6 @@ module.exports = {
     });
   },
 };
-Object.defineProperty(module.exports, 'MIMEType', { enumerable: true, configurable: true, get: () => require('internal/mime').MIMEType });
+const lazy = require('internal/lazy');
+for (const name of ['inspect', 'format', 'formatWithOptions', 'stripVTControlCharacters']) lazy(module.exports, name, () => require('internal/inspect')[name]);
+lazy(module.exports, 'MIMEType', () => require('internal/mime').MIMEType);

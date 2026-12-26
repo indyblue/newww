@@ -162,6 +162,7 @@ pub enum I {
     Float64Array,
     BigInt64Array,
     BigUint64Array,
+    Intl,
     IntlNumberFormatP,
     IntlDateTimeFormatP,
     IntlCollatorP,
@@ -290,7 +291,7 @@ pub struct Context {
     pub(crate) stack_pool: Vec<Box<[Value]>>,
     pub(crate) async_ids: Cell<u64>,
     /// Every realm made here, to take apart at the end.
-    realms: Vec<std::rc::Weak<Realm>>,
+    pub(crate) realms: Vec<std::rc::Weak<Realm>>,
 }
 
 fn stack_pointer() -> usize {

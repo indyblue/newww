@@ -686,6 +686,7 @@ impl Context {
                 let d = g.0.d.borrow();
                 if d.shape.id.get() == ic.shape.get()
                     && let Some(Slot::Value(v)) = d.slots.get(ic.slot.get() as usize)
+                    && !v.is_uninit()
                 {
                     return Ok(v.clone());
                 }
