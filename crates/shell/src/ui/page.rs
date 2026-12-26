@@ -40,7 +40,7 @@ pub enum PageEvent {
     Failed(String, String),
     Title(String),
     Console(&'static str, String),
-    Navigate(String),
+    Navigate(String, Option<nw_web::Post>),
     Open(String, String),
     /// URL, suggested file name, and content and type if it is a blob.
     Download(String, String, Data),
@@ -119,8 +119,8 @@ impl nw_web::Shell for Shell {
     }
     fn choose_files(&self, r: &FileRequest) -> Option<Vec<PathBuf>> {
         let accept: Vec<String> = r.accept.iter().map(|a| format!("{a:?}")).collect();
-        let options = format!(r#"{{"multiple":{},"directory":{},"accept":[{}]}}"#, r.multiple, r.directory, accept.join(","));
-        let picked = self.ask("files", &options, "")?;
+        let options = format!(r#"{{"multiple":{},"directory":{},"save":{},"accept":[{}]}}"#, r.multiple, r.directory, r.save.is_some(), accept.join(","));
+        let picked = self.ask("files", &options, r.save.as_deref().unwrap_or(""))?;
         Some(picked.split('\0').filter(|p| !p.is_empty()).map(PathBuf::from).collect())
     }
     fn notify(&self, n: &nw_web::Notification) {
@@ -254,9 +254,12 @@ impl Page {
         self.loaded = false;
         self.sheets.iter_mut().for_each(|s| *s = None);
     }
-    pub fn load(&mut self, url: &str) {
+    pub fn load(&mut self, url: &str, post: Option<nw_web::Post>) {
         self.leave();
-        self.page.load(url);
+        match post {
+            Some(p) => self.page.load_post(url, p),
+            None => self.page.load(url),
+        }
     }
     /// Whether the page does not object to being closed.
     pub fn may_leave(&mut self) -> bool {
@@ -441,7 +444,7 @@ impl Page {
                     if error { eprintln!("{text}") } else { println!("{text}") }
                     PageEvent::Console(name, text)
                 }
-                Event::Navigate(n) => PageEvent::Navigate(n.url),
+                Event::Navigate(n) => PageEvent::Navigate(n.url, n.post),
                 Event::Download { url, filename, content } => {
                     let content = content.map_or(Data::Null, |(bytes, ty)| Data::List(vec![Data::Bytes(bytes.to_vec()), ty.into()]));
                     PageEvent::Download(url, filename, content)

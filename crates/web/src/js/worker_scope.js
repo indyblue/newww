@@ -2,7 +2,7 @@
 class WorkerGlobalScope extends EventTarget { constructor() { throw new TypeError('Illegal constructor'); } }
 class DedicatedWorkerGlobalScope extends WorkerGlobalScope {}
 class WorkerLocation { constructor(url) { const u = new URL(url); for (const k of ['href', 'origin', 'protocol', 'host', 'hostname', 'port', 'pathname', 'search', 'hash']) Object.defineProperty(this, k, { value: u[k], enumerable: true }); } toString() { return this.href; } }
-class WorkerNavigator { constructor(o) { Object.assign(this, o); } }
+class WorkerNavigator { constructor(o) { Object.assign(this, o); } get storage() { return native.part('files').storage(); } }
 const start = (port, url, name, module, navigator) => {
   const g = globalThis;
   const define = o => { for (const k in o) Object.defineProperty(g, k, { value: o[k], writable: true, configurable: true }); };

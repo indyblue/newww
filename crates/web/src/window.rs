@@ -42,7 +42,7 @@ fn open(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let url = if url.is_empty() { "about:blank".to_owned() } else { s.resolve_url(&url) };
     let inside = s.frame_window(ctx, None, &target);
     match inside {
-        Some(_) => s.navigate(&crate::Navigation { url, target, post_body: None }),
+        Some(_) => s.navigate(&crate::Navigation { url, target, post: None }),
         None => s.hooks.emit(Event::Open { url, target, features }),
     }
     Ok(inside.unwrap_or(Value::Null))
@@ -190,6 +190,7 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
         crate::script::members(ctx, &p, "platform", "", "timing navigation");
     }
     crate::script::members(ctx, &n.1, "platform", "sendBeacon", "locks permissions");
+    crate::script::members(ctx, &n.1, "files", "", "storage");
     let c = class(ctx, "Clipboard", None, 0, illegal);
     methods(
         ctx,

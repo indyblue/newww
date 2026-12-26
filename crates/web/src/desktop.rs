@@ -22,13 +22,15 @@ pub struct Notification {
     pub tag: String,
     pub silent: bool,
 }
-/// What an `<input type=file>` asks for.
+/// What an `<input type=file>` or a script asks for.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileRequest {
     /// Extensions like `.png` and types like `image/*`; empty for all files.
     pub accept: Vec<String>,
     pub multiple: bool,
     pub directory: bool,
+    /// Asks where to save a file, with a name to start with.
+    pub save: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DragKind {
@@ -158,7 +160,7 @@ fn transfer(ctx: &mut Context, s: &Shared, paths: &[PathBuf], dropped: bool) -> 
     let mut files = files_at(ctx, if dropped { paths } else { &[] })?;
     files.resize(paths.len(), Value::Null);
     let files = paths.iter().zip(files).map(|(p, f)| (mime(p).to_owned(), f)).collect();
-    let t = crate::editing::new_transfer(ctx, s, vec![], files);
+    let t = crate::editing::new_transfer(ctx, s, vec![], files, if dropped { paths } else { &[] });
     ctx.def(&t, "effectAllowed", js_str("all"), nw_js::ALL);
     Ok(t)
 }
@@ -209,6 +211,7 @@ pub fn choose_files(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> JsResult<(
         accept: s.attr(id, "accept").unwrap_or_default().split(',').map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()).collect(),
         multiple: s.attr(id, "multiple").is_some(),
         directory: s.attr(id, "webkitdirectory").is_some(),
+        save: None,
     };
     let o = s.wrap(id);
     match s.hooks.shell.choose_files(&request) {

@@ -71,8 +71,13 @@ pub struct Navigation {
     pub url: String,
     /// Window name from `target`; empty for this window.
     pub target: String,
-    /// Body of a form submitted with POST.
-    pub post_body: Option<String>,
+    /// What a form sends with POST.
+    pub post: Option<Post>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Post {
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -403,7 +408,11 @@ impl Page {
 
     /// Replaces the page with the one at `url`. The old one stays until a remote one is there.
     pub fn load(&mut self, url: &str) {
-        self.load_entry(url, None);
+        self.load_entry(url, None, None);
+    }
+    /// Loads the answer to a form.
+    pub fn load_post(&mut self, url: &str, post: Post) {
+        self.load_entry(url, None, Some(post));
     }
     /// Moves in the session history, like the back and forward buttons of a browser.
     pub fn go(&mut self, delta: i64) {
@@ -431,7 +440,7 @@ impl Page {
         });
         free || self.hooks.shell.leave_anyway()
     }
-    fn load_entry(&mut self, url: &str, entry: Option<usize>) {
+    fn load_entry(&mut self, url: &str, entry: Option<usize>, post: Option<Post>) {
         if !self.may_leave() {
             return self.hooks.emit(Event::LoadFailed { url: url.to_owned(), reason: ABORTED.into() });
         }
@@ -442,7 +451,7 @@ impl Page {
             let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent.clone(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
-                move || Reply::remote(&u, &agent),
+                move || Reply::remote(&u, &agent, post),
                 move |_, r| {
                     hooks.landed.replace(Some(landing(url, r)));
                 },
@@ -561,7 +570,7 @@ impl Page {
         if let Some(i) = self.hooks.session.travel.take()
             && let Some(url) = self.hooks.session.url(i)
         {
-            self.load_entry(&url, Some(i));
+            self.load_entry(&url, Some(i), None);
             return Some(Instant::now());
         }
         if let Some(due) = self.s.resources.next_frame.get() {

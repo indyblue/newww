@@ -315,9 +315,14 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
                 return s.hooks.emit(crate::Event::Download { url, filename, content });
             }
             let modified = event.host::<Event>().is_some_and(|e| e.field("ctrlKey").is_some_and(|v| v.truthy()));
-            if modified || !matches!(target.as_str(), "" | "_self" | "_top" | "_parent") {
+            let here = match target.as_str() {
+                "" | "_self" => true,
+                "_top" | "_parent" => s.hooks.outer.is_none(),
+                _ => false,
+            };
+            if modified || !here {
                 let target = if target.is_empty() || modified { "_blank".to_owned() } else { target };
-                s.navigate(&crate::Navigation { url: s.resolve_url(&href), target, post_body: None });
+                s.navigate(&crate::Navigation { url: s.resolve_url(&href), target, post: None });
             } else if let Err(e) = s.go_to(ctx, &href, false) {
                 nw_node::event_loop::report_uncaught(ctx, &e);
             }

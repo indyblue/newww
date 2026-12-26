@@ -21,21 +21,23 @@ use std::time::Duration;
 pub fn is_remote(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
-/// Sends a GET request, following redirects. Blocks, so this is for pool threads.
-pub fn request(url: &str, user_agent: &str, accept: &str) -> Result<nw_node::http_client::Response, String> {
+/// Sends a request, following redirects. Blocks, so this is for pool threads.
+pub fn request(url: &str, user_agent: &str, accept: &str, post: Option<crate::Post>) -> Result<nw_node::http_client::Response, String> {
     use nw_node::http_client::{Cancel, Redirect, Request, send};
+    let mut headers = vec![("user-agent".into(), user_agent.into()), ("accept".into(), accept.into())];
+    headers.extend(post.as_ref().map(|p| ("content-type".into(), p.content_type.clone())));
     let request = Request {
-        method: "GET".into(),
+        method: if post.is_some() { "POST" } else { "GET" }.into(),
         url: nw_node::url::Url::parse(url, None).ok_or("invalid URL")?,
-        headers: vec![("user-agent".into(), user_agent.into()), ("accept".into(), accept.into())],
-        body: None,
+        headers,
+        body: post.map(|p| p.body),
         cookies: true,
     };
     send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())
 }
 /// Reads over HTTP. Returns the final URL too. Blocks as well.
 pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), String> {
-    let mut r = request(url, user_agent, "*/*")?;
+    let mut r = request(url, user_agent, "*/*", None)?;
     if !(200..300).contains(&r.head.status) {
         return Err(format!("{} {}", r.head.status, r.head.reason));
     }

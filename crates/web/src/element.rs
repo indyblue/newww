@@ -615,7 +615,7 @@ fn attr_accessor(name: &'static str) -> impl Fn(&mut Context, &Value) -> R {
         Ok(js_str(doc.attr(h.id, name).unwrap_or("")))
     }
 }
-fn set_from(ctx: &mut Context, this: &Value, args: &[Value], name: &str) -> R {
+pub fn set_from(ctx: &mut Context, this: &Value, args: &[Value], name: &str) -> R {
     let h = this_element(ctx, this)?;
     let v = string(ctx, args.at(0))?;
     h.s.set_attr(ctx, h.id, name, Some(&v));
@@ -653,7 +653,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) -> (Ob
                 Ok(h.s.doc().element(h.id).unwrap().prefix().map_or(Value::Null, |p| js_str(p)))
             }),
             ("attributes", attributes),
-            ("part", |ctx, this, _| token_list(ctx, this, "part")),
         ],
     );
     accessors(
@@ -663,6 +662,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) -> (Ob
             ("id", |ctx, this, _| attr_accessor("id")(ctx, this), |ctx, this, args| set_from(ctx, this, args, "id")),
             ("className", |ctx, this, _| attr_accessor("class")(ctx, this), |ctx, this, args| set_from(ctx, this, args, "class")),
             ("slot", |ctx, this, _| attr_accessor("slot")(ctx, this), |ctx, this, args| set_from(ctx, this, args, "slot")),
+            ("part", |ctx, this, _| token_list(ctx, this, "part"), |ctx, this, args| set_from(ctx, this, args, "part")),
             ("classList", class_list, |ctx, this, args| set_from(ctx, this, args, "class")),
             ("innerHTML", inner_html, set_inner_html),
             ("outerHTML", outer_html, set_outer_html),

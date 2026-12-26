@@ -382,7 +382,7 @@ impl Shell for Desktop {
         self.closed.borrow_mut().push(id);
     }
     fn choose_files(&self, request: &FileRequest) -> Option<Vec<PathBuf>> {
-        assert_eq!(*request, FileRequest { accept: vec![".txt".into(), "image/*".into()], multiple: true, directory: false });
+        assert_eq!(*request, FileRequest { accept: vec![".txt".into(), "image/*".into()], multiple: true, directory: false, save: None });
         self.files.take()
     }
 }
@@ -558,7 +558,7 @@ fn network() {
     let base = serve(&[
         ("/", r#"<!DOCTYPE html><title>net</title><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>window.log = [getComputedStyle(document.documentElement).color]</script>
 <script src=one.js></script><script>log.push('inline'); Promise.resolve().then(() => log.push(document.currentScript.localName))</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
-<script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
+<script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg#a><img src=pic.svg#b><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
         ("/a.css", "@import 'b.css';"),
         ("/b.css", ":root { color: rgb(1, 2, 3) }"),
         ("/one.js", "log.push('one ' + document.readyState)"),
@@ -981,6 +981,66 @@ fn frames() {
     page.load_html("<title>next</title>", "file:///next.html");
     settle(&mut page);
     assert_eq!(page.title(), "next");
+}
+
+#[test]
+fn forms_are_sent() {
+    let base = serve(&[("/", "<form id=f method=post action=/echo enctype=multipart/form-data><input name=a value='é \"1\"'><input type=file name=file></form><iframe name=in></iframe>")]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    wait_for(&mut page, "document.readyState === 'complete' && !!window.f");
+    // Into a frame, with a file.
+    assert_eq!(string(&mut page, "(() => { try { const t = new DataTransfer(); t.items.add(new File(['content'], 'x.txt', { type: 'text/x' })); f.file.files = t.files; f.target = 'in'; f.submit(); return 1 } catch (e) { return e.stack } })()"), "1");
+    wait_for(&mut page, "!!frames[0].document.body?.textContent.includes('POST /echo')");
+    let text = string(&mut page, "frames[0].document.body.textContent");
+    for part in ["name=\"a\"\r\n\r\né \"1\"\r\n", "name=\"file\"; filename=\"x.txt\"\r\nContent-Type: text/x\r\n\r\ncontent\r\n"] {
+        assert!(text.replace("\r\n", "\n").contains(&part.replace("\r\n", "\n")), "{text}");
+    }
+    // The page itself is up to the embedder.
+    page.take_events();
+    page.eval("f.target = ''; f.enctype = ''; f.submit()").ok().unwrap();
+    let events = page.take_events();
+    let sent = events.iter().find_map(|e| if let Event::Navigate(n) = e { Some(n.clone()) } else { None }).unwrap_or_else(|| panic!("{events:?}"));
+    let post = sent.post.unwrap();
+    assert_eq!((post.content_type.as_str(), std::str::from_utf8(&post.body).unwrap()), ("application/x-www-form-urlencoded", "a=%C3%A9+%221%22"));
+    page.load_post(&sent.url, post);
+    wait_for(&mut page, "document.body.textContent.includes('a=%C3%A9')");
+}
+
+/// Chooses in a folder, and lets pages write.
+struct Picker(PathBuf);
+impl Shell for Picker {
+    fn choose_files(&self, r: &FileRequest) -> Option<Vec<PathBuf>> {
+        match &r.save {
+            Some(name) if name.is_empty() => None,
+            Some(name) => Some(vec![self.0.join(name)]),
+            None if r.directory => Some(vec![self.0.join("folder")]),
+            None => Some(vec![self.0.join("read.txt")]),
+        }
+    }
+    fn confirm(&self, text: &str) -> bool {
+        text == "Let http://localhost save changes to “folder”?"
+    }
+}
+#[test]
+fn files_and_folders() {
+    let dir = std::env::temp_dir().join(format!("nw-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("folder/inner")).unwrap();
+    std::fs::write(dir.join("read.txt"), "read me").unwrap();
+    std::fs::write(dir.join("folder/b.json"), "{}").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&dir, dir.join("folder/link")).unwrap();
+    let shell = Rc::new(Picker(dir.clone()));
+    let mut page = Page::new(Options { shell, storage: Some(dir.join("s/localStorage.json")), ..Default::default() });
+    page.load_html(&format!("<script>{}</script>", include_str!("pages/files.js")), "http://localhost/x");
+    wait_for(&mut page, "document.title !== ''");
+    assert_eq!(string(&mut page, "document.title"), "done");
+    assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "HEllo there");
+    assert_eq!(std::fs::read_to_string(dir.join("folder/inner/c")).unwrap(), "c");
+    assert_eq!(std::fs::read(dir.join("s/FileSystem/http-localhost/data")).unwrap(), [1, 2, 9]);
+    assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().ends_with(".swap")));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

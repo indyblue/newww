@@ -224,7 +224,13 @@ impl Window {
         let pair = (a.at(0).num().unwrap_or_default(), a.at(1).num().unwrap_or_default());
         let text = a.at(0).str().unwrap_or_default().to_string();
         match name {
-            "load" => self.page.load(&text),
+            "load" => {
+                let post = a.at(1).str().map(str::to_owned).and_then(|content_type| match a.take(2) {
+                    Data::Bytes(body) => Some(nw_web::Post { content_type, body }),
+                    _ => None,
+                });
+                self.page.load(&text, post);
+            }
             "load-html" => self.page.load_html(&text, a.at(1).str().unwrap_or("about:blank")),
             "reload" => self.page.reload(),
             "ipc" => {
@@ -674,7 +680,10 @@ impl Window {
                 PageEvent::Title(t) => self.emit("title", vec![t.into()]),
                 PageEvent::Console(level, text) => self.emit("console", vec![level.into(), text.into()]),
                 PageEvent::Download(url, name, content) => self.emit("download", vec![url.into(), name.into(), content]),
-                PageEvent::Navigate(url) => self.emit("navigate", vec![url.into()]),
+                PageEvent::Navigate(url, post) => {
+                    let post = post.map_or(vec![], |p| vec![p.content_type.into(), Data::Bytes(p.body)]);
+                    self.emit("navigate", [vec![url.into()], post].concat());
+                }
                 PageEvent::Open(url, name) => self.emit("open", vec![url.into(), name.into()]),
                 PageEvent::Message(channel, m, call) => {
                     let call = call.map_or(Data::Null, |c| Data::Num(c as f64));

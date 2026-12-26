@@ -406,6 +406,8 @@ fn link_url(h: &NodeHost) -> Option<crate::url::Url> {
     let href = h.s.attr(h.id, "href")?;
     crate::url::Url::parse(&h.s.resolve_url(&href), None)
 }
+const REL_LIST: (&str, nw_js::function::NativeFn, nw_js::function::NativeFn) =
+    ("relList", |ctx, this, _| crate::element::token_list(ctx, this, "rel"), |ctx, this, args| crate::element::set_from(ctx, this, args, "rel"));
 /// `href` and its parts, on `<a>` and `<area>`.
 fn link_mixin(ctx: &mut Context, proto: &Object) {
     crate::reflect::define(ctx, proto, "u:href");
@@ -431,7 +433,7 @@ fn link_mixin(ctx: &mut Context, proto: &Object) {
             vec![js_str(part)],
         );
     }
-    getters(ctx, proto, &[("relList", |ctx, this, _| crate::element::token_list(ctx, this, "rel"))]);
+    accessors(ctx, proto, &[REL_LIST]);
     let to_string: nw_js::function::NativeFn = |ctx, this, _| ctx.get_v(this, "href");
     methods(ctx, proto, &[("toString", 0, to_string)]);
 }
@@ -888,8 +890,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     getters(
         ctx,
         &s.proto("HTMLLinkElement"),
-        &[("relList", |ctx, this, _| crate::element::token_list(ctx, this, "rel")), ("sheet", crate::cssom::sheet)],
+        &[("sheet", crate::cssom::sheet)],
     );
+    accessors(ctx, &s.proto("HTMLLinkElement"), &[REL_LIST]);
     let style = s.proto("HTMLStyleElement");
     getters(ctx, &style, &[("sheet", crate::cssom::sheet)]);
     accessors(ctx, &style, &[("disabled", crate::cssom::disabled, crate::cssom::set_disabled)]);
@@ -897,10 +900,14 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
         ctx,
         &s.proto("HTMLIFrameElement"),
         &[
-            ("sandbox", |ctx, this, _| crate::element::token_list(ctx, this, "sandbox")),
             ("contentWindow", crate::frame::content_window),
             ("contentDocument", crate::frame::content_document),
         ],
+    );
+    accessors(
+        ctx,
+        &s.proto("HTMLIFrameElement"),
+        &[("sandbox", |ctx, this, _| crate::element::token_list(ctx, this, "sandbox"), |ctx, this, args| crate::element::set_from(ctx, this, args, "sandbox"))],
     );
     let dialog = s.proto("HTMLDialogElement");
     methods(

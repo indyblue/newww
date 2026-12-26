@@ -37,7 +37,7 @@ impl Outer {
 }
 
 enum Source {
-    Url(String),
+    Url(String, Option<crate::Post>),
     Html(String),
 }
 
@@ -59,6 +59,9 @@ impl Frame {
         f(&self.page.borrow())
     }
     fn go(&self, to: Source, around: &Shared) {
+        if matches!(&to, Source::Url(u, _) if u.starts_with("javascript:")) && self.shared().is_none_or(|s| s.site != around.site) {
+            return;
+        }
         self.loading.set(true);
         self.pending.replace(Some(to));
         around.hooks.request_frame();
@@ -127,10 +130,10 @@ fn send_to(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let is = |s: Option<Rc<Shared>>| s.is_some_and(|s| Rc::ptr_eq(&s, &target));
     let inside = from.frames.borrow().iter().find(|f| is(f.shared())).cloned();
     if let Some(f) = inside {
-        f.go(Source::Url(url), &from);
+        f.go(Source::Url(url, None), &from);
     } else if from.hooks.outer.is_some() {
         let parent = is(from.hooks.outer.as_ref().and_then(|o| o.s.upgrade()));
-        from.hooks.navigate(&Navigation { url, target: if parent { "_parent" } else { "_top" }.into(), post_body: None });
+        from.hooks.navigate(&Navigation { url, target: if parent { "_parent" } else { "_top" }.into(), post: None });
     }
     Ok(U)
 }
@@ -150,6 +153,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     for (name, target) in [("parent", &parent), ("top", &top)] {
         let w = window_of(ctx, s, target);
         ctx.def(&g, name, w, ALL);
+    }
+    if let Some(name) = parent.attr(outer.element, "name") {
+        let _ = ctx.put(&g, "name", js_str(&name));
     }
     if s.site == parent.site {
         ctx.def(&g, "frameElement", parent.wrap(outer.element), ALL);
@@ -203,8 +209,7 @@ impl Shared {
         }
         let url = self.resolve_url(self.attr(id, "src").as_deref().map(str::trim).filter(|s| !s.is_empty())?);
         let parsed = Url::parse(&url, None)?;
-        // Scripts in addresses are not run.
-        if matches!(parsed.scheme.as_str(), "about" | "javascript") || !may_show(self, &url) {
+        if parsed.scheme == "about" || !may_show(self, &url) {
             return None;
         }
         // A page does not contain itself.
@@ -218,7 +223,7 @@ impl Shared {
             around = outer.as_ref().map(|s| s.location.href());
             outer = outer.and_then(|s| s.hooks.outer.as_ref()?.s.upgrade());
         }
-        Some(Source::Url(url))
+        Some(Source::Url(url, None))
     }
     /// An `<iframe>` came into the document. Its window is there right away, empty at first.
     pub fn frame_inserted(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
@@ -284,7 +289,7 @@ impl Shared {
     }
 
     /// Follows a link or submits a form. A target may be the name of a frame of this window.
-    pub fn navigate(&self, n: &Navigation) {
+    pub fn navigate(self: &Rc<Self>, n: &Navigation) {
         if self.hooks.outer.is_some() && !may_show(self, &n.url) {
             return;
         }
@@ -295,12 +300,22 @@ impl Shared {
         }
         if !n.target.is_empty() && !n.target.starts_with('_') {
             let mut top = None;
-            while let Some(up) = top.as_deref().unwrap_or(self).hooks.outer.as_ref().and_then(|o| o.s.upgrade()).filter(|s| s.site == self.site) {
+            while let Some(up) = top.as_ref().unwrap_or(self).hooks.outer.as_ref().and_then(|o| o.s.upgrade()).filter(|s| s.site == self.site) {
                 top = Some(up);
             }
-            if let Some(f) = find(top.as_deref().unwrap_or(self), &n.target) {
-                return f.go(Source::Url(n.url.clone()), self);
+            if let Some(f) = find(top.as_ref().unwrap_or(self), &n.target) {
+                return f.go(Source::Url(n.url.clone(), n.post.clone()), self);
             }
+        }
+        if n.url.starts_with("javascript:") {
+            if matches!(n.target.as_str(), "" | "_self") {
+                let (s, url) = (self.clone(), n.url.clone());
+                self.resources.event_loop.add_timer(std::time::Duration::ZERO, false, move |ctx| {
+                    s.run_url(ctx, &url);
+                    Ok(())
+                });
+            }
+            return;
         }
         self.hooks.navigate(n);
     }
@@ -461,7 +476,16 @@ impl Page {
             let source = f.pending.take();
             let mut page = f.page.borrow_mut();
             match source {
-                Some(Source::Url(url)) => page.load(&url),
+                Some(Source::Url(url, _)) if url.starts_with("javascript:") => {
+                    // A new document says itself when it has loaded.
+                    if page.task(|ctx, s| s.run_url(ctx, &url)) {
+                        f.loading.set(false);
+                    } else {
+                        f.hooks.emit(Event::Loaded { url });
+                    }
+                }
+                Some(Source::Url(url, None)) => page.load(&url),
+                Some(Source::Url(url, Some(post))) => page.load_post(&url, post),
                 Some(Source::Html(html)) => page.load_html(&html, "about:srcdoc"),
                 None => {}
             }
@@ -512,7 +536,11 @@ impl Page {
             }
             Event::Navigate(n) if matches!(n.target.as_str(), "" | "_self") => {
                 f.loading.set(true);
-                f.page.borrow_mut().load(&n.url);
+                let mut page = f.page.borrow_mut();
+                match n.post {
+                    Some(p) => page.load_post(&n.url, p),
+                    None => page.load(&n.url),
+                }
             }
             Event::Navigate(n) => {
                 let same = f.shared().is_some_and(|i| i.site == s.site);

@@ -14,6 +14,7 @@ mod drag;
 mod editing;
 mod element;
 mod events;
+mod files;
 mod find;
 mod fonts;
 mod forms;
@@ -48,7 +49,7 @@ pub use desktop::{DragKind, FileRequest, Notification};
 pub use find::Found;
 pub use location::Position as HistoryPosition;
 pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};
-pub use page::{ConsoleLevel, Event, MenuTarget, Navigation, Options, Page, SelectOption, Shell};
+pub use page::{ConsoleLevel, Event, MenuTarget, Navigation, Options, Page, Post, SelectOption, Shell};
 
 use shared::Shared;
 use std::rc::Rc;

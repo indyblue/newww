@@ -28,8 +28,8 @@ fn is_text(mime: &str) -> bool {
 
 impl Reply {
     /// Asks a server. Blocks, so this is for pool threads.
-    pub fn remote(url: &str, user_agent: &str) -> Result<Reply, String> {
-        let mut r = crate::loader::request(url, user_agent, "text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8")?;
+    pub fn remote(url: &str, user_agent: &str, post: Option<crate::Post>) -> Result<Reply, String> {
+        let mut r = crate::loader::request(url, user_agent, "text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8", post)?;
         let head = |name: &str| header(&r.head.headers, name).unwrap_or("").to_ascii_lowercase();
         let ty = head("content-type");
         let (mime, options) = ty.split_once(';').unwrap_or((&ty, ""));

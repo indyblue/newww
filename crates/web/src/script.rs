@@ -16,6 +16,11 @@ const PARTS: &[(&str, &str, &str)] = &[
         "Animation AnimationEffect KeyframeEffect DocumentTimeline AnimationPlaybackEvent CSSTransition CSSAnimation",
     ),
     ("bitmap", include_str!("js/bitmap.js"), "OffscreenCanvas createImageBitmap"),
+    (
+        "files",
+        include_str!("js/files.js"),
+        "FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle StorageManager showOpenFilePicker showSaveFilePicker showDirectoryPicker",
+    ),
     ("fonts", include_str!("js/fonts.js"), "FontFace FontFaceSet FontFaceSetLoadEvent"),
     ("format", include_str!("js/format.js"), ""),
     (
@@ -60,6 +65,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     match *name {
         "animate" => methods(ctx, &native, crate::animate::NATIVE),
         "bitmap" => methods(ctx, &native, crate::canvas::BITMAP),
+        "files" => methods(ctx, &native, crate::files::NATIVE),
         "fonts" => methods(ctx, &native, crate::fonts::NATIVE),
         "format" => methods(ctx, &native, crate::rich::NATIVE),
         "indexeddb" => methods(ctx, &native, crate::indexeddb::NATIVE),
@@ -93,6 +99,10 @@ pub fn members(ctx: &mut Context, proto: &Object, part: &str, methods: &str, get
 /// real thing when first read.
 pub fn globals(ctx: &mut Context, without: &[&str]) {
     ctx.set_data(Rc::new(Parts::default()));
+    ctx.set_data(Rc::new(nw_node::clone::Revivers(|ctx, name| {
+        let o = part(ctx, name)?;
+        ctx.get(&o, "revive")
+    })));
     let g = ctx.global();
     for (part_name, _, names) in PARTS.iter().filter(|p| !without.contains(&p.0)) {
         for name in names.split_ascii_whitespace() {
@@ -234,6 +244,10 @@ const NATIVE: Methods = &[
     ("require", 1, |ctx, _, args| {
         let name = str_arg(ctx, args, 0)?;
         nw_node::builtin::require(ctx, &name)
+    }),
+    ("part", 1, |ctx, _, args| {
+        let name = str_arg(ctx, args, 0)?;
+        Ok(part(ctx, &name)?.into())
     }),
     ("load", 1, |ctx, _, args| {
         let url = str_arg(ctx, args, 0)?;
