@@ -62,11 +62,12 @@ pub fn describe(ctx: &mut Context, e: &Value) -> String {
 
 /// Reports an error the way browsers do: an `error` or `unhandledrejection` event on the global
 /// object, then the console unless the event was canceled.
-pub fn report_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>) {
+/// Fires `error` or `unhandledrejection` at the global object. Returns whether that settled it.
+pub fn fire_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>) -> bool {
     let g = ctx.global();
     let init = EventInit { cancelable: true, ..Default::default() };
     let text = ctx.describe_error(e);
-    let handled = match kind {
+    match kind {
         Uncaught::Exception => {
             let first = text.lines().next().unwrap_or_default();
             let (file, line, col) = position(&text);
@@ -86,15 +87,18 @@ pub fn report_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Optio
                     ("reason", e.clone()),
                 ])
         }
-    };
-    if !handled {
+    }
+}
+/// Tells the page's handlers about an uncaught error, or else the console.
+pub fn report_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>) {
+    if !fire_error(ctx, e, kind, promise) {
         let text = describe(ctx, e);
         let what = if kind == Uncaught::Rejection { "Uncaught (in promise)" } else { "Uncaught" };
         console_write(ctx, ConsoleLevel::Error, &format!("{what} {text}"));
     }
 }
 /// File, line and column of the innermost frame in a stack trace.
-fn position(stack: &str) -> (String, u32, u32) {
+pub fn position(stack: &str) -> (String, u32, u32) {
     let frame = stack.lines().find_map(|l| l.trim().strip_prefix("at ")).unwrap_or_default();
     let place = frame.rsplit_once('(').map_or(frame, |(_, p)| p.trim_end_matches(')'));
     let mut it = place.rsplitn(3, ':');

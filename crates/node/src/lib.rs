@@ -28,7 +28,7 @@ pub mod util;
 pub mod web_api;
 mod vm;
 mod websocket;
-mod worker;
+pub mod worker;
 mod zlib;
 
 pub use runtime::{eval, exit_code, install, install_node, require_from, run, run_main, run_preload};
