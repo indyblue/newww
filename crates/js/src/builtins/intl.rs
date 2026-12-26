@@ -1618,3 +1618,107 @@ fn list_parts(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Parts
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(ctx: &mut Context, s: &str) -> Value {
+        if s.is_empty() {
+            return Value::Undefined;
+        }
+        super::super::json::parse_plain(ctx, &s.into()).unwrap()
+    }
+    fn number(n: f64, opts: &str) -> String {
+        let mut ctx = Context::new();
+        let o = json(&mut ctx, opts);
+        number_to_locale_string(&mut ctx, &n.into(), &Value::Undefined, &o).unwrap().as_str().unwrap().to_string()
+    }
+    fn date(locale: &str, opts: &str) -> String {
+        let mut ctx = Context::new();
+        let o = json(&mut ctx, opts);
+        // 2024-01-05T18:04:09.012Z
+        let t = 1704477849012.0;
+        let f = DateFormat::new(&mut ctx, &locale.into(), &o, (true, true), (true, true)).unwrap();
+        join(&f.parts(t))
+    }
+
+    #[test]
+    fn numbers() {
+        for (n, o, want) in [
+            (1234567.891, "", "1,234,567.891"),
+            (-0.0, "", "-0"),
+            (0.0005, "", "0.001"),
+            (1.005, r#"{"maximumFractionDigits":2}"#, "1.01"),
+            (999.5, r#"{"maximumFractionDigits":0}"#, "1,000"),
+            (1234.5, r#"{"style":"currency","currency":"USD"}"#, "$1,234.50"),
+            (-5.0, r#"{"style":"currency","currency":"USD","currencySign":"accounting"}"#, "($5.00)"),
+            (1.0, r#"{"style":"currency","currency":"CHF"}"#, "CHF\u{A0}1.00"),
+            (5.0, r#"{"style":"currency","currency":"USD","currencyDisplay":"name"}"#, "5.00 US dollars"),
+            (0.256, r#"{"style":"percent"}"#, "26%"),
+            (1234.0, r#"{"notation":"compact"}"#, "1.2K"),
+            (12345.0, r#"{"notation":"compact"}"#, "12K"),
+            (999999.0, r#"{"notation":"compact"}"#, "1M"),
+            (1.5e9, r#"{"notation":"compact","compactDisplay":"long"}"#, "1.5 billion"),
+            (0.0, r#"{"notation":"compact"}"#, "0"),
+            (0.0123, r#"{"notation":"compact"}"#, "0.012"),
+            (123456.0, r#"{"notation":"scientific"}"#, "1.235E5"),
+            (0.00012, r#"{"notation":"engineering"}"#, "120E-6"),
+            (123456.0, r#"{"maximumSignificantDigits":3}"#, "123,000"),
+            (1.5, r#"{"minimumSignificantDigits":4}"#, "1.500"),
+            (0.0, r#"{"minimumSignificantDigits":3}"#, "0.00"),
+            (0.05, r#"{"minimumSignificantDigits":3}"#, "0.0500"),
+            (5.0, r#"{"minimumIntegerDigits":2}"#, "05"),
+            (1234.0, r#"{"useGrouping":false}"#, "1234"),
+            (5.0, r#"{"signDisplay":"always"}"#, "+5"),
+            (16.0, r#"{"style":"unit","unit":"kilometer-per-hour"}"#, "16 km/h"),
+            (16.0, r#"{"style":"unit","unit":"liter","unitDisplay":"long"}"#, "16 liters"),
+            (21.5, r#"{"style":"unit","unit":"celsius"}"#, "21.5°C"),
+            (3.0, r#"{"style":"unit","unit":"day"}"#, "3 days"),
+        ] {
+            assert_eq!(number(n, o), want, "{n} {o}");
+        }
+    }
+
+    #[test]
+    fn dates() {
+        for (l, o, want) in [
+            ("en-US", r#"{"timeZone":"UTC"}"#, "1/5/2024, 6:04:09 PM"),
+            ("en-GB", r#"{"timeZone":"UTC"}"#, "05/01/2024, 18:04:09"),
+            ("sv-SE", r#"{"timeZone":"UTC"}"#, "2024-01-05 18:04:09"),
+            ("en-CA", r#"{"timeZone":"UTC","year":"numeric","month":"2-digit","day":"2-digit"}"#, "2024-01-05"),
+            ("en-US", r#"{"timeZone":"America/New_York","dateStyle":"full","timeStyle":"short"}"#, "Friday, January 5, 2024 at 1:04 PM"),
+            ("en-US", r#"{"timeZone":"America/New_York","timeStyle":"long"}"#, "1:04:09 PM EST"),
+            ("en-US", r#"{"timeZone":"Europe/Paris","dateStyle":"medium"}"#, "Jan 5, 2024"),
+            ("en-US", r#"{"timeZone":"Asia/Kolkata","hour":"numeric","minute":"2-digit","timeZoneName":"short"}"#, "11:34 PM GMT+5:30"),
+            ("en-US", r#"{"timeZone":"UTC","month":"long","year":"numeric"}"#, "January 2024"),
+            ("en-US", r#"{"timeZone":"UTC","weekday":"short","month":"short","day":"numeric"}"#, "Fri, Jan 5"),
+            ("en-US", r#"{"timeZone":"UTC","hour":"2-digit","minute":"2-digit","hour12":false}"#, "18:04"),
+            ("en-US", r#"{"timeZone":"UTC","minute":"numeric","second":"numeric","fractionalSecondDigits":3}"#, "04:09.012"),
+            ("en-US", r#"{"timeZone":"UTC","dateStyle":"short"}"#, "1/5/24"),
+        ] {
+            assert_eq!(date(l, o), want, "{l} {o}");
+        }
+    }
+
+    #[test]
+    fn collation() {
+        let mut ctx = Context::new();
+        let mut cmp = |a: &str, b: &str, o: &str| {
+            let o = json(&mut ctx, o);
+            Collator::new(&mut ctx, &Value::Undefined, &o).unwrap().compare(&a.into(), &b.into()) as i32
+        };
+        assert_eq!(cmp("a", "B", ""), -1);
+        assert_eq!(cmp("a", "A", ""), -1);
+        assert_eq!(cmp("A", "b", ""), -1);
+        assert_eq!(cmp("résumé", "resume", ""), 1);
+        assert_eq!(cmp("résumé", "resumf", ""), -1);
+        assert_eq!(cmp("résumé", "RESUME", r#"{"sensitivity":"base"}"#), 0);
+        assert_eq!(cmp("a", "A", r#"{"sensitivity":"accent"}"#), 0);
+        assert_eq!(cmp("item 10", "item 9", ""), -1);
+        assert_eq!(cmp("item 10", "item 9", r#"{"numeric":true}"#), 1);
+        assert_eq!(cmp("a_b", "a-b", ""), -1);
+        assert_eq!(cmp("\u{e9}", "e\u{301}", ""), 0);
+        assert_eq!(cmp("1", "a", ""), -1);
+    }
+}

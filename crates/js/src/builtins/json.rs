@@ -371,11 +371,16 @@ impl<T: Unit> Parser<'_, T> {
     }
 }
 
+/// `JSON.parse` without a reviver.
+pub(super) fn parse_plain(ctx: &mut Context, text: &JsStr) -> JsResult<Value> {
+    Ok(parse_text::<NoRecord>(ctx, text)?.0)
+}
+
 fn parse(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     let text = ctx.to_string(args.at(0))?;
     let reviver = args.at(1);
     if !reviver.is_callable() {
-        return Ok(parse_text::<NoRecord>(ctx, &text)?.0);
+        return parse_plain(ctx, &text);
     }
     let (v, record) = parse_text::<Record>(ctx, &text)?;
     let root = ctx.new_object();

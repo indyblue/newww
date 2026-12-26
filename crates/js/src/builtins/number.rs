@@ -296,3 +296,25 @@ fn to_precision(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Val
     }
     .into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats() {
+        assert_eq!(fixed(2.5, 0), "3");
+        assert_eq!(fixed(1.005, 2), "1.00");
+        assert_eq!(fixed(0.000001, 7), "0.0000010");
+        assert_eq!(fixed(123.456, 30), "123.456000000000003069544618483633");
+        assert_eq!(fixed(1e20, 2), "100000000000000000000.00");
+        assert_eq!(significant(1.25, 2), ("13".into(), 0));
+        assert_eq!(significant(9.5, 1), ("1".into(), 1));
+        assert_eq!(significant(123.456, 4), ("1235".into(), 2));
+        assert_eq!(to_radix(0.5, 2), "0.1");
+        assert_eq!(to_radix(-255.0, 16), "-ff");
+        // Within half an ulp of 0.1, so no more digits are needed.
+        assert_eq!(to_radix(0.1, 3), "0.0022002200220022002200220022002201");
+        assert_eq!(to_radix(1e21, 16), "3635c9adc5dea00000");
+    }
+}
