@@ -93,6 +93,7 @@ pub fn errno_name(e: &std::io::Error) -> (&'static str, &'static str) {
         UnexpectedEof => ("EOF", "end of file"),
         _ => match e.raw_os_error() {
             Some(3) => ("ESRCH", "no such process"),
+            Some(8) => ("ENOEXEC", "exec format error"),
             Some(9) => ("EBADF", "bad file descriptor"),
             Some(10) => ("ECHILD", "no child processes"),
             Some(12) => ("ENOMEM", "not enough memory"),
