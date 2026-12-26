@@ -331,6 +331,9 @@ impl<'a> Painter<'a> {
         for &(z, id) in s.lists.get(&sc).map_or(&[][..], |l| l) {
             if (z < 0) == negative {
                 self.context(id);
+                for &b in s.late_bars.get(&id).map_or(&[][..], |l| l) {
+                    self.draw_bars(b);
+                }
             }
         }
     }
@@ -583,6 +586,12 @@ impl<'a> Painter<'a> {
     }
 
     fn bars(&mut self, id: BoxId) {
+        if !self.s.geo[id.ix()].late_bars {
+            self.draw_bars(id);
+        }
+    }
+
+    fn draw_bars(&mut self, id: BoxId) {
         if !self.opts.scrollbars || id != BoxId::ROOT && !self.t[id].scrolls() && !matches!(self.t[id].kind, Kind::Control(_)) {
             return;
         }
@@ -753,6 +762,7 @@ impl<'a> Painter<'a> {
             let end = (from + n).min(info.cols.len());
             if from < end {
                 let (a, z) = (info.cols[from], info.cols[end - 1]);
+                let (a, z) = if a.0 <= z.0 { (a, z) } else { (z, a) };
                 let rect = Rect { x: r.x + a.0, y, w: z.0 + z.1 - a.0, h };
                 me.background(&t[c].style, &Frame { rect, border: Edges::default(), padding: Edges::default() });
             }
@@ -899,15 +909,27 @@ impl<'a> Painter<'a> {
     fn missing(&mut self, id: BoxId, url: &str, r: Rect) {
         let b = &self.t[id];
         let alt = self.doc.attr(b.node, "alt").unwrap_or("").to_string();
-        if r.w < 24.0 || r.h < 12.0 || url.is_empty() && alt.is_empty() {
+        if r.w < 16.0 || r.h < 16.0 || url.is_empty() && alt.is_empty() {
             return;
         }
-        self.frame_line(r.into(), 1.0, Color::rgb(192, 192, 192));
+        // A small torn picture.
+        let page = Rect { x: r.x + 1.0, y: r.y + 1.0, w: 14.0, h: 14.0 };
+        self.frame_line(RRect::uniform(page, 2.0), 1.0, Color::rgb(160, 160, 160));
+        let mut p = gfx::PathBuilder::new();
+        p.move_to(page.x + 2.0, page.y + 12.0);
+        p.line_to(page.x + 5.5, page.y + 6.0);
+        p.line_to(page.x + 8.0, page.y + 9.5);
+        p.line_to(page.x + 9.5, page.y + 7.5);
+        p.line_to(page.x + 12.0, page.y + 12.0);
+        p.close();
+        if let Some(p) = p.finish() {
+            self.list.push(Cmd::Fill { path: Arc::new(p), rule: gfx::FillRule::NonZero, brush: Color::rgb(120, 170, 120).into() });
+        }
         let set = self.fonts.resolve(&convert::font_desc(&b.style.font, ""));
         let (runs, _) = gfx::shape_line(self.fonts, &set, &alt, None);
         self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(r)));
         for run in runs {
-            self.list.text(run, r.x + 4.0, r.y + 2.0 + set.metrics.ascent, convert::color(&b.style, b.style.text.color));
+            self.list.text(run, r.x + 18.0, r.y + set.metrics.ascent, convert::color(&b.style, b.style.text.color));
         }
         self.list.push(Cmd::PopClip);
     }

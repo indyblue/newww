@@ -1,0 +1,517 @@
+//! Loading pages: scripts, modules, stylesheets and images.
+
+use crate::bind::*;
+use crate::layout::Picture;
+use crate::page::{Embedder, Event};
+use crate::shared::*;
+use crate::url::{Url, decode_data_url};
+use nw_dom::NodeId;
+use nw_js::module::{ModuleLoader, ModuleSource};
+use nw_js::{Args, Context, JsResult, JsStr, Object, Value};
+use nw_node::event_loop::{EventLoop, enter, report_uncaught};
+use nw_node::events::{EventInit, fire};
+use rustc_hash::FxHashSet;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+
+/// Reads a resource: `data:` here, everything else through the embedder.
+pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
+    if url.starts_with("data:") {
+        return decode_data_url(url).map(|d| d.1).ok_or_else(|| "invalid data URL".to_owned());
+    }
+    hooks.shell.load(url)
+}
+/// UTF-8 text without its byte order mark.
+pub fn decode(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).into_owned()
+}
+
+/// Specifiers and their URLs, longest first.
+type Mapping = Vec<(String, String)>;
+#[derive(Default)]
+struct ImportMap {
+    imports: Mapping,
+    scopes: Vec<(String, Mapping)>,
+}
+
+pub struct State {
+    pub current_script: Cell<Option<NodeId>>,
+    pub ready_state: Cell<&'static str>,
+    /// Scripts that ran or must not run.
+    started: RefCell<FxHashSet<NodeId>>,
+    import_map: RefCell<ImportMap>,
+    modules: Cell<u32>,
+    /// `<img>` elements whose `load` or `error` is still to come, and their URLs.
+    waiting: RefCell<Vec<(NodeId, String)>>,
+    loaded: Cell<bool>,
+}
+impl Default for State {
+    fn default() -> Self {
+        State {
+            current_script: Cell::new(None),
+            ready_state: Cell::new("loading"),
+            started: RefCell::default(),
+            import_map: RefCell::default(),
+            modules: Cell::new(0),
+            waiting: RefCell::default(),
+            loaded: Cell::new(false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Classic,
+    Module,
+    ImportMap,
+}
+fn script_kind(ty: Option<&str>) -> Option<Kind> {
+    match ty.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "" | "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript" => Some(Kind::Classic),
+        "module" => Some(Kind::Module),
+        "importmap" => Some(Kind::ImportMap),
+        _ => None,
+    }
+}
+
+/// Fires an event at a node in a later task.
+fn fire_later(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, ty: &'static str) {
+    let o = s.wrap(id);
+    EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
+        fire(ctx, &o, "Event", ty, EventInit::default(), &[]);
+        Ok(())
+    });
+}
+
+impl Shared {
+    /// Fills the empty document from HTML, runs its scripts and announces the result.
+    pub fn load_html(self: &Rc<Self>, ctx: &mut Context, html: &str) {
+        let root = self.doc().root();
+        self.doc_mut().parse_into(root, html, true);
+        self.touch(ctx);
+        enter(ctx, |ctx| {
+            self.parsed_handlers(ctx, root);
+            Ok(())
+        });
+        self.set_location_base();
+        let scripts: Vec<_> = {
+            let doc = self.doc();
+            doc.descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script"))).collect()
+        };
+        let mut deferred = Vec::new();
+        let mut asynchronous = Vec::new();
+        for id in scripts {
+            let (kind, external, is_async, defer) = {
+                let doc = self.doc();
+                // A script before this one may have removed it.
+                let Some(e) = doc.element(id).filter(|_| doc.is_connected(id)) else { continue };
+                (script_kind(e.attr("type")), e.has_attr("src"), e.has_attr("async"), e.has_attr("defer"))
+            };
+            match kind {
+                Some(Kind::Module) if is_async => asynchronous.push(id),
+                Some(Kind::Classic) if external && is_async => asynchronous.push(id),
+                Some(Kind::Module) => deferred.push(id),
+                Some(Kind::Classic) if external && defer => deferred.push(id),
+                Some(_) if !(self.is_nomodule(id) && kind == Some(Kind::Classic)) => self.run_script(ctx, id),
+                _ => {}
+            }
+        }
+        self.set_ready_state(ctx, "interactive");
+        for id in deferred {
+            self.run_script(ctx, id);
+        }
+        let document = self.document();
+        enter(ctx, |ctx| {
+            fire(ctx, &document, "Event", "DOMContentLoaded", EventInit { bubbles: true, ..Default::default() }, &[]);
+            Ok(())
+        });
+        for id in asynchronous {
+            self.run_script(ctx, id);
+        }
+        enter(ctx, |ctx| {
+            let resources: Vec<_> = {
+                let doc = self.doc();
+                doc.descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("img") || e.is("link"))).collect()
+            };
+            for id in resources {
+                self.resource_inserted(ctx, id);
+            }
+            self.autofocus(ctx);
+            self.apply_target();
+            Ok(())
+        });
+        self.finish_load(ctx);
+        self.hooks.request_frame();
+    }
+
+    fn is_nomodule(&self, id: NodeId) -> bool {
+        self.doc().attr(id, "nomodule").is_some()
+    }
+    fn autofocus(self: &Rc<Self>, ctx: &mut Context) {
+        let found = {
+            let doc = self.doc();
+            let mut all = doc.descendants(doc.root());
+            all.find(|&n| doc.element(n).is_some_and(|e| e.has_attr("autofocus")) && crate::input::is_focusable(&doc, n))
+        };
+        if found.is_some() && self.doc().focused().is_none() {
+            self.set_focus(ctx, found, true);
+        }
+    }
+    fn set_ready_state(self: &Rc<Self>, ctx: &mut Context, state: &'static str) {
+        self.loading.ready_state.set(state);
+        let document = self.document();
+        enter(ctx, |ctx| {
+            fire(ctx, &document, "Event", "readystatechange", EventInit::default(), &[]);
+            Ok(())
+        });
+    }
+    /// Fires `load` once no image of the page is left to wait for.
+    fn finish_load(self: &Rc<Self>, ctx: &mut Context) {
+        if self.loading.loaded.get() || !self.loading.waiting.borrow().is_empty() {
+            return;
+        }
+        self.loading.loaded.set(true);
+        let s = self.clone();
+        EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
+            s.set_ready_state(ctx, "complete");
+            let g = ctx.global();
+            fire(ctx, &g, "Event", "load", EventInit::default(), &[]);
+            fire(ctx, &g, "Event", "pageshow", EventInit::default(), &[]);
+            s.hooks.emit(Event::Loaded { url: s.location.href() });
+            Ok(())
+        });
+    }
+    fn set_location_base(&self) {
+        let base = self.base_url();
+        self.styles.borrow_mut().set_base_url(&base);
+        self.resources.set_base(&base);
+    }
+
+    // ------------------------------------------------------------------------------- scripts
+
+    /// Prepares nodes made by an HTML fragment parser: their scripts never run, and handler
+    /// attributes need compiling.
+    pub fn parsed(self: &Rc<Self>, ctx: &mut Context, root: NodeId) {
+        {
+            let doc = self.doc();
+            let scripts = doc.descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script")));
+            self.loading.started.borrow_mut().extend(scripts);
+        }
+        self.parsed_handlers(ctx, root);
+    }
+
+    /// Runs a script unless it ran before. External scripts are loaded first.
+    fn run_script(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        let (kind, src, text) = {
+            let doc = self.doc();
+            let Some(e) = doc.element(id) else { return };
+            let Some(kind) = script_kind(e.attr("type")) else { return };
+            (kind, e.attr("src").map(str::to_owned), doc.text_content(id))
+        };
+        if src.is_none() && text.is_empty() || !self.loading.started.borrow_mut().insert(id) {
+            return;
+        }
+        let page = self.location.href();
+        let (url, code) = match src {
+            Some(src) => {
+                let url = self.resolve_url(&src);
+                if kind == Kind::Module {
+                    (url, None)
+                } else {
+                    match fetch(&self.hooks, &url) {
+                        Ok(b) => (url, Some(b)),
+                        Err(e) => {
+                            self.failed(ctx, &url, &e);
+                            fire_later(ctx, self, id, "error");
+                            return;
+                        }
+                    }
+                }
+            }
+            None => (page.clone(), Some(text.into_bytes())),
+        };
+        let external = self.doc().attr(id, "src").is_some();
+        enter(ctx, |ctx| match (kind, code) {
+            (Kind::ImportMap, Some(code)) => self.set_import_map(ctx, &decode(&code)),
+            (Kind::Classic, Some(code)) => {
+                let before = self.loading.current_script.replace(Some(id));
+                let r = ctx.eval(code.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&code), &url);
+                self.loading.current_script.set(before);
+                r.map(drop)
+            }
+            (_, code) => {
+                let done = match code {
+                    Some(code) => {
+                        let n = self.loading.modules.replace(self.loading.modules.get() + 1);
+                        ctx.eval_module(&code, &if n == 0 { url } else { format!("{url}#{n}") })?
+                    }
+                    None => ctx.import_module(&url, &page)?,
+                };
+                let failed = ctx.new_closure("", 1, |ctx, _, args| {
+                    report_uncaught(ctx, args.at(0));
+                    Ok(U)
+                });
+                ctx.promise_then(&done, None, Some(failed));
+                Ok(())
+            }
+        });
+        if external {
+            let o = self.wrap(id);
+            enter(ctx, |ctx| {
+                fire(ctx, &o, "Event", "load", EventInit::default(), &[]);
+                Ok(())
+            });
+        }
+    }
+    fn failed(&self, ctx: &mut Context, url: &str, why: &str) {
+        let text = format!("Failed to load {url}: {why}");
+        nw_node::web_api::console_write(ctx, nw_node::web_api::ConsoleLevel::Error, &text);
+    }
+
+    /// A script, link or image entered the document or got another source.
+    pub fn resource_inserted(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        let (tag, connected, script) = {
+            let doc = self.doc();
+            let Some(e) = doc.element(id) else { return };
+            let external = e.has_attr("src");
+            let kind = script_kind(e.attr("type"));
+            (e.local_name().to_string(), doc.is_connected(id), kind.map(|k| external || k == Kind::Module))
+        };
+        match tag.as_str() {
+            "img" => self.image_changed(ctx, id),
+            "script" if connected => match script {
+                // Inline classic scripts run right away, like in browsers.
+                Some(false) => self.run_script(ctx, id),
+                Some(true) => {
+                    let s = self.clone();
+                    let o = self.wrap(id);
+                    EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
+                        let _alive = &o;
+                        s.run_script(ctx, id);
+                        Ok(())
+                    });
+                }
+                None => {}
+            },
+            "link" if connected => {
+                let is_sheet = self.attr(id, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet")));
+                if is_sheet && self.attr(id, "href").is_some() {
+                    self.set_location_base();
+                    self.styles.borrow_mut().sync_sheets(&mut self.doc_mut());
+                    let found = self.styles.borrow().sheet_of(id).is_some();
+                    fire_later(ctx, self, id, if found { "load" } else { "error" });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------------------- modules
+
+    fn set_import_map(&self, ctx: &mut Context, text: &str) -> JsResult<()> {
+        let g = ctx.global();
+        let json = ctx.get(&g, "JSON")?;
+        let map = ctx.invoke(&json, "parse", &[js_str(text)])?;
+        let mapping = |ctx: &mut Context, v: &Value| -> JsResult<Mapping> {
+            let mut out = Vec::new();
+            if let Value::Object(o) = v {
+                for k in ctx.enumerable_keys(o)? {
+                    let url = ctx.get(o, k.clone())?;
+                    if let Value::String(url) = url {
+                        out.push((k.to_js_str().to_string(), self.resolve_url(&url.to_string())));
+                    }
+                }
+            }
+            out.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+            Ok(out)
+        };
+        let imports = opt(ctx, &map, "imports")?;
+        let imports = mapping(ctx, &imports)?;
+        let mut scopes = Vec::new();
+        if let Value::Object(o) = opt(ctx, &map, "scopes")? {
+            for k in ctx.enumerable_keys(&o)? {
+                let v = ctx.get(&o, k.clone())?;
+                scopes.push((self.resolve_url(&k.to_js_str().to_string()), mapping(ctx, &v)?));
+            }
+        }
+        scopes.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+        let mut all = self.loading.import_map.borrow_mut();
+        all.imports.splice(0..0, imports);
+        all.scopes.splice(0..0, scopes);
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------------- images
+
+    /// URL an `<img>` shows.
+    fn image_url(&self, id: NodeId) -> Option<String> {
+        self.attr(id, "src").filter(|u| !u.trim().is_empty()).map(|u| self.resolve_url(u.trim()))
+    }
+    fn image_changed(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        self.loading.waiting.borrow_mut().retain(|w| w.0 != id);
+        let Some(url) = self.image_url(id) else { return };
+        match self.resources.picture(&url) {
+            Picture::Loading => {
+                // Keeps the element alive until its event was fired.
+                self.wrap(id);
+                self.loading.waiting.borrow_mut().push((id, url));
+            }
+            Picture::Failed(_) => fire_later(ctx, self, id, "error"),
+            Picture::Ready(_) => fire_later(ctx, self, id, "load"),
+        }
+    }
+    /// An image was decoded, or turned out to be broken.
+    pub fn image_done(self: &Rc<Self>, ctx: &mut Context, url: &str, picture: &Picture) {
+        let ty = match picture {
+            Picture::Failed(why) => {
+                self.failed(ctx, url, why);
+                "error"
+            }
+            _ => "load",
+        };
+        self.restyle_soon();
+        let mut waiting = self.loading.waiting.borrow_mut();
+        let done: Vec<_> = waiting.extract_if(.., |w| w.1 == url).map(|w| w.0).collect();
+        drop(waiting);
+        for id in done {
+            if self.doc().get(id).is_some() {
+                let o = self.wrap(id);
+                fire(ctx, &o, "Event", ty, EventInit::default(), &[]);
+            }
+        }
+        self.finish_load(ctx);
+    }
+}
+
+/// Finds modules by import map and URL. What neither can resolve goes to the loader that was
+/// installed before, if any.
+pub struct Modules {
+    pub s: std::rc::Weak<Shared>,
+    pub fallback: Option<Rc<dyn ModuleLoader>>,
+}
+impl ModuleLoader for Modules {
+    fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String> {
+        let spec = specifier.to_string();
+        let Some(s) = self.s.upgrade() else { return Err(ctx.type_error("The page is gone")) };
+        let base = Url::parse(referrer, None).or_else(|| Url::parse(&s.location.href(), None));
+        let relative = ["/", "./", "../"].iter().any(|p| spec.starts_with(p));
+        let url = if relative { Url::parse(&spec, base.as_ref()) } else { Url::parse(&spec, None) }.map(|u| u.href());
+        let find = |m: &Mapping| {
+            m.iter().find_map(|(k, to)| {
+                let hit = |name: &str| match name.strip_prefix(k.as_str()) {
+                    Some("") => Some(to.clone()),
+                    Some(rest) if k.ends_with('/') => Some(format!("{to}{rest}")),
+                    _ => None,
+                };
+                hit(&spec).or_else(|| url.as_deref().and_then(hit))
+            })
+        };
+        let mapped = {
+            let map = s.loading.import_map.borrow();
+            let scoped = map.scopes.iter().filter(|(prefix, _)| referrer.starts_with(prefix.as_str())).find_map(|(_, m)| find(m));
+            scoped.or_else(|| find(&map.imports))
+        };
+        if let Some(m) = mapped {
+            return Ok(m);
+        }
+        match (url, &self.fallback) {
+            (Some(u), _) if !u.starts_with("node:") => Ok(u),
+            (_, Some(f)) => f.resolve(ctx, specifier, referrer),
+            _ => Err(ctx.type_error(&format!(
+                "Failed to resolve module specifier \"{spec}\". Relative references must start with either \"/\", \"./\", or \"../\"."
+            ))),
+        }
+    }
+    fn load(&self, ctx: &mut Context, name: &str, attributes: &[(JsStr, JsStr)]) -> JsResult<ModuleSource> {
+        let Some(s) = self.s.upgrade() else { return Err(ctx.type_error("The page is gone")) };
+        if let Some(f) = self.fallback.as_ref().filter(|_| Url::parse(name, None).is_none_or(|u| u.scheme == "node")) {
+            return f.load(ctx, name, attributes);
+        }
+        let bytes = match fetch(&s.hooks, name) {
+            Ok(b) => b,
+            Err(e) => return Err(ctx.type_error(&format!("Failed to fetch module {name}: {e}"))),
+        };
+        let json = attributes.iter().any(|(k, v)| k.eq_str("type") && v.eq_str("json"));
+        Ok(if json { ModuleSource::Json(bytes) } else { ModuleSource::Js(bytes) })
+    }
+}
+
+pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
+    let hooks = s.hooks.clone();
+    s.styles.borrow_mut().set_loader(Box::new(move |url| fetch(&hooks, url).ok().map(|b| decode(&b))));
+    let fallback = ctx.loader.take();
+    ctx.loader = Some(Rc::new(Modules { s: Rc::downgrade(s), fallback }));
+
+    fn picture(ctx: &mut Context, this: &Value) -> JsResult<Option<Picture>> {
+        let h = this_element(ctx, this)?;
+        Ok(h.s.image_url(h.id).map(|u| h.s.resources.picture(&u)))
+    }
+    fn natural(ctx: &mut Context, this: &Value) -> JsResult<(i32, i32)> {
+        let (w, h) = picture(ctx, this)?.map_or((0.0, 0.0), |p| p.size());
+        Ok((w.round() as i32, h.round() as i32))
+    }
+    /// Rendered size, else the attribute, else the natural size.
+    fn size(ctx: &mut Context, this: &Value, name: &str) -> R {
+        let h = this_element(ctx, this)?;
+        let used = h.s.with_layout(|l, _| l.used(h.id));
+        if let Some(u) = used {
+            return Ok(((if name == "width" { u.width } else { u.height }).round() as i32).into());
+        }
+        if let Some(n) = h.s.attr(h.id, name).and_then(|v| crate::reflect::parse_int(&v)) {
+            return Ok((n as f64).into());
+        }
+        let n = natural(ctx, this)?;
+        Ok(if name == "width" { n.0 } else { n.1 }.into())
+    }
+    fn set_size(ctx: &mut Context, this: &Value, name: &str, v: &Value) -> R {
+        let h = this_element(ctx, this)?;
+        let n = num(ctx, v)? as i64;
+        h.s.set_attr(ctx, h.id, name, Some(&n.to_string()));
+        Ok(U)
+    }
+    let proto: Object = s.proto("HTMLImageElement");
+    accessors(
+        ctx,
+        &proto,
+        &[
+            ("width", |ctx, this, _| size(ctx, this, "width"), |ctx, this, args| set_size(ctx, this, "width", args.at(0))),
+            ("height", |ctx, this, _| size(ctx, this, "height"), |ctx, this, args| set_size(ctx, this, "height", args.at(0))),
+        ],
+    );
+    getters(
+        ctx,
+        &proto,
+        &[
+            ("naturalWidth", |ctx, this, _| Ok(natural(ctx, this)?.0.into())),
+            ("naturalHeight", |ctx, this, _| Ok(natural(ctx, this)?.1.into())),
+            ("complete", |ctx, this, _| Ok((!matches!(picture(ctx, this)?, Some(Picture::Loading))).into())),
+            ("currentSrc", |ctx, this, _| {
+                let h = this_element(ctx, this)?;
+                Ok(js_str(&h.s.image_url(h.id).unwrap_or_default()))
+            }),
+        ],
+    );
+    methods(
+        ctx,
+        &proto,
+        &[("decode", 0, |ctx, this, _| {
+            let p = ctx.new_promise();
+            match picture(ctx, this)? {
+                Some(Picture::Ready(_)) => ctx.resolve_promise(&p, U),
+                Some(Picture::Loading) => {
+                    let Value::Object(img) = this else { return Ok(U) };
+                    let (yes, no) = ctx.resolving_functions(&p);
+                    let once = nw_node::events::ListenerOptions { once: true, ..Default::default() };
+                    nw_node::events::add_listener(ctx, img, "load", &yes, once);
+                    nw_node::events::add_listener(ctx, img, "error", &no, once);
+                }
+                _ => {
+                    let e = exception(ctx, "EncodingError", "The source image cannot be decoded.");
+                    ctx.reject_promise(&p, e);
+                }
+            }
+            Ok(p.into())
+        })],
+    );
+}

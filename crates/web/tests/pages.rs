@@ -1,0 +1,305 @@
+//! Runs `tests/js/*.js` in headless pages, each with the libraries it asks for in a first line
+//! like `// uses vendor/preact.js name=commonjs-module.js`.
+
+use nw_js::{Context, Object, Value};
+use nw_web::{ConsoleLevel, Event, Key, Modifiers, MouseButton, MouseKind, Options, Page, Shell};
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+type Command = (Vec<Value>, Object);
+#[derive(Default)]
+struct Driver {
+    commands: RefCell<Vec<Command>>,
+    done: RefCell<Option<Vec<String>>>,
+}
+
+#[derive(Default)]
+struct TestShell(RefCell<String>);
+impl Shell for TestShell {
+    fn confirm(&self, text: &str) -> bool {
+        text == "yes?"
+    }
+    fn prompt(&self, _: &str, default: &str) -> Option<String> {
+        Some(format!("{default}!"))
+    }
+    fn clipboard_read(&self) -> String {
+        self.0.borrow().clone()
+    }
+    fn clipboard_write(&self, text: &str) {
+        *self.0.borrow_mut() = text.to_owned();
+    }
+}
+
+fn install(ctx: &mut Context, driver: &Rc<Driver>) {
+    let g = ctx.global();
+    let d = driver.clone();
+    let f = ctx.new_closure("__input", 0, move |ctx, _, args| {
+        let p = ctx.new_promise();
+        d.commands.borrow_mut().push((args.to_vec(), p.clone()));
+        Ok(p.into())
+    });
+    ctx.def(&g, "__input", f, nw_js::HIDDEN);
+    let d = driver.clone();
+    let f = ctx.new_closure("__done", 1, move |ctx, _, args| {
+        let mut out = Vec::new();
+        for v in ctx.iterate_to_vec(&args[0])? {
+            out.push(ctx.to_string(&v)?.to_string());
+        }
+        *d.done.borrow_mut() = Some(out);
+        Ok(Value::Undefined)
+    });
+    ctx.def(&g, "__done", f, nw_js::HIDDEN);
+}
+
+fn parse_key(text: &str) -> Key {
+    let mut m = Modifiers::default();
+    let mut rest = text;
+    while let Some((name, r)) = rest.split_once('+').filter(|(a, b)| !a.is_empty() && !b.is_empty()) {
+        match name {
+            "Shift" => m.shift = true,
+            "Control" => m.ctrl = true,
+            "Alt" => m.alt = true,
+            "Meta" => m.meta = true,
+            _ => break,
+        }
+        rest = r;
+    }
+    let mut chars = rest.chars();
+    let code = match (chars.next(), chars.next()) {
+        (Some(' '), None) => "Space".to_owned(),
+        (Some(c), None) if c.is_ascii_alphabetic() => format!("Key{}", c.to_ascii_uppercase()),
+        (Some(c), None) if c.is_ascii_digit() => format!("Digit{c}"),
+        (Some(_), None) => String::new(),
+        _ => rest.to_owned(),
+    };
+    Key { key: rest.to_owned(), code, modifiers: m, repeat: false }
+}
+
+fn perform(page: &mut Page, args: &[Value]) {
+    let kind = args[0].as_str().unwrap().to_string();
+    let number = |i: usize| args.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    let text = |i: usize| args[i].as_str().map(|s| s.to_string()).unwrap_or_default();
+    match kind.as_str() {
+        "key" => {
+            let k = parse_key(&text(1));
+            page.key(&k, true);
+            page.key(&k, false);
+        }
+        "edit" => drop(page.edit(&text(1))),
+        "resize" => page.resize(number(1) as f32, number(2) as f32, 1.0),
+        _ => {
+            let target = page.node(&args[1]).expect("a node");
+            let mut mouse = |kind| page.mouse_at(target, kind, MouseButton::Left, Modifiers::default());
+            match kind.as_str() {
+                "move" => mouse(MouseKind::Move),
+                "down" => mouse(MouseKind::Down),
+                "up" => mouse(MouseKind::Up),
+                _ => {
+                    mouse(MouseKind::Move);
+                    for _ in 0..number(2) as u32 {
+                        mouse(MouseKind::Down);
+                        mouse(MouseKind::Up);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs a page until its tests are done. Returns failures and unexpected console errors.
+fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
+    let start = Instant::now();
+    let mut problems = Vec::new();
+    loop {
+        let next = page.turn();
+        if page.wants_frame() {
+            page.run_frame();
+        }
+        let commands = driver.commands.take();
+        let idle = commands.is_empty();
+        for (args, promise) in commands {
+            perform(page, &args);
+            page.enter(|ctx| {
+                ctx.resolve_promise(&promise, Value::Undefined);
+                Ok(())
+            });
+        }
+        for e in page.take_events() {
+            if let Event::Console(level, text) = e {
+                println!("{text}");
+                if level == ConsoleLevel::Error {
+                    problems.push(text);
+                }
+            }
+        }
+        if let Some(failures) = driver.done.take() {
+            problems.extend(failures);
+            return problems;
+        }
+        if start.elapsed() > Duration::from_secs(10) {
+            problems.push("timed out".into());
+            return problems;
+        }
+        if idle && !page.wants_frame() {
+            let wait = next.map_or(Duration::from_millis(1), |n| n.saturating_duration_since(Instant::now()));
+            std::thread::sleep(wait.min(Duration::from_millis(2)));
+        }
+    }
+}
+
+fn run_file(file: &Path) -> Vec<String> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    let code = read(file);
+    let mut html = String::from("<!DOCTYPE html><html><head><title>Test</title>");
+    let mut harness = false;
+    if let Some(list) = code.lines().next().and_then(|l| l.strip_prefix("// uses ")) {
+        html.push_str("<script>const modules = {}; const require = n => { const m = modules[n]; if (m.f) { const f = m.f; m.f = null; f(require, m, m.exports) } return m.exports };</script>");
+        for path in list.split_whitespace() {
+            harness |= path == "js/harness.js";
+            match path.split_once('=') {
+                // A CommonJS module.
+                Some((name, path)) => {
+                    let code = read(&dir.join(path));
+                    html.push_str(&format!("<script>modules['{name}'] = {{ exports: {{}}, f(require, module, exports) {{{code}\n}} }};</script>"));
+                }
+                None => html.push_str(&format!("<script src=\"{path}\"></script>")),
+            }
+        }
+    }
+    if !harness {
+        html.push_str("<script src=\"js/harness.js\"></script>");
+    }
+    html.push_str("</head><body></body></html>");
+    let driver = Rc::new(Driver::default());
+    let d = driver.clone();
+    let options = Options {
+        shell: Rc::new(TestShell::default()),
+        headless: true,
+        preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
+        ..Default::default()
+    };
+    let mut page = Page::new(options);
+    let base = nw_node::url::path_to_file_url(dir.join("page.html").to_str().unwrap());
+    page.load_html(&html, &base);
+    let name = file.file_name().unwrap().to_string_lossy();
+    if let Err(e) = page.eval_file(&format!("{code}\n;runTests();"), &name) {
+        return vec![page.context().describe_error(&e)];
+    }
+    run(&mut page, &driver)
+}
+
+/// Only files whose name contains `NW_TEST`, if that is set.
+#[test]
+fn js_files() {
+    let filter = std::env::var("NW_TEST").unwrap_or_default();
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js");
+    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
+    files.retain(|f| f.extension().is_some_and(|e| e == "js") && !f.ends_with("harness.js") && f.to_string_lossy().contains(&filter));
+    files.sort();
+    // The JS heap belongs to a thread, so each file gets its own.
+    let runs: Vec<_> = files
+        .into_iter()
+        .map(|f| {
+            let name = f.file_name().unwrap().to_string_lossy().into_owned();
+            let run = move || run_file(&f);
+            (name, std::thread::Builder::new().stack_size(16 << 20).spawn(run).unwrap())
+        })
+        .collect();
+    let mut failed = false;
+    for (name, t) in runs {
+        let problems = t.join().unwrap_or_else(|_| vec!["panicked".into()]);
+        for p in &problems {
+            eprintln!("FAIL {name}: {p}");
+        }
+        failed |= !problems.is_empty();
+    }
+    assert!(!failed);
+}
+
+const SAMPLE: &str = r#"<!DOCTYPE html><title>Sample</title>
+<style>
+body { font: 16px sans-serif; margin: 20px; background: #f4f6fb }
+button { background: #36c; color: white; border: 0; border-radius: 6px; padding: 8px 16px }
+button:hover { background: #248 }
+#box { width: 100px; height: 40px; background: red; transition: width 60ms linear }
+#box.wide { width: 200px }
+input { display: block; margin: 10px 0; width: 200px }
+</style>
+<button id=b>Count: <span>0</span></button><input id=i value="hello world"><div id=box></div>
+<select id=s><option>One<option selected>Two<option disabled>Three</select>
+<div id=scroll style="height:60px;overflow:auto"><div style="height:500px">tall</div></div>
+<script>
+const span = document.querySelector('span');
+b.onclick = () => { span.textContent = +span.textContent + 1; box.classList.add('wide') };
+box.ontransitionend = e => { document.title = 'done ' + e.propertyName + ' ' + box.offsetWidth };
+</script>"#;
+
+/// Layout, hit testing, painting and frames together.
+#[test]
+fn paints_and_reacts() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 400.0, height: 400.0, ..Default::default() }, ..Default::default() });
+    page.load_html(&SAMPLE.replace("<script>", "<script>for (const id of ['b','i','box','s','scroll']) window[id] = document.getElementById(id);"), "file:///sample.html");
+    let mut canvas = nw_gfx::Canvas::new(400, 400);
+    let settle = |page: &mut Page, canvas: &mut nw_gfx::Canvas| {
+        let start = Instant::now();
+        let mut damage = 0;
+        while start.elapsed() < Duration::from_millis(1500) {
+            page.turn();
+            if !page.wants_frame() {
+                break;
+            }
+            damage += page.frame(canvas, false).len();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!page.wants_frame(), "frames never stop");
+        damage
+    };
+    assert_eq!(page.frame(&mut canvas, true).len(), 1);
+    settle(&mut page, &mut canvas);
+    let center = |page: &mut Page, id: &str| {
+        let v = page.eval(&format!("(r => [r.x + r.width / 2, r.y + r.height / 2])({id}.getBoundingClientRect())")).ok().unwrap();
+        let v = page.context().iterate_to_vec(&v).ok().unwrap();
+        (v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
+    };
+    let text = |page: &mut Page, code: &str| match page.eval(code) {
+        Ok(v) => page.context().to_string(&v).ok().unwrap().to_string(),
+        Err(e) => page.context().describe_error(&e),
+    };
+    let (x, y) = center(&mut page, "b");
+    let none = Modifiers::default();
+    for kind in [MouseKind::Move, MouseKind::Down, MouseKind::Up] {
+        page.mouse(kind, x, y, MouseButton::Left, none);
+    }
+    assert_eq!(text(&mut page, "span.textContent"), "1");
+    assert!(settle(&mut page, &mut canvas) > 0);
+    assert_eq!(page.title(), "done width 200");
+    if let Ok(path) = std::env::var("NW_PNG") {
+        std::fs::write(path, canvas.to_png()).unwrap();
+    }
+    assert_eq!(page.frame(&mut canvas, false), vec![]);
+
+    let (x, y) = center(&mut page, "i");
+    page.mouse(MouseKind::Down, x - 99.0, y, MouseButton::Left, none);
+    page.mouse(MouseKind::Up, x - 99.0, y, MouseButton::Left, none);
+    page.key(&parse_key("X"), true);
+    assert_eq!(text(&mut page, "i.value + i.selectionStart"), "Xhello world1");
+    let (x, y) = center(&mut page, "s");
+    page.take_events();
+    page.mouse(MouseKind::Down, x, y, MouseButton::Left, none);
+    let events = page.take_events();
+    let select = events.iter().find_map(|e| match e {
+        Event::Select { select, options, selected, .. } => Some((*select, options.len(), *selected)),
+        _ => None,
+    });
+    let (id, n, selected) = select.expect("a drop-down");
+    assert_eq!((n, selected), (3, Some(1)));
+    page.select(id, Some(0));
+    assert_eq!(text(&mut page, "s.value"), "One");
+    let (x, y) = center(&mut page, "scroll");
+    page.wheel(x, y, 0.0, 50.0, none);
+    assert_eq!(text(&mut page, "scroll.scrollTop"), "50");
+    settle(&mut page, &mut canvas);
+}

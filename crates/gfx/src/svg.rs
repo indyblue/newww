@@ -964,11 +964,64 @@ impl<'a> Drawer<'a, '_> {
             SvgPaint::None => None,
             SvgPaint::Current => solid(s.color),
             SvgPaint::Color(c) => solid(*c),
-            SvgPaint::Url(id, fallback) => match self.ids.get(id.as_str()).and_then(|g| self.gradient(g, s, opacity, bbox)) {
+            SvgPaint::Url(id, fallback) => match self.ids.get(id.as_str()).and_then(|g| {
+                if g.tag == "pattern" { self.pattern(g, s, opacity, bbox) } else { self.gradient(g, s, opacity, bbox) }
+            }) {
                 Some(b) => Some(b),
                 None => fallback.and_then(solid),
             },
         }
+    }
+
+    /// One tile of a `<pattern>`, rendered into an image.
+    fn pattern(&self, g: &'a SvgNode, s: &SvgStyle, opacity: f32, bbox: Rect) -> Option<Brush> {
+        if self.depth > 8 || bbox.w <= 0.0 || bbox.h <= 0.0 {
+            return None;
+        }
+        let href = g.attr("href").or_else(|| g.attr("xlink:href")).and_then(|h| self.ids.get(h.strip_prefix('#')?).copied());
+        let attr = |a: &str| g.attr(a).or_else(|| href?.attr(a));
+        let user = attr("patternUnits") == Some("userSpaceOnUse");
+        let (bw, bh) = if user { self.view } else { (1.0, 1.0) };
+        let len = |a: &str, basis: f32| attr(a).and_then(|v| length(v, basis, 16.0)).unwrap_or(0.0);
+        let (mut x, mut y, mut w, mut h) = (len("x", bw), len("y", bh), len("width", bw), len("height", bh));
+        if !user {
+            (x, y, w, h) = (bbox.x + x * bbox.w, bbox.y + y * bbox.h, w * bbox.w, h * bbox.h);
+        }
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        // Denser than the usual display, so that zooming in a little stays sharp.
+        let px = |v: f32| (v * 3.0).ceil().clamp(1.0, 1024.0) as u32;
+        let (pw, ph) = (px(w), px(h));
+        let (kx, ky) = (pw as f32 / w, ph as f32 / h);
+        let vb = view_box(attr("viewBox"));
+        let m = match vb {
+            Some(vb) => view_transform(vb, Rect { x: 0.0, y: 0.0, w, h }, attr("preserveAspectRatio")),
+            None if attr("patternContentUnits") == Some("objectBoundingBox") => Affine::translate(-x + bbox.x, -y + bbox.y).then(&Affine::scale(bbox.w, bbox.h)),
+            None => Affine::translate(-x, -y),
+        };
+        let mut list = DisplayList::new();
+        let view = vb.map_or(self.view, |v| (v.w, v.h));
+        list.push(Cmd::PushTransform(Affine::scale(kx, ky).then(&m)));
+        list.push(Cmd::PushLayer(Box::new(Layer { opacity, ..Layer::default() })));
+        let from = if g.children.iter().any(|c| !c.tag.is_empty()) { g } else { href.unwrap_or(g) };
+        let mut base = s.inherit();
+        (base.fill, base.stroke) = (SvgPaint::Color(Color::BLACK), SvgPaint::None);
+        let mut d = Drawer { ids: self.ids.clone(), list: &mut list, fonts: self.fonts, view, depth: self.depth + 10 };
+        let style = d.style(from, &base, true);
+        d.group(from, &style, true);
+        list.push(Cmd::PopLayer);
+        list.push(Cmd::PopTransform);
+        let mut canvas = crate::Canvas::new(pw, ph);
+        crate::render(&list, &mut canvas, 1.0, None);
+        let own = attr("patternTransform").map_or(Affine::IDENTITY, parse_transform);
+        Some(Brush::Pattern(Arc::new(crate::Pattern {
+            source: crate::PatternSource::Image(Arc::new(crate::Image::from_premul(pw, ph, canvas.data))),
+            transform: own.then(&Affine::translate(x, y)).then(&Affine::scale(1.0 / kx, 1.0 / ky)),
+            repeat_x: true,
+            repeat_y: true,
+            nearest: false,
+        })))
     }
 
     fn gradient(&self, g: &SvgNode, s: &SvgStyle, opacity: f32, bbox: Rect) -> Option<Brush> {

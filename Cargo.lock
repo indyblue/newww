@@ -1190,6 +1190,8 @@ dependencies = [
  "nw-gfx",
  "nw-js",
  "nw-layout",
+ "nw-node",
+ "rustc-hash",
 ]
 
 [[package]]
