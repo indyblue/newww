@@ -230,10 +230,11 @@ impl Drop for ObjInner {
             if !matches!(self.kind, Kind::Ordinary | Kind::Array(_)) {
                 self.kind = Kind::Ordinary;
             }
-            while depth == 0 {
-                let next = h.queue.borrow_mut().pop();
-                let Some(next) = next else { break };
-                drop(next);
+            if depth == 0 {
+                let next = || h.queue.borrow_mut().pop();
+                while let Some(garbage) = next() {
+                    drop(garbage);
+                }
             }
             h.dropping.set(depth);
         });

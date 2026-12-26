@@ -219,10 +219,8 @@ impl Context {
             if let Some(f) = find(o, &ic.atom) {
                 let shape = o.0.d.borrow().shape.clone();
                 match f.slot {
-                    Some((i, true)) if f.depth == 0 => {
-                        if shape.flags(i as usize) & WRITABLE != 0 {
-                            ic.near(shape.id.get(), 0, i);
-                        }
+                    Some((i, true)) if f.depth == 0 && shape.flags(i as usize) & WRITABLE != 0 => {
+                        ic.near(shape.id.get(), 0, i);
                     }
                     None => {
                         o.raw_put(&PropKey::Atom(ic.atom.clone()), Slot::Value(v), ALL);

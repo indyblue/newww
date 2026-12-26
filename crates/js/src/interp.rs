@@ -525,10 +525,7 @@ impl Context {
                 state.pc = next;
             }
             if thrown {
-                match catch(code, regs, at, v) {
-                    Ok(pc) => state.pc = pc as u32,
-                    Err(e) => return Err(e),
-                }
+                state.pc = catch(code, regs, at, v)? as u32;
             } else {
                 // In place of what was yielded.
                 regs[code.first_temp as usize + code.info[at].depth as usize - 1] = v;
