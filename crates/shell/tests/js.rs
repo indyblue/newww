@@ -45,6 +45,11 @@ fn session() {
     run_alone("session");
 }
 
+#[test]
+fn debugger() {
+    run_alone("debugger");
+}
+
 /// Debugs an app through the DevTools protocol.
 #[test]
 fn inspect() {

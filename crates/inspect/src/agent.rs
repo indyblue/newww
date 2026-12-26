@@ -91,8 +91,7 @@ impl Agent {
     }
     fn send_raw(&self, s: &Session, m: Json) {
         if let Some((_, out)) = &s.client {
-            // Fails when the client is gone, of which a message will tell.
-            let _ = out.send(Out::Text(m.to_string()));
+            out(Out::Text(m.to_string()));
         }
     }
     pub fn respond(&self, id: &Json, r: Result<Json, Fail>) {
@@ -108,7 +107,7 @@ impl Agent {
         match m {
             In::Connect(id, out) => {
                 self.end_session();
-                eprintln!("Debugger attached.");
+
                 self.target.session.borrow_mut().client = Some((id, out));
             }
             In::Disconnect(id) if current == Some(id) => self.end_session(),
@@ -126,7 +125,7 @@ impl Agent {
     fn end_session(&self) {
         let old = self.target.session.take();
         if let Some((_, out)) = old.client {
-            let _ = out.send(Out::Close);
+            out(Out::Close);
         }
         self.held.take();
         self.apply();

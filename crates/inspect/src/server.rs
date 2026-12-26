@@ -16,9 +16,12 @@ pub(crate) enum Out {
     Close,
 }
 
+/// Takes what a target sends. Does nothing once the client is gone.
+pub(crate) type Send = Arc<dyn Fn(Out) + std::marker::Send + Sync>;
+
 /// From the client of a target. The number tells clients apart.
 pub(crate) enum In {
-    Connect(u64, Sender<Out>),
+    Connect(u64, Send),
     Message(u64, String),
     Disconnect(u64),
 }
@@ -94,8 +97,9 @@ fn websocket(mut s: TcpStream, mut r: BufReader<TcpStream>, key: &str, id: &str,
         let _ = write_frames(&s, &rx);
         let _ = s.shutdown(Shutdown::Both);
     });
-    let client = registry.next_client();
-    target.push(In::Connect(client, tx.clone()));
+    let (client, out) = (registry.next_client(), tx.clone());
+    eprintln!("Debugger attached.");
+    target.push(In::Connect(client, Arc::new(move |o| drop(out.send(o)))));
     while let Ok(Some(text)) = read_message(&mut r, &tx) {
         target.push(In::Message(client, text));
     }

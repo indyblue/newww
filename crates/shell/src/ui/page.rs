@@ -6,7 +6,7 @@ use nw_js::{Args, Context, JsResult, JsStr, Object, Value};
 use nw_node::clone::{self, Message};
 use nw_node::event_loop::EventLoop;
 use nw_web::{Composition, ConsoleLevel, DragKind, Event, FileRequest, Key, Modifiers, MouseButton, MouseKind};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -145,7 +145,7 @@ pub struct Page {
     deadline: Option<Instant>,
     /// The open `<select>`.
     select: Option<nw_dom::NodeId>,
-    debug: Option<Rc<nw_inspect::Target>>,
+    debug: Rc<OnceCell<nw_inspect::Target>>,
 }
 
 impl Drop for Page {
@@ -166,7 +166,7 @@ impl Page {
             zoom: Cell::new(1.0),
         });
         let (b, preloads, node, wake, production) = (bridge.clone(), o.preloads, o.node, o.wake, o.production);
-        let debug = o.debug.map(Rc::new);
+        let debug = Rc::new(o.debug.map_or_else(OnceCell::new, OnceCell::from));
         let target = debug.clone();
         let options = nw_web::Options {
             shell: Rc::new(Shell { headless: o.headless, bridge: bridge.clone() }),
@@ -182,7 +182,7 @@ impl Page {
                 b.on_message.take();
                 b.on_reply.take();
                 b.calls.set(0);
-                if let Some(t) = &target {
+                if let Some(t) = target.get() {
                     t.describe("", &href(ctx));
                     t.attach(ctx);
                 }
@@ -235,6 +235,9 @@ impl Page {
     fn leave(&mut self) {
         self.loaded = false;
         self.sheets.iter_mut().for_each(|s| *s = None);
+    }
+    pub fn set_user_agent(&mut self, s: &str) {
+        self.page.set_user_agent(s);
     }
     pub fn load(&mut self, url: &str) {
         self.leave();
@@ -310,6 +313,20 @@ impl Page {
             ctx.promise_then(&p, Some(ok), Some(err));
             Ok(())
         });
+    }
+
+    /// For debugging. Without `--inspect`, scripts from before the first call cannot be stopped.
+    pub fn target(&mut self) -> &nw_inspect::Target {
+        let Page { debug, page, .. } = self;
+        debug.get_or_init(|| {
+            let t = nw_inspect::Inspector::private().target(nw_inspect::TargetKind::Page);
+            t.describe(page.title(), &page.url());
+            page.enter(|ctx| {
+                t.attach(ctx);
+                Ok(())
+            });
+            t
+        })
     }
 
     // ------------------------------------------------------------ messages
@@ -395,7 +412,7 @@ impl Page {
     pub fn take_events(&mut self) -> Vec<PageEvent> {
         let mut out = self.bridge.events.take();
         for e in self.page.take_events() {
-            if let (Event::Loaded { .. } | Event::Title(_), Some(t)) = (&e, &self.debug) {
+            if let (Event::Loaded { .. } | Event::Title(_), Some(t)) = (&e, self.debug.get()) {
                 t.describe(self.page.title(), &self.page.url());
             }
             out.push(match e {

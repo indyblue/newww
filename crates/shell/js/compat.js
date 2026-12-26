@@ -38,11 +38,17 @@ function png(bgra, width, height) {
 }
 const constant = (names, value) => Object.fromEntries(names.split(' ').map((n) => [n, () => value]));
 
-module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeImage }) => {
+const ui = native('ui');
+
+module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeImage, screen, net, Notification }) => {
+  const defaultSession = () => require('newww/session').session.defaultSession;
   // ---------------------------------------------------------------- app
 
+  // What sites and libraries look for in the browsers they know, as they do not know ours.
+  const { newww, chrome, electron } = process.versions;
+  ui.setUserAgent(`Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) newww/${newww} Chrome/${chrome} Electron/${electron} Safari/537.36`);
+
   const recent = [];
-  let userAgent;
   /** Runs one of the desktop's own tools; what it printed, or undefined. */
   const xdg = (tool, ...args) => {
     const r = spawnSync(tool, args, { encoding: 'utf8' });
@@ -75,6 +81,14 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
     getGPUFeatureStatus: () => ({ gpu_compositing: 'disabled_software', '2d_canvas': 'disabled_software', webgl: 'disabled_off' }),
     getGPUInfo: async () => ({ gpuDevice: [] }),
     getFileIcon: async () => new NativeImage(),
+    configureHostResolver() {},
+    setClientCertRequestPasswordHandler() {},
+    accessibilitySupportEnabled: false,
+    badgeCount: 0,
+    setProxy: (config) => defaultSession().setProxy(config),
+    resolveProxy: (url) => defaultSession().resolveProxy(url),
+    setAppLogsPath: (dir = path.join(app.getPath('userData'), 'logs')) => app.setPath('logs', dir),
+    getApplicationInfoForProtocol: () => Promise.reject(new Error('Not supported on this platform')),
     get applicationMenu() {
       return Menu.getApplicationMenu();
     },
@@ -82,16 +96,33 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
       Menu.setApplicationMenu(menu);
     },
     get userAgentFallback() {
-      return userAgent ?? `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ${app.getName()}/${app.getVersion()} Chrome/${process.versions.chrome} Electron/${process.versions.electron} Safari/537.36`;
+      return ui.userAgent();
     },
     set userAgentFallback(value) {
-      userAgent = String(value);
-      require('newww/session').session.defaultSession.setUserAgent(userAgent);
+      ui.setUserAgent(value);
     },
   });
 
   // ---------------------------------------------------------------- nativeImage
 
+  extend(NativeImage.prototype, {
+    /** Rows of BGRA pixels. */
+    toBitmap() {
+      return Buffer.from((!this.isEmpty() && ui.pixels(this.toPNG(), null)) || []);
+    },
+    getBitmap() {
+      return this.toBitmap();
+    },
+    /** `quality` goes from 0 to 100. */
+    toJPEG(quality) {
+      return Buffer.from((!this.isEmpty() && ui.pixels(this.toPNG(), +quality)) || []);
+    },
+    getScaleFactors: () => [1],
+    addRepresentation() {},
+    isTemplateImage: () => false,
+    setTemplateImage() {},
+    isMacTemplateImage: false,
+  });
   extend(nativeImage, {
     createFromBitmap: (bgra, { width, height }) => nativeImage.createFromBuffer(png(bgra, width, height)),
     async createThumbnailFromPath(file, { width, height }) {
@@ -102,12 +133,73 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
     },
   });
 
+  // ---------------------------------------------------------------- screen, net, Notification
+
+  const scaled = (k) => ({ x, y, width, height }) => (width === undefined ? { x: Math.round(x * k), y: Math.round(y * k) } : { x: Math.round(x * k), y: Math.round(y * k), width: Math.round(width * k), height: Math.round(height * k) });
+  const scale = () => screen.getPrimaryDisplay().scaleFactor;
+  extend(screen, {
+    dipToScreenPoint: (p) => scaled(scale())(p),
+    screenToDipPoint: (p) => scaled(1 / scale())(p),
+    dipToScreenRect: (_win, r) => scaled(scale())(r),
+    screenToDipRect: (_win, r) => scaled(1 / scale())(r),
+  });
+  extend(net, {
+    get online() {
+      return net.isOnline();
+    },
+    async resolveHost(host) {
+      const found = await require('dns').promises.lookup(host, { all: true });
+      return { endpoints: found.map(({ address, family }) => ({ address, family: `ipv${family}` })) };
+    },
+  });
+  extend(Notification.prototype, { subtitle: '', hasReply: false, replyPlaceholder: '', sound: '', closeButtonText: '', timeoutType: 'default', toastXml: '' });
+
   // ---------------------------------------------------------------- BrowserWindow
 
+  /** Properties for pairs of methods, by the names of the methods. */
+  const properties = (pairs) => {
+    const o = {};
+    for (const [name, [get, set]] of Object.entries(pairs)) {
+      Object.defineProperty(o, name, {
+        get() {
+          return this[get]();
+        },
+        set(v) {
+          this[set](v);
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return o;
+  };
+  extend(BrowserWindow.prototype, properties({
+    autoHideMenuBar: ['isMenuBarAutoHide', 'setAutoHideMenuBar'],
+    menuBarVisible: ['isMenuBarVisible', 'setMenuBarVisibility'],
+    closable: ['isClosable', 'setClosable'],
+    focusable: ['isFocusable', 'setFocusable'],
+    fullScreenable: ['isFullScreenable', 'setFullScreenable'],
+    kiosk: ['isKiosk', 'setKiosk'],
+    maximizable: ['isMaximizable', 'setMaximizable'],
+    minimizable: ['isMinimizable', 'setMinimizable'],
+    movable: ['isMovable', 'setMovable'],
+    resizable: ['isResizable', 'setResizable'],
+    shadow: ['hasShadow', 'setHasShadow'],
+    simpleFullScreen: ['isSimpleFullScreen', 'setSimpleFullScreen'],
+    documentEdited: ['isDocumentEdited', 'setDocumentEdited'],
+    representedFilename: ['getRepresentedFilename', 'setRepresentedFilename'],
+    visibleOnAllWorkspaces: ['isVisibleOnAllWorkspaces', 'setVisibleOnAllWorkspaces'],
+  }));
   extend(BrowserWindow.prototype, {
     ...constant('previewFile closeFilePreview moveAbove setShape addTabbedWindow mergeAllWindows selectNextTab selectPreviousTab setThumbarButtons setThumbnailClip setThumbnailToolTip setAppDetails setSheetOffset setTouchBar refreshPreview hookWindowMessage unhookWindowMessage setAccentColor', undefined),
     ...constant('isTabletMode isDocumentEdited isSimpleFullScreen isWindowMessageHooked isHiddenInMissionControl', false),
-    ...constant('isVisibleInAllWindows', true),
+    ...constant('isContentProtected isSnapped', false),
+    snapped: false,
+    excludedFromShownWindowsMenu: false,
+    focusOnWebView() {
+      this.webContents.focus();
+    },
+    blurWebView() {},
     isNormal() {
       return !this.isMaximized() && !this.isMinimized() && !this.isFullScreen();
     },
@@ -142,6 +234,8 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
     },
   });
   BrowserWindow.fromBrowserView ??= () => null;
+  WebContents.fromFrame ??= (frame) => WebContents.fromId(frame?.processId);
+  WebContents.fromDevToolsTargetId ??= () => undefined;
 
   // ---------------------------------------------------------------- webContents
 
@@ -191,17 +285,50 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
       return this.id;
     },
     getUserAgent() {
-      return this._userAgent ?? app.userAgentFallback;
+      return this._userAgent ?? ui.userAgent();
     },
-    /** For requests of the main process; pages keep reporting ours. */
     setUserAgent(value) {
       this._userAgent = String(value);
+      ui.op(this.id, 'user-agent', this._userAgent);
+    },
+    get debugger() {
+      return (this._debugger ??= new (require('newww/debugger').Debugger)(this));
     },
     get userAgent() {
       return this.getUserAgent();
     },
     set userAgent(value) {
       this.setUserAgent(value);
+    },
+    getMediaSourceId() {
+      return `web-contents-media-stream://${this.id}:1`;
+    },
+    // Frames come as fast as the page draws, up to 60 a second.
+    getFrameRate: () => 60,
+    setFrameRate() {},
+    frameRate: 60,
+    startPainting() {},
+    stopPainting() {},
+    getWebRTCIPHandlingPolicy: () => 'default',
+    getWebRTCUDPPortRange: () => ({ min: 0, max: 0 }),
+    setWebRTCUDPPortRange() {},
+    getAllSharedWorkers: () => [],
+    getDevToolsTitle: () => '',
+    setDevToolsTitle() {},
+    adjustSelection({ start = 0, end = 0 }) {
+      run(this, `{ const e = document.activeElement; if (e && e.selectionStart != null) e.setSelectionRange(e.selectionStart + ${+start}, e.selectionEnd + ${+end}); }`);
+    },
+    sendToFrame(_frame, channel, ...args) {
+      this.send(channel, ...args);
+    },
+    get focusedFrame() {
+      return this.mainFrame;
+    },
+    get zoomFactor() {
+      return this.getZoomFactor();
+    },
+    set zoomFactor(factor) {
+      this.setZoomFactor(factor);
     },
     get zoomLevel() {
       return this.getZoomLevel();
@@ -261,6 +388,12 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
         postMessage: (...args) => contents.postMessage(...args),
         reload: () => (contents.reload(), true),
         isDestroyed: () => contents.isDestroyed(),
+        detached: false,
+        frameToken: String(this.id),
+        get visibilityState() {
+          return contents.getOwnerBrowserWindow().isVisible() ? 'visible' : 'hidden';
+        },
+        collectJavaScriptCallStack: async () => '',
       });
     },
   });
