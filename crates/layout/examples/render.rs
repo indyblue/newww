@@ -1,10 +1,12 @@
 //! Renders a local page: `render file.html out.png [width height [scale]]`.
-//! `-` as height uses the full height of the page. `DARK=1` prefers dark colors.
+//! `-` as height uses the full height of the page.
+//! Environment: `DARK=1` prefers dark colors, `FOCUS=id` focuses, `SCROLL=id:y,...` scrolls (`html` is the page),
+//! `SELECT=id` selects an element's text.
 
 use nw_dom::{Document, MediaContext, StyleEngine};
 use nw_gfx::image::decode;
 use nw_gfx::{Canvas, FontContext, Svg, render};
-use nw_layout::{LayoutEngine, PaintOptions, Picture, Resources};
+use nw_layout::{LayoutEngine, PaintOptions, Picture, Resources, TextRange};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -85,7 +87,19 @@ fn main() {
         media.height = h;
         engine.update(&mut doc, &mut styles, &files, &media);
     }
-    let opts = PaintOptions { dark, base: if dark { nw_gfx::Color::rgb(18, 18, 18) } else { nw_gfx::Color::WHITE }, ..Default::default() };
+    for s in std::env::var("SCROLL").unwrap_or_default().split(',') {
+        let Some((id, y)) = s.split_once(':') else { continue };
+        let e = if id == "html" { doc.document_element() } else { doc.get_element_by_id(id) };
+        if let (Some(e), Ok(y)) = (e, y.parse()) {
+            doc.set_scroll(e, 0.0, y);
+        }
+    }
+    let selection = std::env::var("SELECT").ok().and_then(|id| {
+        let e = doc.get_element_by_id(&id)?;
+        let texts: Vec<_> = doc.descendants(e).filter(|n| doc.text(*n).is_some()).collect();
+        Some(TextRange { start: (*texts.first()?, 2), end: (*texts.last()?, 6) })
+    });
+    let opts = PaintOptions { dark, selection, base: if dark { nw_gfx::Color::rgb(18, 18, 18) } else { nw_gfx::Color::WHITE }, ..Default::default() };
     let t = Instant::now();
     let list = engine.paint(&doc, &styles, &files, &opts);
     let painted = t.elapsed();

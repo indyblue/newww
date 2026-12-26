@@ -115,8 +115,10 @@ pub(crate) struct EdgeGrid {
     pub v: Vec<Edge>,
 }
 
+/// Columns run in the inline direction, so in RTL tables the first vertical edge is the right one.
 pub(crate) fn edges(t: &Tree, id: BoxId, g: &Grid) -> EdgeGrid {
     let (nr, nc) = (g.rows.len(), g.ncols);
+    let (start, end) = if t[id].style.text.direction == Direction::Rtl { (1, 3) } else { (3, 1) };
     let mut h = vec![Edge::default(); (nr + 1) * nc];
     let mut v = vec![Edge::default(); nr * (nc + 1)];
     // Called in order of precedence, so ties keep the earlier box.
@@ -153,8 +155,8 @@ pub(crate) fn edges(t: &Tree, id: BoxId, g: &Grid) -> EdgeGrid {
             put(&mut h[(c.row + c.rows) * nc + k], c.bx, 2);
         }
         for r in c.row..c.row + c.rows {
-            put(&mut v[r * (nc + 1) + c.col], c.bx, 3);
-            put(&mut v[r * (nc + 1) + (c.col + c.cols).min(nc)], c.bx, 1);
+            put(&mut v[r * (nc + 1) + c.col], c.bx, start);
+            put(&mut v[r * (nc + 1) + (c.col + c.cols).min(nc)], c.bx, end);
         }
     }
     // Edges inside spanning cells stay empty.
@@ -176,8 +178,8 @@ pub(crate) fn edges(t: &Tree, id: BoxId, g: &Grid) -> EdgeGrid {
                     put(&mut h[(r + 1) * nc + k], row, 2);
                 }
             }
-            put(&mut v[r * (nc + 1)], row, 3);
-            put(&mut v[r * (nc + 1) + nc], row, 1);
+            put(&mut v[r * (nc + 1)], row, start);
+            put(&mut v[r * (nc + 1) + nc], row, end);
             let grp = g.groups[gi];
             if r == 0 || g.rows[r - 1].1 != gi {
                 (0..nc).for_each(|k| put(&mut h[r * nc + k], grp, 0));
@@ -185,14 +187,14 @@ pub(crate) fn edges(t: &Tree, id: BoxId, g: &Grid) -> EdgeGrid {
             if r + 1 == nr || g.rows[r + 1].1 != gi {
                 (0..nc).for_each(|k| put(&mut h[(r + 1) * nc + k], grp, 2));
             }
-            put(&mut v[r * (nc + 1)], grp, 3);
-            put(&mut v[r * (nc + 1) + nc], grp, 1);
+            put(&mut v[r * (nc + 1)], grp, start);
+            put(&mut v[r * (nc + 1) + nc], grp, end);
         }
         for (k, c) in g.cols.iter().enumerate() {
             if let Some(c) = *c {
                 for r in 0..nr {
-                    put(&mut v[r * (nc + 1) + k], c, 3);
-                    put(&mut v[r * (nc + 1) + k + 1], c, 1);
+                    put(&mut v[r * (nc + 1) + k], c, start);
+                    put(&mut v[r * (nc + 1) + k + 1], c, end);
                 }
             }
         }
@@ -201,8 +203,8 @@ pub(crate) fn edges(t: &Tree, id: BoxId, g: &Grid) -> EdgeGrid {
             put(&mut h[nr * nc + k], id, 2);
         }
         for r in 0..nr {
-            put(&mut v[r * (nc + 1)], id, 3);
-            put(&mut v[r * (nc + 1) + nc], id, 1);
+            put(&mut v[r * (nc + 1)], id, start);
+            put(&mut v[r * (nc + 1) + nc], id, end);
         }
     }
     EdgeGrid { h, v }
@@ -214,22 +216,28 @@ pub(crate) fn collapse_borders(t: &mut Tree, id: BoxId) {
     let e = edges(t, id, &g);
     let (nr, nc) = (g.rows.len(), g.ncols);
     let max = |it: &mut dyn Iterator<Item = f32>| it.fold(0.0, f32::max);
+    let rtl = t[id].style.text.direction == Direction::Rtl;
     for c in &g.cells {
         let ks = c.col..(c.col + c.cols).min(nc);
         let rs = c.row..c.row + c.rows;
+        let (mut l, mut r) = (c.col, (c.col + c.cols).min(nc));
+        if rtl {
+            (l, r) = (r, l);
+        }
         let b = Edges {
             top: (max(&mut ks.clone().map(|k| e.h[c.row * nc + k].w)) / 2.0).ceil(),
             bottom: (max(&mut ks.clone().map(|k| e.h[(c.row + c.rows) * nc + k].w)) / 2.0).floor(),
-            left: (max(&mut rs.clone().map(|r| e.v[r * (nc + 1) + c.col].w)) / 2.0).ceil(),
-            right: (max(&mut rs.clone().map(|r| e.v[r * (nc + 1) + (c.col + c.cols).min(nc)].w)) / 2.0).floor(),
+            left: (max(&mut rs.clone().map(|i| e.v[i * (nc + 1) + l].w)) / 2.0).ceil(),
+            right: (max(&mut rs.clone().map(|i| e.v[i * (nc + 1) + r].w)) / 2.0).floor(),
         };
         t[c.bx].cell_border = Some(b);
     }
+    let (l, r) = if rtl { (nc, 0) } else { (0, nc) };
     let own = Edges {
         top: (max(&mut (0..nc).map(|k| e.h[k].w)) / 2.0).floor(),
         bottom: (max(&mut (0..nc).map(|k| e.h[nr * nc + k].w)) / 2.0).ceil(),
-        left: (max(&mut (0..nr).map(|r| e.v[r * (nc + 1)].w)) / 2.0).floor(),
-        right: (max(&mut (0..nr).map(|r| e.v[r * (nc + 1) + nc].w)) / 2.0).ceil(),
+        left: (max(&mut (0..nr).map(|i| e.v[i * (nc + 1) + l].w)) / 2.0).floor(),
+        right: (max(&mut (0..nr).map(|i| e.v[i * (nc + 1) + r].w)) / 2.0).ceil(),
     };
     t[id].cell_border = Some(own);
 }
@@ -626,7 +634,9 @@ pub(crate) fn collapsed_lines(t: &Tree, id: BoxId) -> Vec<(nw_gfx::Rect, BoxId, 
     if info.cols.len() != nc || info.rows.len() != nr || nc == 0 || nr == 0 {
         return vec![];
     }
-    let col_x = |k: usize| if k < nc { info.cols[k].0 } else { info.cols[nc - 1].0 + info.cols[nc - 1].1 };
+    let rtl = t[id].style.text.direction == Direction::Rtl;
+    let far = |c: (f32, f32), end: bool| if end != rtl { c.0 + c.1 } else { c.0 };
+    let col_x = |k: usize| if k < nc { far(info.cols[k], false) } else { far(info.cols[nc - 1], true) };
     let row_y = |r: usize| if r < nr { info.rows[r].0 } else { info.rows[nr - 1].0 + info.rows[nr - 1].1 };
     let mut out: Vec<(nw_gfx::Rect, BoxId, u8)> = Vec::new();
     for r in 0..=nr {
@@ -635,10 +645,11 @@ pub(crate) fn collapsed_lines(t: &Tree, id: BoxId) -> Vec<(nw_gfx::Rect, BoxId, 
             let Some((b, side)) = s.from else { continue };
             // Reach into the corners.
             let near = |r: usize, k: usize| if r < nr { e.v[r * (nc + 1) + k].w } else { 0.0 }.max(if r > 0 { e.v[(r - 1) * (nc + 1) + k].w } else { 0.0 });
-            let (a, c) = ((near(r, k) / 2.0).floor(), (near(r, k + 1) / 2.0).ceil());
-            let rect = nw_gfx::Rect { x: col_x(k) - a, y: row_y(r) - (s.w / 2.0).floor(), w: col_x(k + 1) - col_x(k) + a + c, h: s.w };
+            let (l, m) = if rtl { (k + 1, k) } else { (k, k + 1) };
+            let (a, c) = ((near(r, l) / 2.0).floor(), (near(r, m) / 2.0).ceil());
+            let rect = nw_gfx::Rect { x: col_x(l) - a, y: row_y(r) - (s.w / 2.0).floor(), w: col_x(m) - col_x(l) + a + c, h: s.w };
             match out.last_mut() {
-                Some(l) if l.0.y == rect.y && l.0.h == rect.h && k > 0 && t[l.1].style.border == t[b].style.border && l.2 == side => l.0.w = rect.right() - l.0.x,
+                Some(l) if l.0.y == rect.y && l.0.h == rect.h && k > 0 && t[l.1].style.border == t[b].style.border && l.2 == side => l.0 = l.0.union(&rect),
                 _ => out.push((rect, b, side)),
             }
         }

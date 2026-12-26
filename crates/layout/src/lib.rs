@@ -81,11 +81,13 @@ pub struct LayoutEngine {
     /// Positions on screen, valid for one document version.
     scene: RefCell<Option<(u64, Rc<scene::Scene>)>>,
     ink: paint::InkCache,
+    /// The focused control, its caret and the length of its value when the caret was last scrolled into view.
+    caret: Option<(NodeId, u32, usize)>,
 }
 
 impl LayoutEngine {
     pub fn new(fonts: FontContext) -> Self {
-        Self { fonts, font_cache: Default::default(), tree: Default::default(), viewport: (0.0, 0.0), scale: 1.0, lang: String::new(), faces: vec![], waiting: vec![], scene: Default::default(), ink: Default::default() }
+        Self { fonts, font_cache: Default::default(), tree: Default::default(), viewport: (0.0, 0.0), scale: 1.0, lang: String::new(), faces: vec![], waiting: vec![], scene: Default::default(), ink: Default::default(), caret: None }
     }
 
     pub fn fonts(&self) -> &FontContext {
@@ -127,6 +129,37 @@ impl LayoutEngine {
             }
         }
         doc.clear_all_layout_flags();
+        self.follow_caret(doc);
+    }
+
+    /// Scroll the focused text control so that its caret is visible after it moved.
+    fn follow_caret(&mut self, doc: &mut Document) {
+        let now = doc.focused().and_then(|n| {
+            let f = doc.element(n)?.form()?;
+            let at = if f.selection_direction == nw_dom::SelectionDirection::Backward { f.selection_start } else { f.selection_end };
+            Some((n, at, doc.value(n).len()))
+        });
+        let old = std::mem::replace(&mut self.caret, now);
+        if old == now {
+            return;
+        }
+        // Single-line fields show their start again when the focus leaves.
+        if let Some((n, ..)) = old
+            && now.is_none_or(|c| c.0 != n)
+            && doc.element(n).is_some_and(|e| e.is("input"))
+        {
+            doc.set_scroll(n, 0.0, 0.0);
+        }
+        if let Some((n, at, _)) = now
+            && let Some(mut r) = self.caret_rect(doc, (n, at))
+        {
+            r.w = 1.0;
+            if let Some(&(m, x, y)) = self.reveal(doc, n, r, None).first()
+                && m == n
+            {
+                doc.set_scroll(n, x, y);
+            }
+        }
     }
 
     /// Register `@font-face` fonts as they become available.
