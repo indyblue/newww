@@ -125,6 +125,22 @@ test('sandbox and other sites', async () => {
   const e = await n;
   eq([e.data.reach, e.data.got, e.data.own, e.origin, e.source === g.contentWindow], ['undefined', 'hi', 'null', 'null', true]);
 });
+test('frames of other sites come and go', async () => {
+  const src = `data:text/html,<script>
+    addEventListener('message', e => parent.postMessage([e.data, parent.postMessage instanceof Function], '*'))</` + 'script>';
+  const [a, b] = [await open({ src }), await open({ src })];
+  for (const f of [a, b]) {
+    const m = message();
+    f.contentWindow.postMessage(1, '*');
+    // The functions they get are not those of someone else.
+    eq((await m).data, [1, true]);
+    const next = message();
+    f.contentWindow.postMessage(2, '*');
+    await next;
+    f.remove();
+    await sleep(20);
+  }
+});
 test('scripts as addresses', async () => {
   const f = await open({ src: `javascript:'<p id=p>' + (1 + 1)`, name: 'code' });
   eq(f.contentDocument.querySelector('#p').textContent, '2');

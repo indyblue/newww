@@ -124,9 +124,9 @@ pub struct Shared {
     /// What scripts read as `origin`, and whose pages may use this one's objects.
     pub origin: String,
     pub site: String,
-    /// The global object, and what pages of other sites get instead.
+    /// The global object, and what this page has instead of those of other sites.
     pub window: RefCell<Option<Object>>,
-    pub remote: RefCell<Option<Object>>,
+    pub remotes: RefCell<Vec<Object>>,
     pub realm: RefCell<Weak<Realm>>,
     pub frames: RefCell<Vec<Rc<crate::frame::Frame>>>,
     /// Frames that left the document, and those whose objects scripts may still use.
@@ -187,7 +187,7 @@ impl Shared {
             origin: setup.origin,
             site: setup.site,
             window: RefCell::default(),
-            remote: RefCell::default(),
+            remotes: RefCell::default(),
             realm: RefCell::default(),
             frames: RefCell::default(),
             closing: RefCell::default(),
@@ -304,7 +304,7 @@ impl Shared {
             }
         }
         drop(w);
-        drop((self.window.take(), self.remote.take()));
+        drop((self.window.take(), self.remotes.take()));
         self.html_tags.take();
         self.svg_tags.take();
         self.classes.take();
