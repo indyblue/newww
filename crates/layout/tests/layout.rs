@@ -77,6 +77,14 @@ fn blocks_inside_padded_inlines() {
 }
 
 #[test]
+fn pictures_fill_grid_tracks() {
+    for (style, h, below) in [("width:100%;height:100%;min-height:0", 150.0, 185.0), ("width:100%;min-height:0", 210.0, 185.0), ("width:100%;height:100%", 210.0, 245.0)] {
+        let p = Page::new(&format!("<div style='width:140px;height:220px;display:grid;grid-template-rows:auto 1fr auto;gap:5px'><i style='height:30px'></i><canvas id=c width=160 height=240 style='{style}'></canvas><i id=p style='height:30px'></i></div>"));
+        assert_eq!((p.rect("c").3, p.rect("p").1), (h, below + 5.0), "{style}");
+    }
+}
+
+#[test]
 fn floats_and_positioning() {
     let p = Page::new(
         "<div id=f style='float:left;width:100px;height:50px'></div><div id=g style='float:right;width:350px;height:10px'></div>
@@ -366,6 +374,9 @@ fn random_styles_do_not_panic() {
                 })
                 .collect();
             doc.set_attribute(e, "style", &style);
+            for a in ["alt", "value", "placeholder", "src"] {
+                doc.set_attribute(e, a, texts[rnd(texts.len())]);
+            }
             let t = doc.create_text(texts[rnd(texts.len())]);
             doc.append(e, t);
             let parent = all[rnd(all.len())];
