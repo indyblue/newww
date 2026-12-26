@@ -16,12 +16,15 @@ ghash = "0.6"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 httparse = { version = "1.10", default-features = false, features = ["std"] }
 mio = { version = "1.2", default-features = false, features = ["net", "os-poll"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdh"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdh"] }
 ring = "0.17"
 rusqlite = { version = "0.44", default-features = false, features = ["bundled", "column_decltype", "column_metadata", "functions"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 scoped-tls-hkt = { version = "0.1", optional = true }
 self_cell = { version = "1.3", optional = true }
 wasmi = { version = "2.0", default-features = false, features = ["auto-dispatch", "std", "validate"], optional = true }
+socket2 = { version = "0.6", features = ["all"] }
 webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]

@@ -332,16 +332,19 @@ declare module 'newww' {
   };
 
   export const protocol: {
-    /** Answers all requests of pages for `scheme://...`. */
+    /** Answers all requests of pages for `scheme://...`. Also `file`, where `net.fetch` with `bypassCustomProtocolHandlers` reads the file. */
     handle(scheme: string, handler: (request: Request) => Response | Promise<Response>): void;
     unhandle(scheme: string): void;
     isProtocolHandled(scheme: string): boolean;
+    /** Older forms of `handle`; `intercept...` is the same. There are also String, Buffer, Stream and Http. */
+    registerFileProtocol(scheme: string, handler: (request: { url: string; method: string }, callback: (answer: string | { path: string }) => void) => void): boolean;
+    unregisterProtocol(scheme: string): boolean;
     /** Does nothing: all schemes have the same rights. */
     registerSchemesAsPrivileged(schemes: object[]): void;
   };
   export const net: {
     /** `fetch` that also knows `file:` and handled schemes. */
-    fetch(input: string | URL | Request, options?: RequestInit): Promise<Response>;
+    fetch(input: string | URL | Request, options?: RequestInit & { bypassCustomProtocolHandlers?: boolean }): Promise<Response>;
     /** Older form of `fetch`. Without `credentials` or `useSessionCookies` it knows no cookies. */
     request(options: string | ClientRequestOptions, listener?: (response: IncomingMessage) => void): ClientRequest;
     isOnline(): boolean;
@@ -481,6 +484,10 @@ declare module 'newww' {
     setProxy(config: { mode?: string; proxyRules?: string; pacScript?: string }): Promise<void>;
     resolveProxy(url: string): Promise<string>;
     flushStorageData(): void;
+    /** For windows opened from now on; they run before the window's own. */
+    registerPreloadScript(script: { type: 'frame' | 'service-worker'; id?: string; filePath: string }): string;
+    unregisterPreloadScript(id: string): void;
+    getPreloadScripts(): { type: 'frame'; id: string; filePath: string }[];
     isPersistent(): boolean;
   }
   /** There is only one session. */
@@ -793,5 +800,14 @@ declare module 'newww' {
 }
 
 declare module 'electron' {
+  export * from 'newww';
+}
+declare module 'electron/main' {
+  export * from 'newww';
+}
+declare module 'electron/renderer' {
+  export * from 'newww';
+}
+declare module 'electron/common' {
   export * from 'newww';
 }

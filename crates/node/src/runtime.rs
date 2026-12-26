@@ -4,7 +4,7 @@ use crate::builtin::{self, lazy_property};
 use crate::event_loop::{self, EventLoop, enter};
 use crate::{modules, process, web_api};
 use nw_js::{Context, HIDDEN, JsResult, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Web APIs, `process` and the module system, for a Node-style context. `argv` is
 /// `process.argv`: the program, the script, then its arguments.
@@ -96,14 +96,17 @@ pub fn require_from(ctx: &mut Context, file: &Path) -> JsResult<Value> {
     ctx.call(&load, &Value::Undefined, &[full.to_string_lossy().into_owned().into()])
 }
 
-/// Runs the preload script of a window that has [`web_api::install`]. It can use Node's modules
+/// Runs the preload scripts of a window that has [`web_api::install`]. It can use Node's modules
 /// and globals; the page cannot. An error is reported as uncaught.
-pub fn run_preload(ctx: &mut Context, argv: Vec<String>, file: &Path) {
-    install_node(ctx, argv, file);
-    let run = builtin::require_member(ctx, "module", "_loadPrivate");
-    let r = run.and_then(|f| ctx.call(&f, &Value::Undefined, &[file.to_string_lossy().into_owned().into()]));
-    if let Err(e) = r {
-        event_loop::report_uncaught(ctx, &e);
+pub fn run_preload(ctx: &mut Context, argv: Vec<String>, files: &[PathBuf]) {
+    let Some(first) = files.first() else { return };
+    install_node(ctx, argv, first);
+    for file in files {
+        let run = builtin::require_member(ctx, "module", "_loadPrivate");
+        let r = run.and_then(|f| ctx.call(&f, &Value::Undefined, &[file.to_string_lossy().into_owned().into()]));
+        if let Err(e) = r {
+            event_loop::report_uncaught(ctx, &e);
+        }
     }
     // Libraries also take these for a sign of Node.
     let g = ctx.global();

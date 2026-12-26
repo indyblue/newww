@@ -44,7 +44,9 @@ function serve(ipcMain, api) {
         v.then(settled(true), settled(false));
         return ['promise', id];
       }
-      if (typeof v !== 'function' && (isPlain(v) || Array.isArray(v) || isData(v))) return null;
+      // Modules and the like are used where they are. Other plain objects are copied.
+      const hasFunctions = () => Object.values(Object.getOwnPropertyDescriptors(v)).some((d) => d.get || typeof d.value === 'function');
+      if (typeof v !== 'function' && ((isPlain(v) && !hasFunctions()) || Array.isArray(v) || isData(v))) return null;
       if (!c.ids.has(v)) {
         c.ids.set(v, c.objects.size);
         c.objects.set(c.objects.size, v);
@@ -73,6 +75,7 @@ function serve(ipcMain, api) {
       get: () => at()[rest[0]],
       set: () => void (at()[rest[0]] = decode(rest[1], c.find)),
       has: () => rest[0] in at(),
+      keys: () => Object.keys(at()),
       call: () => Reflect.apply(at(), decode(rest[0], c.find), decode(rest[1], c.find)),
       new: () => Reflect.construct(at(), decode(rest[0], c.find)),
     };
@@ -107,6 +110,12 @@ function connect(ipcRenderer) {
         set: (_target, key, value) => (ask('set', self, key, encode(value, share)), true),
         has: (_target, key) => typeof key !== 'symbol' && ask('has', self, key),
         apply: (_target, on, args) => ask('call', self, ids.has(on) ? share(on) : ['value'], encode(args, share)),
+        // A function has properties of its own that these would have to list.
+        ...(!callable && {
+          ownKeys: () => ask('keys', self),
+          getOwnPropertyDescriptor: (_target, key) =>
+            typeof key !== 'symbol' && ask('has', self, key) ? { value: ask('get', self, key), writable: true, enumerable: true, configurable: true } : undefined,
+        }),
         construct: (_target, args) => ask('new', self, encode(args, share)),
       });
       proxies.set(id, proxy);

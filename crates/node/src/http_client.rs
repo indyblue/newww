@@ -315,7 +315,7 @@ pub fn write_request(out: &mut impl Write, r: &Request) -> io::Result<()> {
     {
         add("cookie", &v);
     }
-    for (k, v) in [("accept", "*/*"), ("user-agent", "node"), ("accept-encoding", "gzip, deflate"), ("connection", "keep-alive")] {
+    for (k, v) in [("accept", "*/*"), ("user-agent", "node"), ("accept-encoding", "gzip, deflate, br"), ("connection", "keep-alive")] {
         if header(&r.headers, k).is_none() {
             add(k, v);
         }
@@ -440,6 +440,7 @@ fn decode(r: &Request, head: &Head, body: RawBody) -> Body {
         return Body(Box::new(body));
     }
     match coding.as_str() {
+        "br" => Body(Box::new(brotli_decompressor::Decompressor::new(body, 1 << 12))),
         "gzip" | "x-gzip" => Body(Box::new(flate2::read::MultiGzDecoder::new(body))),
         "deflate" => {
             // Meant to be zlib, but some servers send raw deflate.

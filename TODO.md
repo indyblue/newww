@@ -28,6 +28,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] events, stream, buffer, util, url, assert
 - [x] net, dns, http, https, fetch, WebSocket
 - [x] crypto, zlib
+- [x] dgram; ECDH, X25519, RSA-OAEP; hints for packages with native addons
 - [x] Built-in JS loads from disk in dev mode, embedded in release
 - [x] `add` command: download npm packages, never run install scripts
 
@@ -54,6 +55,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Windows, input, resize, HiDPI
 - [x] `app`, `BrowserWindow`, `ipcMain`, `ipcRenderer`, preload, `contextBridge`
 - [x] Menus and dialogs
+- [x] `session`, `utilityProcess`, message ports, `safeStorage`, `powerMonitor`, `powerSaveBlocker`
 - [x] Type definitions (`.d.ts`) for our own APIs
 - [x] Package an app into one distributable
 

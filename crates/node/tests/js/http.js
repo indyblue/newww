@@ -150,6 +150,7 @@ test('an unread request ends after its answer', () => {
 
 test('fetch', () => serve(async (req, res) => {
   if (req.url === '/gzip') { res.setHeader('content-encoding', 'gzip'); res.end(zlib.gzipSync('packed')); return; }
+  if (req.url === '/br') { res.setHeader('content-encoding', 'br'); res.end(Buffer.from('CwKAaGVsbG8D', 'base64')); return; }
   if (req.url === '/redirect') { res.writeHead(302, { location: '/echo' }); res.end(); return; }
   if (req.url === '/slow') { res.write('a'); return; }
   res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': ['a=1', 'b=2'] });
@@ -160,6 +161,7 @@ test('fetch', () => serve(async (req, res) => {
   assert.deepEqual(r.headers.getSetCookie(), ['a=1', 'b=2']);
   assert.deepEqual(await r.json(), { method: 'POST', type: 'application/json', body: '{"a":1}' });
   assert.equal(await (await fetch(`${url}/gzip`)).text(), 'packed');
+  assert.equal(await (await fetch(`${url}/br`)).text(), 'hello');
   const to = await fetch(`${url}/redirect`);
   assert.equal(to.redirected, true);
   assert.equal(to.url, `${url}/echo`);

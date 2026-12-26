@@ -69,11 +69,16 @@ runAll({
   },
   async 'pages'() {
     session.defaultSession.setUserAgent('mine/1');
-    const win = new BrowserWindow({ show: false });
+    const script = (name, text) => (fs.writeFileSync(path.join(dir, name), text), path.join(dir, name));
+    session.defaultSession.registerPreloadScript({ type: 'frame', id: 'a', filePath: script('a.js', "require('fs'); globalThis.order = ['a', typeof process];") });
+    const win = new BrowserWindow({ show: false, webPreferences: { preload: script('b.js', "order.push('b', typeof process)") } });
+    session.defaultSession.unregisterPreloadScript('a');
+    assert.deepStrictEqual(session.defaultSession.getPreloadScripts(), []);
     fs.writeFileSync(path.join(dir, 'page.html'), '<p>x');
     await win.loadFile(path.join(dir, 'page.html'));
     const get = (path, options = {}) => win.webContents.executeJavaScript(`fetch(${JSON.stringify(url + path)}, ${JSON.stringify(options)}).then((r) => r.text())`);
     assert.strictEqual(await win.webContents.executeJavaScript('navigator.userAgent'), 'mine/1');
+    assert.deepStrictEqual(await win.webContents.executeJavaScript('[...order, typeof process]'), ['a', 'object', 'b', 'object', 'undefined']);
     await get('/a');
     assert.strictEqual(last().headers.cookie, undefined);
     assert.strictEqual(last().headers['user-agent'], 'mine/1');

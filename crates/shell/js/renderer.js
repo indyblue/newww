@@ -76,5 +76,5 @@ module.exports = {
   },
 };
 // In Electron, windows have these too.
-Object.defineProperties(module.exports, Object.fromEntries(['shell', 'nativeImage'].map((k) => [k, { get: () => module.exports.remote[k], enumerable: true }])));
+Object.defineProperties(module.exports, Object.fromEntries(['shell', 'nativeImage', 'crashReporter'].map((k) => [k, { get: () => module.exports.remote[k], enumerable: true }])));
 
