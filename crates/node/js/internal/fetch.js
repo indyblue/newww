@@ -324,4 +324,4 @@ function transfer(req, sent, body, cookies) {
     signal.addEventListener('abort', onAbort);
   });
 }
-module.exports = { fetch, fetchWith, Headers, Request, Response };
+module.exports = { fetch, fetchWith, extract, Headers, Request, Response };

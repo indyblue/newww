@@ -1,8 +1,9 @@
 //! Text and binary encodings: `TextEncoder`, `TextDecoder`, `atob`, `btoa`, base64 and hex.
 
+use encoding_rs::{DecoderResult, Encoding};
 use crate::util::{bytes_arg, dom_exception, string_arg, uint8_array, utf8, with_bytes, with_bytes_mut};
 use nw_js::{Args, CONFIG, Context, Host, I, JsResult, JsStr, Object, Sym, Value};
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -83,25 +84,30 @@ pub fn utf16_to_js(b: &[u8], big_endian: bool) -> JsStr {
     JsStr::from_utf16_vec(b.as_chunks::<2>().0.iter().map(|c| f(*c)).collect())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Enc {
-    Utf8,
-    Utf16Le,
-    Utf16Be,
-    /// windows-1252, which the web also uses for "latin1".
-    Win1252,
+/// Text in the encoding that a web page or server gives a label for. `None` if there is no such.
+pub fn decode_labelled(b: &[u8], label: &str) -> Option<String> {
+    Some(Encoding::for_label(label.as_bytes())?.decode(b).0.into_owned())
 }
-const WIN1252_HIGH: [u16; 32] = [
-    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F, 0x90,
-    0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
-];
 
 struct Decoder {
-    enc: Enc,
+    encoding: &'static Encoding,
     fatal: bool,
     ignore_bom: bool,
-    pending: RefCell<Vec<u8>>,
-    bom_done: Cell<bool>,
+    /// While there is more to come.
+    state: RefCell<Option<encoding_rs::Decoder>>,
+}
+/// `None` if something is wrong and must not be.
+fn run(d: &mut encoding_rs::Decoder, b: &[u8], last: bool, fatal: bool) -> Option<String> {
+    let mut out = String::new();
+    if fatal {
+        out.reserve(d.max_utf8_buffer_length_without_replacement(b.len())?);
+        let (result, _) = d.decode_to_string_without_replacement(b, &mut out, last);
+        (result == DecoderResult::InputEmpty).then_some(out)
+    } else {
+        out.reserve(d.max_utf8_buffer_length(b.len())?);
+        let _ = d.decode_to_string(b, &mut out, last);
+        Some(out)
+    }
 }
 impl Host for Decoder {
     fn class_name(&self) -> &'static str {
@@ -127,43 +133,22 @@ fn decode(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         Value::Object(o) => ctx.get(o, "stream")?.truthy(),
         _ => false,
     };
-    let mut b = d.pending.take();
-    if !args.at(0).is_undefined() {
-        let Some(()) = with_bytes(args.at(0), |x| b.extend_from_slice(x)) else {
-            return Err(ctx.type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'"));
-        };
-    }
-    if stream {
-        let tail = match d.enc {
-            Enc::Utf8 => incomplete_tail(&b),
-            Enc::Win1252 => 0,
-            _ => b.len() % 2,
-        };
-        *d.pending.borrow_mut() = b.split_off(b.len() - tail);
-    }
-    if d.fatal && d.enc == Enc::Utf8 && std::str::from_utf8(&b).is_err() {
-        return Err(ctx.type_error("The encoded data was not valid for encoding utf-8"));
-    }
-    let mut s = match d.enc {
-        Enc::Utf8 => utf8_to_js(&b),
-        Enc::Win1252 => JsStr::from_utf16_vec(
-            b.iter().map(|&c| if (0x80..0xA0).contains(&c) { WIN1252_HIGH[c as usize - 0x80] } else { c as u16 }).collect(),
-        ),
-        e => {
-            let s = utf16_to_js(&b, e == Enc::Utf16Be);
-            if b.len() % 2 == 1 { s.concat(&JsStr::from("\u{FFFD}")) } else { s }
-        }
+    let mut state = d.state.take().unwrap_or_else(|| match d.ignore_bom {
+        true => d.encoding.new_decoder_without_bom_handling(),
+        false => d.encoding.new_decoder_with_bom_removal(),
+    });
+    let mut run = |b: &[u8]| run(&mut state, b, !stream, d.fatal);
+    let text = if args.at(0).is_undefined() { Some(run(&[])) } else { with_bytes(args.at(0), run) };
+    let Some(text) = text else {
+        return Err(ctx.type_error("The provided value is not of type '(ArrayBuffer or ArrayBufferView)'"));
     };
-    if !d.bom_done.get() && !s.is_empty() {
-        if !d.ignore_bom && s.at(0) == 0xFEFF {
-            s = s.substring(1, s.len());
-        }
-        d.bom_done.set(true);
+    let Some(text) = text else {
+        return Err(ctx.type_error(&format!("The encoded data was not valid for encoding {}", d.encoding.name().to_ascii_lowercase())));
+    };
+    if stream {
+        *d.state.borrow_mut() = Some(state);
     }
-    if !stream {
-        d.bom_done.set(false);
-    }
-    Ok(s.into())
+    Ok(JsStr::from(&*text).into())
 }
 
 /// `isomorphic decode`: each byte becomes one code unit.
@@ -234,12 +219,8 @@ pub(crate) fn install(ctx: &mut Context) {
             Value::Undefined => "utf-8".to_string(),
             v => string_arg(ctx, v)?,
         };
-        let enc = match label.trim().to_ascii_lowercase().as_str() {
-            "utf-8" | "utf8" | "unicode-1-1-utf-8" => Enc::Utf8,
-            "utf-16le" | "utf-16" | "ucs-2" | "utf16le" => Enc::Utf16Le,
-            "utf-16be" => Enc::Utf16Be,
-            "latin1" | "iso-8859-1" | "windows-1252" | "ascii" | "us-ascii" | "l1" | "cp1252" => Enc::Win1252,
-            _ => return Err(ctx.range_error(&format!("The encoding label provided ('{label}') is invalid."))),
+        let Some(encoding) = Encoding::for_label_no_replacement(label.as_bytes()) else {
+            return Err(ctx.range_error(&format!("The encoding label provided ('{label}') is invalid.")));
         };
         let (mut fatal, mut ignore_bom) = (false, false);
         if let Value::Object(o) = args.at(1) {
@@ -247,20 +228,12 @@ pub(crate) fn install(ctx: &mut Context) {
             ignore_bom = ctx.get(o, "ignoreBOM")?.truthy();
         }
         let proto = ctx.proto_from_ctor(nt, I::ObjectP)?;
-        let d = Decoder { enc, fatal, ignore_bom, pending: RefCell::default(), bom_done: Cell::new(false) };
+        let d = Decoder { encoding, fatal, ignore_bom, state: RefCell::default() };
         Ok(ctx.new_host(d, proto).into())
     }, I::ObjectP, None);
     ctx.def(&p, Sym::ToStringTag, "TextDecoder", CONFIG);
     ctx.method(&p, "decode", 0, decode);
-    ctx.getter(&p, "encoding", |ctx, this, _| {
-        Ok(match decoder(ctx, this)?.enc {
-            Enc::Utf8 => "utf-8",
-            Enc::Utf16Le => "utf-16le",
-            Enc::Utf16Be => "utf-16be",
-            Enc::Win1252 => "windows-1252",
-        }
-        .into())
-    });
+    ctx.getter(&p, "encoding", |ctx, this, _| Ok(JsStr::from(&*decoder(ctx, this)?.encoding.name().to_ascii_lowercase()).into()));
     ctx.getter(&p, "fatal", |ctx, this, _| Ok(decoder(ctx, this)?.fatal.into()));
     ctx.getter(&p, "ignoreBOM", |ctx, this, _| Ok(decoder(ctx, this)?.ignore_bom.into()));
     let g = ctx.global();
