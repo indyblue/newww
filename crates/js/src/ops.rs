@@ -27,6 +27,8 @@ struct ForIn {
     keys: RefCell<Vec<PropKey>>,
     pos: Cell<usize>,
     seen: RefCell<HashSet<PropKey>>,
+    /// Layout at the start of a plain object, which then lists the keys instead of `keys`.
+    shape: Option<Rc<Shape>>,
 }
 impl Host for ForIn {
     fn trace(&self, t: &mut Tracer) {
@@ -542,11 +544,13 @@ impl Context {
 
     pub(crate) fn for_in_start(&mut self, v: &Value) -> JsResult<Object> {
         let cur = if v.is_nullish() { None } else { Some(self.to_object(v)?) };
+        let shape = cur.as_ref().and_then(Object::for_in_shape);
         let keys = match &cur {
-            Some(o) => self.own_keys(o)?,
-            None => Vec::new(),
+            Some(o) if shape.is_none() => self.own_keys(o)?,
+            _ => Vec::new(),
         };
         let state = ForIn {
+            shape,
             cur: RefCell::new(cur),
             keys: RefCell::new(keys),
             pos: Cell::new(0),
@@ -556,6 +560,20 @@ impl Context {
     }
     pub(crate) fn for_in_next(&mut self, e: &Value) -> JsResult<Option<Value>> {
         let Some(s) = e.as_object().and_then(|o| o.host::<ForIn>()) else { return Ok(None) };
+        if let (Some(shape), Some(cur)) = (&s.shape, &*s.cur.borrow()) {
+            let same = Rc::ptr_eq(shape, &cur.0.d.borrow().shape);
+            while let Some(p) = shape.props.get(s.pos.get()) {
+                s.pos.set(s.pos.get() + 1);
+                if let Some((a, flags)) = p
+                    && a.is_string()
+                    && let Some(flags) = if same { Some(*flags) } else { cur.raw_flags(&PropKey::Atom(a.clone())) }
+                    && flags & ENUMERABLE != 0
+                {
+                    return Ok(Some(a.as_str().clone().into()));
+                }
+            }
+            return Ok(None);
+        }
         loop {
             let Some(cur) = s.cur.borrow().clone() else { return Ok(None) };
             let i = s.pos.get();

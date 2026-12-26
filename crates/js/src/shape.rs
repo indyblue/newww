@@ -30,6 +30,8 @@ pub(crate) struct Shape {
     /// Open-addressed index into `props`, when there are more than `LINEAR_MAX`.
     table: Vec<u32>,
     dead: usize,
+    /// Id for which no property was found to be visible to `for-in`.
+    hidden: Cell<u64>,
     transitions: RefCell<Vec<(Atom, u8, Rc<Shape>)>>,
 }
 
@@ -51,6 +53,7 @@ impl Shape {
             props: Vec::new(),
             table: Vec::new(),
             dead: 0,
+            hidden: Cell::new(0),
             transitions: RefCell::new(Vec::new()),
         }
     }
@@ -78,6 +81,18 @@ impl Shape {
             }
             i = (i + 1) & mask;
         }
+    }
+
+    /// Whether `for-in` would visit a property.
+    pub fn any_enumerable(&self) -> bool {
+        let id = self.id.get();
+        if self.hidden.get() != id {
+            if self.props.iter().flatten().any(|(a, f)| f & ENUMERABLE != 0 && a.is_string()) {
+                return true;
+            }
+            self.hidden.set(id);
+        }
+        false
     }
 
     /// Whether this layout belongs to one object, which edits it in place.
@@ -123,6 +138,7 @@ impl Shape {
             props: self.props.clone(),
             table: self.table.clone(),
             dead: self.dead,
+            hidden: Cell::new(0),
             transitions: RefCell::new(Vec::new()),
         }
     }

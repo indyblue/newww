@@ -504,6 +504,15 @@ impl Object {
         out
     }
 
+    /// The layout, if it lists all that a `for-in` loop visits.
+    pub(crate) fn for_in_shape(&self) -> Option<Rc<Shape>> {
+        let d = self.0.d.borrow();
+        let plain = matches!(self.0.kind, Kind::Ordinary)
+            && matches!(&d.elems, Elems::Dense(v) if v.is_empty())
+            && d.proto.as_ref().is_none_or(Object::nothing_enumerable);
+        plain.then(|| d.shape.clone())
+    }
+
     /// Whether plain objects all the way up the prototype chain have no enumerable properties,
     /// like the built-in prototypes. False when unsure.
     pub(crate) fn nothing_enumerable(&self) -> bool {
@@ -515,7 +524,7 @@ impl Object {
                 Elems::Dense(v) => v.is_empty(),
                 Elems::Sparse(m) => m.is_empty(),
             };
-            if !plain || !empty || d.shape.props.iter().flatten().any(|(a, f)| f & ENUMERABLE != 0 && a.is_string()) {
+            if !plain || !empty || d.shape.any_enumerable() {
                 return false;
             }
             o = d.proto.clone();

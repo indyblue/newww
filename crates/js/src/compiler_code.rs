@@ -283,7 +283,7 @@ impl Compiler<'_> {
                         self.emit(Op::GetBind(v));
                         self.expr(t)?;
                         self.emit(Op::StrictEq);
-                        self.emit(Op::JumpIf(*l));
+                        self.jump_if(*l);
                     }
                 }
                 let default = cases.iter().position(|c| c.test.is_none());
@@ -1158,8 +1158,18 @@ impl Compiler<'_> {
             _ => {}
         }
         self.expr(e)?;
-        self.emit(Op::JumpIf(target));
+        self.jump_if(target);
         Ok(())
+    }
+    /// Jumps when the value on the stack is truthy.
+    fn jump_if(&mut self, target: Label) {
+        let fused = match self.last_op() {
+            Some(Op::StrictEq) => Op::JumpNotStrictNe(target),
+            Some(Op::StrictNe) => Op::JumpNotStrictEq(target),
+            _ => return self.emit(Op::JumpIf(target)),
+        };
+        self.f().ops.pop();
+        self.emit(fused);
     }
 
     fn expr(&mut self, e: &Expr) -> Res {
@@ -1348,6 +1358,13 @@ impl Compiler<'_> {
         while let ExprKind::Binary(op, a, b) = &cur.kind {
             spine.push((*op, &**b, cur.pos));
             cur = a;
+        }
+        // `'x' == y` compares like `y == 'x'`, which can use the constant in place.
+        if let Some((op, b, _)) = spine.last_mut()
+            && matches!(op, BinaryOp::Eq | BinaryOp::StrictEq | BinaryOp::Ne | BinaryOp::StrictNe)
+            && matches!(cur.kind, ExprKind::String(_) | ExprKind::Number(_) | ExprKind::Null)
+        {
+            std::mem::swap(&mut cur, b);
         }
         self.expr(cur)?;
         for (op, b, pos) in spine.into_iter().rev() {
