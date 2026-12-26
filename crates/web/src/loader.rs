@@ -75,7 +75,7 @@ pub fn fetch_here(url: &str, user_agent: &str) -> Option<Result<Vec<u8>, String>
 }
 /// Reads a resource right away: from its URL, over HTTP, or through the embedder.
 pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
-    fetch_here(url, &hooks.user_agent).unwrap_or_else(|| hooks.shell.load(url))
+    fetch_here(url, &hooks.user_agent()).unwrap_or_else(|| hooks.shell.load(url))
 }
 /// [`fetch`] for something in the page, which a debugger may want to know about.
 pub fn fetch_as(kind: &'static str, hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
@@ -413,7 +413,7 @@ impl Shared {
     }
     /// Reads on the thread pool. Everything that waits continues afterwards.
     fn read_later(&self, kind: &'static str, url: &str, done: impl FnOnce(&Rc<Shared>, &mut Context, &str, Result<Vec<u8>, String>) + 'static) {
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
         let (u, request) = (url.clone(), self.hooks.request_begins(&url, kind));
         self.resources.event_loop.spawn_blocking(
             move || read_remote(&u, &agent),

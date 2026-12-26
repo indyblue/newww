@@ -111,7 +111,7 @@ impl Resources {
         self.images.borrow_mut().insert(url.to_owned(), Picture::Loading);
         let bytes = if is_remote(url) { None } else { Some(fetch_as("Image", &self.hooks, url)) };
         let request = if bytes.is_none() { self.hooks.request_begins(url, "Image") } else { None };
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
         let u = url.clone();
         self.event_loop.spawn_blocking(
             move || match bytes {
@@ -201,7 +201,7 @@ impl nw_layout::Resources for Resources {
             return fetch_as("Font", &self.hooks, &absolute).ok();
         }
         let request = self.hooks.request_begins(&absolute, "Font");
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
         self.event_loop.spawn_blocking(
             move || read_remote(&absolute, &agent),
             move |ctx, r| {

@@ -227,6 +227,7 @@ impl Window {
             "load" => self.page.load(&text),
             "load-html" => self.page.load_html(&text, a.at(1).str().unwrap_or("about:blank")),
             "reload" => self.page.reload(),
+            "user-agent" => self.page.set_user_agent(&text),
             "ipc" => {
                 if let Data::Message(m) = a.take(1) {
                     self.page.message(&text, m);
@@ -238,6 +239,10 @@ impl Window {
                 }
             }
             "eval" => self.page.eval(&text, Box::new(|r| respond(answer, r))),
+            "debug" => {
+                crate::debugger::attach(self.id, pair.0, self.page.target(), self.main.clone());
+                respond(answer, Ok(Data::Null));
+            }
             "insert-css" => {
                 let key = self.page.insert_css(&text);
                 respond(answer, Ok((key as f64).into()));
@@ -334,6 +339,11 @@ impl Window {
             "popup" => {
                 let at = (a.at(1).num().unwrap_or(self.pointer.0 as f64), a.at(2).num().unwrap_or(self.pointer.1 as f64));
                 self.open_menu(Item::list(a.at(0)), at.0 as f32, at.1 as f32, 0.0, None, Purpose::Ask(answer));
+            }
+            "close-popup" => {
+                if matches!(self.menu, Some((_, Purpose::Ask(_)))) {
+                    self.close_menu();
+                }
             }
             "show" => {
                 self.host.show(flag);

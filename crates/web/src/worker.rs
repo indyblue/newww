@@ -30,7 +30,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     });
     let page = l.handle();
     let agent = match ctx.data::<Shared>() {
-        Some(s) => s.hooks.user_agent.clone(),
+        Some(s) => s.hooks.user_agent(),
         None => ctx.data::<Agent>().map(|a| a.0.clone()).unwrap_or_default(),
     };
     let g = ctx.global();

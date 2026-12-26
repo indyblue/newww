@@ -221,7 +221,7 @@ fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 
 fn network<R>(ctx: &mut Context, f: impl FnOnce(&crate::devtools::Network, &mut Context) -> R) -> Option<R> {
     let s = ctx.data::<Shared>()?;
-    s.hooks.network.as_ref().map(|n| f(n, ctx))
+    s.hooks.network.get().map(|n| f(n, ctx))
 }
 
 const NATIVE: Methods = &[
@@ -308,7 +308,7 @@ const NATIVE: Methods = &[
 ];
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
-    globals(ctx, if s.hooks.network.is_some() { &[] } else { &["socket"] });
+    globals(ctx, if s.hooks.network.get().is_some() { &[] } else { &["socket"] });
     members(ctx, &s.proto("Document"), "xpath", "createExpression createNSResolver evaluate", "");
     members(ctx, &s.proto("Document"), "animate", "getAnimations", "timeline");
     members(ctx, &s.proto("Document"), "platform", "startViewTransition", "");

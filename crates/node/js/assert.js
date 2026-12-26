@@ -54,14 +54,36 @@ function fail(message, o) {
   throw new AssertionError({ ...o, message });
 }
 
+/** The source of the failed call to `fn`, as `assert.ok(a === b)` says more than `false`. */
+function callText(e) {
+  const m = /\(?((?:file:\/\/)?\/[^()]*?):(\d+):(\d+)\)?$/m.exec(String(e.stack).split('\n').find((l) => /^\s+at /.test(l) && !l.includes('node:')) ?? '');
+  if (!m) return undefined;
+  try {
+    const text = require('fs').readFileSync(m[1].startsWith('file:') ? new URL(m[1]) : m[1], 'utf8').split('\n').slice(m[2] - 1).join('\n');
+    // The place is that of the parenthesis, or of `ok` in `assert.ok()`.
+    const from = text.slice(0, m[3] - 1).search(/[\w$.]+\s*$/);
+    if (from < 0) return undefined;
+    // Up to the matching parenthesis; those in strings and the like may mislead.
+    for (let i = text.indexOf('(', from), depth = 0; i < Math.min(text.length, from + 500); i++) {
+      if (text[i] === '(') depth++;
+      else if (text[i] === ')' && --depth === 0) return text.slice(from, i + 1);
+    }
+  } catch { /* Not a file, or translated from TypeScript. */ }
+  return undefined;
+}
+
 function assert(...args) { innerOk(assert, args); }
 function innerOk(fn, args) {
   if (args[0]) return;
   let message = args[1];
   if (args.length === 0) message = 'No value argument passed to `assert.ok()`';
-  else message ??= `The expression evaluated to a falsy value:\n\n  ${fn === assert ? 'assert' : 'assert.ok'}(${inspect(args[0])})\n`;
   if (message instanceof Error) throw message;
-  const e = new AssertionError({ message, actual: args[0], expected: true, operator: '==', stackStartFn: fn });
+  const e = new AssertionError({ message: message ?? '', actual: args[0], expected: true, operator: '==', stackStartFn: fn });
+  if (message == null) {
+    const old = e.stack;
+    e.message = `The expression evaluated to a falsy value:\n\n  ${callText(e) ?? `${fn === assert ? 'assert' : 'assert.ok'}(${inspect(args[0])})`}\n`;
+    e.stack = old.replace(/^.*\n?/, (l) => `${l.trimEnd().replace(/:$/, '')}: ${e.message}\n`);
+  }
   e.generatedMessage = args[1] === undefined;
   throw e;
 }

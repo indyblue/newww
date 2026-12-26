@@ -131,7 +131,7 @@ impl Network {
 
 impl Devtools {
     pub fn network(&self, s: &Rc<Shared>, name: &str, p: &Json) -> Option<Answer> {
-        let n = s.hooks.network.as_ref()?;
+        let n = s.hooks.network.get()?;
         Some(match name {
             "enable" => {
                 n.on.set(true);
@@ -166,7 +166,7 @@ impl Devtools {
     }
     /// Streams, which `loadNetworkResource` made and which have a single piece.
     pub fn io(&self, s: &Rc<Shared>, name: &str, p: &Json) -> Option<Answer> {
-        let n = s.hooks.network.as_ref()?;
+        let n = s.hooks.network.get()?;
         Some(text(p, "handle").and_then(|id| match name {
             "read" => {
                 let r = n.kept(id)?;
@@ -182,14 +182,14 @@ impl Devtools {
         }))
     }
     pub fn stop_network(&self, s: &Shared) {
-        if let Some(n) = &s.hooks.network {
+        if let Some(n) = s.hooks.network.get() {
             n.on.set(false);
             drop((n.events.take(), n.kept.take(), n.document.take()));
         }
     }
     /// The page that `document` was asked for has a context now.
     pub fn network_started(&self, s: &Rc<Shared>, c: &Client) {
-        let Some(n) = &s.hooks.network else { return };
+        let Some(n) = s.hooks.network.get() else { return };
         // Of the old page, which can no longer be told apart.
         n.events.take();
         if let Some((mut r, a)) = n.document.take() {
@@ -201,7 +201,7 @@ impl Devtools {
         self.flush_network(s, c);
     }
     pub fn flush_network(&self, s: &Rc<Shared>, c: &Client) {
-        let Some(n) = &s.hooks.network else { return };
+        let Some(n) = s.hooks.network.get() else { return };
         for (method, mut p) in n.events.take() {
             p["loaderId"] = c.context().to_string().into();
             p["frameId"] = c.frame().into();

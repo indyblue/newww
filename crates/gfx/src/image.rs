@@ -438,10 +438,30 @@ pub fn encode_png(w: u32, h: u32, data: &[u32]) -> Vec<u8> {
     out
 }
 
+/// Encodes premultiplied pixels as JPEG, over black. `quality` goes from 0 to 1.
+pub fn encode_jpeg(w: u32, h: u32, data: &[u32], quality: f32) -> Vec<u8> {
+    let mut out = Vec::new();
+    let bytes: Vec<u8> = data.iter().flat_map(|p| [*p as u8, (p >> 8) as u8, (p >> 16) as u8]).collect();
+    let side = |n: u32| u16::try_from(n).unwrap_or(0);
+    let e = jpeg_encoder::Encoder::new(&mut out, (quality.clamp(0.0, 1.0) * 100.0).round().max(1.0) as u8);
+    // Fails for pictures that are empty or too large for the format.
+    match e.encode(&bytes, side(w), side(h), jpeg_encoder::ColorType::Rgb) {
+        Ok(()) => out,
+        Err(_) => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn jpeg_roundtrip() {
+        let img = decode(&encode_jpeg(16, 8, &[0xff00_80ff; 128], 0.9)).unwrap();
+        let [r, g, b, a] = pixel::unpremul(img.data[20]);
+        assert!((img.w, img.h, a) == (16, 8, 255) && r > 250 && g.abs_diff(128) < 4 && b < 5, "{r} {g} {b}");
+        assert!(encode_jpeg(0, 0, &[], 0.9).is_empty());
+    }
     #[test]
     fn png_roundtrip_and_resize() {
         let px: Vec<u32> = (0..64 * 32).map(|i| if i % 64 < 32 { 0xff00_00ff } else { 0xffff_0000 }).collect();

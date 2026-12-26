@@ -1,5 +1,5 @@
 // The shell's own features, each as one test. Run by tests/js.rs.
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut, shell, MessageChannelMain, MessagePortMain, utilityProcess } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, webFrameMain, nativeTheme, protocol, net, nativeImage, globalShortcut, shell, MessageChannelMain, MessagePortMain, utilityProcess } = require('electron');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const assert = require('assert');
@@ -612,6 +612,12 @@ const tests = {
     assert.match(win.title, /^t$/i);
     const dot = nativeImage.createFromBitmap(Buffer.from([255, 0, 0, 255, 0, 0, 255, 255]), { width: 2, height: 1 });
     assert.deepStrictEqual([dot.getSize(), dot.isEmpty()], [{ width: 2, height: 1 }, false]);
+    assert.deepStrictEqual([...dot.toBitmap()], [255, 0, 0, 255, 0, 0, 255, 255]);
+    assert.deepStrictEqual(nativeImage.createFromBuffer(dot.toJPEG(90)).getSize(), { width: 2, height: 1 });
+    win.resizable = false;
+    assert.deepStrictEqual([win.resizable, win.isResizable(), win.kiosk], [false, false, false]);
+    assert.strictEqual(webFrameMain.fromId(page.mainFrame.processId, page.mainFrame.routingId), page.mainFrame);
+    assert.deepStrictEqual((await net.resolveHost('127.0.0.1')).endpoints, [{ address: '127.0.0.1', family: 'ipv4' }]);
     assert.strictEqual(win.isNormal(), true);
     assert.strictEqual(page.mainFrame.url, page.getURL());
     assert.match(page.getUserAgent(), /Electron\//);
@@ -619,6 +625,10 @@ const tests = {
     assert.deepStrictEqual(app.getRecentDocuments(), []);
     win.setThumbarButtons([]);
     page.setAudioMuted(true);
+    const made = new Promise((resolve) => app.once('web-contents-created', (_e, contents) => resolve(contents)));
+    const child = new Promise((resolve) => page.once('did-create-window', (w, { url }) => resolve([w.webContents, url])));
+    await win.js(`open('about:blank#child', 'name')`).catch(() => {});
+    assert.deepStrictEqual(await child, [await made, 'about:blank#child']);
     page.zoomLevel = 1;
     assert.strictEqual(page.zoomLevel, 1);
     await page.savePage(path.join(dir, 'saved.html'));

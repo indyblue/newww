@@ -57,6 +57,7 @@ pub fn install(ctx: &mut Context, s: &Rc<Shared>) {
         drawn: Cell::new(0),
     });
     s.styles.borrow_mut().keep_sources();
+    s.hooks.network.get_or_init(Default::default);
     let _ = s.devtools.set(d.clone());
     Domains::install(ctx, d);
 }

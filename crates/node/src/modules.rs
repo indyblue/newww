@@ -597,6 +597,7 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let kind = if args.at(2).truthy() { Kind::Import } else { Kind::Require };
             resolve(ctx, &spec, &parent, kind).map(Into::into)
         }),
+        ("hasTypeScript", 0, |_, _, _| Ok(TRANSPILER.get().is_some().into())),
         // (source, file name, names in an outer scope)
         ("compile", 3, |ctx, _, args| {
             let (src, name) = (ctx.to_string(args.at(0))?.to_wtf8(), string_arg(ctx, args.at(1))?);
