@@ -1,5 +1,6 @@
 'use strict';
 // `newww --test`: every file runs in a process of its own, which sends its events along its output.
+const process = require('process');
 const path = require('path');
 const fs = require('fs');
 const { spawn } = require('child_process');

@@ -46,7 +46,7 @@ pub trait Host {
     fn drag(&self, _edge: &str) {}
     /// Where an input method should show its window.
     fn ime_area(&self, _r: nw_gfx::Rect) {}
-    /// Shows the parts of the window that `draw` fills in, given `0RGB` pixels and the width.
+    /// Shows the parts of the window that `draw` fills in, given `ARGB` pixels and the width.
     fn present(&mut self, _w: u32, _h: u32, _damage: &[IRect], _draw: &mut dyn FnMut(&mut [u32])) {}
 }
 
@@ -316,7 +316,7 @@ impl Window {
                 self.frame(true);
                 let mut out = Canvas::new(self.canvas.w, self.full_height());
                 self.compose(&mut out.data);
-                // Back from 0RGB to opaque RGBA.
+                // Back from ARGB to opaque RGBA.
                 for p in &mut out.data {
                     *p = 0xff00_0000 | (*p & 0xff00) | (*p & 0xff) << 16 | (*p >> 16 & 0xff);
                 }
@@ -687,7 +687,7 @@ impl Window {
             match e {
                 PageEvent::Loaded(url, status) => self.emit("loaded", vec![url.into(), (status as f64).into()]),
                 PageEvent::Failed(url, why) => self.emit("load-failed", vec![url.into(), why.into()]),
-                PageEvent::Title(t) => self.emit("title", vec![t.into()]),
+                PageEvent::Title(t) => self.emit("title", vec![t.into(), self.page.history().url.into()]),
                 PageEvent::Console(level, text) => self.emit("console", vec![level.into(), text.into()]),
                 PageEvent::Download(url, name, content) => self.emit("download", vec![url.into(), name.into(), content]),
                 PageEvent::Navigate(url, post) => self.emit("navigate", [url.into()].into_iter().chain(posted(post)).collect()),
@@ -827,7 +827,7 @@ impl Window {
             let c = bar.canvas(&self.fonts, self.state.width as f32, look, on);
             blend(out, w, c, 0, 0);
         }
-        self.canvas.copy_to_0rgb(&mut out[split..], self.canvas.rect());
+        self.canvas.copy_to_argb(&mut out[split..], self.canvas.rect());
         for v in &self.views {
             v.draw(out, w, self.scale, self.bar_height());
         }
@@ -856,7 +856,7 @@ fn respond(to: Option<Answer>, r: Result<Data, String>) {
 struct Detached;
 impl Host for Detached {}
 
-/// Draws premultiplied `c` over `0RGB` pixels.
+/// Draws premultiplied `c` over `ARGB` pixels.
 fn blend(out: &mut [u32], width: usize, c: &Canvas, x: i32, y: i32) {
     let height = out.len() / width.max(1);
     for cy in 0..c.h as i32 {
@@ -876,7 +876,7 @@ fn blend(out: &mut [u32], width: usize, c: &Canvas, x: i32, y: i32) {
             }
             let o = &mut out[ty as usize * width + tx as usize];
             let mix = |src: u32, shift: u32| (src & 0xff) + ((*o >> shift & 0xff) * keep + 127) / 255;
-            *o = mix(p, 16).min(255) << 16 | mix(p >> 8, 8).min(255) << 8 | mix(p >> 16, 0).min(255);
+            *o = mix(p >> 24, 24).min(255) << 24 | mix(p, 16).min(255) << 16 | mix(p >> 8, 8).min(255) << 8 | mix(p >> 16, 0).min(255);
         }
     }
 }
@@ -887,6 +887,7 @@ pub(super) fn color(s: &str) -> Color {
     match hex.len() {
         3 => Color::rgb((v >> 8 & 15) as u8 * 17, (v >> 4 & 15) as u8 * 17, (v & 15) as u8 * 17),
         // Electron writes the alpha first.
+        8 => Color::rgba((v >> 16) as u8, (v >> 8) as u8, v as u8, (v >> 24) as u8),
         _ => Color::rgb((v >> 16) as u8, (v >> 8) as u8, v as u8),
     }
 }

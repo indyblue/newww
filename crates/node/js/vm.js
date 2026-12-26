@@ -1,6 +1,7 @@
 'use strict';
 // Contexts are realms of their own, whose global object has the properties of the object given
 // to `createContext`.
+const { Buffer } = require('buffer');
 const n = native('vm');
 const { codedError, invalidArgType, checkBoolean, checkInteger, checkObject, checkString } = require('internal/errors');
 const contexts = new WeakMap();

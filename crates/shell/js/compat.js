@@ -346,6 +346,9 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
     getFrameRate: () => 60,
     setFrameRate() {},
     frameRate: 60,
+    startDrag() {
+      process.emitWarning('Dragging files out of a window is not supported by newww', 'NotSupportedWarning');
+    },
     startPainting() {},
     stopPainting() {},
     getWebRTCIPHandlingPolicy: () => 'default',

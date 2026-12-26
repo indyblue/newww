@@ -1,5 +1,6 @@
 'use strict';
 // CommonJS: the `Module` class and `require`. Resolution itself is in Rust.
+const process = require('process');
 const m = native('modules');
 const path = require('path');
 const { codedError, invalidArgValue, checkString } = require('internal/errors');
@@ -125,7 +126,7 @@ const pageScope = {
 /** Runs a script whose globals of Node, and those of what it requires, stay out of the page. */
 Module._loadPrivate = (filename) => {
   const root = new Module(filename);
-  root[kScope] = { process, Buffer, global: globalThis };
+  root[kScope] = require('newww/node-globals');
   return Module._load(filename, root, false);
 };
 Module.prototype._compile = function (content, filename) {
@@ -138,7 +139,7 @@ Module._extensions = {
   '.js'(module, filename) {
     if (LOADER_FILE.test(filename)) { module.exports = require('internal/addons').loader(module); return; }
     const src = m.readFile(filename);
-    if (m.isEsm(filename, src)) module.exports = m.importSync(filename);
+    if (m.isEsm(filename, src)) module.exports = m.importSync(filename, !!module[kScope]);
     else module._compile(src, filename);
   },
   '.json'(module, filename) {
@@ -149,7 +150,7 @@ Module._extensions = {
 const LOADER_FILE = /[\\/]node_modules[\\/](bindings|node-gyp-build(-optional-packages)?)[\\/]/;
 // An ES module that default-exports for CommonJS users says so with this export.
 const importSync = m.importSync;
-m.importSync = (f) => { const ns = importSync(f); return Object.hasOwn(ns, 'module.exports') ? ns['module.exports'] : ns; };
+m.importSync = (f, preload) => { const ns = importSync(f, preload); return Object.hasOwn(ns, 'module.exports') ? ns['module.exports'] : ns; };
 
 function makeRequire(module) {
   const require = (id) => module.require(id);

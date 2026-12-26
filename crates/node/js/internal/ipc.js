@@ -2,6 +2,8 @@
 // Messages between `child_process.fork` and its child, over a Unix socket whose path the child
 // finds in its environment. They are lines of JSON, or with `serialization: 'advanced'`, structured
 // clones after their length. A path for those starts with `ADVANCED`.
+const { Buffer } = require('buffer');
+const process = require('process');
 const { codedError, invalidArgType, checkFunction, checkObject } = require('internal/errors');
 const VARIABLE = 'NEWWW_IPC', ADVANCED = 'advanced:';
 const nextTick = (f, ...a) => native('timers').nextTick(f, ...a);

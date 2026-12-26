@@ -454,7 +454,11 @@ pub fn without_shebang(src: &[u8]) -> Vec<u8> {
 }
 
 /// The loader for `import`. Install with [`install`].
-struct Loader;
+#[derive(Clone, Copy)]
+pub struct Loader {
+    /// For the preload scripts of a window: modules get Node's globals, which the window lacks.
+    pub preload: bool,
+}
 impl ModuleLoader for Loader {
     fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String> {
         let name = resolve(ctx, &specifier.to_string(), &referrer_path(referrer), Kind::Import)?;
@@ -495,11 +499,14 @@ impl ModuleLoader for Loader {
             Format::Json => Ok(ModuleSource::Json(src)),
             // Runs the module now, so that its exports are known when linking.
             Format::CommonJs | Format::Addon => {
-                let load = builtin::require_member(ctx, "module", "_loadFile")?;
+                let load = builtin::require_member(ctx, "module", if self.preload { "_loadPrivate" } else { "_loadFile" })?;
                 let exports = ctx.call(&load, &Value::Undefined, &[path.into()])?;
                 synthetic(ctx, exports)
             }
         }
+    }
+    fn ambient_imports(&self, _name: &str) -> Option<(&str, &[&str])> {
+        self.preload.then_some(("newww/node-globals", &["process", "Buffer", "global"]))
     }
     fn meta(&self, ctx: &mut Context, name: &str, meta: &Object) -> JsResult<()> {
         let path = name.split(['?', '#']).next().unwrap_or(name);
@@ -563,18 +570,22 @@ fn data_module(ctx: &mut Context, url: &str) -> JsResult<ModuleSource> {
 
 /// The module loader, for use inside another one.
 pub fn loader() -> Rc<dyn ModuleLoader> {
-    Rc::new(Loader)
+    Rc::new(Loader { preload: false })
 }
 /// Makes `import` work in this context. Also used by `require`.
 pub fn install(ctx: &mut Context) {
-    ctx.loader = Some(Rc::new(Loader));
+    ctx.loader = Some(loader());
 }
 
 /// Imports a module for `require`. Runs microtasks to find out how it went; fails when the
 /// module waits for anything else, that is, uses top-level await.
-fn import_sync(ctx: &mut Context, path: &str) -> JsResult<Object> {
+///
+/// In a page, another loader goes by URLs. The modules of a preload script are none of the
+/// page's: they have paths for names, by which that loader knows them.
+fn import_sync(ctx: &mut Context, path: &str, preload: bool) -> JsResult<Object> {
     use nw_js::promise::PromiseState;
-    let p = ctx.import_module(path, path)?;
+    let name = if preload { path.to_owned() } else { path_to_file_url(path) };
+    let p = ctx.import_module(&name, &name)?;
     // The outcome is reported here, so a rejection counts as handled.
     ctx.promise_then(&p, None, None);
     ctx.run_jobs()?;
@@ -643,7 +654,8 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         }),
         ("importSync", 1, |ctx, _, args| {
             let path = string_arg(ctx, args.at(0))?;
-            import_sync(ctx, &path).map(Into::into)
+            let preload = args.at(1).truthy();
+            import_sync(ctx, &path, preload).map(Into::into)
         }),
         ("isBuiltin", 1, |ctx, _, args| {
             let name = string_arg(ctx, args.at(0))?;

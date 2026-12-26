@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const { checkFunction } = require('internal/errors');
 const channels = new Map();
 class Channel {

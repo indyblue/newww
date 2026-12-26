@@ -1,4 +1,5 @@
 'use strict';
+const { Buffer } = require('buffer');
 const qsEscape = (s) => encodeURIComponent(typeof s === 'string' ? s : typeof s === 'object' ? String(s) : `${s}`);
 const unescapeBuffer = (s) => {
   const out = [];

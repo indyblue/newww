@@ -1,4 +1,6 @@
 'use strict';
+const { Buffer } = require('buffer');
+const process = require('process');
 const n = native('child');
 const p = native('process');
 const isPipe = Symbol.for('newww.pipe');

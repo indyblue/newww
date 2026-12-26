@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const n = native('zlib');
 const { Transform } = require('stream');
 const { codedError, invalidArgType, outOfRange, checkFunction, checkInteger } = require('internal/errors');

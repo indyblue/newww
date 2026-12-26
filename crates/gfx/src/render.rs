@@ -42,8 +42,9 @@ impl Canvas {
     pub fn to_jpeg(&self, quality: f32) -> Vec<u8> {
         crate::image::encode_jpeg(self.w, self.h, &self.data, quality)
     }
-    /// Copies a region into a `0RGB` buffer of the same size, the layout softbuffer wants.
-    pub fn copy_to_0rgb(&self, out: &mut [u32], r: IRect) {
+    /// Copies a region into an `ARGB` buffer of the same size. Softbuffer wants that layout, and
+    /// only transparent windows make use of the alpha.
+    pub fn copy_to_argb(&self, out: &mut [u32], r: IRect) {
         let r = r.intersect(&self.rect());
         if r.is_empty() {
             return;
@@ -52,7 +53,7 @@ impl Canvas {
             let row = y * self.w as usize;
             let (a, b) = (row + r.x0 as usize, row + r.x1 as usize);
             for (o, &p) in out[a..b].iter_mut().zip(&self.data[a..b]) {
-                *o = (p & 0xff00) | (p & 0xff) << 16 | (p >> 16 & 0xff);
+                *o = (p & 0xff00_ff00) | (p & 0xff) << 16 | (p >> 16 & 0xff);
             }
         }
     }

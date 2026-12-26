@@ -245,6 +245,8 @@ class WebContents extends EventEmitter {
   #win;
   #url = '';
   #title = '';
+  /** Titles of the pages that were here, by address. */
+  #titles = new Map();
   #openHandler = null;
   #notifications = new Map();
   #loads = [];
@@ -311,8 +313,8 @@ class WebContents extends EventEmitter {
   get navigationHistory() {
     const go = (n) => this.#op('go', n);
     const entry = (i) => {
-      const { index, urls } = this.#history;
-      return i in urls ? { url: urls[i], title: i === index ? this.#title : '' } : null;
+      const { urls } = this.#history;
+      return i in urls ? { url: urls[i], title: this.#titles.get(urls[i]) ?? '' } : null;
     };
     const canGo = (n) => this.#history.index + n in this.#history.urls;
     return {
@@ -407,7 +409,7 @@ class WebContents extends EventEmitter {
     return this.#win;
   }
   static getAllWebContents() {
-    return BrowserWindow.getAllWindows().map((w) => w.webContents);
+    return [...windows.values()].filter((w) => w._view || !w._internal).map((w) => w.webContents);
   }
   static getFocusedWebContents() {
     return focused?.webContents ?? null;
@@ -514,7 +516,10 @@ class WebContents extends EventEmitter {
         const inPage = this.#url && document === this.#history.document && urls[index] !== this.#url;
         this.#history = { index, urls, document };
         this.#url = urls[index];
-        if (inPage) this.emit('did-navigate-in-page', {}, this.#url, true);
+        if (inPage) {
+          this.#titles.set(this.#url, this.#title);
+          this.emit('did-navigate-in-page', {}, this.#url, true);
+        }
         break;
       }
       case 'context-menu': {
@@ -526,6 +531,7 @@ class WebContents extends EventEmitter {
       }
       case 'title':
         this.#title = args[0];
+        this.#titles.set(args[1], args[0]);
         if (emitCancelable(this.#win, 'page-title-updated', args[0])) this.#win.setTitle(args[0]);
         this.emit('page-title-updated', {}, args[0]);
         break;
@@ -587,6 +593,7 @@ for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: '
 class BrowserWindow extends EventEmitter {
   #parent;
   #background;
+  #transparent;
   #enabled = true;
   #content;
   #fixed = {};
@@ -602,12 +609,16 @@ class BrowserWindow extends EventEmitter {
     super();
     if (!ready) throw new Error('Cannot create BrowserWindow before app is ready');
     const web = options.webPreferences ?? {};
-    // Title bars belong to the window manager here: all or nothing.
-    const frame = options.frame !== false && !String(options.titleBarStyle ?? 'default').startsWith('hidden');
+    if (web.offscreen) process.emitWarning('Off-screen rendering is not supported by newww: the window is an ordinary one', 'NotSupportedWarning');
+    // Title bars belong to the window manager here: all or nothing. Its bar stays if the buttons are wanted.
+    const plain = options.frame !== false && !String(options.titleBarStyle ?? 'default').startsWith('hidden');
+    const frame = plain || (options.frame !== false && !!options.titleBarOverlay);
     this.#parent = options.parent ?? null;
-    this.#background = String(options.backgroundColor ?? '#ffffff');
+    // Softbuffer has no alpha on Wayland, where clear parts would be black.
+    this.#transparent = !!options.transparent && !process.env.WAYLAND_DISPLAY;
+    this.#background = this.#color(options.backgroundColor ?? (this.#transparent ? '#00000000' : '#ffffff'));
     this.#fixed = { resizable: options.resizable !== false, alwaysOnTop: !!options.alwaysOnTop, modal: !!options.modal, min: [options.minWidth ?? 0, options.minHeight ?? 0], max: [options.maxWidth ?? 0, options.maxHeight ?? 0] };
-    this.#menuShown = { on: frame && !options.autoHideMenuBar, auto: frame && !!options.autoHideMenuBar };
+    this.#menuShown = { on: plain && !options.autoHideMenuBar, auto: plain && !!options.autoHideMenuBar };
     this.id = nextId++;
     this.#title = String(options.title ?? app.name);
     this.#state = {
@@ -626,6 +637,7 @@ class BrowserWindow extends EventEmitter {
     ui.op(this.id, 'create', {
       ...options,
       title: this.#title,
+      backgroundColor: this.#background,
       parent: options.parent?.id,
       frame,
       icon: imageFile(options.icon),
@@ -887,8 +899,12 @@ class BrowserWindow extends EventEmitter {
     return this.#background;
   }
   setBackgroundColor(color) {
-    this.#background = String(color);
-    this.#op('background', String(color));
+    this.#background = this.#color(color);
+    this.#op('background', this.#background);
+  }
+  /** Only transparent windows can have a colour with alpha, which comes first: `#80ffffff`. */
+  #color(color) {
+    return this.#transparent ? String(color) : String(color).replace(/^#..(?=.{6}$)/, '#');
   }
   setMenu(menu) {
     this.#menu = menu ?? null;
@@ -1350,8 +1366,7 @@ function open(target) {
 }
 const shell = {
   async openExternal(url) {
-    if (!/^(https?|mailto):/i.test(url)) throw new Error(`Refusing to open '${url}'`);
-    await open(url);
+    await open(new URL(url).href);
   },
   openPath: (p) => open(path.resolve(p)).then(() => '', (e) => e.message),
   showItemInFolder: (p) => void open(path.dirname(path.resolve(p))).catch(() => {}),

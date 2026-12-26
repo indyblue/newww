@@ -1,4 +1,5 @@
 'use strict';
+const { Buffer } = require('buffer');
 const fs = require('fs');
 const { ops, runPromise, cp, toPath, options, dirOptions, kFd } = fs[Symbol.for('newww.fs')];
 const { codedError, AbortError, checkInteger, checkObject, checkOneOf } = require('internal/errors');

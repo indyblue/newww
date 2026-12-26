@@ -79,15 +79,18 @@ declare module 'newww' {
     show?: boolean;
     /** Without a frame, pages mark what moves the window with `-webkit-app-region: drag`. */
     frame?: boolean;
-    /** `hidden` is the same as `frame: false`. */
+    /** `hidden` is the same as `frame: false`, unless `titleBarOverlay` asks for the buttons of the window. */
     titleBarStyle?: 'default' | 'hidden';
+    /** Keeps the title bar of the window manager, which has them. */
+    titleBarOverlay?: boolean | { color?: string; symbolColor?: string; height?: number };
     /** The Alt key shows the menu bar. */
     autoHideMenuBar?: boolean;
     resizable?: boolean;
     fullscreen?: boolean;
     alwaysOnTop?: boolean;
+    /** Needs a compositor; not on Wayland yet. */
     transparent?: boolean;
-    /** `#rgb`, `#rrggbb` or `#aarrggbb`. */
+    /** `#rgb`, `#rrggbb`, or with `transparent` also `#aarrggbb`. */
     backgroundColor?: string;
     parent?: BrowserWindow;
     webPreferences?: WebPreferences;
@@ -688,7 +691,7 @@ declare module 'newww' {
   };
 
   export const shell: {
-    /** http, https and mailto only. */
+    /** Any address the desktop has a program for, also `file:`. Check addresses that come from a page. */
     openExternal(url: string): Promise<void>;
     /** Resolves to an error message, or an empty string. */
     openPath(path: string): Promise<string>;

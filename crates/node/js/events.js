@@ -55,7 +55,7 @@ P.emit = function emit(type, ...args) {
 };
 function capture(self, r, type, args) {
   if (typeof r.then !== 'function') return;
-  r.then(undefined, (e) => process.nextTick(() => {
+  r.then(undefined, (e) => require('process').nextTick(() => {
     if (typeof self[rejection] === 'function') return self[rejection](e, type, ...args);
     const old = self[kCapture];
     // A failing error handler must not come back here.
@@ -78,7 +78,7 @@ function add(self, type, f, front) {
     const w = new Error(`Possible EventEmitter memory leak detected. ${list.length} ${String(type)} listeners added to ${require('internal/inspect').inspect(self, { depth: -1 })}. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`);
     w.name = 'MaxListenersExceededWarning';
     Object.assign(w, { emitter: self, type, count: list.length });
-    process.emitWarning?.(w);
+    require('process').emitWarning?.(w);
   }
   return self;
 }

@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const path = require('path');
 const fs = require('fs');
 /** Alternatives of `{a,b}` and `{1..3}`. */

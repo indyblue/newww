@@ -1,5 +1,6 @@
 'use strict';
 // Node streams over the native pipe binding.
+const { Buffer } = require('buffer');
 const p = native('pipe');
 const { Duplex, Readable, Writable } = require('stream');
 const refs = (stream, pipe) => {
