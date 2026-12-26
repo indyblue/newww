@@ -291,6 +291,9 @@ function functionBase(v, name, tag) {
 function formatError(err, name, tag, ctx, keys) {
   const ename = err.name != null ? String(err.name) : 'Error';
   let stack = typeof err.stack === 'string' && err.stack ? err.stack : Error.prototype.toString.call(err);
+  // A name given after construction is not in the stack yet.
+  const head = /^([A-Z][\w$]*)(?=:|\n|$)/.exec(stack);
+  if (head && head[1] !== ename && !stack.slice(0, stack.indexOf('\n') >>> 0).includes(ename)) stack = ename + stack.slice(head[1].length);
   if (!ctx.showHidden && keys.length) {
     for (const k of ['name', 'message', 'stack']) {
       const i = keys.indexOf(k);

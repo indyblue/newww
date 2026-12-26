@@ -1,5 +1,5 @@
 // Main process: the window, the menu, and the list on disk.
-const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme } = require('newww');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, clipboard, Notification } = require('newww');
 const fs = require('fs');
 const path = require('path');
 
@@ -93,6 +93,39 @@ Menu.setApplicationMenu(
   ]),
 );
 
+ipcMain.handle('menu', (_event, todo) => {
+  return new Promise((resolve) => {
+    const item = (label, value, more) => ({ label, click: () => resolve(value), ...more });
+    const due = [['Today', 0], ['Tomorrow', 1], ['In a Week', 7]].map(([label, days]) => item(label, { due: days }));
+    Menu.buildFromTemplate([
+      item('Edit', 'edit'),
+      { label: 'Due', submenu: [...due, { type: 'separator' }, item('No Date', { due: null }, { enabled: !!todo.due })] },
+      {
+        label: 'Priority',
+        submenu: ['None', 'Low', 'Medium', 'High'].map((label, priority) =>
+          item(label, { priority }, { type: 'radio', checked: todo.priority === priority }),
+        ),
+      },
+      { type: 'separator' },
+      { label: 'Copy Text', click: () => clipboard.writeText(todo.text) },
+      item('Delete', 'remove'),
+    ]).popup({ window: win, callback: () => resolve(null) });
+  });
+});
+
+/** One reminder per day for what is due. */
+let reminded;
+function remind() {
+  const today = new Date().toLocaleDateString('sv');
+  if (reminded === today) return;
+  const due = load().todos.filter((t) => !t.done && t.due && t.due <= today);
+  if (!due.length) return;
+  reminded = today;
+  const n = new Notification({ title: due.length === 1 ? 'Due today' : `${due.length} todos are due`, body: due.map((t) => t.text).join('\n') });
+  n.on('click', () => win?.focus());
+  n.show();
+}
+
 // Menus and dialogs follow the theme of the page.
 const followTheme = ({ theme }) => (nativeTheme.themeSource = theme ?? 'system');
 ipcMain.handle('load', () => {
@@ -105,5 +138,10 @@ ipcMain.handle('save', (_event, state) => {
   save(state);
 });
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  createWindow();
+  if (process.env.TODO_QUIET) return;
+  remind();
+  setInterval(remind, 60_000).unref();
+});
 app.on('window-all-closed', () => app.quit());

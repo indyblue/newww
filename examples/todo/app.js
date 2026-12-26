@@ -42,6 +42,16 @@ const FILTERS = {
 };
 const PRIORITIES = ['No priority', 'Low', 'Medium', 'High'];
 
+const DAY = 864e5;
+/** Local date as YYYY-MM-DD, some days from now. */
+const day = (offset = 0) => new Date(Date.now() + offset * DAY).toLocaleDateString('sv');
+function dueLabel(due) {
+  if (due === day()) return 'Today';
+  if (due === day(1)) return 'Tomorrow';
+  if (due === day(-1)) return 'Yesterday';
+  return new Date(due + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
+
 // ---------------------------------------------------------------- parts
 
 function Progress({ done, total }) {
@@ -87,10 +97,19 @@ function Todo({ todo, dispatch, onRemove, dragging, setDragging }) {
     if (e.key === 'Enter') commit();
     else if (e.key === 'Escape') setDraft(null);
   };
+  const onContextMenu = async (e) => {
+    e.preventDefault();
+    const picked = await store.menu(todo);
+    if (picked === 'edit') setDraft(todo.text);
+    else if (picked === 'remove') onRemove(todo);
+    else if (picked?.due !== undefined) change({ due: picked.due === null ? undefined : day(picked.due) });
+    else if (picked) change(picked);
+  };
   const classes = ['todo', todo.done && 'done', dragging === todo.id && 'dragging'].filter(Boolean).join(' ');
 
   return html`<li
     class=${classes}
+    onContextMenu=${onContextMenu}
     onPointerEnter=${() => dragging && dragging !== todo.id && dispatch({ type: 'move', id: dragging, before: todo.id })}
   >
     <span class="grip" title="Drag to reorder" onPointerDown=${(e) => (e.preventDefault(), setDragging(todo.id))}>⠿</span>
@@ -98,6 +117,7 @@ function Todo({ todo, dispatch, onRemove, dragging, setDragging }) {
     ${editing
       ? html`<input class="edit" ref=${input} value=${draft} onInput=${(e) => setDraft(e.target.value)} onBlur=${commit} onKeyDown=${onKeyDown} />`
       : html`<span class="text" onDblClick=${() => setDraft(todo.text)}>${todo.text}</span>`}
+    ${todo.due && html`<span class=${!todo.done && todo.due < day() ? 'due late' : 'due'}>${dueLabel(todo.due)}</span>`}
     <button
       class="priority p${todo.priority}"
       title=${PRIORITIES[todo.priority]}

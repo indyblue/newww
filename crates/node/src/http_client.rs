@@ -118,7 +118,8 @@ impl Write for Stream {
 
 type Conn = BufReader<Stream>;
 type PoolKey = (bool, String, u16);
-static IDLE: Mutex<Option<HashMap<PoolKey, Vec<(Conn, Instant)>>>> = Mutex::new(None);
+type Idle = HashMap<PoolKey, Vec<(Conn, Instant)>>;
+static IDLE: Mutex<Option<Idle>> = Mutex::new(None);
 const KEEP: Duration = Duration::from_secs(15);
 
 fn take_idle(key: &PoolKey) -> Option<Conn> {
