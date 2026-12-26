@@ -578,3 +578,50 @@ fn keyframe_animations() {
     step(&mut p, 21.0);
     assert!(!step(&mut p, 22.0));
 }
+
+/// Random DOM edits; incremental styles must always equal those of a fresh engine.
+#[test]
+fn random_edits_stay_consistent() {
+    let css = "* { box-sizing: inherit } .a { color: red } .b .a { width: 1em } .a > .c { font-size: 1.1em } .c + .a { left: 1px } .d ~ div { top: 1px }
+        div:first-child { height: 1px } div:nth-child(2n) .b { height: 2px } div:last-child:not(.a) { height: 3px } div:empty { opacity: 0.5 }
+        .a:hover .b { right: 1px } .c:has(> .d) { bottom: 1px } .d:has(+ .a) .c { z-index: 1 } :is(.a, .b) .d { --x: 1px } .c { padding: var(--x, 2px) }
+        [title] .a { margin: 1px } .b { display: flex } .d.a { display: none } div:nth-child(2 of .b) { margin-left: 5px } .a::before { content: 'x'; width: 1em }
+        #i .c { order: 1 } .d { border: solid; border-color: inherit } div:only-child { flex-grow: 2 } .c:focus-within { flex-shrink: 3 }";
+    let mut p = Page::css(css, "<div id=r></div>");
+    let root = p.find("#r");
+    let mut seed = 7u32;
+    let mut pick = |n: usize| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 8) as usize % n
+    };
+    for step in 0..600 {
+        for _ in 0..1 + pick(3) {
+            let nodes: Vec<NodeId> = p.doc.descendants(root).collect();
+            let any = |k: usize| if nodes.is_empty() { root } else { nodes[k % nodes.len()] };
+            let (x, y) = (any(pick(999)), any(pick(999)));
+            let classes = ["", "a", "b", "c", "d", "a b", "c d", "a c", "b d"][pick(9)];
+            match pick(9) {
+                0..3 if nodes.len() < 40 => {
+                    let n = p.doc.create_element("div");
+                    p.doc.set_attribute(n, "class", classes);
+                    p.doc.append(if p.doc.contains(root, x) { x } else { root }, n);
+                }
+                3 if x != root && pick(3) == 0 => p.doc.remove(x),
+                4 if p.doc.can_insert(y, x, None) && x != root => p.doc.append(y, x),
+                5 => p.doc.set_hovered(Some(x)),
+                6 => match p.doc.attr(x, "title") {
+                    Some(_) => p.doc.remove_attribute(x, "title"),
+                    None => p.doc.set_attribute(x, "title", ""),
+                },
+                7 if x != root => p.doc.set_attribute(x, "id", ["i", "j"][pick(2)]),
+                8 => p.doc.set_focused(Some(x), true),
+                _ => p.doc.set_attribute(x, "class", classes),
+            }
+        }
+        p.update();
+        // Not every time: the full pass also refreshes bookkeeping the incremental one relies on.
+        if step % 4 == 3 {
+            p.check_consistent();
+        }
+    }
+}

@@ -191,6 +191,10 @@ const PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[
     ("-webkit-scrollbar-thumb", PseudoElement::ScrollbarThumb),
     ("-webkit-scrollbar-button", PseudoElement::ScrollbarButton),
     ("-webkit-scrollbar-corner", PseudoElement::ScrollbarCorner),
+    ("-webkit-slider-runnable-track", PseudoElement::SliderTrack),
+    ("-webkit-slider-thumb", PseudoElement::SliderThumb),
+    ("-webkit-progress-bar", PseudoElement::ProgressBar),
+    ("-webkit-progress-value", PseudoElement::ProgressValue),
 ];
 
 impl PseudoElement {

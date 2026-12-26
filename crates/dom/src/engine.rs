@@ -44,6 +44,12 @@ pub enum PseudoElement {
     ScrollbarThumb,
     ScrollbarButton,
     ScrollbarCorner,
+    /// `<input type=range>` parts.
+    SliderTrack,
+    SliderThumb,
+    /// `<progress>` parts.
+    ProgressBar,
+    ProgressValue,
     /// A `::-webkit-` pseudo-element we do not know: valid in selectors, matches nothing.
     Unknown,
 }
@@ -177,7 +183,7 @@ pub struct StyleEngine {
     root_font: (f32, f32),
 }
 
-const PSEUDOS: [PseudoElement; 14] = {
+const PSEUDOS: [PseudoElement; 18] = {
     use PseudoElement::*;
     [
         Before,
@@ -194,6 +200,10 @@ const PSEUDOS: [PseudoElement; 14] = {
         ScrollbarThumb,
         ScrollbarButton,
         ScrollbarCorner,
+        SliderTrack,
+        SliderThumb,
+        ProgressBar,
+        ProgressValue,
     ]
 };
 
@@ -207,6 +217,8 @@ fn has_pseudo(doc: &Document, id: NodeId, which: PseudoElement, style: &Computed
         PseudoElement::FileSelectorButton => e.is("input") && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file")),
         PseudoElement::Marker => style.layout.display == Display::ListItem,
         PseudoElement::Backdrop => e.state().intersects(ElementState::MODAL | ElementState::POPOVER_OPEN | ElementState::FULLSCREEN),
+        PseudoElement::SliderTrack | PseudoElement::SliderThumb => e.is("input") && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("range")),
+        PseudoElement::ProgressBar | PseudoElement::ProgressValue => e.is("progress"),
         PseudoElement::Unknown => false,
         // The viewport takes its scrollbars from the root or body.
         _ => {
