@@ -21,6 +21,8 @@ mod symbol;
 mod typedarray;
 mod weak;
 
+pub(crate) use atomics::AsyncWait;
+pub(crate) use collections::fast_step;
 pub(crate) use iterator::array_iterator_next;
 pub(crate) use weak::run_finalizer;
 

@@ -1,4 +1,4 @@
-//! Memory management: reference counting plus a cycle collector, as in QuickJS.
+//! Memory management.as_ref() == Some(token)oken: reference counting plus a cycle collector, as in QuickJS.
 //!
 //! Every object is an `Rc`. The collector finds garbage cycles by trial deletion: for each live
 //! object it counts the references coming from other traced heap nodes. A node whose reference
@@ -55,7 +55,7 @@ struct WeakInfo {
     /// Weak map or set id -> value.
     values: HashMap<u64, Value>,
     /// (registry, held value, unregister token).
-    finalizers: Vec<(Weak<ObjInner>, Value, Option<WeakObject>)>,
+    finalizers: Vec<(Weak<ObjInner>, Value, Option<WeakKey>)>,
 }
 
 /// Weak reference to an object.
@@ -68,6 +68,38 @@ impl WeakObject {
     }
     pub fn is(&self, o: &Object) -> bool {
         std::ptr::eq(self.0.as_ptr(), Rc::as_ptr(&o.0))
+    }
+}
+
+/// Something `WeakRef` and `FinalizationRegistry` can refer to. Symbols are held strongly.
+#[derive(Clone)]
+pub enum WeakKey {
+    Object(WeakObject),
+    Symbol(crate::Atom),
+}
+
+impl WeakKey {
+    pub fn new(v: &Value) -> Option<WeakKey> {
+        match v {
+            Value::Object(o) => Some(WeakKey::Object(o.downgrade())),
+            Value::Symbol(a) => Some(WeakKey::Symbol(a.clone())),
+            _ => None,
+        }
+    }
+    pub fn upgrade(&self) -> Option<Value> {
+        match self {
+            WeakKey::Object(o) => o.upgrade().map(Value::Object),
+            WeakKey::Symbol(a) => Some(Value::Symbol(a.clone())),
+        }
+    }
+}
+impl PartialEq for WeakKey {
+    fn eq(&self, o: &WeakKey) -> bool {
+        match (self, o) {
+            (WeakKey::Object(a), WeakKey::Object(b)) => a.0.ptr_eq(&b.0),
+            (WeakKey::Symbol(a), WeakKey::Symbol(b)) => a == b,
+            _ => false,
+        }
     }
 }
 
@@ -393,13 +425,13 @@ impl Object {
     }
 
     /// When this object dies, `(registry, held)` shows up in [`take_finalized`].
-    pub fn add_finalizer(&self, registry: &Object, held: Value, token: Option<&Object>) {
+    pub fn add_finalizer(&self, registry: &Object, held: Value, token: Option<WeakKey>) {
         self.0.header.has_weak.set(true);
         HEAP.with(|h| {
             h.weak.borrow_mut().entry(self.addr()).or_default().finalizers.push((
                 Rc::downgrade(&registry.0),
                 held,
-                token.map(|t| t.downgrade()),
+                token,
             ))
         });
     }
@@ -421,14 +453,14 @@ pub fn drop_weak_id(id: u64) {
 }
 
 /// `FinalizationRegistry.prototype.unregister`.
-pub fn remove_finalizers(registry: &Object, token: &Object) -> bool {
+pub fn remove_finalizers(registry: &Object, token: &WeakKey) -> bool {
     let mut dead = Vec::new();
     HEAP.with(|h| {
         for info in h.weak.borrow_mut().values_mut() {
             let (gone, keep) = std::mem::take(&mut info.finalizers).into_iter().partition(
                 |(r, _, t)| {
                     std::ptr::eq(r.as_ptr(), Rc::as_ptr(&registry.0))
-                        && t.as_ref().is_some_and(|t| t.is(token))
+                        && t.as_ref() == Some(token)
                 },
             );
             info.finalizers = keep;

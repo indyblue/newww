@@ -233,7 +233,8 @@ impl Context {
             }
             (Kind::TypedArray(t), _) => {
                 if let Some(i) = canonical_numeric(key) {
-                    return Ok(i.and_then(|i| t.get(i)).map(|v| Prop::data(v, ALL)));
+                    let flags = if t.buf().immutable { ENUMERABLE } else { ALL };
+                    return Ok(i.and_then(|i| t.get(i)).map(|v| Prop::data(v, flags)));
                 }
             }
             (Kind::MappedArguments(m), PropKey::Index(i)) => {
@@ -363,14 +364,16 @@ impl Context {
             match cur.kind() {
                 Kind::Proxy(p) => return self.proxy_set(p, key, v, &recv()),
                 Kind::Namespace(_) => return Ok(false),
-                Kind::TypedArray(_) => {
+                Kind::TypedArray(t) => {
                     if let Some(i) = canonical_numeric(key) {
+                        if t.buf().immutable {
+                            return Ok(false);
+                        }
                         let r = recv();
                         if matches!(&r, Value::Object(r) if *r == cur) {
                             self.typed_store(&cur, i, &v)?;
                             return Ok(true);
                         }
-                        let Kind::TypedArray(t) = cur.kind() else { return Ok(true) };
                         if !i.is_some_and(|i| t.len().is_some_and(|n| i < n)) {
                             return Ok(true);
                         }
@@ -496,6 +499,10 @@ impl Context {
                     let Some(i) = i.filter(|&i| t.len().is_some_and(|n| i < n)) else {
                         return Ok(false);
                     };
+                    if t.buf().immutable {
+                        let cur = self.get_own(o, key)?;
+                        return Ok(apply_descriptor(cur.as_ref(), false, &d).is_some());
+                    }
                     if d.configurable == Some(false)
                         || d.enumerable == Some(false)
                         || d.is_accessor()

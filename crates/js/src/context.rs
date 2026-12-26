@@ -142,6 +142,19 @@ pub enum I {
     PromiseResolve,
     RegExpExec,
     ObjectToString,
+    // In the order of the prototypes above.
+    Int8Array,
+    Uint8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float16Array,
+    Float32Array,
+    Float64Array,
+    BigInt64Array,
+    BigUint64Array,
     Count,
 }
 
@@ -213,6 +226,10 @@ pub struct Context {
     /// Polled during long loops and regex matches; true aborts with an uncatchable error.
     pub interrupt: Option<Rc<dyn Fn() -> bool>>,
     pub(crate) interrupt_count: u32,
+    /// Whether `Atomics.wait` may block this thread.
+    pub can_block: bool,
+    /// Pending `Atomics.waitAsync` calls.
+    pub(crate) async_waits: Vec<crate::builtins::AsyncWait>,
     pub(crate) terminated: bool,
     pub(crate) frame_pool: Vec<Vec<Value>>,
     pub(crate) async_ids: Cell<u64>,
@@ -251,6 +268,8 @@ impl Context {
             on_rejection: None,
             interrupt: None,
             interrupt_count: 0,
+            can_block: true,
+            async_waits: Vec::new(),
             terminated: false,
             frame_pool: Vec::new(),
             async_ids: Cell::new(1),
@@ -422,6 +441,13 @@ impl Context {
         self.native(NativeKind::CtorClosure(f), Box::new([]), JsStr::from(name), len)
     }
 
+    /// An object like `document.all`: `typeof` gives "undefined" and calling it gives null.
+    pub fn new_htmldda(&self) -> Object {
+        let o = self.new_function("", 0, |_, _, _| Ok(Value::Null));
+        o.set_flag(HTMLDDA);
+        o
+    }
+
     // ------------------------------------------------------------ class setup helpers
 
     /// Connects `ctor.prototype` (fixed) and `proto.constructor`.
@@ -484,8 +510,14 @@ impl Context {
     pub fn run_jobs(&mut self) -> JsResult<()> {
         let mut first = Ok(());
         loop {
+            if !self.async_waits.is_empty() {
+                self.poll_async_waits();
+            }
             while let Some(job) = self.jobs.pop_front() {
                 let r = job(self);
+                if !self.async_waits.is_empty() {
+                    self.poll_async_waits();
+                }
                 self.kept_alive.clear();
                 if self.terminated {
                     self.jobs.clear();

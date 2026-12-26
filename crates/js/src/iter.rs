@@ -111,6 +111,9 @@ impl Context {
         {
             return self.array_iter_step(a);
         }
+        if let Some(v) = crate::builtins::fast_step(self, it) {
+            return Ok(v);
+        }
         let r = self.call(&it.next, &Value::Object(it.iter.clone()), &[])?;
         let Value::Object(r) = r else {
             return Err(self.type_error(&format!("Iterator result {r:?} is not an object")));

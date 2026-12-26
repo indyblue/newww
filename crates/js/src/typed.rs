@@ -3,13 +3,104 @@
 use crate::object::{Kind, Object};
 use crate::value::Value;
 use std::cell::{Cell, RefCell};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Memory of a SharedArrayBuffer, usable from other threads. Every access takes the lock, so
+/// all of them are sequentially consistent.
+pub struct SharedMem {
+    data: Mutex<Vec<u8>>,
+    max: Option<usize>,
+}
+
+impl SharedMem {
+    pub fn new(data: Vec<u8>, max: Option<usize>) -> Arc<SharedMem> {
+        Arc::new(SharedMem { data: Mutex::new(data), max })
+    }
+    pub fn with<R>(&self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        f(&mut self.data.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+    /// `maxByteLength` of a growable buffer.
+    pub fn max(&self) -> Option<usize> {
+        self.max
+    }
+}
+
+enum Mem {
+    Local(RefCell<Vec<u8>>),
+    Shared(Arc<SharedMem>),
+}
 
 pub struct BufferData {
-    pub data: RefCell<Vec<u8>>,
+    mem: Mem,
     /// `maxByteLength` of a resizable (or growable shared) buffer.
     pub max: Option<usize>,
     pub detached: Cell<bool>,
+    /// Set once at creation by `transferToImmutable` and `sliceToImmutable`.
+    pub immutable: bool,
     pub shared: bool,
+}
+
+impl BufferData {
+    pub fn new(data: Vec<u8>, max: Option<usize>) -> BufferData {
+        BufferData {
+            mem: Mem::Local(RefCell::new(data)),
+            max,
+            detached: Cell::new(false),
+            immutable: false,
+            shared: false,
+        }
+    }
+    pub fn new_shared(mem: Arc<SharedMem>) -> BufferData {
+        let max = mem.max;
+        BufferData {
+            mem: Mem::Shared(mem),
+            max,
+            detached: Cell::new(false),
+            immutable: false,
+            shared: true,
+        }
+    }
+    pub fn shared_mem(&self) -> Option<&Arc<SharedMem>> {
+        match &self.mem {
+            Mem::Shared(m) => Some(m),
+            Mem::Local(_) => None,
+        }
+    }
+    /// Runs `f` on the bytes, which are empty once detached. `f` must not touch other buffers.
+    #[inline]
+    pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        match &self.mem {
+            Mem::Local(d) => f(&d.borrow()),
+            Mem::Shared(m) => m.with(|d| f(d)),
+        }
+    }
+    #[inline]
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        match &self.mem {
+            Mem::Local(d) => f(&mut d.borrow_mut()),
+            Mem::Shared(m) => m.with(f),
+        }
+    }
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.with(<[u8]>::len)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Takes the contents out and marks the buffer detached.
+    pub fn detach(&self) -> Vec<u8> {
+        self.detached.set(true);
+        self.with_mut(std::mem::take)
+    }
+}
+
+/// Memory behind a SharedArrayBuffer object.
+pub fn shared_mem(o: &Object) -> Option<Arc<SharedMem>> {
+    match o.kind() {
+        Kind::ArrayBuffer(b) => b.shared_mem().cloned(),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,12 +251,10 @@ impl ViewData {
             _ => unreachable!("view without buffer"),
         }
     }
-    /// Current length in elements, or None when out of bounds or detached.
+    /// Element count for a buffer of `bytes` bytes.
     #[inline]
-    pub fn len(&self) -> Option<usize> {
-        let b = self.buf();
-        let bytes = b.data.borrow().len();
-        if b.detached.get() || self.offset > bytes {
+    fn len_in(&self, bytes: usize) -> Option<usize> {
+        if self.offset > bytes || self.buf().detached.get() {
             return None;
         }
         match self.length {
@@ -174,34 +263,52 @@ impl ViewData {
             None => Some((bytes - self.offset) / self.ty.size()),
         }
     }
+    /// Current length in elements, or None when out of bounds or detached.
+    #[inline]
+    pub fn len(&self) -> Option<usize> {
+        self.len_in(self.buf().len())
+    }
     pub fn is_empty(&self) -> bool {
         self.len().unwrap_or(0) == 0
     }
     /// Element `i`, None when out of bounds.
     #[inline]
     pub fn get(&self, i: usize) -> Option<Value> {
-        if i >= self.len()? {
-            return None;
-        }
-        let at = self.offset + i * self.ty.size();
-        Some(self.ty.read(&self.buf().data.borrow()[at..]))
+        self.buf().with(|b| {
+            if i >= self.len_in(b.len())? {
+                return None;
+            }
+            Some(self.ty.read(&b[self.offset + i * self.ty.size()..]))
+        })
     }
-    /// Stores a converted value; ignored when out of bounds.
+    /// Stores a converted value; ignored when out of bounds. The caller checks for immutable
+    /// buffers.
     #[inline]
     pub fn set(&self, i: usize, v: &Value) {
-        if self.len().is_some_and(|n| i < n) {
-            let n = self.ty.size();
-            let at = self.offset + i * n;
-            self.buf().data.borrow_mut()[at..at + n].copy_from_slice(&self.ty.write(v)[..n]);
-        }
+        let n = self.ty.size();
+        let bytes = self.ty.write(v);
+        self.buf().with_mut(|b| {
+            if self.len_in(b.len()).is_some_and(|len| i < len) {
+                let at = self.offset + i * n;
+                b[at..at + n].copy_from_slice(&bytes[..n]);
+            }
+        });
+    }
+    /// Runs `f` on the viewed bytes; empty when out of bounds.
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        self.buf().with(|b| match self.len_in(b.len()) {
+            Some(n) => f(&b[self.offset..self.offset + n * self.ty.size()]),
+            None => f(&[]),
+        })
+    }
+    pub fn with_bytes_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        self.buf().with_mut(|b| match self.len_in(b.len()) {
+            Some(n) => f(&mut b[self.offset..self.offset + n * self.ty.size()]),
+            None => f(&mut []),
+        })
     }
     /// Copies out the viewed bytes; empty when out of bounds.
     pub fn bytes(&self) -> Vec<u8> {
-        match self.len() {
-            Some(n) => {
-                self.buf().data.borrow()[self.offset..self.offset + n * self.ty.size()].to_vec()
-            }
-            None => Vec::new(),
-        }
+        self.with_bytes(|b| b.to_vec())
     }
 }
