@@ -156,7 +156,7 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
             return problems;
         }
         if start.elapsed() > Duration::from_secs(15) {
-            problems.push("timed out".into());
+            problems.push(format!("timed out in {}", string(page, "currentTest")));
             return problems;
         }
         if idle && !page.wants_frame() {
@@ -195,7 +195,7 @@ fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: !["layout.js", "images.js", "scroll.js", "drag.js", "frame.js"].iter().any(|f| file.ends_with(f)),
+        headless: !["layout.js", "images.js", "scroll.js", "drag.js", "frame.js", "media.js", "audio.js"].iter().any(|f| file.ends_with(f)),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -215,6 +215,7 @@ fn js_files() {
     let filter = std::env::var("NW_TEST").unwrap_or_default();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js");
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
+    files.retain(|f| cfg!(feature = "audio") || !f.ends_with("audio.js"));
     files.retain(|f| f.extension().is_some_and(|e| e == "js") && !f.ends_with("harness.js") && f.to_string_lossy().contains(&filter));
     files.sort();
     // The JS heap belongs to a thread, so each file gets its own.
@@ -1336,4 +1337,45 @@ fn view_transitions() {
         assert!(start.elapsed() < Duration::from_secs(20), "{}", string(&mut page, "log"));
         show(&mut page);
     }
+}
+
+/// What a page plays reaches the output.
+#[cfg(feature = "audio")]
+#[test]
+fn sound_goes_to_the_shell() {
+    use nw_web::nw_audio::{Open, Recorder};
+    struct Loud(Recorder);
+    impl Shell for Loud {
+        fn sound(&self) -> Open {
+            let r = self.0.clone();
+            Box::new(move || r.sink())
+        }
+    }
+    let heard = Recorder::default();
+    let mut page = Page::new(Options { shell: Rc::new(Loud(heard.clone())), headless: true, ..Default::default() });
+    let file = nw_node::url::path_to_file_url(concat!(env!("CARGO_MANIFEST_DIR"), "/../audio/tests/tones/tone.wav"));
+    page.load_html(&format!("<script>a = new Audio('{file}'); a.volume = 0.5; a.onended = () => document.title = 'over'; a.play()</script>"), "file:///x.html");
+    let start = Instant::now();
+    while page.title() != "over" {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        page.turn();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let all: Vec<f32> = heard.frames().iter().map(|f| f[0]).collect();
+    let (top, ups) = (all.iter().copied().fold(0.0, f32::max), all.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count());
+    assert!((0.055..0.07).contains(&top) && (218..=221).contains(&ups), "{top} {ups}");
+    // It ends with the page.
+    page.eval("a.loop = true; a.play(); c = new AudioContext(); o = c.createOscillator(); o.connect(c.destination); o.start()").ok().unwrap();
+    let wait = |page: &mut Page, more: bool| {
+        let before = heard.frames().len();
+        for _ in 0..20 {
+            page.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(heard.frames().len() > before, more);
+    };
+    wait(&mut page, true);
+    page.load_html("another", "file:///y.html");
+    std::thread::sleep(Duration::from_millis(30));
+    wait(&mut page, false);
 }

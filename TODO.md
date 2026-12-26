@@ -20,6 +20,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] test262 runner: parallel, filter, per-test timeout
 - [x] QuickJS's own tests passing
 - [x] 90% or more of core test262 (excluding `Intl`)
+- [x] `Temporal` with the ISO calendar; `Intl` with CLDR data for 62 locales, made by `crates/js/tools/locales.js`
 
 ## 2. Node-style runtime
 - [x] Event loop, timers, microtasks
@@ -72,6 +73,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Automated run with synthetic input and screenshots
 - [x] Running in a real window on the virtual desktop
 - [x] Notes in the todo app: rich text, find, saved when the window closes
+- [x] Todos that repeat every day, week or month (`Temporal`)
 - [x] `examples/browser`: tabs with real websites, history, find, downloads
 - [x] `examples/notebook`: cells of JavaScript in a process of their own, plots, tables, completion
 
@@ -84,6 +86,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 ## Later
 - [x] TypeScript/JSX via `oxc`, behind an off-by-default feature
 - [x] SQLite, behind an off-by-default feature
+- [x] Sound (`<audio>`, simple Web Audio), behind an off-by-default feature
 - [x] `node:test` with `newww --test`, and a console (`newww` without arguments)
 - [x] Debugger: Chrome DevTools and VS Code attach through `--inspect`
 - [x] Elements panel (`DOM` and `CSS` domains), highlighting and picking elements, screenshots and screencast

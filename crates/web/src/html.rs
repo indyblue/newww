@@ -125,7 +125,7 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("Track", "track", "e:kind~metadata|subtitles|subtitles,captions,descriptions,chapters,metadata u:src s:srclang s:label b:default"),
     ("UList", "ul", "b:compact s:type"),
 ];
-/// `HTMLMediaElement` subclasses. Media does not play; the properties exist so that apps run.
+/// `HTMLMediaElement` subclasses.
 const MEDIA: &str = "u:src c:crossOrigin~anonymous||anonymous,use-credentials e:preload~auto|auto|none,metadata,auto b:autoplay b:loop b:controls \
     b:defaultMuted=muted e:loading~eager|eager|lazy,eager";
 
@@ -724,41 +724,25 @@ fn image_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> R {
     Ok(s.wrap(id).into())
 }
 
-/// Media elements answer like ones that never load anything.
-fn media(ctx: &mut Context, proto: &Object) {
+/// `HTMLMediaElement` and its subclasses, see `js/media.js`.
+fn media(ctx: &mut Context, ctor: &Object, proto: &Object) {
+    use crate::script::{accessors, members};
     crate::reflect::define(ctx, proto, MEDIA);
-    for (name, v) in [("currentTime", 0.0), ("volume", 1.0), ("playbackRate", 1.0), ("defaultPlaybackRate", 1.0)] {
-        ctx.def(proto, name, v, nw_js::ALL);
-    }
-    ctx.def(proto, "muted", false, nw_js::ALL);
-    getters(
-        ctx,
-        proto,
-        &[
-            ("paused", |_, _, _| Ok(true.into())),
-            ("ended", |_, _, _| Ok(false.into())),
-            ("duration", |_, _, _| Ok(f64::NAN.into())),
-            ("readyState", |_, _, _| Ok(0.into())),
-            ("networkState", |_, _, _| Ok(3.into())),
-            ("error", |_, _, _| Ok(Value::Null)),
-            ("currentSrc", |ctx, this, _| ctx.get_v(this, "src")),
-        ],
-    );
-    methods(
-        ctx,
-        proto,
-        &[
-            ("play", 0, |ctx, _, _| {
-                let p = ctx.new_promise();
-                let e = exception(ctx, "NotSupportedError", "Media playback is not supported.");
-                ctx.reject_promise(&p, e);
-                Ok(p.into())
-            }),
-            ("pause", 0, |_, _, _| Ok(U)),
-            ("load", 0, |_, _, _| Ok(U)),
-            ("canPlayType", 1, |_, _, _| Ok(js_str(""))),
-        ],
-    );
+    let numbers = [
+        ("NETWORK_EMPTY", 0),
+        ("NETWORK_IDLE", 1),
+        ("NETWORK_LOADING", 2),
+        ("NETWORK_NO_SOURCE", 3),
+        ("HAVE_NOTHING", 0),
+        ("HAVE_METADATA", 1),
+        ("HAVE_CURRENT_DATA", 2),
+        ("HAVE_FUTURE_DATA", 3),
+        ("HAVE_ENOUGH_DATA", 4),
+    ];
+    constants(ctx, ctor, proto, &numbers);
+    let state = "error currentSrc networkState readyState paused ended seeking duration buffered seekable played textTracks";
+    members(ctx, proto, "media", "load play pause canPlayType addTextTrack", state);
+    accessors(ctx, proto, "media", "currentTime volume muted playbackRate defaultPlaybackRate preservesPitch srcObject");
 }
 
 fn svg_owner(ctx: &mut Context, this: &Value, outermost: bool) -> R {
@@ -871,13 +855,12 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
         let (_, proto) = class(ctx, name, Some(parent), 0, crate::custom::construct_element);
         crate::reflect::define(ctx, &proto, attrs);
         if *short == "Track" {
-            crate::script::members(ctx, &proto, "platform", "", "track");
+            crate::script::members(ctx, &proto, "media", "", "track");
         }
         register(name, tags, proto);
     }
     let base = class(ctx, "HTMLMediaElement", Some(parent), 0, crate::custom::construct_element);
-    media(ctx, &base.1);
-    crate::script::members(ctx, &base.1, "platform", "addTextTrack", "textTracks buffered played seekable");
+    media(ctx, &base.0, &base.1);
     let audio = class(ctx, "HTMLAudioElement", Some((&base.0, &base.1)), 0, crate::custom::construct_element);
     register("HTMLAudioElement", "audio", audio.1);
     let video = class(ctx, "HTMLVideoElement", Some((&base.0, &base.1)), 0, crate::custom::construct_element);
@@ -975,7 +958,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     );
     tables(ctx, s);
 
-    // `Image` and `Audio` create elements but are not classes of their own.
+    // `Image` creates elements but is not a class of its own. The same goes for `Audio` in `js/media.js`.
     let image = ctx.new_ctor("Image", 0, image_ctor);
     ctx.def(&image, nw_js::K::prototype, s.proto("HTMLImageElement"), 0);
     ctx.def(&ctx.global(), "Image", image, nw_js::HIDDEN);

@@ -30,7 +30,7 @@ Root: $TEST262, or refs/test262 in this folder or a parent.";
 const DEFAULT_SKIP: &[&str] = &[
     "canonical-tz", "decorators", "import-defer", "legacy-regexp", "ShadowRealm",
     "source-phase-imports", "source-phase-imports-module-source", "tail-call-optimization",
-    "export-defer", "Temporal",
+    "export-defer",
 ];
 
 pub struct Options {
@@ -143,9 +143,10 @@ fn find_tests(o: &Options) -> Vec<String> {
     let mut add = |p: &Path, need: &[&String]| {
         let Ok(rel) = p.strip_prefix(&base) else { return };
         let rel = rel.to_string_lossy().replace('\\', "/");
-        let intl = rel.starts_with("intl402") && !o.filters.iter().any(|f| f.starts_with("intl402"));
+        // These are about calendars that `Temporal` does not have.
+        let calendars = rel.starts_with("intl402/Temporal") && !o.filters.iter().any(|f| f.starts_with("intl402"));
         let ok = need.is_empty() || need.iter().any(|n| rel.contains(n.as_str()));
-        if ok && !intl && !rel.contains("_FIXTURE") {
+        if ok && !calendars && !rel.contains("_FIXTURE") {
             out.insert(rel);
         }
     };

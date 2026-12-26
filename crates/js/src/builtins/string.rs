@@ -3,6 +3,7 @@
 use crate::convert::{is_space, trim_range};
 use crate::string::MAX_LEN;
 use crate::*;
+use super::intl::prepare_case;
 use nw_regexp::unicode::{self, Normalization};
 use std::cell::Cell;
 
@@ -46,8 +47,8 @@ pub(crate) fn init(ctx: &mut Context) {
             ("startsWith", 1, starts_with),
             ("substr", 2, substr),
             ("substring", 2, substring),
-            ("toLocaleLowerCase", 0, to_lower_case),
-            ("toLocaleUpperCase", 0, to_upper_case),
+            ("toLocaleLowerCase", 0, to_locale_lower_case),
+            ("toLocaleUpperCase", 0, to_locale_upper_case),
             ("toLowerCase", 0, to_lower_case),
             ("toUpperCase", 0, to_upper_case),
             ("toWellFormed", 0, to_well_formed),
@@ -709,6 +710,17 @@ fn to_lower_case(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value
 }
 fn to_upper_case(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     Ok(upper(&this_str(ctx, this)?).into())
+}
+
+fn to_locale_lower_case(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
+    let s = this_str(ctx, this)?;
+    let s = if args.at(0).is_undefined() { s } else { prepare_case(ctx, s, args.at(0), false)? };
+    Ok(lower(&s).into())
+}
+fn to_locale_upper_case(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
+    let s = this_str(ctx, this)?;
+    let s = if args.at(0).is_undefined() { s } else { prepare_case(ctx, s, args.at(0), true)? };
+    Ok(upper(&s).into())
 }
 
 fn normalize(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {

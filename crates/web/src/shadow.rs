@@ -104,6 +104,15 @@ fn attach(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(h.s.wrap(root).into())
 }
 
+/// The tree inside a built-in element, which pages do not see.
+pub fn internal(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let h = this_element(ctx, args.at(0))?;
+    let options = ShadowOptions { closed: true, ..Default::default() };
+    let root = h.s.doc_mut().attach_internal_shadow(h.id, options);
+    h.s.touch(ctx);
+    Ok(node_value(&h.s, root))
+}
+
 /// Open shadow roots only.
 fn shadow_root(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;

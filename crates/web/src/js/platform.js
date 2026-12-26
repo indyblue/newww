@@ -71,38 +71,6 @@ const timing = () => {
   return { ...t, domInteractive: at(interactive), domContentLoadedEventStart: at(contentStart), domContentLoadedEventEnd: at(contentEnd), domComplete: at(complete), loadEventStart: at(loadStart), loadEventEnd: at(loadEnd) };
 };
 
-// Media never loads, so tracks have no cues and nothing is buffered.
-class TextTrack extends EventTarget {
-  mode = 'disabled'; cues = null; activeCues = null; oncuechange = null;
-  constructor(kind = 'subtitles', label = '', language = '') { super(); Object.assign(this, { kind, label, language, id: '' }); }
-  addCue(cue) { (this.cues ??= []).push(cue); }
-  removeCue(cue) { this.cues = this.cues?.filter(c => c !== cue) ?? null; }
-}
-const tracks = new WeakMap();
-const of = (el, make) => { if (!tracks.has(el)) tracks.set(el, make()); return tracks.get(el); };
-class TextTrackList extends EventTarget {
-  #el; #added = [];
-  static make(el) { const l = new this(); l.#el = el; return l; }
-  add(t) { this.#added.push(t); return t; }
-  get #all() { return [...[...this.#el.querySelectorAll('track')].map(t => t.track), ...this.#added]; }
-  get length() { return this.#all.length; }
-  static at(l, i) { return #el in l ? l.#all[i] : undefined; }
-  getTrackById(id) { return this.#all.find(t => t.id === id) ?? null; }
-}
-TextTrackList.prototype[Symbol.iterator] = Array.prototype.values;
-// Pages read the list by index.
-Object.setPrototypeOf(TextTrackList.prototype, new Proxy(EventTarget.prototype, { get(t, k, r) { return typeof k === 'string' && /^\d+$/.test(k) ? TextTrackList.at(r, k) : Reflect.get(t, k, r); } }));
-class TimeRanges {
-  length = 0;
-  start() { throw new DOMException('There is no such range.', 'IndexSizeError'); }
-  end() { this.start(); }
-}
-const media = {
-  track() { return of(this, () => new TextTrack(this.kind || 'subtitles', this.label, this.srclang)); },
-  textTracks() { return of(this, () => TextTrackList.make(this)); },
-  addTextTrack(kind, label, language) { return this.textTracks.add(new TextTrack(kind, label, language)); },
-  buffered: () => new TimeRanges(), played: () => new TimeRanges(), seekable: () => new TimeRanges(),
-};
 
 // Servers rarely say, so it is when the page came.
 const lastModified = () => {
@@ -110,4 +78,4 @@ const lastModified = () => {
   return `${[d.getMonth() + 1, d.getDate(), d.getFullYear()].map(two).join('/')} ${[d.getHours(), d.getMinutes(), d.getSeconds()].map(two).join(':')}`;
 };
 
-return { ...media, lastModified, TextTrack, TextTrackList, TimeRanges, timing, navigation: () => ({ type: 0, redirectCount: 0 }), sendBeacon, permissions: () => permissions, locks: () => locks, PermissionStatus };
+return { lastModified, timing, navigation: () => ({ type: 0, redirectCount: 0 }), sendBeacon, permissions: () => permissions, locks: () => locks, PermissionStatus };

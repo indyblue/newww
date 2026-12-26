@@ -186,7 +186,7 @@ impl Shared {
             let doc = self.doc();
             let custom = !self.custom.is_empty();
             for (id, e) in nodes.iter().filter_map(|&n| Some((n, doc.element(n)?))) {
-                if scripts && e.is("script") || e.is("img") || e.is("link") || e.is("style") || e.is("iframe") {
+                if scripts && e.is("script") || ["img", "link", "style", "iframe", "audio", "video", "source"].iter().any(|t| e.is(t)) {
                     resources.push(id);
                 }
                 if custom && (e.local_name().contains('-') || e.has_attr("is")) {
@@ -264,11 +264,14 @@ impl Shared {
                 if new.is_some() {
                     self.close_other_details(ctx, id);
                 }
-            } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type" | "srcdoc") {
+            } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type" | "srcdoc" | "controls" | "loop") {
                 let tag = self.doc().element(id).map(|e| e.local_name().to_string()).unwrap_or_default();
                 match &*tag {
                     "img" => self.image_changed(ctx, id),
                     "source" => self.picture_changed(ctx, id),
+                    "audio" | "video" if matches!(&*name.local, "src" | "controls" | "loop") => {
+                        self.player_changed(ctx, id, Some(&name.local));
+                    }
                     "iframe" if matches!(&*name.local, "src" | "srcdoc") => self.frame_changed(id),
                     _ if &*name.local == "src" && new.is_some() => self.resource_inserted(ctx, id),
                     _ => {}

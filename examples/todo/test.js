@@ -96,16 +96,31 @@ async function run(win) {
   await key('Enter');
   await step('edited', async () => assert.strictEqual(saved().todos[1].text, 'Buy oat milk'));
 
-  // The menu of an item, by keyboard: Due > Tomorrow.
-  const at = await middle('.todo .text', 0);
-  input('mouseDown', { ...at, button: 'right' });
-  input('mouseUp', { ...at, button: 'right' });
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  for (const k of ['Down', 'Down', 'Right', 'Down']) await key(k);
-  await step('context-menu', async () => {});
-  await key('Enter');
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  await step('due', async () => assert.strictEqual(await js(`document.querySelector('.due').textContent`), 'Tomorrow'));
+  /** Uses the menu of the first item by keyboard. */
+  const menu = async (keys, picture) => {
+    const at = await middle('.todo .text', 0);
+    for (const type of ['mouseDown', 'mouseUp']) input(type, { ...at, button: 'right' });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    for (const k of keys) await key(k);
+    await step(picture, async () => {});
+    await key('Enter');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  };
+  const due = () => js(`document.querySelector('.due').textContent`);
+  await menu(['Down', 'Down', 'Right', 'Down'], 'context-menu');
+  await step('due', async () => assert.strictEqual(await due(), 'Tomorrow'));
+
+  // Every month: done, it comes again.
+  await menu(['Down', 'Down', 'Down', 'Right', 'Down', 'Down', 'Down'], 'repeat-menu');
+  await step('repeats', async () => assert.strictEqual(await due(), '↻ Tomorrow'));
+  await click('.todo input[type=checkbox]', 0);
+  await step('comes again', async () => {
+    const [next, done] = saved().todos;
+    const tomorrow = Temporal.Now.plainDateISO().add({ days: 1 });
+    assert.deepStrictEqual([next.done, next.due, next.text], [false, String(tomorrow.add({ months: 1 })), done.text]);
+    assert.deepStrictEqual([done.done, done.due, done.repeat], [true, String(tomorrow), undefined]);
+  });
+  await click('.todo .danger', 1);
 
   await click('nav button', 2);
   await step('filtered', async () => assert.deepStrictEqual(await texts(), ['Write the engine']));

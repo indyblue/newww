@@ -771,11 +771,11 @@ fn join(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     join_elems(ctx, &o, len, &sep, |ctx, v| ctx.to_string(v))
 }
 
-fn to_locale_string(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
+fn to_locale_string(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (o, len) = this_len(ctx, this)?;
     let sep = JsStr::from_unit(b',' as u16);
     join_elems(ctx, &o, len, &sep, |ctx, v| {
-        let s = ctx.invoke(v, "toLocaleString", &[])?;
+        let s = ctx.invoke(v, "toLocaleString", &[args.at(0).clone(), args.at(1).clone()])?;
         ctx.to_string(&s)
     })
 }

@@ -108,6 +108,11 @@ impl nw_web::Shell for Shell {
             _ => Err("no answer".into()),
         }
     }
+    #[cfg(feature = "audio")]
+    fn sound(&self) -> nw_web::nw_audio::Open {
+        use nw_web::nw_audio::{Silent, device};
+        if self.headless { Box::new(|| Box::new(Silent::default())) } else { Box::new(device) }
+    }
     fn leave_anyway(&self) -> bool {
         (self.bridge.ask_main)("leave-anyway", vec![]).is_some_and(|a| a.bool() == Some(true))
     }
