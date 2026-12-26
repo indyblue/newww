@@ -221,7 +221,8 @@ impl Page {
         self.s.view.focused.set(self.focused);
         self.title = Default::default();
         self.painted = None;
-        self.s.load_html(&mut self.ctx, html);
+        let s = self.s.clone();
+        self.guarded(|p| s.load_html(&mut p.ctx, html));
         self.after();
     }
     pub fn reload(&mut self) {
@@ -274,6 +275,16 @@ impl Page {
     /// parts of the canvas. With `full`, everything is painted.
     pub fn frame(&mut self, canvas: &mut Canvas, full: bool) -> Vec<IRect> {
         self.run_frame();
+        self.guarded(|p| p.paint(canvas, full))
+    }
+    /// A bug in here costs a frame and a console message, not the application.
+    fn guarded<T: Default>(&mut self, f: impl FnOnce(&mut Page) -> T) -> T {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self))).unwrap_or_else(|_| {
+            self.hooks.emit(Event::Console(ConsoleLevel::Error, "internal error, see stderr".into()));
+            T::default()
+        })
+    }
+    fn paint(&mut self, canvas: &mut Canvas, full: bool) -> Vec<IRect> {
         let s = self.s.clone();
         s.update_layout();
         let doc = s.doc();

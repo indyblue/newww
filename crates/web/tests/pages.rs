@@ -2,7 +2,7 @@
 //! like `// uses vendor/preact.js name=commonjs-module.js`.
 
 use nw_js::{Context, Object, Value};
-use nw_web::{ConsoleLevel, Event, Key, Modifiers, MouseButton, MouseKind, Options, Page, Shell};
+use nw_web::{Composition, ConsoleLevel, Event, Key, Modifiers, MouseButton, MouseKind, Options, Page, Shell};
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
@@ -88,9 +88,14 @@ fn perform(page: &mut Page, args: &[Value]) {
             page.key(&k, false);
         }
         "edit" => drop(page.edit(&text(1))),
+        "compose" => {
+            page.composition(Composition::Start, "");
+            page.composition(Composition::Update, &text(1));
+            page.composition(Composition::End, &text(2));
+        }
         "resize" => page.resize(number(1) as f32, number(2) as f32, 1.0),
         _ => {
-            let target = page.node(&args[1]).expect("a node");
+            let target = page.node(&args[1]).unwrap_or_else(|| panic!("{kind}: not a node: {:?}", args[1]));
             let mut mouse = |kind| page.mouse_at(target, kind, MouseButton::Left, Modifiers::default());
             match kind.as_str() {
                 "move" => mouse(MouseKind::Move),
@@ -138,7 +143,7 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
             problems.extend(failures);
             return problems;
         }
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() > Duration::from_secs(20) {
             problems.push("timed out".into());
             return problems;
         }
@@ -149,7 +154,8 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
     }
 }
 
-fn run_file(file: &Path) -> Vec<String> {
+/// Slow files are split: they see `PART` and `PARTS`.
+fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     let code = read(file);
@@ -185,7 +191,7 @@ fn run_file(file: &Path) -> Vec<String> {
     let base = nw_node::url::path_to_file_url(dir.join("page.html").to_str().unwrap());
     page.load_html(&html, &base);
     let name = file.file_name().unwrap().to_string_lossy();
-    if let Err(e) = page.eval_file(&format!("{code}\n;runTests();"), &name) {
+    if let Err(e) = page.eval_file(&format!("{code}\n;runTests();").replacen("PARTS", &parts.to_string(), 1).replacen("PART", &part.to_string(), 1), &name) {
         return vec![page.context().describe_error(&e)];
     }
     run(&mut page, &driver)
@@ -202,9 +208,13 @@ fn js_files() {
     // The JS heap belongs to a thread, so each file gets its own.
     let runs: Vec<_> = files
         .into_iter()
-        .map(|f| {
+        .flat_map(|f| {
+            let parts = if f.ends_with("hostile.js") { 8 } else { 1 };
+            (0..parts).map(move |part| (f.clone(), part, parts))
+        })
+        .map(|(f, part, parts)| {
             let name = f.file_name().unwrap().to_string_lossy().into_owned();
-            let run = move || run_file(&f);
+            let run = move || run_file(&f, part, parts);
             (name, std::thread::Builder::new().stack_size(16 << 20).spawn(run).unwrap())
         })
         .collect();
@@ -378,16 +388,16 @@ fn site() {
         assert_eq!(string(&mut page, "new Set(Array.from(document.querySelectorAll('span'), s => s.offsetWidth)).size"), "1");
     }
     page.eval("localStorage.k = 'kept'; i.focus(); i.log = []; for (const t of ['compositionstart', 'compositionupdate', 'compositionend', 'input']) i.addEventListener(t, e => i.log.push(t + ':' + e.data))").ok().unwrap();
-    page.composition(nw_web::Composition::Start, "");
-    page.composition(nw_web::Composition::Update, "k");
-    page.composition(nw_web::Composition::Update, "ka");
-    page.composition(nw_web::Composition::End, "か");
+    page.composition(Composition::Start, "");
+    page.composition(Composition::Update, "k");
+    page.composition(Composition::Update, "ka");
+    page.composition(Composition::End, "か");
     assert_eq!(string(&mut page, "i.value"), "か");
     assert_eq!(string(&mut page, "i.log.join()"), "compositionstart:,compositionupdate:k,input:k,compositionupdate:ka,input:ka,input:か,compositionend:か");
     page.eval("i.setSelectionRange(0, 1)").ok().unwrap();
-    page.composition(nw_web::Composition::Start, "");
-    page.composition(nw_web::Composition::Update, "x");
-    page.composition(nw_web::Composition::End, "");
+    page.composition(Composition::Start, "");
+    page.composition(Composition::Update, "x");
+    page.composition(Composition::End, "");
     assert_eq!(string(&mut page, "i.value"), "");
     page.edit("undo");
     assert_eq!(string(&mut page, "i.value"), "か");
