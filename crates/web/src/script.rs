@@ -15,6 +15,7 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/animate.js"),
         "Animation AnimationEffect KeyframeEffect DocumentTimeline AnimationPlaybackEvent CSSTransition CSSAnimation",
     ),
+    ("bitmap", include_str!("js/bitmap.js"), "OffscreenCanvas createImageBitmap"),
     (
         "geometry",
         include_str!("js/geometry.js"),
@@ -46,6 +47,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     methods(ctx, &native, NATIVE);
     match *name {
         "animate" => methods(ctx, &native, crate::animate::NATIVE),
+        "bitmap" => methods(ctx, &native, crate::canvas::BITMAP),
         "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
         _ => {}
     }

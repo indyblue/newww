@@ -467,7 +467,8 @@ fn this_transfer<'a>(ctx: &mut Context, v: &'a Value) -> nw_js::JsResult<&'a Dat
 }
 
 /// What pages can see of the clipboard: every kind of text, and pictures as files.
-fn pasted(ctx: &mut Context, s: &Rc<Shared>) -> (Vec<(String, String)>, Vec<(String, Value)>) {
+type Pasted = (Vec<(String, String)>, Vec<(String, Value)>);
+fn pasted(ctx: &mut Context, s: &Rc<Shared>) -> Pasted {
     let shell = &s.hooks.shell;
     let (mut texts, mut files) = (Vec::new(), Vec::new());
     for f in shell.clipboard_formats() {
@@ -670,7 +671,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                     let f = |ctx: &mut Context, _: &Value, args: &[Value], d: &[Value]| {
                         if let (Value::Object(f), false) = (args.at(0), d[0].is_null()) {
                             let (f, v) = (f.clone(), d[0].clone());
-                            nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| ctx.call(&Value::Object(f.clone()), &U, &[v.clone()]).map(drop));
+                            nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| ctx.call(&Value::Object(f.clone()), &U, std::slice::from_ref(&v)).map(drop));
                         }
                         Ok(U)
                     };
