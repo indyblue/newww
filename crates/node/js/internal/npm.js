@@ -103,7 +103,8 @@ class Installer {
     this.old = {};
     /** Versions to use wherever a package is needed. */
     this.overrides = {};
-    this.temps = [];
+    this.temp = path.join(dir, 'node_modules', `.tmp-${process.pid}`);
+    this.unpacked = 0;
   }
   metadata(name) {
     if (!NAME.test(name)) throw new Error(`Invalid package name: ${name}`);
@@ -207,14 +208,22 @@ class Installer {
     const what = `${entry.name}@${entry.version}`;
     return about(what, this.fetchTo(path.join(this.dir, p), entry, what));
   }
-  /** Unpacks next to `target`. The function returned puts it in place. */
+  /** Folders of runs that were killed. Process ids are used again, so one like ours is not ours either. */
+  sweep() {
+    const modules = path.join(this.dir, 'node_modules');
+    const lives = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+    for (const f of fs.existsSync(modules) ? fs.readdirSync(modules) : []) {
+      const pid = +/^\.tmp-(\d+)$/.exec(f)?.[1];
+      if (pid && (pid === process.pid || !lives(pid))) fs.rmSync(path.join(modules, f), { recursive: true });
+    }
+  }
+  /** Unpacks into the temporary folder. The function returned puts it in place. */
   async fetchTo(target, entry, what) {
     const url = new URL(entry.resolved);
     if (url.protocol !== 'https:' && url.origin !== new URL(this.registry).origin) throw new Error(`Refusing insecure download of ${what}: ${url}`);
     const bytes = await this.get(url.href);
     checkIntegrity(bytes, entry, what);
-    const temp = `${target}.tmp-${process.pid}`;
-    this.temps.push(temp);
+    const temp = path.join(this.temp, String(this.unpacked++));
     const dirs = new Set();
     for (const { file, data, mode } of unpack(bytes)) {
       const full = path.join(temp, file), dir = path.dirname(full);
@@ -226,6 +235,7 @@ class Installer {
       const nested = path.join(target, 'node_modules');
       if (fs.existsSync(nested) && !fs.existsSync(path.join(temp, 'node_modules'))) fs.renameSync(nested, path.join(temp, 'node_modules'));
       fs.rmSync(target, { recursive: true, force: true });
+      fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.renameSync(temp, target);
     };
   }
@@ -263,15 +273,17 @@ class Installer {
     const root = this.needs({ ...pkg, dependencies: { ...(this.prod ? {} : pkg.devDependencies), ...pkg.dependencies } }).filter((d) => !names.has(d.name));
     await this.resolve([...added, ...root]);
 
+    this.sweep();
     const todo = [...this.tree].filter(([p, e]) => !this.installed(p, e));
     const downloads = todo.map(([p, e]) => this.download(p, e));
-    const placed = await Promise.all(downloads).catch(async (e) => {
+    try {
+      const placed = await Promise.all(downloads);
+      // Outer packages first: they bring the directory the inner ones go into.
+      todo.map(([p], i) => [p, placed[i]]).sort((a, b) => a[0].length - b[0].length).forEach(([, put]) => put());
+    } finally {
       await Promise.allSettled(downloads);
-      for (const t of this.temps) fs.rmSync(t, { recursive: true, force: true });
-      throw e;
-    });
-    // Outer packages first: they bring the directory the inner ones go into.
-    todo.map(([p], i) => [p, placed[i]]).sort((a, b) => a[0].length - b[0].length).forEach(([, put]) => put());
+      fs.rmSync(this.temp, { recursive: true, force: true });
+    }
     for (const p of Object.keys(this.old)) {
       if (!this.tree.has(p) && /^node_modules\//.test(p) && !p.split('/').includes('..')) fs.rmSync(path.join(this.dir, p), { recursive: true, force: true });
     }
