@@ -285,6 +285,10 @@ impl Page {
     pub fn stop_find(&mut self, select: bool) {
         self.page.stop_find(select);
     }
+    /// The size `@page` rules ask for, or the one given.
+    pub fn css_page_size(&self, size: (f32, f32)) -> (f32, f32) {
+        self.page.css_page_size(size)
+    }
     pub fn pdf(&mut self, options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
         self.page.pdf(options, backgrounds)
     }

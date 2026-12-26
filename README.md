@@ -4,6 +4,7 @@ Desktop apps from HTML, CSS and JavaScript, like Electron, but with everything w
 
 ```sh
 cargo run -- examples/todo                          # the demo, in a window
+cargo run -- examples/browser https://react.dev      # a browser with tabs, for sites you trust
 cargo run --features typescript -- examples/monitor # React and TypeScript, after `newww add` in that folder
 cargo run -- --shot todo.png examples/todo          # the same without a screen
 cargo run -- --headless --require examples/todo/test.js examples/todo   # its automated test
@@ -24,7 +25,7 @@ const { app, BrowserWindow } = require('newww');
 app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFile('index.html'));
 ```
 
-Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it.
+Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history.
 
 - `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `--prod` leaves out `devDependencies`, and `electron` is always skipped.
 - `newww types` writes `newww.d.ts` for editors.
@@ -63,16 +64,16 @@ Main process and windows run on separate threads and talk through structured clo
 
 - **For your own code only.** There is no sandbox. Do not open untrusted web pages.
 - Linux is the only system tried so far.
-- No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
-- No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows or `BrowserView`.
+- No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
+- No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.
 - `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` and the session's request rules do not apply to them. Find in page and the debugger do not look inside.
 - `Intl` formats like `en-US`.
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
-- Node modules without an implementation: `http2`, `cluster`, `inspector`. No brotli compression. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
+- Node modules without an implementation: `http2`, `cluster`, `inspector`. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
 
 ## Conformance
 
-test262: 44,860 of 44,887 tests pass (99.9%). 5,788 tests of `Intl`, `Temporal` and unfinished proposals are skipped.
+test262: 45,369 of 45,375 tests pass. 5,300 tests of `Intl`, `Temporal` and unfinished proposals are skipped.
 
 ```sh
 scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS

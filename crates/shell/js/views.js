@@ -8,6 +8,7 @@ class View extends EventEmitter {
   #bounds = { x: 0, y: 0, width: 0, height: 0 };
   #visible = true;
   #color;
+  #radius = 0;
   _parent = null;
   /** The window, for the outermost view. */
   _window = null;
@@ -48,8 +49,10 @@ class View extends EventEmitter {
   getVisible() {
     return this.#visible;
   }
-  // Corners stay square.
-  setBorderRadius() {}
+  setBorderRadius(radius) {
+    this.#radius = Math.max(0, +radius || 0);
+    this._changed();
+  }
 
   _contains(view) {
     return this.children.some((v) => v === view || v._contains(view));
@@ -63,7 +66,7 @@ class View extends EventEmitter {
   _flat(left = 0, top = 0) {
     if (!this.#visible) return [];
     const { x, y, width, height } = this.#bounds;
-    const own = { id: this._id ?? 0, x: left + x, y: top + y, width, height, color: this.#color };
+    const own = { id: this._id ?? 0, x: left + x, y: top + y, width, height, color: this.#color, radius: this.#radius };
     return [...(own.id || own.color ? [own] : []), ...this.children.flatMap((v) => v._flat(left + x, top + y))];
   }
 }

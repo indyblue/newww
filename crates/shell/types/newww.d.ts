@@ -97,6 +97,8 @@ declare module 'newww' {
 
     readonly id: number;
     readonly webContents: WebContents;
+    /** Holds the views of the window. They are above its own page. */
+    contentView: View;
 
     /** Resolve when the page has loaded. */
     loadFile(path: string, options?: { query?: Record<string, string>; search?: string; hash?: string }): Promise<void>;
@@ -173,6 +175,53 @@ declare module 'newww' {
     | { type: 'mouseWheel'; x: number; y: number; deltaX?: number; deltaY?: number }
     | { type: 'keyDown' | 'keyUp' | 'char'; keyCode: string }
   );
+  /** A rectangle in a window that can have others inside. Views added later are on top. */
+  export class View extends EventEmitter {
+    readonly children: View[];
+    addChildView(view: View, index?: number): void;
+    removeChildView(view: View): void;
+    /** In the parent view. */
+    setBounds(bounds: Partial<Rectangle>): void;
+    getBounds(): Rectangle;
+    setBackgroundColor(color: string): void;
+    setBorderRadius(radius: number): void;
+    setVisible(on: boolean): void;
+    getVisible(): boolean;
+    on(event: 'bounds-changed', listener: () => void): this;
+  }
+  /** A page of its own inside of a window. It stays when the view is taken out; `webContents.close()` ends it. */
+  export class WebContentsView extends View {
+    constructor(options?: { webPreferences?: WebPreferences; webContents?: WebContents });
+    readonly webContents: WebContents;
+  }
+  /** The older way to have a second page in a window. */
+  export class BrowserView {
+    constructor(options?: { webPreferences?: WebPreferences });
+    readonly webContents: WebContents;
+    setBounds(bounds: Partial<Rectangle>): void;
+    getBounds(): Rectangle;
+    setBackgroundColor(color: string): void;
+    setAutoResize(options: { width?: boolean; height?: boolean }): void;
+  }
+  /** A window without a page of its own, for views. */
+  export class BaseWindow extends EventEmitter {
+    constructor(options?: BrowserWindowOptions);
+    readonly id: number;
+    contentView: View;
+    static getAllWindows(): BaseWindow[];
+    close(): void;
+    destroy(): void;
+    show(): void;
+    hide(): void;
+    focus(): void;
+    setTitle(title: string): void;
+    getBounds(): Rectangle;
+    setBounds(bounds: Partial<Rectangle>): void;
+    getContentSize(): [number, number];
+    on(event: 'close', listener: (event: Preventable) => void): this;
+    on(event: 'closed' | 'resize' | 'focus' | 'blur', listener: () => void): this;
+  }
+
   export interface KeyInput {
     type: 'keyDown' | 'keyUp';
     key: string;
@@ -191,6 +240,8 @@ declare module 'newww' {
     scale?: number;
     /** Letter by default; a size is in inches. */
     pageSize?: 'A0' | 'A1' | 'A2' | 'A3' | 'A4' | 'A5' | 'A6' | 'Legal' | 'Letter' | 'Tabloid' | 'Ledger' | { width: number; height: number };
+    /** Lets the size in an `@page` rule win over `pageSize`. */
+    preferCSSPageSize?: boolean;
     /** In inches; 0.4 by default. */
     margins?: { top?: number; right?: number; bottom?: number; left?: number };
     /** Such as `1-3, 5`. */
