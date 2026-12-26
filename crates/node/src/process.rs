@@ -20,6 +20,8 @@ pub struct Process {
     pub argv: RefCell<Vec<String>>,
     /// Environment of its own, for workers and embedders; the real one otherwise.
     pub env: RefCell<Option<Vec<(String, String)>>>,
+    /// `process.type` of a window.
+    pub kind: Cell<Option<&'static str>>,
     pub exit_code: Cell<i32>,
     /// What `process.exit` does. By default it ends the operating system process.
     pub on_exit: RefCell<Option<ExitHook>>,
@@ -200,6 +202,7 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let l = process(ctx).argv.borrow().iter().map(|s| s.as_str().into()).collect();
             Ok(ctx.new_array(l).into())
         }),
+        ("kind", 0, |ctx, _, _| Ok(process(ctx).kind.get().map_or(Value::Undefined, Into::into))),
         ("execPath", 0, |_, _, _| Ok(std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned().into())),
         ("pid", 0, |_, _, _| Ok(std::process::id().into())),
         ("ppid", 0, |_, _, _| Ok(unistd::getppid().as_raw().into())),

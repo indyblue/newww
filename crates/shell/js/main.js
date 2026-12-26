@@ -7,7 +7,7 @@ const fs = require('fs');
 const os = require('os');
 const ui = native('ui');
 const { protocol, net, session, load } = require('newww/net');
-process.type = 'browser';
+process._become('browser');
 
 // ---------------------------------------------------------------- app
 
@@ -118,6 +118,21 @@ class App extends EventEmitter {
   }
   getPreferredSystemLanguages() {
     return [this.getLocale()];
+  }
+  #autostart() {
+    return path.join(this.getPath('appData'), 'autostart', `${this.name}.desktop`);
+  }
+  /** Only for packaged apps, which have a program of their own to start. */
+  setLoginItemSettings({ openAtLogin, args = [] }) {
+    if (!info.packaged) return;
+    const file = this.#autostart();
+    if (!openAtLogin) return fs.rmSync(file, { force: true });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const command = [process.execPath, ...args].map((a) => `"${String(a).replace(/["`$\\]/g, '\\$&')}"`).join(' ');
+    fs.writeFileSync(file, `[Desktop Entry]\nType=Application\nName=${this.name}\nExec=${command}\n`);
+  }
+  getLoginItemSettings() {
+    return { openAtLogin: fs.existsSync(this.#autostart()) };
   }
   setAboutPanelOptions(options) {
     this._about = options;
@@ -345,6 +360,9 @@ class WebContents extends EventEmitter {
     console.warn('newww has no devtools; console output of windows goes to the terminal.');
   }
   closeDevTools() {}
+  toggleDevTools() {
+    this.openDevTools();
+  }
   isDevToolsOpened() {
     return false;
   }
@@ -418,6 +436,10 @@ class WebContents extends EventEmitter {
   }
 }
 
+// What the window system does not let us do, or what makes no difference.
+const NOTHING = 'setVisibleOnAllWorkspaces setSkipTaskbar setProgressBar setOpacity setMovable setMinimizable setMaximizable setClosable setFocusable setFullScreenable setHasShadow setContentProtection setOverlayIcon setAspectRatio setVibrancy setBackgroundMaterial setTitleBarOverlay setWindowButtonVisibility setAutoHideCursor';
+const YES = 'isMovable isMinimizable isMaximizable isClosable isFocusable isFullScreenable hasShadow';
+
 for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: 'cut', copy: 'copy', paste: 'paste', delete: 'delete', selectAll: 'selectall' })) {
   WebContents.prototype[method] = function () {
     ui.op(this.id, 'edit', role);
@@ -440,7 +462,7 @@ class BrowserWindow extends EventEmitter {
     // Title bars belong to the window manager here: all or nothing.
     const frame = options.frame !== false && !String(options.titleBarStyle ?? 'default').startsWith('hidden');
     this.#parent = options.parent ?? null;
-    this.#fixed = { resizable: options.resizable !== false, alwaysOnTop: !!options.alwaysOnTop, modal: !!options.modal };
+    this.#fixed = { resizable: options.resizable !== false, alwaysOnTop: !!options.alwaysOnTop, modal: !!options.modal, min: [options.minWidth ?? 0, options.minHeight ?? 0], max: [options.maxWidth ?? 0, options.maxHeight ?? 0] };
     this.#menuShown = { on: frame && !options.autoHideMenuBar, auto: frame && !!options.autoHideMenuBar };
     this.id = nextId++;
     this.#title = String(options.title ?? app.name);
@@ -574,6 +596,27 @@ class BrowserWindow extends EventEmitter {
   isAlwaysOnTop() {
     return this.#fixed.alwaysOnTop;
   }
+  flashFrame(on) {
+    this.#op('flash', !!on);
+  }
+  setIgnoreMouseEvents(ignore) {
+    this.#op('hittable', !ignore);
+  }
+  setIcon(image) {
+    this.#op('icon', imageFile(image) ?? '');
+  }
+  setKiosk(on) {
+    this.setFullScreen(on);
+  }
+  isKiosk() {
+    return this.isFullScreen();
+  }
+  getMinimumSize() {
+    return this.#fixed.min;
+  }
+  getMaximumSize() {
+    return this.#fixed.max;
+  }
   isVisible() {
     return this.#state.visible;
   }
@@ -625,9 +668,11 @@ class BrowserWindow extends EventEmitter {
     this.setSize(width, height);
   }
   setMinimumSize(width, height) {
+    this.#fixed.min = [+width, +height];
     this.#op('min-size', +width, +height);
   }
   setMaximumSize(width, height) {
+    this.#fixed.max = [+width, +height];
     this.#op('max-size', +width, +height);
   }
   setPosition(x, y) {
@@ -675,6 +720,19 @@ class BrowserWindow extends EventEmitter {
     if (this.#menu) this.#op('menu', this.#menu._describe(this));
   }
 
+  getNormalBounds() {
+    return this.getBounds();
+  }
+  setContentBounds(bounds) {
+    this.setBounds(bounds);
+  }
+  getOpacity() {
+    return 1;
+  }
+  isVisibleOnAllWorkspaces() {
+    return false;
+  }
+
   _event(name, args) {
     switch (name) {
       case 'state': {
@@ -714,6 +772,9 @@ class BrowserWindow extends EventEmitter {
     }
   }
 }
+
+for (const name of NOTHING.split(' ')) BrowserWindow.prototype[name] = () => {};
+for (const name of YES.split(' ')) BrowserWindow.prototype[name] = () => true;
 
 // ---------------------------------------------------------------- IPC
 
@@ -800,7 +861,7 @@ ui.onEvent((id, name, ...args) => {
   if (id === 0) {
     if (name === 'ready') {
       ready = true;
-      Object.assign(displays, args[0]);
+      if (args[0].length) displays = args[0];
       app.emit('will-finish-launching');
       readyResolve();
       app.emit('ready', {}, {});
@@ -875,6 +936,7 @@ const ROLE_MENUS = {
     ],
   },
   windowmenu: { label: 'Window', submenu: [{ role: 'minimize' }, { role: 'close' }] },
+  help: { label: 'Help', submenu: [] },
 };
 
 class MenuItem {
@@ -981,15 +1043,29 @@ function findSiblings(menu, item) {
 
 // ---------------------------------------------------------------- the rest
 
-const displays = { width: 1920, height: 1080, scaleFactor: 1 };
+let displays = [{ x: 0, y: 0, width: 1920, height: 1080, scaleFactor: 1 }];
+/** How far a point is from a display; 0 inside. */
+const distance = ({ bounds: b }, { x, y }) => Math.hypot(Math.max(b.x - x, 0, x - b.x - b.width), Math.max(b.y - y, 0, y - b.y - b.height));
 const screen = Object.assign(new EventEmitter(), {
-  getPrimaryDisplay() {
-    const { width, height, scaleFactor } = displays;
-    const area = { x: 0, y: 0, width, height };
-    return { id: 1, scaleFactor, bounds: area, workArea: { ...area }, size: { width, height }, workAreaSize: { width, height } };
-  },
-  getAllDisplays() {
-    return [this.getPrimaryDisplay()];
+  getPrimaryDisplay: () => screen.getAllDisplays()[0],
+  getAllDisplays: () =>
+    displays.map(({ x, y, width, height, scaleFactor }, i) => ({
+      id: i + 1,
+      label: `Display ${i + 1}`,
+      scaleFactor,
+      rotation: 0,
+      bounds: { x, y, width, height },
+      workArea: { x, y, width, height },
+      size: { width, height },
+      workAreaSize: { width, height },
+    })),
+  getDisplayNearestPoint: (point) => screen.getAllDisplays().reduce((a, b) => (distance(b, point) < distance(a, point) ? b : a)),
+  getDisplayMatching: ({ x, y, width, height }) => screen.getDisplayNearestPoint({ x: x + width / 2, y: y + height / 2 }),
+  /** The top left corner where the system does not tell. */
+  getCursorScreenPoint() {
+    const { x, y } = ui.pointer() ?? { x: 0, y: 0 };
+    const scale = displays[0].scaleFactor;
+    return { x: Math.round(x / scale), y: Math.round(y / scale) };
   },
 });
 
@@ -1061,6 +1137,31 @@ const shell = {
   openPath: (p) => open(path.resolve(p)).then(() => '', (e) => e.message),
   showItemInFolder: (p) => void open(path.dirname(path.resolve(p))).catch(() => {}),
   beep: () => process.stdout.write('\x07'),
+  /** Into the trash of the user's home, as the desktops do it. */
+  async trashItem(file) {
+    const from = path.resolve(file);
+    const trash = path.join(xdg('XDG_DATA_HOME', '.local/share'), 'Trash');
+    for (const d of ['files', 'info']) await fs.promises.mkdir(path.join(trash, d), { recursive: true, mode: 0o700 });
+    const { name, ext } = path.parse(from);
+    const info = `[Trash Info]\nPath=${encodeURI(from)}\nDeletionDate=${new Date().toLocaleString('sv').replace(' ', 'T')}\n`;
+    for (let n = 1; ; n++) {
+      const to = name + (n > 1 ? `.${n}` : '') + ext;
+      const note = path.join(trash, 'info', to + '.trashinfo');
+      try {
+        // Reserves the name.
+        await fs.promises.writeFile(note, info, { flag: 'wx' });
+      } catch (e) {
+        if (e.code === 'EEXIST') continue;
+        throw e;
+      }
+      try {
+        return await fs.promises.rename(from, path.join(trash, 'files', to));
+      } catch (e) {
+        await fs.promises.unlink(note);
+        throw e.code === 'EXDEV' ? new Error(`'${from}' is on another drive than the trash`) : e;
+      }
+    }
+  },
 };
 
 /** Shown by the desktop. */

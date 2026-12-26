@@ -14,6 +14,14 @@ process.prototype = proto;
 const self = module.exports = Object.create(proto);
 EventEmitter.call(self);
 
+/** Makes this a process of an app. The versions tell libraries which of Electron's functions to expect. */
+Object.defineProperty(self, '_become', {
+  value(type) {
+    self.type = type;
+    self.versions = Object.freeze({ ...versions, electron: '33.0.0', chrome: '130.0.0.0' });
+  },
+});
+
 const env = Object.assign(Object.create(null), p.env());
 const versions = { node: '22.12.0', newww: '0.1.0', v8: '12.4.254.21-node.33', uv: '1.49.2', modules: '127', openssl: '3.0.15' };
 let exitCode;
@@ -166,3 +174,4 @@ p.setHooks((error, isRejection, promise) => {
   if (event === 'beforeExit') self.emit('beforeExit', self.exitCode || 0);
   else if (!self._exiting) { self._exiting = true; self.emit('exit', self.exitCode || 0); }
 });
+if (p.kind()) self._become(p.kind());

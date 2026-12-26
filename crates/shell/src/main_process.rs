@@ -32,7 +32,7 @@ pub struct Bridge {
     next: Cell<u64>,
     started: Cell<bool>,
     lock: RefCell<Option<crate::instance::Lock>>,
-    shortcuts: RefCell<crate::shortcuts::Shortcuts>,
+    shortcuts: RefCell<crate::global::Shortcuts>,
 }
 impl Host for Bridge {}
 
@@ -183,6 +183,11 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 let name = ctx.to_string(args.at(0))?.to_string();
                 bridge(ctx)?.shortcuts.borrow_mut().unregister(&name);
                 Ok(Value::Undefined)
+            }),
+            ("pointer", 0, |ctx, _, _| {
+                let headless = bridge(ctx)?.info.headless;
+                let at = if headless { None } else { crate::global::pointer() };
+                at.map_or(Data::Null, |(x, y)| crate::data::map([("x", x.into()), ("y", y.into())])).into_js(ctx)
             }),
             ("unlock", 0, |ctx, _, _| {
                 bridge(ctx)?.lock.take();
