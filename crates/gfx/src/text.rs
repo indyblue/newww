@@ -2,7 +2,7 @@
 
 use crate::font::{Font, FontContext, FontSet, is_emoji};
 use crate::geom::Rect;
-use harfrust::{Buffer, Direction, Feature, Script, ShapeOptions, ShaperFont, Tag};
+use harfrust::{Buffer, Direction, Feature, Script, ShapeOptions, ShapePlan, ShapePlanKey, ShaperFont, Tag};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
@@ -145,6 +145,21 @@ fn itemize(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>) ->
     items
 }
 
+/// Building a plan costs more than shaping a word with it, so fonts keep theirs.
+fn plan(font: &Font, direction: Direction, script: Option<Script>, lang: Option<&harfrust::Language>, features: &[Feature]) -> Arc<ShapePlan> {
+    let key = ShapePlanKey::new(&font.face, script, direction).language(lang).features(features);
+    let mut plans = font.plans.lock().unwrap();
+    if let Some(p) = plans.iter().find(|p| key.matches(p)) {
+        return p.clone();
+    }
+    let p = Arc::new(ShapePlan::new(&font.face, direction, script, lang, features));
+    if plans.len() >= 32 {
+        plans.remove(0);
+    }
+    plans.push(p.clone());
+    p
+}
+
 /// Shapes `text[range]` in one direction. Runs come back in logical order.
 pub fn shape(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, rtl: bool, ligatures: bool) -> Vec<ShapedRun> {
     let size = set.desc.size;
@@ -153,24 +168,23 @@ pub fn shape(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, 
         features.extend([b"liga", b"clig"].map(|t| Feature::new(Tag::new(t), 0, ..)));
     }
     features.extend(set.desc.features.iter().map(|(t, v)| Feature::new(Tag::new(t), *v, ..)));
+    let lang = (!set.desc.lang.is_empty()).then(|| harfrust::Language::new(&set.desc.lang)).flatten();
+    let direction = if rtl { Direction::RightToLeft } else { Direction::LeftToRight };
     let items = itemize(ctx, set, text, range);
     let mut out = Vec::with_capacity(items.len());
     for it in items {
         let sf = ShaperFont::new(&it.font.face);
+        let script = it.script.and_then(|s| Script::from_iso15924_tag(Tag::from_u32(s.as_iso15924_tag())));
+        let plan = plan(&it.font, direction, script, lang.as_ref(), &features);
         let glyphs = BUFFER.with_borrow_mut(|buf| {
             buf.reset();
             for (i, c) in text[it.range.clone()].char_indices() {
                 buf.push(c as u32, (it.range.start + i) as u32);
             }
-            buf.set_direction(if rtl { Direction::RightToLeft } else { Direction::LeftToRight });
-            if let Some(s) = it.script {
-                let tag = Tag::from_u32(s.as_iso15924_tag());
-                buf.set_script(Script::from_iso15924_tag(tag));
-            }
-            if !set.desc.lang.is_empty() {
-                buf.set_language(harfrust::Language::new(&set.desc.lang));
-            }
-            if harfrust::shape(&sf, buf, ShapeOptions::new().features(&features)).is_err() {
+            buf.set_direction(direction);
+            buf.set_script(script);
+            buf.set_language(lang.clone());
+            if harfrust::shape(&sf, buf, ShapeOptions::new().plan(Some(&plan)).features(&features)).is_err() {
                 return Vec::new();
             }
             let k = size / it.font.units_per_em();
