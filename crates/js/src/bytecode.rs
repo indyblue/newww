@@ -12,6 +12,14 @@ use std::rc::Rc;
 /// operands are binding ids and jump operands are label ids; finalization rewrites both.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Op {
+    // Pairs fused by `Compiler::finish`
+    GetLoc2(u16, u32),
+    GetLocField(u16, u32),
+    GetThisField(u32),
+    AddInt(i32),
+    SubInt(i32),
+    JumpNotLtInt(i16, u32),
+    JumpNotStrictEqInt(i16, u32),
     // Constants
     Undef,
     Null,
