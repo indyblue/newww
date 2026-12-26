@@ -92,6 +92,8 @@ struct Parser<'a, T> {
     object_proto: Object,
     /// Recently seen keys by hash, to skip interning.
     keys: Vec<Option<PropKey>>,
+    /// Property count of the last object, a good guess for the next one.
+    last_size: usize,
 }
 
 const KEY_CACHE: usize = 256;
@@ -99,7 +101,7 @@ const KEY_CACHE: usize = 256;
 fn parse_text<R: Recorder>(ctx: &mut Context, s: &JsStr) -> JsResult<(Value, R::Node)> {
     fn go<T: Unit, R: Recorder>(ctx: &mut Context, s: &[T]) -> JsResult<(Value, R::Node)> {
         let object_proto = ctx.intr(I::ObjectP);
-        let mut p = Parser { ctx, s, i: 0, object_proto, keys: vec![None; KEY_CACHE] };
+        let mut p = Parser { ctx, s, i: 0, object_proto, keys: vec![None; KEY_CACHE], last_size: 0 };
         let r = p.value::<R>()?;
         p.space();
         if p.i < s.len() {
@@ -317,7 +319,7 @@ impl<T: Unit> Parser<'_, T> {
         self.ctx.check_stack()?;
         self.i += 1;
         let mut shape = Shape::root();
-        let mut slots: Vec<Slot> = Vec::new();
+        let mut slots: Vec<Slot> = Vec::with_capacity(self.last_size);
         let mut indexed: Vec<(PropKey, Value)> = Vec::new();
         let mut nodes = Vec::new();
         self.space();
@@ -361,6 +363,7 @@ impl<T: Unit> Parser<'_, T> {
                 }
             }
         }
+        self.last_size = slots.len();
         let o = Object::with_layout(Kind::Ordinary, Some(self.object_proto.clone()), shape, slots, Vec::new());
         for (k, v) in indexed {
             o.raw_put(&k, Slot::Value(v), ALL);
