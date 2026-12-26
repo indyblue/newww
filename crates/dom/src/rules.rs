@@ -396,7 +396,8 @@ pub(crate) struct Invalidation {
     classes: FxHashMap<Atom, Vec<Effect>>,
     ids: FxHashMap<Atom, Vec<Effect>>,
     attrs: FxHashMap<Atom, Vec<Effect>>,
-    states: Vec<(ElementState, Effect)>,
+    /// By the key the changed element must have.
+    states: FxHashMap<Option<Key>, Vec<(ElementState, Effect)>>,
     /// Sibling combinators and position-dependent pseudo-classes.
     structure: Vec<Effect>,
     has: Vec<Effect>,
@@ -411,14 +412,6 @@ enum Feature {
     State(ElementState),
     Structure,
     Has,
-}
-
-/// One pending invalidation walk.
-#[derive(PartialEq, Eq, Hash)]
-pub(crate) struct Walk {
-    root: NodeId,
-    scope: Scope,
-    target: Option<Key>,
 }
 
 impl Invalidation {
@@ -503,7 +496,7 @@ impl Invalidation {
             Feature::Class(a) => self.classes.entry(a).or_default().push(effect),
             Feature::Id(a) => self.ids.entry(a).or_default().push(effect),
             Feature::Attr(a) => self.attrs.entry(a).or_default().push(effect),
-            Feature::State(s) => self.states.push((s, effect)),
+            Feature::State(s) => self.states.entry(effect.own.clone()).or_default().push((s, effect)),
             Feature::Structure => self.structure.push(effect),
             Feature::Has => self.has.push(effect),
         }
@@ -529,7 +522,7 @@ impl RuleSet {
         let changes = std::mem::take(&mut doc.track.style_changes);
         let inv = &self.invalidation;
         let quirks = doc.quirks_mode() == QuirksMode::Quirks;
-        let mut walks: FxHashSet<Walk> = FxHashSet::default();
+        let mut walks = Walks::default();
         let mut parents = FxHashSet::default();
         for change in changes {
             let (StyleChange::Class(id, _)
@@ -544,7 +537,7 @@ impl RuleSet {
                 let Some(e) = doc.element(id) else { return };
                 for f in effects.filter(|f| f.own.as_ref().is_none_or(|k| k.matches(e, quirks))) {
                     let root = if f.scope == Scope::Document { doc.root() } else { id };
-                    walks.insert(Walk { root, scope: f.scope, target: f.target.clone() });
+                    walks.entry((root, f.scope)).or_default().insert(f.target.clone());
                 }
             };
             match change {
@@ -564,7 +557,15 @@ impl RuleSet {
                     }
                 }
                 StyleChange::State(id, s) => {
-                    apply(doc, id, &mut inv.states.iter().filter(|(bits, _)| bits.intersects(s)).map(|(_, e)| e));
+                    let Some(e) = doc.element(id) else { continue };
+                    let hits = |list: &&Vec<_>| list.iter().any(|(bits, _): &(ElementState, Effect)| bits.intersects(s));
+                    let mut lists: Vec<&Vec<(ElementState, Effect)>> = if quirks {
+                        inv.states.values().collect()
+                    } else {
+                        keys(e).filter_map(|k| inv.states.get(&k)).collect()
+                    };
+                    lists.retain(hits);
+                    apply(doc, id, &mut lists.into_iter().flatten().filter(|(bits, _)| bits.intersects(s)).map(|(_, e)| e));
                 }
                 StyleChange::Children(id) => {
                     if !parents.insert(id) {
@@ -579,34 +580,68 @@ impl RuleSet {
                         apply(doc, id, &mut inv.structure.iter());
                     }
                     if flags.intersects(ElementSelectorFlags::for_parent(ElementSelectorFlags::all())) {
-                        for c in doc.child_elements(id) {
-                            apply(doc, c, &mut inv.structure.iter());
+                        let children: Vec<NodeId> = doc.child_elements(id).collect();
+                        for f in &inv.structure {
+                            if f.own.is_none() && f.scope == Scope::Descendants {
+                                // One walk instead of one per child.
+                                walks.entry((id, f.scope)).or_default().insert(f.target.clone());
+                                continue;
+                            }
+                            for &c in &children {
+                                if f.own.as_ref().is_some_and(|k| !k.matches(doc.element(c).unwrap(), quirks)) {
+                                    continue;
+                                }
+                                let root = if f.scope == Scope::Document { doc.root() } else { c };
+                                walks.entry((root, f.scope)).or_default().insert(f.target.clone());
+                                if !matches!(f.scope, Scope::Itself | Scope::Descendants) {
+                                    // The first child already covers the rest.
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        for w in walks {
-            w.run(doc, quirks);
+        for ((root, scope), targets) in walks {
+            walk(doc, root, scope, &targets, quirks);
         }
     }
 }
 
-impl Walk {
-    fn run(self, doc: &mut Document, quirks: bool) {
-        let mut hits = Vec::new();
-        let hit = |n: NodeId| doc.element(n).is_some_and(|e| self.target.as_ref().is_none_or(|k| k.matches(e, quirks)));
-        let below = |n: NodeId, hits: &mut Vec<NodeId>| hits.extend(doc.descendants(n).filter(|&d| hit(d)));
-        let later = || std::iter::successors(doc.next_element(self.root), |&n| doc.next_element(n));
-        match self.scope {
-            Scope::Itself => hits.push(self.root),
-            Scope::Descendants | Scope::Document => below(self.root, &mut hits),
-            Scope::LaterSiblings => hits.extend(later().filter(|&n| hit(n))),
-            Scope::SiblingDescendants => later().for_each(|n| below(n, &mut hits)),
-        }
-        for n in hits {
-            doc.mark_style_dirty(n, false);
-        }
+/// Elements to search from and in which direction, with the keys to look for (`None` for all).
+type Walks = FxHashMap<(NodeId, Scope), FxHashSet<Option<Key>>>;
+
+/// Everything about an element that an effect's `own` can name.
+fn keys(e: &Element) -> impl Iterator<Item = Option<Key>> {
+    let classes = e.classes().iter().map(|c| Some(Key::Class(c.clone())));
+    let attrs = e.attributes().iter().map(|a| Some(Key::Attr(a.name.local.clone())));
+    [None, Some(Key::Tag(e.local_name().clone())), e.id().map(|i| Key::Id(i.clone()))]
+        .into_iter()
+        .enumerate()
+        .filter(|(i, k)| *i == 0 || k.is_some())
+        .map(|(_, k)| k)
+        .chain(classes)
+        .chain(attrs)
+}
+
+fn walk(doc: &mut Document, root: NodeId, scope: Scope, targets: &FxHashSet<Option<Key>>, quirks: bool) {
+    let all = targets.contains(&None);
+    let hit = |n: NodeId| {
+        let Some(e) = doc.element(n) else { return false };
+        if all || !quirks && targets.len() > 8 { all || keys(e).any(|k| k.is_some() && targets.contains(&k)) } else { targets.iter().flatten().any(|k| k.matches(e, quirks)) }
+    };
+    let mut hits = Vec::new();
+    let below = |n: NodeId, hits: &mut Vec<NodeId>| hits.extend(doc.descendants(n).filter(|&d| hit(d)));
+    let later = || std::iter::successors(doc.next_element(root), |&n| doc.next_element(n));
+    match scope {
+        Scope::Itself => hits.push(root),
+        Scope::Descendants | Scope::Document => below(root, &mut hits),
+        Scope::LaterSiblings => hits.extend(later().filter(|&n| hit(n))),
+        Scope::SiblingDescendants => later().for_each(|n| below(n, &mut hits)),
+    }
+    for n in hits {
+        doc.mark_style_dirty(n, false);
     }
 }
 

@@ -17,9 +17,9 @@ pub struct ComputedStyle {
     pub inherited: Rc<InheritedStyle>,
     pub svg: Rc<SvgStyle>,
     /// Custom properties (`--name` including the dashes), fully substituted.
-    pub vars: Rc<FxHashMap<Str, Str>>,
+    pub vars: Rc<CustomProperties>,
     /// Custom properties registered with `inherits: false`. Look both up with `var`.
-    pub own_vars: Rc<FxHashMap<Str, Str>>,
+    pub own_vars: Rc<CustomProperties>,
     // Non-inherited groups.
     pub layout: Rc<BoxStyle>,
     pub flex: Rc<FlexGridStyle>,
@@ -28,6 +28,55 @@ pub struct ComputedStyle {
     pub effects: Rc<EffectsStyle>,
     pub misc: Rc<MiscStyle>,
     pub animation: Rc<AnimationStyle>,
+}
+
+/// Custom properties by name. Elements that add some layer them over their parent's map, so
+/// large themes are not copied around.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CustomProperties {
+    /// `None` hides an entry further up.
+    own: FxHashMap<Str, Option<Str>>,
+    parent: Option<Rc<Self>>,
+    depth: u32,
+}
+
+impl CustomProperties {
+    pub fn get(&self, name: &str) -> Option<&Str> {
+        let mut map = self;
+        loop {
+            if let Some(v) = map.own.get(name) {
+                return v.as_ref();
+            }
+            map = map.parent.as_deref()?;
+        }
+    }
+
+    /// All entries, sorted by name.
+    pub fn entries(&self) -> Vec<(Str, Str)> {
+        let mut all: Vec<_> = self.merged().into_iter().filter_map(|(k, v)| Some((k, v?))).collect();
+        all.sort_unstable();
+        all
+    }
+
+    fn merged(&self) -> FxHashMap<Str, Option<Str>> {
+        let mut out = self.parent.as_ref().map(|p| p.merged()).unwrap_or_default();
+        out.extend(self.own.iter().map(|(k, v)| (k.clone(), v.clone())));
+        out
+    }
+
+    /// `parent` with some entries set (`Some`) or removed (`None`).
+    pub(crate) fn layer(parent: &Rc<Self>, changes: impl IntoIterator<Item = (Str, Option<Str>)>) -> Rc<Self> {
+        let own: FxHashMap<_, _> = changes.into_iter().collect();
+        if own.is_empty() {
+            return parent.clone();
+        }
+        let mut new = Self { own, parent: Some(parent.clone()), depth: parent.depth + 1 };
+        // Keep lookups short.
+        if new.depth > 6 {
+            new = Self { own: new.merged(), parent: None, depth: 0 };
+        }
+        Rc::new(new)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -101,7 +101,9 @@ const KEY_CACHE: usize = 256;
 fn parse_text<R: Recorder>(ctx: &mut Context, s: &JsStr) -> JsResult<(Value, R::Node)> {
     fn go<T: Unit, R: Recorder>(ctx: &mut Context, s: &[T]) -> JsResult<(Value, R::Node)> {
         let object_proto = ctx.intr(I::ObjectP);
-        let mut p = Parser { ctx, s, i: 0, object_proto, keys: vec![None; KEY_CACHE], last_size: 0 };
+        // Not worth setting up for short texts.
+        let keys = vec![None; if s.len() < 1024 { 0 } else { KEY_CACHE }];
+        let mut p = Parser { ctx, s, i: 0, object_proto, keys, last_size: 0 };
         let r = p.value::<R>()?;
         p.space();
         if p.i < s.len() {
@@ -271,6 +273,9 @@ impl<T: Unit> Parser<'_, T> {
         }
         let text = &self.s[self.i..end];
         self.i = end + 1;
+        if self.keys.is_empty() {
+            return Ok(PropKey::from_js(&make_string(text)));
+        }
         let hash = text.iter().fold(text.len() as u32, |h, &c| {
             (h.rotate_left(5) ^ c.into()).wrapping_mul(0x9E37_79B9)
         });

@@ -449,6 +449,12 @@ impl Context {
                 None => Some(FastSet::Next(d.proto.clone())),
             },
             PropKey::Index(i) => match &mut d.elems {
+                Elems::Dense(e)
+                    if is_target && *i as usize == e.len() && can_append(cur, *i, d.proto.as_ref()) =>
+                {
+                    e.push(v.clone());
+                    Some(FastSet::Done)
+                }
                 Elems::Dense(e) => match e.get_mut(*i as usize) {
                     Some(old) if !old.is_uninit() => {
                         if !is_target {
@@ -884,6 +890,28 @@ impl Context {
         set(K::configurable, p.configurable().into());
         o
     }
+}
+
+/// Whether assigning to `a[i]`, just past the stored elements, is a plain append. If so, raises
+/// `length` to cover it.
+fn can_append(a: &Object, i: u32, proto: Option<&Object>) -> bool {
+    let Kind::Array(l) = a.kind() else { return false };
+    if !l.writable.get() || a.has_flag(NOT_EXTENSIBLE) {
+        return false;
+    }
+    // An index property up the chain could be a setter or read-only.
+    let mut cur = proto.cloned();
+    while let Some(p) = cur {
+        let d = p.0.d.borrow();
+        if p.has_flag(INDEX_EXOTIC) || !matches!(&d.elems, Elems::Dense(v) if v.is_empty()) {
+            return false;
+        }
+        let next = d.proto.clone();
+        drop(d);
+        cur = next;
+    }
+    l.len.set(l.len.get().max(i + 1));
+    true
 }
 
 enum FastSet {

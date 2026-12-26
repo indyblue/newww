@@ -6,7 +6,7 @@ use crate::engine::PseudoElement;
 use crate::properties::{LONGHAND_COUNT, LonghandId, PropertyId, Value};
 use crate::rules::RuleSet;
 use crate::shorthand::prototype;
-use crate::style::{ComputedStyle, FontStyleGroup};
+use crate::style::{ComputedStyle, CustomProperties, FontStyleGroup};
 use crate::stylesheet::*;
 use crate::tree::Element;
 use crate::values::*;
@@ -62,7 +62,7 @@ pub(crate) struct Cascader {
     pub environment: FxHashMap<Str, Str>,
 }
 
-type Vars = Rc<FxHashMap<Str, Str>>;
+type Vars = Rc<CustomProperties>;
 
 /// A place declarations come from. `layer` tells apart what `revert-layer` rolls back.
 struct Source<'a> {
@@ -206,7 +206,8 @@ impl Cascader {
         (style.vars, style.own_vars) = self.custom_properties(i, &env);
         for (name, value) in i.vars {
             let inherits = i.rules.properties.get(name).is_none_or(|p| p.inherits);
-            Rc::make_mut(if inherits { &mut style.vars } else { &mut style.own_vars }).insert(name.clone(), value.clone());
+            let map = if inherits { &mut style.vars } else { &mut style.own_vars };
+            *map = CustomProperties::layer(map, [(name.clone(), Some(value.clone()))]);
         }
 
         // Direction decides where logical properties land, so it goes first.
@@ -348,19 +349,17 @@ impl Cascader {
             r.get(n);
         }
         let done = r.done;
-        let (mut vars, mut own) = parent;
+        let (vars, own) = parent;
+        let (mut inherited, mut local) = (Vec::new(), Vec::new());
         for name in names {
             let value = done.get(name).cloned().flatten();
             let inherits = i.rules.properties.get(name).is_none_or(|p| p.inherits);
-            let map = if inherits { &mut vars } else { &mut own };
+            let (map, changes) = if inherits { (&vars, &mut inherited) } else { (&own, &mut local) };
             if map.get(name) != value.as_ref() {
-                let map = Rc::make_mut(map);
-                match value {
-                    Some(v) => map.insert(name.into(), v),
-                    None => map.remove(name),
-                };
+                changes.push((name.into(), value));
             }
         }
+        let (vars, own) = (CustomProperties::layer(&vars, inherited), CustomProperties::layer(&own, local));
         if shareable {
             // Holding on to the parent's map keeps its address from being reused.
             self.vars.insert(key, (i.parent.vars.clone(), vars.clone()));
