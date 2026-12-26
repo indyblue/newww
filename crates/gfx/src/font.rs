@@ -717,6 +717,13 @@ enum FaceSource {
     Web(usize),
 }
 
+/// What contexts with the same installed fonts share for as long as one of them uses it.
+#[derive(Default)]
+struct Installed {
+    files: HashMap<PathBuf, Weak<Vec<u8>>>,
+    fonts: HashMap<String, Weak<Font>>,
+}
+
 #[derive(Default)]
 struct State {
     db: Option<Database>,
@@ -724,7 +731,7 @@ struct State {
     families: HashMap<String, Vec<ID>>,
     aliases: Vec<fontconfig_parser::Alias>,
     candidates: HashMap<ID, Candidate>,
-    files: HashMap<PathBuf, Weak<Vec<u8>>>,
+    installed: Arc<Mutex<Installed>>,
     web: Vec<WebFace>,
     fonts: HashMap<String, Arc<Font>>,
     sets: Vec<Arc<FontSet>>,
@@ -807,6 +814,7 @@ impl FontContext {
             db: s.db.clone(),
             families: s.families.clone(),
             aliases: s.aliases.clone(),
+            installed: s.installed.clone(),
             ..Default::default()
         })))
     }
@@ -1184,6 +1192,8 @@ impl State {
         // Optical size follows the font size, as `font-optical-sizing: auto` says.
         vars.push((*b"opsz", desc.size));
         vars.extend(desc.variations.iter().copied());
+        let installed = self.installed.clone();
+        let mut installed = installed.lock().unwrap();
         let (data, index): (Bytes, u32) = match c.source {
             FaceSource::Web(i) => (self.web[i].data.clone()?, 0),
             FaceSource::System(id) => {
@@ -1191,11 +1201,11 @@ impl State {
                 match src {
                     fontdb::Source::Binary(b) | fontdb::Source::SharedFile(_, b) => (b, index),
                     fontdb::Source::File(p) => {
-                        let data = match self.files.get(&p).and_then(Weak::upgrade) {
+                        let data = match installed.files.get(&p).and_then(Weak::upgrade) {
                             Some(d) => d,
                             None => {
                                 let d = Arc::new(std::fs::read(&p).ok()?);
-                                self.files.insert(p, Arc::downgrade(&d));
+                                installed.files.insert(p, Arc::downgrade(&d));
                                 d
                             }
                         };
@@ -1211,6 +1221,11 @@ impl State {
         let key = format!("{:?}/{index}/{:?}/{synth_bold}/{skew}", c.source, loc.coords());
         if let Some(f) = self.fonts.get(&key) {
             return Some(f.clone());
+        }
+        let system = matches!(c.source, FaceSource::System(_));
+        if system && let Some(f) = installed.fonts.get(&key).and_then(Weak::upgrade) {
+            self.fonts.insert(key, f.clone());
+            return Some(f);
         }
         let face = harfrust::Font::new(data.clone(), index)?;
         let face = face.instance_builder().normalized_coords(loc.coords().iter().copied()).build();
@@ -1235,6 +1250,9 @@ impl State {
             hinting: Mutex::default(),
             plans: Mutex::default(),
         });
+        if system {
+            installed.fonts.insert(key.clone(), Arc::downgrade(&font));
+        }
         self.fonts.insert(key, font.clone());
         Some(font)
     }
