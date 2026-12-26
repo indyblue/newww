@@ -385,6 +385,10 @@ impl LBox {
     pub fn scrolls(&self) -> bool {
         self.is(Is::SCROLLS)
     }
+    /// `column-span: all`, if there are columns.
+    pub fn spans_columns(&self) -> bool {
+        self.style.misc.column_span == ColumnSpan::All && self.in_flow() && !self.inline_level
+    }
     /// Starts a new block formatting context.
     pub fn bfc_root(&self) -> bool {
         let l = &self.style.layout;
@@ -399,6 +403,7 @@ impl LBox {
             || self.style.misc.column_count.is_some()
             || self.style.misc.column_width.is_some()
             || self.inline_level
+            || self.spans_columns()
             || self.center
             || self.floats()
             || self.abspos()
@@ -1328,6 +1333,7 @@ pub(crate) fn same_layout(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> bool 
         if x.column_count != y.column_count
             || x.column_width != y.column_width
             || x.column_fill != y.column_fill
+            || x.column_span != y.column_span
             || x.text_overflow != y.text_overflow
             || x.line_clamp != y.line_clamp
             || x.unicode_bidi != y.unicode_bidi
