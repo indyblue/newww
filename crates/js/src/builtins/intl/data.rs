@@ -1,5 +1,6 @@
 //! Data of locales from CLDR, made by `tools/locales.js` and unpacked when a locale is first used.
-//! It consists of lines `key value`.
+//! It consists of lines `key value`. In the files of locales the keys are left out: they are the same
+//! for all, and in a file of their own.
 
 use super::locale::Tag;
 use rustc_hash::FxHashMap;
@@ -18,6 +19,11 @@ const FILES: &[(&str, &[u8])] = files![
     "sr-Latn" "sv" "th" "tr" "uk" "vi" "zh" "zh-Hant" "zh-Hant-HK"
 ];
 
+fn unpack(packed: &[u8]) -> String {
+    let bytes = miniz_oxide::inflate::decompress_to_vec(packed).unwrap_or_default();
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
 pub(super) struct Data {
     text: String,
     /// Where each line starts, where its value does and where it ends, sorted by key.
@@ -35,8 +41,12 @@ impl Data {
         if let Some(d) = LOADED.with_borrow(|l| l.get(name).cloned()) {
             return d;
         }
-        let bytes = miniz_oxide::inflate::decompress_to_vec(packed).unwrap_or_default();
-        let text = String::from_utf8(bytes).unwrap_or_default();
+        let mut text = unpack(packed);
+        if name != "common" {
+            let keys = unpack(include_bytes!("data/keys.z"));
+            let both = keys.lines().zip(text.lines()).filter(|(_, value)| !value.is_empty());
+            text = both.flat_map(|(key, value)| [key, " ", value, "\n"]).collect();
+        }
         let mut lines = Vec::new();
         let mut at = 0;
         for line in text.split_inclusive('\n') {
