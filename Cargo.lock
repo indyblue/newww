@@ -467,6 +467,9 @@ version = "0.1.0"
 [[package]]
 name = "nw-syntax"
 version = "0.1.0"
+dependencies = [
+ "unicode-ident",
+]
 
 [[package]]
 name = "nw-test262"

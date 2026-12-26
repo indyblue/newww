@@ -41,7 +41,10 @@ pub(crate) use keywords;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Calc {
     /// `px + percent * basis`
-    Linear { px: f32, percent: f32 },
+    Linear {
+        px: f32,
+        percent: f32,
+    },
     Sum(Vec<Calc>),
     Scale(Box<Calc>, f32),
     Min(Vec<Calc>),
@@ -269,10 +272,7 @@ impl Display {
     /// Internal table box other than `table`/`inline-table` itself.
     pub fn is_table_part(self) -> bool {
         use Display::*;
-        matches!(
-            self,
-            TableRowGroup | TableHeaderGroup | TableFooterGroup | TableRow | TableCell | TableColumn | TableColumnGroup | TableCaption
-        )
+        matches!(self, TableRowGroup | TableHeaderGroup | TableFooterGroup | TableRow | TableCell | TableColumn | TableColumnGroup | TableCaption)
     }
     pub fn is_flex(self) -> bool {
         matches!(self, Display::Flex | Display::InlineFlex)
@@ -646,9 +646,15 @@ pub struct Gradient {
 #[derive(Clone, Debug, PartialEq)]
 pub enum GradientKind {
     Linear(LinearDirection),
-    Radial { shape: RadialShape, position: Position },
+    Radial {
+        shape: RadialShape,
+        position: Position,
+    },
     /// `from` in degrees, clockwise from the top.
-    Conic { from: f32, position: Position },
+    Conic {
+        from: f32,
+        position: Position,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -665,7 +671,10 @@ pub enum RadialShape {
     Circle(f32),
     Ellipse(LengthPercentage, LengthPercentage),
     /// Sized by keyword.
-    Extent { circle: bool, extent: RadialExtent },
+    Extent {
+        circle: bool,
+        extent: RadialExtent,
+    },
 }
 
 keywords! {
@@ -798,12 +807,28 @@ pub enum ShapeRadius {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BasicShape {
-    Inset { sides: Sides<LengthPercentage>, radius: Corners<Radius> },
-    Circle { radius: ShapeRadius, position: Position },
-    Ellipse { x: ShapeRadius, y: ShapeRadius, position: Position },
-    Polygon { even_odd: bool, points: Vec<Position> },
+    Inset {
+        sides: Sides<LengthPercentage>,
+        radius: Corners<Radius>,
+    },
+    Circle {
+        radius: ShapeRadius,
+        position: Position,
+    },
+    Ellipse {
+        x: ShapeRadius,
+        y: ShapeRadius,
+        position: Position,
+    },
+    Polygon {
+        even_odd: bool,
+        points: Vec<Position>,
+    },
     /// SVG path data.
-    Path { even_odd: bool, data: Str },
+    Path {
+        even_odd: bool,
+        data: Str,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -844,14 +869,24 @@ pub enum Content {
 pub enum ContentItem {
     String(Str),
     Image(Image),
-    Counter { name: Str, style: ListStyleType },
-    Counters { name: Str, separator: Str, style: ListStyleType },
+    Counter {
+        name: Str,
+        style: ListStyleType,
+    },
+    Counters {
+        name: Str,
+        separator: Str,
+        style: ListStyleType,
+    },
     OpenQuote,
     CloseQuote,
     NoOpenQuote,
     NoCloseQuote,
     /// Already replaced by `String` in styles returned from the engine.
-    Attr { name: Str, fallback: Str },
+    Attr {
+        name: Str,
+        fallback: Str,
+    },
 }
 
 /// One `counter-reset` / `counter-increment` / `counter-set` entry.

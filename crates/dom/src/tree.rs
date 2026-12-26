@@ -2,6 +2,7 @@
 
 use bitflags::bitflags;
 use html5ever::{LocalName, Namespace, Prefix, QualName, ns};
+use rustc_hash::FxHashMap;
 use std::num::NonZeroU32;
 
 /// Interned string used for tag names, attribute names, ids and classes.
@@ -59,7 +60,9 @@ pub enum NodeKind {
     Document,
     Doctype(Doctype),
     /// `host` is the `<template>` element when this is template content.
-    Fragment { host: Option<NodeId> },
+    Fragment {
+        host: Option<NodeId>,
+    },
     Element(Box<Element>),
     Text(String),
     Comment(String),
@@ -269,6 +272,12 @@ pub struct Document {
     pub(crate) free: Vec<u32>,
     pub(crate) root: NodeId,
     pub(crate) quirks: QuirksMode,
+    /// Connected elements by `id`.
+    pub(crate) ids: FxHashMap<Atom, Vec<NodeId>>,
+    pub(crate) track: crate::dom::Tracking,
+    pub(crate) hovered: Option<NodeId>,
+    pub(crate) active: Option<NodeId>,
+    pub(crate) focused: Option<NodeId>,
 }
 
 impl Default for Document {
@@ -295,6 +304,11 @@ impl Document {
             free: Vec::new(),
             root: NodeId::new(0, 0),
             quirks: QuirksMode::NoQuirks,
+            ids: Default::default(),
+            track: Default::default(),
+            hovered: None,
+            active: None,
+            focused: None,
         }
     }
 
