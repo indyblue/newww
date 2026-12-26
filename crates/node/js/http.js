@@ -911,8 +911,9 @@ const get = (url, options, cb) => { const r = request(url, options, cb); r.end()
 module.exports = {
   METHODS, STATUS_CODES, Agent, ClientRequest, IncomingMessage, OutgoingMessage, Server, ServerResponse, request, get,
   createServer: (options, listener) => new Server(options, listener), validateHeaderName, validateHeaderValue, maxHeaderSize: 16384, setMaxIdleHTTPParsers() {},
-  WebSocket: globalThis.WebSocket, CloseEvent: globalThis.CloseEvent, MessageEvent: globalThis.MessageEvent,
+  CloseEvent: globalThis.CloseEvent, MessageEvent: globalThis.MessageEvent,
   _connectionListener: serve,
 };
+require('internal/lazy')(module.exports, 'WebSocket', () => globalThis.WebSocket);
 Object.defineProperty(module.exports, 'globalAgent', { configurable: true, enumerable: true, get: () => globalAgent, set(v) { globalAgent = v; } });
 Object.defineProperty(module.exports, '_internal', { value: { setup, serve, serverMethods } });
