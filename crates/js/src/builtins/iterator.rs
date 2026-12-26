@@ -384,7 +384,7 @@ impl Helper {
             Op::Drop => {
                 while self.count.get() > 0.0 {
                     self.count.set(self.count.get() - 1.0);
-                    if ctx.iter_step(&it)?.is_none() {
+                    if step_done(ctx, &it)? {
                         return Ok(None);
                     }
                 }
@@ -459,8 +459,8 @@ fn take_drop(ctx: &mut Context, this: &Value, limit: &Value, op: Op) -> JsResult
         Ok(n) => n.trunc(),
         Err(e) => return fail(ctx, &o, e),
     };
-    if n.is_nan() || n < 0.0 {
-        let e = ctx.range_error("Iterator limit must be a non-negative number");
+    if n.is_nan() || n < 0.0 || (n.is_finite() && n > MAX_SAFE) {
+        let e = ctx.range_error("Iterator limit must be a non-negative safe integer or Infinity");
         return fail(ctx, &o, e);
     }
     let it = ctx.iterator_direct(o)?;
@@ -787,6 +787,9 @@ impl Zip {
 
 /// IteratorStep without reading `value`: true when done.
 fn step_done(ctx: &mut Context, it: &IterRecord) -> JsResult<bool> {
+    if it.iter.host::<ArrayIter>().is_some() && Context::is_native_fn(&it.next, array_iterator_next) {
+        return Ok(ctx.iter_step(it)?.is_none());
+    }
     let r = ctx.call(&it.next, &Value::Object(it.iter.clone()), &[])?;
     let Value::Object(r) = r else {
         return Err(ctx.type_error("Iterator result is not an object"));
