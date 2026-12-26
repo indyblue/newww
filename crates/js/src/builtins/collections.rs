@@ -577,9 +577,10 @@ fn set_intersection(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult
 fn set_difference(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let s = this_set(ctx, this, "difference")?;
     let other = SetRecord::new(ctx, args.at(0))?;
-    let mut out = s.copy();
+    // Walks the copy: values that `has` adds to `this` are not visited.
+    let out = Coll::<true>(RefCell::new(s.copy()));
     if s.len() <= other.size {
-        s.each(|v| {
+        out.each(|v| {
             if other.has(ctx, &v)? {
                 out.delete(&v);
             }
@@ -591,7 +592,7 @@ fn set_difference(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<V
             out.delete(&v);
         }
     }
-    new_set(ctx, out)
+    new_set(ctx, out.0.into_inner())
 }
 fn set_symmetric_difference(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let s = this_set(ctx, this, "symmetricDifference")?;
