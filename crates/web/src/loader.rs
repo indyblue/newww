@@ -6,6 +6,7 @@ use crate::images::Source;
 use crate::page::{Embedder, Event};
 use crate::shared::*;
 use crate::url::{Url, decode_data_url};
+use nw_dom::html::{Parser, Upcoming};
 use nw_dom::{MediaContext, NodeId};
 use nw_js::module::{ModuleLoader, ModuleSource};
 use nw_js::{Args, Context, JsResult, JsStr, Value};
@@ -13,7 +14,7 @@ use nw_node::event_loop::{EventLoop, enter, report_uncaught};
 use nw_node::events::{EventInit, fire};
 use nw_node::modules::find_file;
 use nw_node::url::{file_url_to_path, path_to_file_url};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -140,12 +141,17 @@ pub struct State {
     pub lazy: RefCell<Vec<NodeId>>,
     /// Remote scripts by URL: on their way, or there and not used yet.
     remote: RefCell<FxHashMap<String, Option<Loaded>>>,
-    /// Remote style sheets on their way, and `<link>`s whose events wait for them.
-    sheets: RefCell<FxHashSet<String>>,
+    /// Remote style sheets on their way, and whether scripts and painting wait for them.
+    sheets: RefCell<FxHashMap<String, bool>>,
+    /// `<link>`s whose events wait for theirs.
     links: RefCell<Vec<NodeId>>,
     /// What is left to do for the initial document.
     steps: RefCell<VecDeque<Step>>,
-    /// Scripts inserted later that wait for their code.
+    parser: RefCell<Option<Rc<Parser>>>,
+    /// The script that the parser waits for.
+    blocking: Cell<Option<NodeId>>,
+    looked_ahead: Cell<bool>,
+    /// Scripts that run as soon as their code is here.
     late: RefCell<Vec<NodeId>>,
     /// Names of inline modules.
     inline: RefCell<FxHashMap<NodeId, String>>,
@@ -164,6 +170,8 @@ impl State {
     /// The document is about to be replaced by another in the same window.
     pub fn restart(&self) {
         self.times.take();
+        self.blocking.take();
+        self.looked_ahead.take();
         self.loaded.set(false);
         self.ready_state.set("loading");
     }
@@ -185,6 +193,9 @@ impl Default for State {
             sheets: RefCell::default(),
             links: RefCell::default(),
             steps: RefCell::default(),
+            parser: RefCell::default(),
+            blocking: Cell::default(),
+            looked_ahead: Cell::default(),
             late: RefCell::default(),
             inline: RefCell::default(),
             proceeding: Cell::new(false),
@@ -198,10 +209,10 @@ impl Default for State {
 /// Loading a page, in order. Each step waits until what it needs has arrived.
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
-    /// Scripts and painting wait for style sheets.
-    Sheets,
-    Script(NodeId),
+    Parse,
     Interactive,
+    /// A deferred script.
+    Script(NodeId),
     ContentLoaded,
     Finish,
 }
@@ -239,98 +250,196 @@ impl Shared {
     /// Fills the empty document from HTML or XHTML, runs its scripts and announces the result.
     pub fn load_html(self: &Rc<Self>, ctx: &mut Context, html: &str, is_xhtml: bool) {
         let root = self.doc().root();
+        self.loading.steps.replace(VecDeque::from([Step::Parse, Step::Interactive, Step::ContentLoaded, Step::Finish]));
+        self.set_location_base();
         if is_xhtml {
             self.doc_mut().parse_xml_into(root, html);
             self.infos.borrow_mut().insert(root, DocInfo { mime: "application/xhtml+xml".into(), url: None, quirks: false });
+            self.loading.parser.take();
+            let all: Vec<_> = self.doc().descendants(root).collect();
+            self.elements_parsed(ctx, &all);
+            let scripts = self.doc().scripts(root);
+            for (i, id) in scripts.into_iter().filter(|&id| self.is_blocking(id)).enumerate() {
+                self.loading.steps.borrow_mut().insert(1 + i, Step::Script(id));
+            }
         } else {
-            self.doc_mut().parse_into(root, html, true);
+            self.loading.parser.replace(Some(Rc::new(Parser::new(root, html))));
         }
-        self.touch(ctx);
-        enter(ctx, |ctx| {
-            self.parsed_handlers(ctx, root);
-            Ok(())
-        });
-        self.set_location_base();
-        let frames: Vec<_> = {
-            let doc = self.doc();
-            let policy = doc.descendants(root).filter_map(|n| doc.element(n)).filter(|e| e.is("meta") && e.attr("name") == Some("referrer"));
-            if let Some(p) = policy.last().and_then(|e| e.attr("content")) {
-                self.loading.referrer_policy.replace(p.trim().to_ascii_lowercase());
-            }
-            doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("iframe"))).collect()
-        };
-        for id in frames {
-            self.frame_inserted(ctx, id);
-        }
-        let scripts: Vec<_> = {
-            let doc = self.doc();
-            doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script"))).collect()
-        };
-        let mut steps = VecDeque::from([Step::Sheets]);
-        let mut deferred = Vec::new();
-        let mut asynchronous = Vec::new();
-        for id in scripts {
-            let (kind, external, is_async, defer) = {
-                let doc = self.doc();
-                // A script before this one may have removed it.
-                let Some(e) = doc.element(id).filter(|_| doc.is_connected(id)) else { continue };
-                (script_kind(e.attr("type")), e.has_attr("src"), e.has_attr("async"), e.has_attr("defer"))
-            };
-            match kind {
-                Some(Kind::Module) if is_async => asynchronous.push(id),
-                Some(Kind::Classic) if external && is_async => asynchronous.push(id),
-                Some(Kind::Module) => deferred.push(id),
-                Some(Kind::Classic) if external && defer => deferred.push(id),
-                Some(_) if !(self.is_nomodule(id) && kind == Some(Kind::Classic)) => steps.push_back(Step::Script(id)),
-                _ => {}
-            }
-        }
-        steps.push_back(Step::Interactive);
-        steps.extend(deferred.into_iter().map(Step::Script));
-        steps.push_back(Step::ContentLoaded);
-        steps.extend(asynchronous.into_iter().map(Step::Script));
-        steps.push_back(Step::Finish);
-        // Everything can be on its way before the first of them is needed.
-        for step in &steps {
-            if let Step::Script(id) = step
-                && let Some(url) = self.classic_url(*id)
-            {
-                self.arrived(&url);
-            }
-        }
-        self.loading.steps.replace(steps);
-        self.styles.borrow_mut().sync_sheets(&mut self.doc_mut());
-        self.fetch_sheets();
         self.proceed(ctx);
     }
+    /// Runs scripts and parses what is between them. False if a script has to wait.
+    fn parse(self: &Rc<Self>, ctx: &mut Context) -> bool {
+        let Some(parser) = self.loading.parser.borrow().clone() else { return true };
+        loop {
+            if let Some(id) = self.loading.blocking.get() {
+                if self.sheets_block() {
+                    return false;
+                }
+                self.loading.blocking.set(None);
+                let mut done = false;
+                parser.run_script(|| done = self.try_script(ctx, id));
+                if !done {
+                    self.loading.blocking.set(Some(id));
+                }
+                if self.loading.blocking.get().is_some() {
+                    return false;
+                }
+            }
+            let script = parser.next_script(&mut self.doc_mut());
+            self.touch(ctx);
+            self.elements_parsed(ctx, &parser.take_elements());
+            match script {
+                Some(id) => self.loading.blocking.set(Some(id).filter(|&id| self.is_blocking(id))),
+                None => return true,
+            }
+        }
+    }
+    /// `document.write()`: false if the parser is done.
+    pub fn write_source(self: &Rc<Self>, ctx: &mut Context, html: &str) -> bool {
+        let Some(parser) = self.loading.parser.borrow().clone() else { return false };
+        parser.write(html);
+        if parser.is_running_script() && self.loading.blocking.get().is_none() {
+            self.parse(ctx);
+        }
+        true
+    }
+    /// Gives new elements of the source what those from scripts get when they are inserted.
+    fn elements_parsed(self: &Rc<Self>, ctx: &mut Context, ids: &[NodeId]) {
+        let ids: Vec<_> = {
+            let doc = self.doc();
+            ids.iter().copied().filter(|&n| doc.is_connected(n)).collect()
+        };
+        let has = |tag: &str| {
+            let doc = self.doc();
+            ids.iter().filter_map(|&n| doc.element(n)).rfind(|e| e.is(tag)).is_some()
+        };
+        if has("base") {
+            self.set_location_base();
+        }
+        let policy = {
+            let doc = self.doc();
+            let mut metas = ids.iter().filter_map(|&n| doc.element(n)).filter(|e| e.is("meta") && e.attr("name") == Some("referrer"));
+            metas.next_back().and_then(|e| e.attr("content")).map(|p| p.trim().to_ascii_lowercase())
+        };
+        if let Some(p) = policy {
+            self.loading.referrer_policy.replace(p);
+        }
+        if has("link") || has("style") {
+            self.styles.borrow_mut().sync_sheets(&mut self.doc_mut());
+            self.fetch_sheets(true);
+        }
+        enter(ctx, |ctx| {
+            self.handler_attributes(ctx, &ids);
+            self.elements_inserted(ctx, &ids, false);
+            Ok(())
+        });
+    }
+    /// Whether the parser waits for a script. Others are put where they belong.
+    fn is_blocking(self: &Rc<Self>, id: NodeId) -> bool {
+        let (kind, external, is_async, defer) = {
+            let doc = self.doc();
+            // A script before this one may have removed it.
+            let Some(e) = doc.element(id).filter(|_| doc.is_connected(id)) else { return false };
+            let Some(kind) = script_kind(e.attr("type")) else { return false };
+            (kind, e.has_attr("src"), e.has_attr("async"), e.has_attr("defer"))
+        };
+        if kind == Kind::Classic && self.is_nomodule(id) {
+            return false;
+        }
+        if kind != Kind::Module && !(kind == Kind::Classic && external && (is_async || defer)) {
+            return true;
+        }
+        if let Some(url) = self.classic_url(id) {
+            self.arrived(&url);
+        }
+        if is_async {
+            self.wrap(id);
+            self.loading.late.borrow_mut().push(id);
+        } else {
+            let mut steps = self.loading.steps.borrow_mut();
+            let at = steps.iter().position(|s| *s == Step::ContentLoaded).unwrap_or(0);
+            steps.insert(at, Step::Script(id));
+        }
+        false
+    }
 
+    fn sheets_block(&self) -> bool {
+        self.loading.sheets.borrow().values().any(|&b| b)
+    }
     /// Whether painting should wait, so that the page does not flash without its styles.
     pub fn is_blocked(&self) -> bool {
-        self.loading.steps.borrow().front() == Some(&Step::Sheets)
+        self.loading.steps.borrow().front() == Some(&Step::Parse) && (self.sheets_block() || self.doc().body().is_none())
     }
-    /// Runs what was waiting for something from the network.
-    fn proceed(self: &Rc<Self>, ctx: &mut Context) {
-        let late = self.loading.late.take();
-        for id in late {
-            self.run_when_ready(ctx, id);
+    /// Starts to load what the rest of the page needs, before the parser gets there.
+    fn look_ahead(self: &Rc<Self>) {
+        let Some(parser) = self.loading.parser.borrow().clone() else { return };
+        if self.loading.looked_ahead.replace(true) {
+            return;
         }
+        for resource in parser.upcoming() {
+            match resource {
+                Upcoming::Script(src) => drop(self.arrived(&self.resolve_url(&src))),
+                Upcoming::Sheet(href) => self.fetch_sheet(&self.resolve_url(&href), false),
+            }
+        }
+    }
+    /// Continues with what was waiting for something from the network.
+    fn proceed(self: &Rc<Self>, ctx: &mut Context) {
+        self.run_late(ctx);
         loop {
             let Some(step) = self.loading.steps.borrow().front().copied() else { break };
             if match step {
-                Step::Sheets => !self.loading.sheets.borrow().is_empty(),
+                Step::Parse => !self.parse(ctx),
                 Step::Script(id) => !self.try_script(ctx, id),
+                Step::Finish => {
+                    self.run_late(ctx);
+                    !self.loading.late.borrow().is_empty()
+                }
                 _ => false,
             } {
+                if step == Step::Parse {
+                    self.look_ahead();
+                    self.hooks.request_frame();
+                }
                 return;
             }
-            self.loading.steps.borrow_mut().pop_front();
+            let position = self.loading.steps.borrow().iter().position(|s| *s == step);
+            self.loading.steps.borrow_mut().remove(position.unwrap_or(0));
             match step {
+                Step::Parse => {
+                    if let Some(p) = self.loading.parser.take() {
+                        p.finish(&mut self.doc_mut());
+                    }
+                }
                 Step::Interactive => self.set_ready_state(ctx, "interactive"),
                 Step::ContentLoaded => self.content_loaded(ctx),
                 Step::Finish => self.finish_document(ctx),
-                Step::Sheets => self.hooks.request_frame(),
                 Step::Script(_) => {}
             }
+        }
+        self.finish_load(ctx);
+    }
+    /// Runs scripts whose code is here. Those with `async = false` wait for each other.
+    fn run_late(self: &Rc<Self>, ctx: &mut Context) {
+        let mut waiting = false;
+        for id in self.loading.late.take() {
+            let in_order = self.wrap(id).host::<NodeHost>().is_some_and(|h| h.extra().in_order);
+            if in_order && waiting || !self.try_script(ctx, id) {
+                waiting |= in_order;
+                self.loading.late.borrow_mut().push(id);
+            }
+        }
+    }
+    /// Once for all that arrives together.
+    fn proceed_soon(self: &Rc<Self>, ctx: &mut Context) {
+        if !self.loading.proceeding.replace(true) {
+            let s = self.clone();
+            EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
+                s.loading.proceeding.set(false);
+                ctx.resume_modules();
+                s.proceed(ctx);
+                Ok(())
+            });
         }
     }
     fn reached(&self, ctx: &mut Context) {
@@ -349,15 +458,7 @@ impl Shared {
         }
     }
     fn finish_document(self: &Rc<Self>, ctx: &mut Context) {
-        let root = self.doc().root();
         enter(ctx, |ctx| {
-            let resources: Vec<_> = {
-                let doc = self.doc();
-                doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("img") || e.is("link") || e.is("style"))).collect()
-            };
-            for id in resources {
-                self.resource_inserted(ctx, id);
-            }
             self.autofocus(ctx);
             self.apply_target();
             Ok(())
@@ -388,10 +489,11 @@ impl Shared {
             Ok(())
         });
     }
-    /// Fires `load` once no image of the page is left to wait for.
+    /// Fires `load` once nothing of the page is left to wait for.
     pub fn finish_load(self: &Rc<Self>, ctx: &mut Context) {
         let l = &self.loading;
-        if l.loaded.get() || !l.steps.borrow().is_empty() || !l.waiting.borrow().is_empty() || !l.sheets.borrow().is_empty() || self.frames_loading() {
+        let is_idle = l.steps.borrow().is_empty() && l.late.borrow().is_empty() && l.waiting.borrow().is_empty() && l.sheets.borrow().is_empty();
+        if l.loaded.get() || !is_idle || self.frames_loading() {
             return;
         }
         self.loading.loaded.set(true);
@@ -449,39 +551,40 @@ impl Shared {
                 let Some(s) = ctx.data::<Shared>() else { return };
                 s.hooks.request_ends(request, r.as_ref());
                 done(&s, ctx, &url, r.and_then(Remote::into_content));
-                // Once for all that arrives together.
-                if !s.loading.proceeding.replace(true) {
-                    EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
-                        s.loading.proceeding.set(false);
-                        ctx.resume_modules();
-                        s.proceed(ctx);
-                        Ok(())
-                    });
-                }
+                s.proceed_soon(ctx);
             },
         );
     }
-    /// Starts loading remote style sheets that the styles miss.
-    pub fn fetch_sheets(&self) {
+    /// Starts loading remote style sheets that the styles miss. Scripts and painting may have to wait for them.
+    pub fn fetch_sheets(&self, blocking: bool) {
         let missing = self.styles.borrow_mut().take_missing_sheets();
-        for url in missing.into_iter().filter(|u| is_remote(u)) {
-            self.loading.sheets.borrow_mut().insert(url.clone());
-            self.read_later("Stylesheet", &url, |s, ctx, url, r| {
-                s.loading.sheets.borrow_mut().remove(url);
-                match r {
-                    Ok(css) => s.styles.borrow_mut().provide_sheet(url, &decode(&css)),
-                    Err(e) => s.failed(ctx, url, &e),
-                }
-                // For its imports.
-                s.styles.borrow_mut().sync_sheets(&mut s.doc_mut());
-                s.fetch_sheets();
-                s.restyle_soon();
-                for id in s.loading.links.take() {
-                    s.sheet_inserted(ctx, id);
-                }
-                s.finish_load(ctx);
-            });
+        for url in missing {
+            self.fetch_sheet(&url, blocking);
         }
+    }
+    fn fetch_sheet(&self, url: &str, blocking: bool) {
+        if !is_remote(url) || self.styles.borrow().has_sheet(url) {
+            return;
+        }
+        if let Some(b) = self.loading.sheets.borrow_mut().get_mut(url) {
+            *b |= blocking;
+            return;
+        }
+        self.loading.sheets.borrow_mut().insert(url.to_owned(), blocking);
+        self.read_later("Stylesheet", url, |s, ctx, url, r| {
+            let blocking = s.loading.sheets.borrow_mut().remove(url).unwrap_or(false);
+            match r {
+                Ok(css) => s.styles.borrow_mut().provide_sheet(url, &decode(&css)),
+                Err(e) => s.failed(ctx, url, &e),
+            }
+            // For its imports.
+            s.styles.borrow_mut().sync_sheets(&mut s.doc_mut());
+            s.fetch_sheets(blocking);
+            s.restyle_soon();
+            for id in s.loading.links.take() {
+                s.sheet_inserted(ctx, id);
+            }
+        });
     }
     /// Announces the sheet of a link or style element as soon as it is here with its imports.
     fn sheet_inserted(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
@@ -492,7 +595,7 @@ impl Shared {
         if !found {
             missing.extend(self.attr(id, "href").map(|h| self.resolve_url(&h)));
         }
-        let loading = |u| self.loading.sheets.borrow().contains(u);
+        let loading = |u| self.loading.sheets.borrow().contains_key(u);
         if missing.iter().any(loading) {
             self.wrap(id);
             self.loading.links.borrow_mut().push(id);
@@ -562,12 +665,6 @@ impl Shared {
             }
         }
         true
-    }
-    fn run_when_ready(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
-        if !self.try_script(ctx, id) {
-            self.wrap(id);
-            self.loading.late.borrow_mut().push(id);
-        }
     }
 
     /// Prepares nodes made by an HTML fragment parser: their scripts never run, and handler
@@ -668,13 +765,11 @@ impl Shared {
                 // Inline classic scripts run right away, like in browsers.
                 Some(false) => self.run_script(ctx, id),
                 Some(true) => {
-                    let s = self.clone();
-                    let o = self.wrap(id);
-                    EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
-                        let _alive = &o;
-                        s.run_when_ready(ctx, id);
-                        Ok(())
-                    });
+                    self.wrap(id);
+                    if !self.loading.late.borrow().contains(&id) {
+                        self.loading.late.borrow_mut().push(id);
+                    }
+                    self.proceed_soon(ctx);
                 }
                 None => {}
             },
@@ -683,7 +778,7 @@ impl Shared {
                 if is_sheet && self.attr(id, "href").is_some() {
                     self.set_location_base();
                     self.styles.borrow_mut().sync_sheets(&mut self.doc_mut());
-                    self.fetch_sheets();
+                    self.fetch_sheets(false);
                     self.sheet_inserted(ctx, id);
                 }
             }
@@ -694,7 +789,7 @@ impl Shared {
                 EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
                     let _alive = &o;
                     s.styles.borrow_mut().sync_sheets(&mut s.doc_mut());
-                    s.fetch_sheets();
+                    s.fetch_sheets(false);
                     if s.styles.borrow().sheet_of(id).is_some() {
                         s.sheet_inserted(ctx, id);
                     }

@@ -2,14 +2,160 @@
 
 use crate::shadow::ShadowOptions;
 use crate::tree::{Attribute, Doctype, Document, Element, NodeId, NodeKind, QuirksMode};
-use html5ever::interface::{ElemName, ElementFlags, NodeOrText, TreeSink};
+use html5ever::buffer_queue::BufferQueue;
+use html5ever::driver::{Parser as Html5ever, parse_fragment_for_element};
+use html5ever::interface::{ElemName, ElementFlags, NodeOrText, Tracer, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::{LocalName, Namespace, ParseOpts, QualName, local_name, ns};
+use html5ever::tokenizer::states::RawKind;
+use html5ever::tokenizer::{Tag, Token, TokenSink, TokenSinkResult, Tokenizer};
+use html5ever::{LocalName, Namespace, ParseOpts, QualName, TokenizerResult, local_name, ns};
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
 
-struct Sink<'a> {
-    doc: RefCell<&'a mut Document>,
+/// An HTML parser that stops after every script, which sees the page up to itself and can add to it.
+pub struct Parser {
+    parser: Html5ever<Sink>,
+    /// What is left to parse: the page, then what the scripts write that run right now, one in the other.
+    input: RefCell<Vec<BufferQueue>>,
+    /// Nodes the parser needs again, whatever scripts do to them.
+    held: RefCell<Vec<NodeId>>,
+}
+
+impl Parser {
+    pub fn new(document: NodeId, html: &str) -> Self {
+        let parser = html5ever::parse_document(Sink::new(document, true), options(true));
+        let input = BufferQueue::default();
+        input.push_back(StrTendril::from(html));
+        Self { parser, input: RefCell::new(vec![input]), held: RefCell::default() }
+    }
+    /// Parses up to the next `</script>` and returns that script; `None` at the end of the input.
+    pub fn next_script(&self, doc: &mut Document) -> Option<NodeId> {
+        let tokenizer = &self.parser.tokenizer;
+        let sink = &tokenizer.sink.sink;
+        for n in self.held.take() {
+            doc.release(n);
+        }
+        std::mem::swap(&mut *sink.doc.borrow_mut(), doc);
+        let script = loop {
+            match tokenizer.feed(self.input.borrow().last().expect("input")) {
+                TokenizerResult::Script(id) => break Some(id),
+                TokenizerResult::Done => break None,
+                // The text is decoded already.
+                TokenizerResult::EncodingIndicator(_) => {}
+            }
+        };
+        std::mem::swap(&mut *sink.doc.borrow_mut(), doc);
+        tokenizer.sink.trace_handles(self);
+        for &n in &*self.held.borrow() {
+            doc.retain(n);
+        }
+        script
+    }
+    /// Elements made since the last call.
+    pub fn take_elements(&self) -> Vec<NodeId> {
+        self.parser.tokenizer.sink.sink.elements.take()
+    }
+    /// Runs a script of this page: what it writes comes before what is left.
+    pub fn run_script(&self, run: impl FnOnce()) {
+        self.input.borrow_mut().push(BufferQueue::default());
+        run();
+        let mut input = self.input.borrow_mut();
+        let written = input.pop().expect("input");
+        let rest = std::mem::take(input.last_mut().expect("input"));
+        for queue in [written, rest] {
+            while let Some(text) = queue.pop_front() {
+                input.last().expect("input").push_back(text);
+            }
+        }
+    }
+    /// Whether one of its scripts is running.
+    pub fn is_running_script(&self) -> bool {
+        self.input.borrow().len() > 1
+    }
+    /// `document.write()`
+    pub fn write(&self, html: &str) {
+        self.input.borrow().last().expect("input").push_back(StrTendril::from(html));
+    }
+    /// Scripts and style sheets that are still to come.
+    pub fn upcoming(&self) -> Vec<Upcoming> {
+        let copy = BufferQueue::default();
+        let mut chunks = Vec::new();
+        for queue in self.input.borrow().iter().rev() {
+            let start = chunks.len();
+            while let Some(text) = queue.pop_front() {
+                copy.push_back(text.clone());
+                chunks.push(text);
+            }
+            chunks[start..].iter().rev().for_each(|t| queue.push_front(t.clone()));
+        }
+        let scan = Tokenizer::new(Scan::default(), Default::default());
+        while !matches!(scan.feed(&copy), TokenizerResult::Done) {}
+        scan.sink.found.take()
+    }
+    /// Call after the last script.
+    pub fn finish(&self, doc: &mut Document) {
+        let tokenizer = &self.parser.tokenizer;
+        std::mem::swap(&mut *tokenizer.sink.sink.doc.borrow_mut(), doc);
+        tokenizer.end();
+        std::mem::swap(&mut *tokenizer.sink.sink.doc.borrow_mut(), doc);
+        tokenizer.sink.sink.end(doc);
+        for n in self.held.take() {
+            doc.release(n);
+        }
+    }
+}
+impl Tracer for Parser {
+    type Handle = NodeId;
+    fn trace_handle(&self, node: &NodeId) {
+        self.held.borrow_mut().push(*node);
+    }
+}
+
+pub enum Upcoming {
+    Script(String),
+    Sheet(String),
+}
+/// Looks for resources without making a tree.
+#[derive(Default)]
+struct Scan {
+    found: RefCell<Vec<Upcoming>>,
+}
+impl TokenSink for Scan {
+    type Handle = NodeId;
+    fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<NodeId> {
+        let Token::TagToken(tag) = token else { return TokenSinkResult::Continue };
+        if tag.kind != html5ever::tokenizer::StartTag {
+            return TokenSinkResult::Continue;
+        }
+        let attr = |tag: &Tag, name: &str| tag.attrs.iter().find(|a| &*a.name.local == name).map(|a| a.value.to_string());
+        match &*tag.name {
+            "script" => {
+                if let Some(src) = attr(&tag, "src")
+                    && attr(&tag, "nomodule").is_none()
+                    && attr(&tag, "type").is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("text/javascript"))
+                {
+                    self.found.borrow_mut().push(Upcoming::Script(src));
+                }
+                TokenSinkResult::RawData(RawKind::ScriptData)
+            }
+            "link" => {
+                if let Some(href) = attr(&tag, "href")
+                    && attr(&tag, "rel").is_some_and(|r| r.eq_ignore_ascii_case("stylesheet"))
+                {
+                    self.found.borrow_mut().push(Upcoming::Sheet(href));
+                }
+                TokenSinkResult::Continue
+            }
+            "style" | "noscript" | "iframe" | "xmp" | "noembed" => TokenSinkResult::RawData(RawKind::Rawtext),
+            "title" | "textarea" => TokenSinkResult::RawData(RawKind::Rcdata),
+            _ => TokenSinkResult::Continue,
+        }
+    }
+}
+
+struct Sink {
+    /// The document while the parser runs, otherwise an empty one.
+    doc: RefCell<Document>,
     /// Document node being filled (not always the main one).
     root: NodeId,
     /// Whether `<template shadowrootmode>` makes shadow roots.
@@ -17,6 +163,7 @@ struct Sink<'a> {
     /// Templates that stand for a shadow root while parsing.
     templates: RefCell<Vec<NodeId>>,
     quirks: Cell<QuirksMode>,
+    elements: RefCell<Vec<NodeId>>,
 }
 
 #[derive(Debug)]
@@ -35,9 +182,26 @@ fn convert(attrs: Vec<html5ever::Attribute>) -> Vec<Attribute> {
     attrs.into_iter().map(|a| Attribute { name: a.name, value: a.value.into() }).collect()
 }
 
-impl Sink<'_> {
+impl Sink {
+    fn new(root: NodeId, shadows: bool) -> Self {
+        Self {
+            doc: RefCell::new(Document::new()),
+            root,
+            shadows,
+            templates: RefCell::default(),
+            quirks: Cell::new(QuirksMode::NoQuirks),
+            elements: RefCell::default(),
+        }
+    }
+    /// Shadow roots no longer belong to the templates that made them.
+    fn end(&self, doc: &mut Document) {
+        for t in self.templates.take() {
+            doc.element_mut(t).template_content = None;
+            doc.track.garbage.push(t);
+        }
+    }
     fn insert(&self, parent: NodeId, child: NodeOrText<NodeId>, before: Option<NodeId>) {
-        let doc = &mut **self.doc.borrow_mut();
+        let doc = &mut *self.doc.borrow_mut();
         match child {
             NodeOrText::AppendNode(n) => doc.insert_before(parent, n, before),
             NodeOrText::AppendText(text) => {
@@ -49,6 +213,8 @@ impl Sink<'_> {
                     && let NodeKind::Text(t) = &mut doc.node_mut(p).kind
                 {
                     t.push_str(&text);
+                    // Styles and layout may know the text already if a script ran in between.
+                    doc.text_grew(p);
                     return;
                 }
                 let n = doc.create_text(&text);
@@ -58,25 +224,15 @@ impl Sink<'_> {
     }
 }
 
-impl TreeSink for Sink<'_> {
+impl TreeSink for Sink {
     type Handle = NodeId;
-    type Output = QuirksMode;
+    type Output = ();
     type ElemName<'b>
         = Name<'b>
     where
         Self: 'b;
 
-    fn finish(self) -> QuirksMode {
-        let doc = self.doc.into_inner();
-        if self.root == doc.root {
-            doc.quirks = self.quirks.get();
-        }
-        for t in self.templates.into_inner() {
-            doc.element_mut(t).template_content = None;
-            doc.track.garbage.push(t);
-        }
-        self.quirks.get()
-    }
+    fn finish(self) {}
     fn parse_error(&self, _msg: Cow<'static, str>) {}
     fn get_document(&self) -> NodeId {
         self.root
@@ -85,7 +241,9 @@ impl TreeSink for Sink<'_> {
         Name(Ref::map(self.doc.borrow(), |d| d.element(*target).expect("element").name()))
     }
     fn create_element(&self, name: QualName, attrs: Vec<html5ever::Attribute>, _flags: ElementFlags) -> NodeId {
-        self.doc.borrow_mut().create_element_with(name, convert(attrs))
+        let id = self.doc.borrow_mut().create_element_with(name, convert(attrs));
+        self.elements.borrow_mut().push(id);
+        id
     }
     fn create_comment(&self, text: StrTendril) -> NodeId {
         self.doc.borrow_mut().create_comment(&text)
@@ -145,10 +303,17 @@ impl TreeSink for Sink<'_> {
             html5ever::interface::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
             html5ever::interface::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
         });
+        let mut doc = self.doc.borrow_mut();
+        if self.root == doc.root {
+            doc.quirks = self.quirks.get();
+        }
     }
     fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
-        let parent = self.doc.borrow().parent(*sibling).expect("sibling has a parent");
-        self.insert(parent, new_node, Some(*sibling));
+        // A script may have removed it.
+        let parent = self.doc.borrow().parent(*sibling);
+        if let Some(parent) = parent {
+            self.insert(parent, new_node, Some(*sibling));
+        }
     }
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<html5ever::Attribute>) {
         let mut doc = self.doc.borrow_mut();
@@ -206,9 +371,16 @@ impl Document {
 
     /// Parse a page into an empty document node, such as one from `create_document`.
     pub fn parse_into(&mut self, document: NodeId, html: &str, scripting: bool) -> QuirksMode {
-        let shadows = document == self.root;
-        let sink = Sink { doc: RefCell::new(self), root: document, shadows, templates: RefCell::default(), quirks: Cell::new(QuirksMode::NoQuirks) };
-        html5ever::parse_document(sink, options(scripting)).one(StrTendril::from(html))
+        let parser = html5ever::parse_document(Sink::new(document, document == self.root), options(scripting));
+        self.parse_all(parser, html)
+    }
+    fn parse_all(&mut self, mut parser: Html5ever<Sink>, html: &str) -> QuirksMode {
+        std::mem::swap(parser.tokenizer.sink.sink.doc.get_mut(), self);
+        parser.process(StrTendril::from(html));
+        parser.tokenizer.end();
+        std::mem::swap(parser.tokenizer.sink.sink.doc.get_mut(), self);
+        parser.tokenizer.sink.sink.end(self);
+        parser.tokenizer.sink.sink.quirks.get()
     }
 
     /// Parse `html` as the content of `context` and return a new fragment with the result.
@@ -227,8 +399,12 @@ impl Document {
         let element = self.create_element_with(name, attrs);
         // Give the parser the form ancestor so nested `<form>` tags are ignored as specified.
         let form = self.ancestors_or_self(context).find(|&n| self.element(n).is_some_and(|e| e.is("form")));
-        let sink = Sink { doc: RefCell::new(self), root: scratch, shadows, templates: RefCell::default(), quirks: Cell::new(QuirksMode::NoQuirks) };
-        html5ever::driver::parse_fragment_for_element(sink, options(scripting), element, scripting, form).one(StrTendril::from(html));
+        // Making this parser already changes the tree.
+        let sink = Sink::new(scratch, shadows);
+        std::mem::swap(&mut *sink.doc.borrow_mut(), self);
+        let mut parser = parse_fragment_for_element(sink, options(scripting), element, scripting, form);
+        std::mem::swap(parser.tokenizer.sink.sink.doc.get_mut(), self);
+        self.parse_all(parser, html);
         let fragment = self.create_fragment();
         // html5ever puts the result inside a synthetic <html> root.
         if let Some(root) = self.document_element_of(scratch) {

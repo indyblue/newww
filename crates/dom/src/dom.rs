@@ -699,6 +699,13 @@ impl Document {
         }
     }
 
+    /// The parser added to a text node.
+    pub(crate) fn text_grew(&mut self, id: NodeId) {
+        if self.is_connected(id) {
+            self.mark_layout_dirty(id);
+        }
+    }
+
     // -----------------------------------------------------------------------------------------
     // Direction
 

@@ -171,21 +171,26 @@ impl Shared {
 
     /// Runs after nodes were inserted.
     pub fn inserted(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
-        let mut scripts = Vec::new();
+        let all: Vec<_> = {
+            let doc = self.doc();
+            let roots = nodes.iter().copied().filter(|&n| doc.is_connected(n));
+            roots.flat_map(|root| std::iter::once(root).chain(doc.composed_descendants(root))).collect()
+        };
+        self.elements_inserted(ctx, &all, true);
+    }
+    /// The page's parser takes care of scripts itself.
+    pub fn elements_inserted(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId], scripts: bool) {
+        let mut resources = Vec::new();
         let mut customs = Vec::new();
         {
             let doc = self.doc();
             let custom = !self.custom.is_empty();
-            for &root in nodes.iter().filter(|&&n| doc.is_connected(n)) {
-                for id in std::iter::once(root).chain(doc.composed_descendants(root)) {
-                    if let Some(e) = doc.element(id) {
-                        if e.is("script") || e.is("img") || e.is("link") || e.is("style") || e.is("iframe") {
-                            scripts.push(id);
-                        }
-                        if custom && (e.local_name().contains('-') || e.has_attr("is")) {
-                            customs.push(id);
-                        }
-                    }
+            for (id, e) in nodes.iter().filter_map(|&n| Some((n, doc.element(n)?))) {
+                if scripts && e.is("script") || e.is("img") || e.is("link") || e.is("style") || e.is("iframe") {
+                    resources.push(id);
+                }
+                if custom && (e.local_name().contains('-') || e.has_attr("is")) {
+                    customs.push(id);
                 }
             }
         }
@@ -196,7 +201,7 @@ impl Shared {
             }
             crate::shadow::update_form_state(ctx, self, id);
         }
-        for id in scripts {
+        for id in resources {
             self.resource_inserted(ctx, id);
         }
     }

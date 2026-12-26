@@ -263,18 +263,19 @@ fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         crate::frame::write(&h.s, &html);
         return Ok(U);
     }
-    // While loading, text goes where the running script is; the parser is already done.
-    let current = h.s.loading.current_script.get().filter(|&c| h.s.doc().is_connected(c));
-    let place = match current {
-        Some(script) => {
-            let doc = h.s.doc();
-            doc.parent(script).map(|p| (p, doc.node(script).next_sibling()))
-        }
-        None => h.s.doc().body().map(|b| (b, None)),
-    };
-    if let Some((parent, before)) = place {
-        let f = h.s.fragment(ctx, parent, &html, false);
-        h.s.insert(ctx, parent, f, before)?;
+    if h.id != h.s.doc().root() || h.s.write_source(ctx, &html) {
+        return Ok(U);
+    }
+    // Browsers ignore this from scripts that did not stop the parser.
+    let current = h.s.loading.current_script.get();
+    if current.is_some_and(|c| h.s.doc().attr(c, "src").is_some()) {
+        return Ok(U);
+    }
+    // Instead of replacing the page, which nobody wants.
+    let body = h.s.doc().body();
+    if let Some(body) = body {
+        let f = h.s.fragment(ctx, body, &html, false);
+        h.s.insert(ctx, body, f, None)?;
     }
     Ok(U)
 }

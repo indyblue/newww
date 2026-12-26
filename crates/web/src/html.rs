@@ -392,11 +392,15 @@ impl Shared {
 
     /// Compiles the handler attributes of elements that came from the HTML parser.
     pub fn parsed_handlers(self: &Rc<Self>, ctx: &mut Context, root: NodeId) {
+        let all: Vec<_> = std::iter::once(root).chain(self.doc().composed_descendants(root)).collect();
+        self.handler_attributes(ctx, &all);
+    }
+    pub fn handler_attributes(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
         let found: Vec<_> = {
             let doc = self.doc();
-            std::iter::once(root)
-                .chain(doc.composed_descendants(root))
-                .filter_map(|n| Some((n, doc.element(n)?)))
+            nodes
+                .iter()
+                .filter_map(|&n| Some((n, doc.element(n)?)))
                 .flat_map(|(n, e)| e.attributes().iter().map(move |a| (n, a)))
                 .filter(|(_, a)| a.name.local.starts_with("on") && a.name.ns.is_empty())
                 .map(|(n, a)| (n, a.name.local.clone(), a.value.clone()))
@@ -899,7 +903,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
                 },
                 |ctx, this, args| {
                     let h = this_element(ctx, this)?;
-                    h.s.set_attr(ctx, h.id, "async", args.at(0).truthy().then_some(""));
+                    let is_async = args.at(0).truthy();
+                    h.extra().in_order = !is_async;
+                    h.s.set_attr(ctx, h.id, "async", is_async.then_some(""));
                     Ok(U)
                 },
             ),

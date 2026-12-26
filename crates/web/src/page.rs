@@ -800,7 +800,7 @@ impl Page {
     pub(crate) fn after(&mut self) {
         event_loop::checkpoint(&mut self.ctx);
         self.tend_frames();
-        self.s.fetch_sheets();
+        self.s.fetch_sheets(false);
         if let Some(d) = self.s.devtools.get() {
             d.flush(&self.ctx, &self.s);
         }

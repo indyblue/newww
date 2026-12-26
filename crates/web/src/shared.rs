@@ -46,6 +46,8 @@ pub struct Extra {
     /// The form a custom element knows it belongs to, and whether it is disabled.
     pub form_state: (Option<NodeId>, bool),
     pub validity_message: String,
+    /// A script with `async = false`.
+    pub in_order: bool,
     /// `defaultValue` of an `<output>` whose value was set.
     pub default_value: Option<String>,
     /// A `toggle` event that is on its way: from open to open.

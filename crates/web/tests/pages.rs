@@ -588,9 +588,38 @@ fn servers_hear_who_asks() {
 }
 
 #[test]
+fn scripts_see_the_page_up_to_themselves() {
+    let base = serve(&[
+        (
+            "/",
+            r#"<!DOCTYPE html><title>x</title><script>window.log = [document.body, document.scripts.length];
+new MutationObserver(l => l.forEach(r => r.addedNodes.forEach(n => n.id && log.push('+' + n.id)))).observe(document, { childList: true, subtree: true });
+customElements.define('x-a', class extends HTMLElement { connectedCallback() { log.push('x-a') } });</script>
+<div id=a><x-a></x-a><script>document.write('<b id=b>one'); log.push(b.textContent); document.write(' two</b><i id=i>'); document.write('three</i>'); log.push(a.lastChild.textContent)</script>!</div>
+<p id=p>text<script>document.write('<script src=w.js><\/script><script>log.push("inline " + p.lastChild.localName)<\/script>end'); log.push(document.scripts.length)</script></p>
+<script defer src=d.js></script><script>
+for (const n of [1, 2, 3]) { const s = document.createElement('script'); s.async = false; s.src = 'o' + n + '.js'; document.head.append(s) }</script><u id=u></u>"#,
+        ),
+        ("/w.js", "document.write('w1<script>document.write(\"w2\")<\\/script>w3'); log.push('w.js')"),
+        ("/d.js", "document.write('ignored'); log.push('d.js ' + document.readyState); onload = () => log.push('load')"),
+        ("/o1.js", "log.push(1)"),
+        ("/o2.js", "log.push(2); { const s = document.createElement('script'); s.src = 'last.js'; document.head.append(s) }"),
+        ("/o3.js", "log.push(3)"),
+        ("/last.js", "log.push('last')"),
+    ]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    wait_for(&mut page, "log.includes('load')");
+    let log = string(&mut page, "log.filter(l => typeof l != 'number' || l > 3).join()");
+    assert_eq!(log, ",x-a,+a,one,three,+b,+i,+p,4,w.js,inline script,+u,d.js interactive,last,load");
+    assert_eq!(string(&mut page, "[1, 2, 3].map(n => log.lastIndexOf(n)).every((n, i, a) => !i || n > a[i - 1])"), "true");
+    assert_eq!(string(&mut page, "a.innerText + '|' + p.innerText"), "one twothree!|textw1w2w3end");
+}
+
+#[test]
 fn network() {
     let base = serve(&[
-        ("/", r#"<!DOCTYPE html><title>net</title><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>window.log = [getComputedStyle(document.documentElement).color]</script>
+        ("/", r#"<!DOCTYPE html><title>net</title><script>window.log = []</script><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>log.push(getComputedStyle(document.documentElement).color)</script>
 <script src=one.js></script><script>log.push('inline'); Promise.resolve().then(() => log.push(document.currentScript.localName))</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
 <script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg#a><img src=pic.svg#b><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
         ("/a.css", "@import 'b.css';"),
