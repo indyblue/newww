@@ -123,7 +123,7 @@ impl TreeSink for Sink<'_> {
         let options = ShadowOptions {
             closed: mode == "closed",
             delegates_focus: get("shadowrootdelegatesfocus").is_some(),
-            manual: false,
+            manual: get("shadowrootslotassignment").as_deref() == Some("manual"),
             clonable: get("shadowrootclonable").is_some(),
             serializable: get("shadowrootserializable").is_some(),
         };
@@ -256,27 +256,45 @@ impl Document {
     }
 
     pub fn inner_html(&self, id: NodeId) -> String {
+        self.html_with_shadows(id, &|_| false)
+    }
+    /// The same with the shadow roots `shown` picks, as `<template shadowrootmode>`.
+    pub fn html_with_shadows(&self, id: NodeId, shown: &dyn Fn(NodeId) -> bool) -> String {
         let mut out = String::new();
-        self.write_children(id, &mut out);
+        self.write_children(id, &mut out, shown);
         out
     }
 
     pub fn outer_html(&self, id: NodeId) -> String {
         let mut out = String::new();
-        self.write_node(id, &mut out);
+        self.write_node(id, &mut out, &|_| false);
         out
     }
 
-    fn write_children(&self, id: NodeId, out: &mut String) {
+    fn write_children(&self, id: NodeId, out: &mut String, shown: &dyn Fn(NodeId) -> bool) {
+        if let Some(root) = self.shadow_root(id).filter(|&r| shown(r)) {
+            let o = self.as_shadow(root).unwrap().options();
+            out.push_str(if o.closed { "<template shadowrootmode=\"closed\"" } else { "<template shadowrootmode=\"open\"" });
+            let attrs = [
+                (o.delegates_focus, " shadowrootdelegatesfocus=\"\""),
+                (o.manual, " shadowrootslotassignment=\"manual\""),
+                (o.serializable, " shadowrootserializable=\"\""),
+                (o.clonable, " shadowrootclonable=\"\""),
+            ];
+            attrs.iter().filter(|a| a.0).for_each(|a| out.push_str(a.1));
+            out.push('>');
+            self.write_children(root, out, shown);
+            out.push_str("</template>");
+        }
         let id = self.element(id).and_then(Element::template_content).unwrap_or(id);
         for c in self.children(id) {
-            self.write_node(c, out);
+            self.write_node(c, out, shown);
         }
     }
 
-    fn write_node(&self, id: NodeId, out: &mut String) {
+    fn write_node(&self, id: NodeId, out: &mut String, shown: &dyn Fn(NodeId) -> bool) {
         match &self.node(id).kind {
-            NodeKind::Document | NodeKind::Fragment { .. } | NodeKind::Shadow(_) => self.write_children(id, out),
+            NodeKind::Document | NodeKind::Fragment { .. } | NodeKind::Shadow(_) => self.write_children(id, out, shown),
             NodeKind::Doctype(d) => {
                 out.push_str("<!DOCTYPE ");
                 out.push_str(&d.name);
@@ -320,7 +338,7 @@ impl Document {
                 if e.is_html() && is_void(&e.name.local) {
                     return;
                 }
-                self.write_children(id, out);
+                self.write_children(id, out, shown);
                 out.push_str("</");
                 out.push_str(&name);
                 out.push('>');

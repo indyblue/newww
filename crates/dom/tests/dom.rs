@@ -67,15 +67,13 @@ fn garbage_collection_respects_retain() {
 }
 
 #[test]
-fn normalize_and_text() {
+fn text_content() {
     let mut d = page("<p id=p></p>");
     let p = id(&d, "p");
     for t in ["a", "", "b", "c"] {
         let t = d.create_text(t);
         d.append(p, t);
     }
-    d.normalize(p);
-    assert_eq!(d.children(p).count(), 1);
     assert_eq!(d.text_content(p), "abc");
     d.set_text_content(p, "z");
     assert_eq!(d.inner_html(p), "z");

@@ -646,32 +646,6 @@ impl Document {
         id
     }
 
-    /// Merge adjacent text nodes and drop empty ones.
-    pub fn normalize(&mut self, id: NodeId) {
-        let mut next = self.node(id).first_child;
-        while let Some(n) = next {
-            next = self.next_in(id, n);
-            let Some(text) = self.node(n).as_text() else { continue };
-            if text.is_empty() {
-                next = self.next_skipping_children(id, n);
-                self.remove(n);
-                continue;
-            }
-            let mut merged = String::new();
-            while let Some(s) = self.node(n).next_sibling
-                && let Some(t) = self.node(s).as_text()
-            {
-                merged.push_str(t);
-                self.remove(s);
-            }
-            if !merged.is_empty() {
-                let text = self.node(n).as_text().unwrap().to_owned() + &merged;
-                self.set_text(n, &text);
-            }
-            next = self.next_in(id, n);
-        }
-    }
-
     // -----------------------------------------------------------------------------------------
     // Text
 
