@@ -1174,6 +1174,10 @@ impl Layouter<'_> {
             if grid && !l.min_height.is_auto() && !l.width.is_auto() && !matches!(l.height, Size::Length(LengthPercentage::Px(_))) {
                 s.aspect_ratio = None;
             }
+            // Its own width does not hold columns open either. We know it when asked for the size.
+            if grid && !l.width.is_auto() && l.max_width.length().is_some_and(|v| v.has_percent()) {
+                s.size.width = taffy::style_helpers::auto();
+            }
             s
         })
     }

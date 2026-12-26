@@ -665,6 +665,13 @@ fn pictures_limited_in_percent_do_not_hold_columns_open() {
         img.replace("<img", "<img id=b"),
     ));
     assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2, p.rect("d").2], [100.0, 100.0, 100.0, 300.0]);
+    let id = |i: &str| img.replace("<img", &format!("<img id={i}"));
+    let p = Page::new(&format!(
+        "<div style='display:grid;grid-template-columns:1fr 1fr;width:200px'><div id=a style='display:grid;grid-template-columns:repeat(4,1fr)'>{}</div></div>
+        <div style='display:grid;grid-template-columns:1fr 1fr;width:800px'>{}</div><div style='display:grid;width:200px'>{}</div>",
+        id("b").replace("style='", "style='grid-column:1/4;"), id("c"), id("d"),
+    ));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2, p.rect("d").2], [100.0, 75.0, 300.0, 200.0]);
 }
 
 #[test]
