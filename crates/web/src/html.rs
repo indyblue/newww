@@ -149,7 +149,7 @@ fn blur(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(U)
 }
 
-fn is_block(doc: &Document, id: NodeId) -> bool {
+pub fn is_block(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| {
         matches!(
             &**e.local_name(),
@@ -889,7 +889,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
             ("contentDocument", |_, _, _| Ok(Value::Null)),
         ],
     );
-    methods(ctx, &s.proto("HTMLCanvasElement"), &[("getContext", 1, |_, _, _| Ok(Value::Null))]);
     let dialog = s.proto("HTMLDialogElement");
     methods(
         ctx,

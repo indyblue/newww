@@ -1,13 +1,15 @@
 //! From window-system input to DOM events, focus and default actions.
 
 use crate::bind::*;
+use crate::desktop::DragKind;
 use crate::forms::{BUBBLE, CANCELABLE, control_type, is_text_control};
 use crate::shared::*;
 use crate::view::Hit;
 use nw_dom::{Document, NodeId, SelectionDirection};
-use nw_js::{Context, Object, Value};
+use nw_js::{Context, JsResult, Object, Value};
 use nw_node::events::{EventInit, fire};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,6 +237,13 @@ impl Shared {
 
 // ---------------------------------------------------------------------------------------------
 // Mouse
+
+/// Files from outside held over or dropped at a point.
+pub fn drag_files(ctx: &mut Context, s: &Rc<Shared>, kind: DragKind, x: f64, y: f64, hit: Option<NodeId>, paths: &[PathBuf]) -> JsResult<bool> {
+    s.input.pos.set((x, y));
+    let fields = mouse_fields(ctx, s, 0, 0);
+    crate::desktop::drag(ctx, s, kind, mouse_target(s, hit), &fields, paths)
+}
 
 fn mouse_fields(ctx: &mut Context, s: &Shared, button: i32, detail: u32) -> Vec<(&'static str, Value)> {
     let (x, y) = s.input.pos.get();
@@ -885,7 +894,7 @@ pub fn composition(ctx: &mut Context, s: &Rc<Shared>, kind: Composition, data: &
     if kind == Composition::Start {
         s.input.composed.set(0);
     } else {
-        s.input.composed.set(crate::editing::compose(ctx, s, id, data, s.input.composed.get(), kind == Composition::End));
+        s.input.composed.set(crate::editing::compose(ctx, s, id, data, s.input.composed.get()));
     }
     if kind == Composition::End {
         s.input.composing.set(false);

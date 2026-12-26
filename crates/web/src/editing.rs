@@ -15,9 +15,9 @@ use std::rc::Rc;
 
 type Selection = (u32, u32, SelectionDirection);
 #[derive(Clone)]
-struct Snapshot {
-    value: String,
-    selection: Selection,
+pub struct Snapshot {
+    pub value: String,
+    pub selection: Selection,
 }
 /// Undo history of the control edited last.
 #[derive(Default)]
@@ -137,6 +137,16 @@ fn line_end(u: &[u16], i: usize) -> usize {
     u[i..].iter().position(|&c| c == 10).map_or(u.len(), |p| i + p)
 }
 /// The word around an offset, for double clicks.
+/// Where a character or word ends, from a position.
+pub fn step(text: &str, at: u32, back: bool, word: bool) -> u32 {
+    let (u, at) = (units(text), at as usize);
+    (match (back, word) {
+        (true, false) => prev_char(&u, at),
+        (true, true) => prev_word(&u, at),
+        (false, false) => next_char(&u, at),
+        (false, true) => next_word(&u, at),
+    }) as u32
+}
 pub fn word_at(value: &str, at: u32) -> (u32, u32) {
     let u = units(value);
     let i = (at as usize).min(u.len());
@@ -158,7 +168,7 @@ pub fn line_at(value: &str, at: u32, multiline: bool) -> (u32, u32) {
 // Editing text controls
 
 /// Fires `beforeinput`; false when canceled.
-fn before_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data: Option<&str>) -> bool {
+pub fn before_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data: Option<&str>) -> bool {
     let init = EventInit { bubbles: true, cancelable: true, composed: true };
     let fields = [
         ("inputType", js_str(kind)),
@@ -168,7 +178,7 @@ fn before_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data:
     ];
     fire(ctx, &s.wrap(id), "InputEvent", "beforeinput", init, &fields) && s.doc().get(id).is_some()
 }
-fn after_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data: Option<&str>) {
+pub fn after_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data: Option<&str>) {
     s.input.edited.set(true);
     s.version.set(s.version.get() + 1);
     let init = EventInit { bubbles: true, cancelable: false, composed: true };
@@ -183,6 +193,28 @@ fn after_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data: 
 }
 
 /// Replaces `start..end` of the value on behalf of the user.
+fn snapshot(s: &Shared, id: NodeId) -> Snapshot {
+    if s.doc().element(id).is_some_and(is_text_control) {
+        Snapshot { value: s.doc().value(id), selection: selection(s, id) }
+    } else {
+        crate::rich::snapshot(s, id)
+    }
+}
+/// Makes a step for undo before the part `at` is replaced by `text`, unless it belongs to the last one.
+pub fn remember(s: &Shared, id: NodeId, kind: &'static str, (start, end): (u32, u32), text: &str, old: impl FnOnce() -> Snapshot) {
+    let mut h = s.history.borrow_mut();
+    if h.id != Some(id) {
+        *h = History { id: Some(id), ..Default::default() };
+    }
+    let follows = h.last == Some((kind, if kind == "deleteContentForward" { start } else { end }));
+    let typing = matches!(kind, "insertText" | "deleteContentBackward" | "deleteContentForward") && end - start <= 1 && !matches!(text, " " | "\n");
+    let composing = kind == COMPOSE && s.input.composed.get() > 0;
+    if !(follows && (typing || composing)) {
+        h.undo.push(old());
+    }
+    h.redo.clear();
+    h.last = Some((kind, start + utf16_len(text) as u32));
+}
 fn edit(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, start: u32, end: u32, text: &str, kind: &'static str) -> bool {
     if !is_mutable(&s.doc(), id) {
         return false;
@@ -191,8 +223,7 @@ fn edit(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, start: u32, end: u32, tex
     if !before_input(ctx, s, id, kind, data) {
         return false;
     }
-    let old = Snapshot { value: s.doc().value(id), selection: selection(s, id) };
-    let mut value = old.value.clone();
+    let mut value = s.doc().value(id);
     let range = byte_at(&value, start as usize)..byte_at(&value, end.max(start) as usize);
     let mut text = text.to_owned();
     if !is_multiline(&s.doc(), id) {
@@ -209,20 +240,7 @@ fn edit(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, start: u32, end: u32, tex
     }
     value.replace_range(range, &text);
     let caret = start + utf16_len(&text) as u32;
-    {
-        let mut h = s.history.borrow_mut();
-        if h.id != Some(id) {
-            *h = History { id: Some(id), ..Default::default() };
-        }
-        let typing = matches!(kind, "insertText" | "deleteContentBackward" | "deleteContentForward");
-        let merge = typing && start.abs_diff(end) <= 1 && h.last.is_some_and(|(k, at)| k == kind && at == old.selection.1) && text != " ";
-        let merge = merge || kind == COMPOSE && s.input.composed.get() > 0 && h.last == Some((kind, old.selection.1));
-        if !merge {
-            h.undo.push(old);
-        }
-        h.redo.clear();
-        h.last = Some((kind, caret));
-    }
+    remember(s, id, kind, (start, end), &text, || snapshot(s, id));
     let mut doc = s.doc_mut();
     doc.set_value(id, &value);
     doc.set_selection(id, caret, caret, SelectionDirection::None);
@@ -235,25 +253,21 @@ fn edit(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, start: u32, end: u32, tex
 /// Inserts text at the caret, replacing the selection.
 const COMPOSE: &str = "insertCompositionText";
 /// Shows text from an input method in place of the `old` units before the caret. Returns its length.
-/// Editing hosts only get the finished text.
-pub fn compose(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, text: &str, old: u32, done: bool) -> u32 {
+pub fn compose(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, text: &str, old: u32) -> u32 {
     if s.doc().element(id).is_some_and(is_text_control) {
         let (start, end, _) = selection(s, id);
         let start = start.saturating_sub(old);
         let changed = edit(ctx, s, id, start, end, text, COMPOSE);
         return if changed { selection(s, id).1.saturating_sub(start) } else { old };
     }
-    if done && !text.is_empty() {
-        insert(ctx, s, id, text, COMPOSE);
-    }
-    0
+    if is_editable(&s.doc(), id) { crate::rich::compose(ctx, s, id, text, old) } else { 0 }
 }
 pub fn insert(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, text: &str, kind: &'static str) -> bool {
     if s.doc().element(id).is_some_and(is_text_control) {
         let (start, end, _) = selection(s, id);
         return edit(ctx, s, id, start, end, text, kind);
     }
-    if is_editable(&s.doc(), id) { rich_insert(ctx, s, id, text, kind) } else { false }
+    if is_editable(&s.doc(), id) { crate::rich::insert(ctx, s, id, text, kind) } else { false }
 }
 
 fn delete(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, back: bool, word: bool) -> bool {
@@ -281,15 +295,18 @@ fn delete(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, back: bool, word: bool)
 }
 
 fn undo(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, redo: bool) -> bool {
+    if !is_editable(&s.doc(), id) && !is_mutable(&s.doc(), id) {
+        return true;
+    }
     let kind = if redo { "historyRedo" } else { "historyUndo" };
     let available = {
         let h = s.history.borrow();
         h.id == Some(id) && !(if redo { &h.redo } else { &h.undo }).is_empty()
     };
-    if !available || !is_mutable(&s.doc(), id) || !before_input(ctx, s, id, kind, None) {
+    if !available || !before_input(ctx, s, id, kind, None) {
         return true;
     }
-    let current = Snapshot { value: s.doc().value(id), selection: selection(s, id) };
+    let current = snapshot(s, id);
     let step = {
         let mut h = s.history.borrow_mut();
         h.last = None;
@@ -300,10 +317,13 @@ fn undo(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, redo: bool) -> bool {
         step
     };
     if let Some(step) = step {
-        let mut doc = s.doc_mut();
-        doc.set_value(id, &step.value);
-        doc.set_selection(id, step.selection.0, step.selection.1, step.selection.2);
-        drop(doc);
+        if s.doc().element(id).is_some_and(is_text_control) {
+            let mut doc = s.doc_mut();
+            doc.set_value(id, &step.value);
+            doc.set_selection(id, step.selection.0, step.selection.1, step.selection.2);
+        } else {
+            crate::rich::restore(ctx, s, id, &step);
+        }
         after_input(ctx, s, id, kind, None);
     }
     true
@@ -355,7 +375,7 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, k: &Key) -> bool {
         return run(ctx, s, id, "cut");
     }
     if !s.doc().element(id).is_some_and(is_text_control) {
-        return rich_key(ctx, s, id, k);
+        return crate::rich::key(ctx, s, id, k);
     }
     let number = s.doc().element(id).is_some_and(|e| crate::forms::control_type(e) == "number");
     if number && matches!(k.key.as_str(), "ArrowUp" | "ArrowDown") && is_mutable(&s.doc(), id) {
@@ -422,7 +442,7 @@ pub struct DataTransfer {
     items: RefCell<Vec<(String, String)>>,
 }
 impl Host for DataTransfer {}
-fn new_transfer(ctx: &mut Context, s: &Shared, text: Option<&str>) -> Object {
+pub fn new_transfer(ctx: &mut Context, s: &Shared, text: Option<&str>) -> Object {
     let t = DataTransfer { items: RefCell::new(text.map(|t| ("text/plain".into(), t.into())).into_iter().collect()) };
     ctx.new_host(t, s.proto("DataTransfer"))
 }
@@ -454,10 +474,10 @@ fn delete_selection(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &'stati
         let (a, b, _) = selection(s, id);
         return a != b && edit(ctx, s, id, a, b, "", kind);
     }
-    is_editable(&s.doc(), id) && rich_insert(ctx, s, id, "", kind)
+    is_editable(&s.doc(), id) && crate::rich::insert(ctx, s, id, "", kind)
 }
 
-pub const COMMANDS: &[&str] = &["copy", "cut", "paste", "selectall", "undo", "redo", "inserttext", "delete", "forwarddelete"];
+pub const COMMANDS: &[&str] = &["copy", "cut", "paste", "selectall", "undo", "redo", "inserttext", "inserthtml", "delete", "forwarddelete"];
 
 fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
     let text_control = s.doc().element(id).is_some_and(is_text_control);
@@ -499,9 +519,9 @@ fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
             }
             true
         }
-        "undo" | "redo" if text_control => undo(ctx, s, id, cmd == "redo"),
-        "delete" if text_control => delete(ctx, s, id, true, false),
-        "forwarddelete" if text_control => delete(ctx, s, id, false, false),
+        "undo" | "redo" if text_control || is_editable(&s.doc(), id) => undo(ctx, s, id, cmd == "redo"),
+        "delete" | "forwarddelete" if text_control => delete(ctx, s, id, cmd == "delete", false),
+        "delete" | "forwarddelete" if is_editable(&s.doc(), id) => crate::rich::delete(ctx, s, id, cmd == "delete", false),
         _ => false,
     }
 }
@@ -513,58 +533,10 @@ pub fn command(ctx: &mut Context, s: &Rc<Shared>, cmd: &str, value: &str) -> boo
         doc.focused().or_else(|| doc.body())
     };
     let Some(id) = target else { return false };
-    if cmd == "inserttext" { insert(ctx, s, id, value, "insertText") } else { run(ctx, s, id, cmd) }
-}
-
-// ---------------------------------------------------------------------------------------------
-// contenteditable
-
-fn rich_insert(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, text: &str, kind: &'static str) -> bool {
-    let data = kind.starts_with("insert").then_some(text);
-    if !before_input(ctx, s, host, kind, data) || !crate::range::replace_selection(ctx, s, host, text) {
-        return false;
-    }
-    after_input(ctx, s, host, kind, data);
-    s.selection_changed(ctx, None);
-    true
-}
-fn rich_key(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, k: &Key) -> bool {
-    let m = k.modifiers;
-    match k.key.as_str() {
-        "Backspace" | "Delete" => {
-            let back = k.key == "Backspace";
-            crate::range::extend_if_collapsed(ctx, s, host, |text, at| {
-                let u = units(text);
-                let at = at as usize;
-                let to = match (back, m.ctrl) {
-                    (true, false) => prev_char(&u, at),
-                    (true, true) => prev_word(&u, at),
-                    (false, false) => next_char(&u, at),
-                    (false, true) => next_word(&u, at),
-                };
-                to as u32
-            });
-            rich_insert(ctx, s, host, "", if back { "deleteContentBackward" } else { "deleteContentForward" });
-            true
-        }
-        "Enter" => rich_insert(ctx, s, host, "\n", "insertLineBreak"),
-        "ArrowLeft" | "ArrowRight" | "Home" | "End" => {
-            crate::range::move_caret(ctx, s, host, m.shift, |text, at| {
-                let u = units(text);
-                let at = at as usize;
-                (match k.key.as_str() {
-                    "ArrowLeft" if m.ctrl => prev_word(&u, at),
-                    "ArrowRight" if m.ctrl => next_word(&u, at),
-                    "ArrowLeft" => prev_char(&u, at),
-                    "ArrowRight" => next_char(&u, at),
-                    "Home" => line_start(&u, at),
-                    _ => line_end(&u, at),
-                }) as u32
-            });
-            true
-        }
-        t if t.chars().count() == 1 && !m.meta && m.ctrl == m.alt => rich_insert(ctx, s, host, t, "insertText"),
-        _ => false,
+    match cmd {
+        "inserttext" => insert(ctx, s, id, value, "insertText"),
+        "inserthtml" => is_editable(&s.doc(), id) && crate::rich::insert_html(ctx, s, id, value),
+        _ => run(ctx, s, id, cmd),
     }
 }
 

@@ -42,6 +42,9 @@ impl Shared {
             None => self.doc_mut().remove_attribute_ns(id, &name),
         }
         self.touch(ctx);
+        if matches!(&*name.local, "width" | "height") && self.doc().element(id).is_some_and(|e| e.is("canvas")) {
+            self.canvas_resized(id);
+        }
         self.attribute_changed(ctx, id, &name, old.as_deref(), value);
     }
     pub fn set_attr(self: &Rc<Self>, ctx: &mut Context, id: NodeId, name: &str, value: Option<&str>) {

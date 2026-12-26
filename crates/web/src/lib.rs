@@ -2,9 +2,11 @@
 //! layout meet. A shell creates one [`Page`] per window.
 
 mod bind;
+mod canvas;
 mod collection;
 mod cssom;
 mod custom;
+mod desktop;
 mod document;
 mod editing;
 mod element;
@@ -21,6 +23,7 @@ mod page;
 mod popover;
 mod range;
 mod reflect;
+mod rich;
 mod shared;
 mod storage;
 mod style;
@@ -28,6 +31,7 @@ mod url;
 mod view;
 mod window;
 
+pub use desktop::{DragKind, FileRequest, Notification};
 pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 pub use page::{ConsoleLevel, Event, Navigation, Options, Page, SelectOption, Shell};
 
@@ -72,5 +76,7 @@ fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     let _ = custom::setup(ctx);
     window::setup(ctx, s, user_agent);
     loader::setup(ctx, s);
+    desktop::setup(ctx, s);
+    canvas::setup(ctx, s);
     nw_node::events::set_event_hooks(ctx, events::Hooks::new(s));
 }

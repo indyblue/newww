@@ -40,7 +40,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Headless render to PNG
 - [x] CSS transitions and animations
 - [x] SVG basics, multi-column text
-- [ ] Canvas 2D: drawing is done (`Canvas2d` in `crates/gfx`), `getContext` still has to use it
+- [x] Canvas 2D: `Canvas2d` in `crates/gfx`, `getContext` in `crates/web`
 
 ## 4. DOM bindings
 - [x] Node, Element, Document, classList, style, attributes

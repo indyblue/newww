@@ -159,6 +159,7 @@ impl Shared {
             (live, e.is("input") && control_type(e) == "file", e.is("select"), if live { sanitize(e, v) } else { v })
         };
         if file {
+            crate::desktop::set_files(&self.wrap(id), None);
             if !v.is_empty() {
                 return Err(exception(ctx, "InvalidStateError", "This input element accepts a filename, which may only be set to the empty string."));
             }
@@ -716,6 +717,18 @@ fn form_data(ctx: &mut Context) {
             for (k, v) in entries(&h.s, h.id, submitter) {
                 ctx.invoke(&o, "append", &[js_str(&k), js_str(&v)])?;
             }
+            let files: Vec<_> = {
+                let doc = h.s.doc();
+                let wanted = |c: &NodeId| doc.element(*c).is_some_and(|e| control_type(e) == "file") && !doc.is_disabled(*c);
+                controls(&doc, h.id).into_iter().filter(wanted).filter_map(|c| Some((h.s.attr(c, "name")?, c))).collect()
+            };
+            for (name, c) in files {
+                let input = h.s.wrap(c);
+                let list = ctx.get(&input, "files")?;
+                for f in ctx.iterate_to_vec(&list)? {
+                    ctx.invoke(&o, "append", &[js_str(&name), f])?;
+                }
+            }
             fire(ctx, args[0].as_object().unwrap(), "FormDataEvent", "formdata", BUBBLE, &[("formData", o.clone())]);
             Ok(o)
         }),
@@ -792,8 +805,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 if control_type(h.s.doc().element(h.id).unwrap()) != "file" {
                     return Ok(Value::Null);
                 }
-                // Choosing files is up to the shell's dialogs, so this list is always empty.
-                Ok(ctx.new_array(vec![]).into())
+                Ok(crate::desktop::files(ctx, h)?.into())
             }),
             ("list", |ctx, this, _| {
                 let h = this_element(ctx, this)?;
