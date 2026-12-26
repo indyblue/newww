@@ -144,3 +144,15 @@ fn layout_dirty_flags() {
     d.clear_all_layout_flags();
     assert!(!d.needs_relayout() && !d.node(p).flags().contains(NodeFlags::LAYOUT_DESCENDANT));
 }
+
+#[test]
+fn removal_moves_hover_and_drops_focus() {
+    let mut d = page("<div id=a><p id=p><i id=i>x</i></p></div>");
+    let (a, p, i) = (id(&d, "a"), id(&d, "p"), id(&d, "i"));
+    d.set_hovered(Some(i));
+    d.set_focused(Some(i), false);
+    d.remove(p);
+    assert_eq!((d.hovered(), d.focused()), (Some(a), None));
+    d.set_hovered(None);
+    assert!(d.element(a).unwrap().state().is_empty());
+}
