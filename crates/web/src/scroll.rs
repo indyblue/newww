@@ -36,8 +36,8 @@ impl Glide {
 impl Shared {
     /// Scrolls as a script or link asks. Without `smooth`, `scroll-behavior` decides.
     pub fn scroll_to(&self, id: NodeId, x: f32, y: f32, smooth: Option<bool>) {
-        let (now, range) = self.with_layout(|l, doc| (l.scroll_offset(doc, id), l.scroll_range(doc, id)));
-        let (x, y) = self.snapped(id, x.clamp(0.0, range.0), y.clamp(0.0, range.1));
+        let (now, range) = self.with_layout(|l, doc| (l.scroll_offset(doc, id), l.scroll_range(doc, id, false)));
+        let (x, y) = self.snapped(id, x.clamp(range.0.0, range.0.1), y.clamp(range.1.0, range.1.1));
         let css = || self.styles.borrow().style_of(id).is_some_and(|s| s.misc.scroll_behavior == ScrollBehavior::Smooth);
         self.stop_glide(id);
         if smooth.unwrap_or_else(css) && self.view.visible.get() {
@@ -109,7 +109,7 @@ impl Shared {
                 let (r, c) = (l.bounding_rect(doc, id), l.client_box(doc, id));
                 nw_gfx::Rect::new(r.x + c.x, r.y + c.y, c.w, c.h)
             };
-            let (now, range) = (l.scroll_offset(doc, id), l.scroll_range(doc, id));
+            let (now, range) = (l.scroll_offset(doc, id), l.scroll_range(doc, id, false));
             let pad = |side: &nw_dom::values::LengthPercentageAuto, size: f32| side.resolve(size).unwrap_or(0.0);
             let pads = {
                 let p = &style.misc.scroll_padding;
@@ -127,14 +127,14 @@ impl Shared {
                     continue;
                 }
                 let (r, m) = (l.bounding_rect(doc, n), &s.misc.scroll_margin);
-                let axis = |align, a: f32, z: f32, v: (f32, f32), now: f32, max: f32| {
+                let axis = |align, a: f32, z: f32, v: (f32, f32), now: f32, range: (f32, f32)| {
                     let d = match align {
                         ScrollSnapAlign::None => return None,
                         ScrollSnapAlign::Start => a - v.0,
                         ScrollSnapAlign::End => z - v.1,
                         ScrollSnapAlign::Center => (a + z - v.0 - v.1) / 2.0,
                     };
-                    Some((now + d).clamp(0.0, max))
+                    Some((now + d).clamp(range.0, range.1))
                 };
                 let closer = |best: &mut Option<f32>, new: Option<f32>, want: f32| {
                     if let Some(new) = new.filter(|n| best.is_none_or(|b| (n - want).abs() < (b - want).abs())) {

@@ -270,8 +270,9 @@ class CssAnimation extends EventTarget {
     this.ready = Promise.resolve(this);
     this.#finished.promise.catch(() => {});
     this.#end = performance.now() + left;
-    // The frame after the end has set the final style.
-    if (left < 1e8) this.#timer = setTimeout(() => requestAnimationFrame(() => { if (this.playState === 'running') this.finish(); }), left + 1);
+    // The engine began to count with a frame, so it may take a little longer.
+    const check = () => { running(target); if (this.playState === 'running') requestAnimationFrame(check); };
+    if (left < 1e8) this.#timer = setTimeout(check, left + 1);
   }
   playState = 'running'; playbackRate = 1;
   get finished() { return this.#finished.promise; }

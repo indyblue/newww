@@ -15,7 +15,7 @@ use nw_node::events::{EventInit, fire, has_listeners};
 pub use nw_layout::Used;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// What a point landed on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,11 +106,15 @@ pub trait Layout {
     fn scroll_offset(&self, _doc: &Document, _node: NodeId) -> (f32, f32) {
         (0.0, 0.0)
     }
-    /// How far the user can scroll a node.
-    fn scroll_range(&self, _doc: &Document, _node: NodeId) -> (f32, f32) {
-        (0.0, 0.0)
+    /// The smallest and largest offsets on both axes that the user can scroll a node to, or
+    /// scripts, which also move `overflow: hidden`.
+    fn scroll_range(&self, _doc: &Document, _node: NodeId, _user: bool) -> ((f32, f32), (f32, f32)) {
+        Default::default()
     }
     fn used(&self, _node: NodeId) -> Option<Used> {
+        None
+    }
+    fn grid_tracks(&self, _node: NodeId, _columns: bool) -> Option<String> {
         None
     }
     /// Scroll offsets that bring `rect` into view; `align` is 0 for the start, 1 for the end.
@@ -141,8 +145,6 @@ pub enum Align {
 }
 
 pub struct State {
-    /// The zero of `performance.now()`, which styles share.
-    origin: Instant,
     pub layout: RefCell<Box<dyn Layout>>,
     pub media: Cell<MediaContext>,
     /// Geometry must be redone although the document did not change.
@@ -167,9 +169,8 @@ pub struct State {
     pub goal: Cell<Option<(NodeId, u32, f32)>>,
 }
 impl State {
-    pub fn new(origin: Instant, layout: Box<dyn Layout>, media: MediaContext) -> State {
+    pub fn new(layout: Box<dyn Layout>, media: MediaContext) -> State {
         State {
-            origin,
             layout: RefCell::new(layout),
             media: Cell::new(media),
             stale: Cell::new(true),
@@ -203,15 +204,23 @@ impl Shared {
         self.view.stale.set(true);
         self.hooks.request_frame();
     }
+    /// What media queries ask for. A frame is as large as the page around it says by now.
+    pub fn media(&self) -> MediaContext {
+        let own = self.view.media.get();
+        let around = self.hooks.outer.as_ref().and_then(|o| o.s.upgrade()?.content_rect(o.element));
+        let media = around.map_or(own, |r| MediaContext { width: r.w, height: r.h, ..own });
+        self.set_media(media);
+        media
+    }
     pub fn fonts_changed(&self) {
         self.view.layout.borrow_mut().fonts_changed();
         self.restyle_soon();
     }
     fn update_styles(&self) {
+        let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
-        if styles.needs_update(&doc) {
-            styles.set_now(self.view.origin.elapsed().as_secs_f64());
-            styles.update(&mut doc, &self.view.media.get());
+        if self.view.stale.get() || styles.needs_update(&doc) {
+            styles.update(&mut doc, &media);
         }
     }
     /// Whether the user or a script can focus the element now.
@@ -225,12 +234,12 @@ impl Shared {
     }
     /// Brings layout up to date if anything changed.
     pub fn update_layout(&self) {
+        let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
         if self.view.stale.replace(false) || styles.needs_update(&doc) || doc.needs_relayout() {
             let mut layout = self.view.layout.borrow_mut();
             self.view.epoch.set(self.view.epoch.get() + 1);
-            styles.set_now(self.view.origin.elapsed().as_secs_f64());
-            layout.update(&mut doc, &mut styles, &self.view.media.get());
+            layout.update(&mut doc, &mut styles, &media);
             self.view.laid_out.set(layout.works());
         }
     }
@@ -272,9 +281,14 @@ impl Shared {
 pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>, name: &str) -> String {
     s.update_styles();
     let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|x| *x == n);
-    let tracks = ["grid-template-columns", "grid-template-rows"].iter().position(|n| *n == name);
-    let sized = tracks.is_some() || matches!(name, "width" | "height" | "transform" | "perspective-origin" | "transform-origin");
+    let sized = matches!(name, "width" | "height" | "transform" | "perspective-origin" | "transform-origin");
     let edge = name.strip_prefix("margin-").or(name.strip_prefix("padding-")).and_then(side);
+    if pseudo.is_none()
+        && let "grid-template-columns" | "grid-template-rows" = name
+        && let Some(tracks) = s.with_layout(|l, _| l.grid_tracks(id, name.ends_with("columns")))
+    {
+        return tracks;
+    }
     let used = if pseudo.is_none() && (sized || edge.is_some()) { s.with_layout(|l, _| l.used(id)) } else { None };
     let doc = s.doc();
     if !doc.is_connected(id) {
@@ -284,12 +298,6 @@ pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>,
     let value = nw_dom::get_resolved_value(&style, name, used.as_ref().map_or((0.0, 0.0), |u| (u.width, u.height)));
     let Some(u) = used else { return value };
     let px = |v: f32| format!("{}px", nw_js::convert::number_to_string((v as f64 * 1000.0).round() / 1000.0));
-    if let Some(sizes) = tracks {
-        return match u.tracks.as_ref().map(|t| &t[sizes]).filter(|t| !t.is_empty()) {
-            Some(t) => t.iter().map(|v| px(*v)).collect::<Vec<_>>().join(" "),
-            None => value,
-        };
-    }
     if let Some(i) = edge {
         // Layout also puts what is left of a line into the right margin, which is not wanted here.
         if value.ends_with("px") {
@@ -313,9 +321,8 @@ impl Shared {
     /// Scrolls a node, clamped to its content. `scroll` fires in the next frame.
     pub fn scroll_node(&self, id: NodeId, x: f32, y: f32) -> bool {
         let (old, new) = self.with_layout(|l, doc| {
-            let (size, view) = (l.scroll_size(doc, id), l.client_box(doc, id));
-            let max = ((size.0 - view.w).max(0.0), (size.1 - view.h).max(0.0));
-            (l.scroll_offset(doc, id), (x.clamp(0.0, max.0), y.clamp(0.0, max.1)))
+            let range = l.scroll_range(doc, id, false);
+            (l.scroll_offset(doc, id), (x.clamp(range.0.0, range.0.1), y.clamp(range.1.0, range.1.1)))
         });
         if old == new {
             return false;
@@ -340,10 +347,10 @@ impl Shared {
     /// Scrolls the innermost box around `id` that can still move in that direction.
     pub fn scroll_chain(self: &Rc<Self>, id: NodeId, dx: f32, dy: f32) -> bool {
         let found = self.with_layout(|l, doc| {
-            let room = |at: f32, max: f32, d: f32| d > 0.0 && at < max - 0.5 || d < 0.0 && at > 0.5;
+            let room = |at: f32, range: (f32, f32), d: f32| d > 0.0 && at < range.1 - 0.5 || d < 0.0 && at > range.0 + 0.5;
             let styles = self.styles.borrow();
             for n in doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()) {
-                let (range, at) = (l.scroll_range(doc, n), l.scroll_offset(doc, n));
+                let (range, at) = (l.scroll_range(doc, n, true), l.scroll_offset(doc, n));
                 let (x, y) = (room(at.0, range.0, dx), room(at.1, range.1, dy));
                 if x || y {
                     return Some((n, at.0 + if x { dx } else { 0.0 }, at.1 + if y { dy } else { 0.0 }));
@@ -604,7 +611,7 @@ fn match_media(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let css = str_arg(ctx, args, 0)?;
     let s = shared(ctx);
     let list = MediaQueryList::parse(&css);
-    let matched = Cell::new(list.matches(&s.view.media.get()));
+    let matched = Cell::new(list.matches(&s.media()));
     let o = ctx.new_host(Query { list, matched }, s.proto("MediaQueryList"));
     // Queries nobody listens to and nobody holds can go.
     let mut all = s.view.queries.take();
@@ -817,7 +824,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &query.1,
         &[
             ("matches", |ctx, this, _| {
-                let media = shared(ctx).view.media.get();
+                let media = shared(ctx).media();
                 Ok(this_query(ctx, this)?.list.matches(&media).into())
             }),
             ("media", |ctx, this, _| Ok(js_str(this_query(ctx, this)?.list.css_text()))),

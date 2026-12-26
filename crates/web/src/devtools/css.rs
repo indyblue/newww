@@ -1,6 +1,5 @@
 //! The `CSS` domain: which rules an element gets its style from, and editing them.
 
-use super::nodes::number_of;
 use super::{Answer, Devtools, text};
 use crate::shared::*;
 use nw_dom::source::{Block, Lines, Property, scan, scan_style};
@@ -47,10 +46,6 @@ impl Text {
     }
 }
 
-fn id_of(at: &SheetRef) -> String {
-    at.imports.iter().fold(at.id.number().to_string(), |id, i| format!("{id}.{i}"))
-}
-
 /// A sheet or `style` attribute the client names.
 enum Subject {
     Sheet(SheetRef),
@@ -85,10 +80,6 @@ fn property(css: &str, p: &Property, lines: Option<&Lines>) -> Json {
 fn placed_style(id: &str, lines: &Lines, body: &Range<usize>, properties: &[Property]) -> Json {
     let list: Vec<_> = properties.iter().map(|p| property(&lines.text, p, Some(lines))).collect();
     json!({ "styleSheetId": id, "cssProperties": list, "shorthandEntries": [], "cssText": &lines.text[body.clone()], "range": range(lines, body) })
-}
-/// That of a `style` attribute
-fn attribute_style(id: NodeId, css: &str) -> Json {
-    placed_style(&format!("style:{}", number_of(id)), &Lines::new(css), &(0..css.len()), &scan_style(css))
 }
 /// One that cannot be edited.
 fn plain_style(b: &DeclarationBlock) -> Json {
@@ -199,6 +190,14 @@ const PSEUDOS: [(PseudoElement, &str); 14] = [
 ];
 
 impl Devtools {
+    fn id_of(&self, at: &SheetRef) -> String {
+        at.imports.iter().fold(format!("{}{}", self.prefix, at.id.number()), |id, i| format!("{id}.{i}"))
+    }
+    /// That of a `style` attribute
+    fn attribute_style(&self, id: NodeId, css: &str) -> Json {
+        placed_style(&format!("style:{}", self.number(id)), &Lines::new(css), &(0..css.len()), &scan_style(css))
+    }
+
     fn text(&self, styles: &StyleEngine, at: &SheetRef) -> Rc<Text> {
         let version = styles.all_sheets().iter().find(|s| s.0 == *at).map_or(0, |s| s.2);
         let mut sheets = self.sheets.borrow_mut();
@@ -235,12 +234,12 @@ impl Devtools {
             }
             None => ((0, 0), t.lines.place(css.len())),
         };
-        let mut out = json!({ "styleSheetId": id_of(at), "frameId": c.frame(), "sourceURL": href.unwrap_or(if inline { page } else { String::new() }),
+        let mut out = json!({ "styleSheetId": self.id_of(at), "frameId": self.frame_id(s, c), "sourceURL": href.unwrap_or(if inline { page } else { String::new() }),
             "origin": self.origin(at, &styles), "title": "", "disabled": sheet.is_some_and(|x| x.disabled), "isInline": inline,
             "isMutable": inline && at_byte.is_none() || owner.is_none(), "isConstructed": owner.is_none(), "startLine": start.0, "startColumn": start.1,
             "endLine": end.0, "endColumn": end.1, "length": css.len() });
         if let Some(o) = owner {
-            out["ownerNode"] = number_of(o).into();
+            out["ownerNode"] = self.number(o).into();
             out["title"] = s.doc().attr(o, "title").unwrap_or("").into();
         }
         out
@@ -256,24 +255,31 @@ impl Devtools {
         let known: FxHashMap<_, _> = known.into_iter().collect();
         for at in known.keys().filter(|k| !now.iter().any(|n| n.0 == **k)) {
             self.sheets.borrow_mut().texts.remove(at);
-            c.event("CSS.styleSheetRemoved", json!({ "styleSheetId": id_of(at) }));
+            c.event("CSS.styleSheetRemoved", json!({ "styleSheetId": self.id_of(at) }));
         }
         for (at, owner, version) in now {
             match known.get(&at) {
                 None => c.event("CSS.styleSheetAdded", json!({ "header": self.header(s, c, &at, owner) })),
-                Some(v) if *v != version => c.event("CSS.styleSheetChanged", json!({ "styleSheetId": id_of(&at) })),
+                Some(v) if *v != version => c.event("CSS.styleSheetChanged", json!({ "styleSheetId": self.id_of(&at) })),
                 _ => {}
             }
+        }
+    }
+
+    /// The document is gone or its frame shows another one.
+    pub fn forget_sheets(&self, c: &Client) {
+        for (at, _) in self.sheets.take().known {
+            c.event("CSS.styleSheetRemoved", json!({ "styleSheetId": self.id_of(&at) }));
         }
     }
 
     fn sheet(&self, s: &Shared, p: &Json) -> Result<Subject, String> {
         let id = text(p, "styleSheetId")?;
         if let Some(n) = id.strip_prefix("style:") {
-            let node = n.parse().ok().and_then(NodeId::from_bits).filter(|n| s.doc().get(*n).is_some());
-            return node.map(Subject::Inline).ok_or_else(|| "No style sheet with given id found".into());
+            let node = n.parse().ok().and_then(|n| self.node(n));
+            return node.map(|n| Subject::Inline(n.1)).ok_or_else(|| "No style sheet with given id found".into());
         }
-        let found = s.styles.borrow().all_sheets().into_iter().map(|x| x.0).find(|at| id_of(at) == id);
+        let found = s.styles.borrow().all_sheets().into_iter().map(|x| x.0).find(|at| self.id_of(at) == id);
         found.map(Subject::Sheet).ok_or_else(|| "No style sheet with given id found".into())
     }
     fn css_of(&self, s: &Shared, subject: &Subject) -> Rc<str> {
@@ -294,7 +300,7 @@ impl Devtools {
     }
 
     fn inline_style(&self, s: &Shared, id: NodeId) -> Json {
-        attribute_style(id, s.doc().attr(id, "style").unwrap_or(""))
+        self.attribute_style(id, s.doc().attr(id, "style").unwrap_or(""))
     }
 
     /// A `CSSRule`
@@ -310,7 +316,7 @@ impl Devtools {
         json!({ "selectorList": { "selectors": parts, "text": list }, "origin": origin_name(origin), "style": plain_style(&r.style) })
     }
     fn block_rule(&self, styles: &StyleEngine, at: &SheetRef, t: &Text, b: &Block) -> Json {
-        let id = id_of(at);
+        let id = self.id_of(at);
         let mut out = json!({ "styleSheetId": id, "selectorList": selector_list(&t.lines, &b.prelude), "origin": self.origin(at, styles),
             "style": placed_style(&id, &t.lines, &b.body, &b.properties) });
         let mut around = t.all.around(b.prelude.start);
@@ -409,11 +415,11 @@ impl Devtools {
                 for e in p["edits"].as_array().ok_or("edits expected")? {
                     let new = text(e, "text")?;
                     styles.push(self.edit(ctx, s, e, new, |subject, css, at| match subject {
-                        Subject::Inline(n) => Some(attribute_style(*n, css)),
+                        Subject::Inline(n) => Some(self.attribute_style(*n, css)),
                         Subject::Sheet(sheet) => {
                             let all = scan(css);
                             let b = body_at(&all, at).filter(|b| b.body.len() == new.len())?;
-                            Some(placed_style(&id_of(sheet), &Lines::new(css), &b.body, &b.properties))
+                            Some(placed_style(&self.id_of(sheet), &Lines::new(css), &b.body, &b.properties))
                         }
                     })?);
                 }
@@ -439,7 +445,7 @@ impl Devtools {
                     let (all, mut out) = (scan(css), json!({}));
                     let around = all.around(at);
                     let own = around.last().filter(|b| b.prelude.contains(&at) && css[b.prelude.clone()].ends_with(new))?;
-                    conditions(&mut out, &id_of(sheet), &Lines::new(css), &[*own]);
+                    conditions(&mut out, &self.id_of(sheet), &Lines::new(css), &[*own]);
                     out[kind].get(0).cloned()
                 })?;
                 Ok(json!({ name: condition }))
@@ -467,7 +473,7 @@ impl Devtools {
                 s.styles.borrow_mut().set_source(&at, "");
                 self.sheets.borrow_mut().own.push(id);
                 self.sync_sheets(s, c);
-                Ok(json!({ "styleSheetId": id_of(&at) }))
+                Ok(json!({ "styleSheetId": self.id_of(&at) }))
             }
             "forcePseudoState" => {
                 let n = element(ctx)?;

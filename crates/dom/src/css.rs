@@ -223,7 +223,7 @@ pub(crate) fn write_num(out: &mut String, v: f32) {
     }
 }
 
-pub(crate) fn write_px(out: &mut String, v: f32) {
+pub fn write_px(out: &mut String, v: f32) {
     write_num(out, v);
     out.push_str("px");
 }

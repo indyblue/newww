@@ -64,6 +64,7 @@ Breakpoints, stepping, exceptions, variables and the console work. Elements, sty
 | `crates/transpile` | TypeScript and JSX through `oxc`, only with the `typescript` feature |
 | `crates/shell` | The `newww` program: windows, menus, dialogs, processes, command line |
 | `crates/test262` | Conformance test runner |
+| `crates/wpt` | Runner for the CSS tests of web-platform-tests, [results](crates/wpt/README.md) |
 
 Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context.
 
@@ -73,7 +74,7 @@ Main process and windows run on separate threads and talk through structured clo
 - Linux is the only system tried so far.
 - No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.
-- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. Find in page and the debugger do not look inside.
+- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools show their elements and requests, but the console and debugger do not look inside.
 - IndexedDB keeps a database in memory as a whole while it is open. File System Access handles stored in it do not survive a restart. `OffscreenCanvas` draws in 2D only.
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
 - `Intl` formats like `en-US`.
@@ -93,7 +94,7 @@ Node's own tests for the modules below: 1,466 of 2,483 pass (59%). 57 are skippe
 | `util` 11/22 | `vm` 51/73 | `worker_threads` 68/128 | `zlib` 28/104 |  |  |
 
 ```sh
-scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS, the tests of Node
+scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS, web-platform-tests, the tests of Node
 cargo run --release -p nw-test262 -- built-ins/Promise
 cargo build --release -p nw-node --examples         # Node's tests need bwrap
 target/release/examples/node_tests -v fs http

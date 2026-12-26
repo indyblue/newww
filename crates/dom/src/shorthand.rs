@@ -95,6 +95,7 @@ shorthands! {
     ScrollPaddingBlock "scroll-padding-block" Two "scroll-padding-block-start scroll-padding-block-end";
     Overflow "overflow" Two "overflow-x overflow-y";
     OverscrollBehavior "overscroll-behavior" Two "overscroll-behavior-x overscroll-behavior-y";
+    ContainIntrinsicSize "contain-intrinsic-size" Two "contain-intrinsic-width contain-intrinsic-height";
     Gap "gap" Two "row-gap column-gap";
     PlaceContent "place-content" Two "align-content justify-content";
     PlaceItems "place-items" Two "align-items justify-items";

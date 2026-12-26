@@ -257,6 +257,70 @@ async function network(c) {
   await c.send('Network.disable');
 }
 
+/** Documents in frames are part of the tree. */
+async function frames(c) {
+  const server = require('node:http').createServer((req, res) => {
+    res.setHeader('Content-Type', req.url === '/in.css' ? 'text/css' : 'text/html');
+    res.end(req.url === '/in.css' ? 'p { color: blue }' : '<link rel="stylesheet" href="in.css"><p id="far">far <b>away</b></p>');
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  await c.send('Network.enable');
+  await c.send('DOM.getDocument', { depth: -1 });
+  c.events.length = 0;
+  await c.value(`globalThis.frame = document.createElement('iframe');
+    frame.style = 'position: absolute; left: 50px; top: 60px; width: 200px; height: 100px; border: 0';
+    frame.srcdoc = '<style>body { margin: 10px } p { color: red; margin: 0 }</style><p id=near style="height: 20px">near</p>';
+    document.body.append(frame); 0`);
+  const near = (n) => n.contentDocument?.documentURL === 'about:srcdoc';
+  const { node } = await c.event('DOM.childNodeInserted', (e) => near(e.node));
+  assert.equal(node.contentDocument.nodeName, '#document');
+  const { frame: { parentId, id: frameId } } = await c.event('Page.frameNavigated', (e) => e.frame.url === 'about:srcdoc');
+  assert.equal(frameId, node.frameId);
+  const { frameTree } = await c.send('Page.getResourceTree');
+  assert.deepEqual([frameTree.frame.id, frameTree.childFrames[0].frame.id], [parentId, frameId]);
+
+  // Nodes in it work like others.
+  const inside = async (selector, root) => (await c.send('DOM.querySelector', { nodeId: root.contentDocument.nodeId, selector })).nodeId;
+  const p = await inside('#near', node);
+  const { searchId, resultCount } = await c.send('DOM.performSearch', { query: '#near' });
+  assert.deepEqual((await c.send('DOM.getSearchResults', { searchId, fromIndex: 0, toIndex: resultCount })).nodeIds, [p]);
+  assert.equal((await c.send('DOM.getNodeForLocation', { x: 65, y: 75 })).nodeId, p);
+  assert.deepEqual((await c.send('DOM.getBoxModel', { nodeId: p })).model.content.slice(0, 2), [60, 70]);
+  const { object } = await c.send('DOM.resolveNode', { nodeId: p });
+  assert.equal(object.description, 'p#near');
+  assert.equal((await c.send('DOM.requestNode', { objectId: object.objectId })).nodeId, p);
+  const color = async (nodeId) => (await c.send('CSS.getComputedStyleForNode', { nodeId })).computedStyle.find((x) => x.name === 'color').value;
+  const { matchedCSSRules, inlineStyle } = await c.send('CSS.getMatchedStylesForNode', { nodeId: p });
+  const { style } = matchedCSSRules.at(-1).rule;
+  await c.event('CSS.styleSheetAdded', (e) => e.header.styleSheetId === style.styleSheetId && e.header.frameId === frameId);
+  await c.send('CSS.setStyleTexts', { edits: [{ styleSheetId: style.styleSheetId, range: style.range, text: 'color: lime' }] });
+  assert.equal(await color(p), 'rgb(0, 255, 0)');
+  await c.send('CSS.setStyleTexts', { edits: [{ styleSheetId: inlineStyle.styleSheetId, range: inlineStyle.range, text: 'height: 30px' }] });
+  assert.equal(await c.value('frame.contentDocument.getElementById("near").offsetHeight'), 30);
+  await c.value('frame.contentDocument.getElementById("near").title = "tip"; 0');
+  assert.equal((await c.event('DOM.attributeModified', (e) => e.name === 'title')).nodeId, p);
+
+  // Another document takes its place, and brings requests.
+  await c.value(`frame.removeAttribute('srcdoc'); frame.src = '${url}'; 0`);
+  const { node: other } = await c.event('DOM.childNodeInserted', (e) => e.node.contentDocument?.documentURL === url);
+  assert.equal(other.frameId, frameId);
+  await c.event('CSS.styleSheetRemoved', (e) => e.styleSheetId === style.styleSheetId);
+  for (const [address, type] of [[url, 'Document'], [`${url}in.css`, 'Stylesheet']]) {
+    const sent = await c.event('Network.requestWillBeSent', (e) => e.request.url === address);
+    assert.deepEqual([sent.type, sent.frameId], [type, frameId]);
+    await c.event('Network.loadingFinished', (e) => e.requestId === sent.requestId);
+    assert.ok((await c.send('Network.getResponseBody', { requestId: sent.requestId })).body.length > 10);
+  }
+  assert.equal(await color(await inside('#far', other)), 'rgb(0, 0, 255)');
+  await assert.rejects(color(p), /Could not find node/);
+  await c.value('frame.remove(); 0');
+  assert.equal((await c.event('Page.frameDetached')).frameId, frameId);
+  await c.send('Network.disable');
+  server.close();
+  c.events.length = 0;
+}
+
 async function pageDomain(c) {
   const shot = async (params) => Buffer.from((await c.send('Page.captureScreenshot', params)).data, 'base64');
   const size = (png) => [png.readUInt32BE(16), png.readUInt32BE(20)];
@@ -296,5 +360,6 @@ debug(['--inspect=0', path.join(__dirname, 'elements-app')], async (_, get) => {
   await pageDomain(c);
   await lists(c);
   await storage(c);
+  await frames(c);
   await network(c);
 });

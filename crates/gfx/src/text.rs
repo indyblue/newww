@@ -288,4 +288,11 @@ mod tests {
         assert_eq!(shape_line(&ctx, &set, "", None).1, 0.0);
         assert!(shape_line(&ctx, &set, " ", None).1 > 0.0);
     }
+
+    #[test]
+    fn contexts_share_installed_fonts() {
+        let a = FontContext::new();
+        let fonts = [a.separate(), a.separate()].map(|c| c.resolve(&crate::FontDesc::default()).primary().cloned());
+        assert_eq!(fonts[0], fonts[1]);
+    }
 }

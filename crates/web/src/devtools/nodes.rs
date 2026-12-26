@@ -1,6 +1,7 @@
 //! The `DOM` domain. The client has a copy of the parts of the tree it asked for, which must be
 //! kept up to date.
 
+use super::frames::{documents, node_at};
 use super::{Answer, Devtools, number, shown, text};
 use crate::shared::*;
 use nw_dom::{Document, MutationRecord, NodeId, NodeKind};
@@ -8,14 +9,6 @@ use nw_inspect::{Client, Json, json};
 use nw_js::{Context, Value};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
-
-/// Ids are the same whether the client has the node or not.
-pub fn number_of(id: NodeId) -> u64 {
-    id.to_bits()
-}
-fn node_with(s: &Shared, number: &Json) -> Option<NodeId> {
-    NodeId::from_bits(number.as_u64()?).filter(|n| s.doc().get(*n).is_some())
-}
 
 /// `div#id.class`
 pub fn describe(doc: &Document, id: NodeId) -> String {
@@ -54,6 +47,8 @@ struct Copy {
     count: usize,
     shadow: Option<NodeId>,
     content: Option<NodeId>,
+    /// The document in a frame
+    frame: Option<Rc<Devtools>>,
 }
 
 #[derive(Default)]
@@ -63,7 +58,8 @@ pub struct Known {
     children: FxHashSet<NodeId>,
     attributes: Vec<(NodeId, String)>,
     texts: Vec<NodeId>,
-    searches: Vec<(String, Vec<NodeId>)>,
+    /// What was found is in any document.
+    searches: Vec<(String, Vec<u64>)>,
     next_search: u32,
 }
 
@@ -93,8 +89,18 @@ impl Known {
         while let Some(id) = todo.pop() {
             if let Some(c) = self.copies.remove(&id) {
                 todo.extend(c.children.into_iter().flatten().chain(c.shadow).chain(c.content));
+                c.frame.inspect(|d| d.nodes.borrow_mut().start_over());
             }
         }
+    }
+    /// The client has nothing of the document any more.
+    fn start_over(&mut self) {
+        for d in self.copies.drain().filter_map(|c| c.1.frame) {
+            d.nodes.borrow_mut().start_over();
+        }
+        self.children.clear();
+        self.attributes.clear();
+        self.texts.clear();
     }
 }
 
@@ -102,11 +108,25 @@ impl Known {
 struct Writer<'a> {
     s: &'a Shared,
     doc: &'a Document,
+    d: &'a Devtools,
     known: Option<&'a mut Known>,
-    frame: &'a str,
+    c: &'a Client,
 }
 
 impl Writer<'_> {
+    /// The document in a frame
+    fn frame(&self, id: NodeId) -> Option<(Rc<Devtools>, Json)> {
+        let s = self.s.frame_of(id)?.shared()?;
+        let d = s.devtools.get()?.clone();
+        let doc = s.doc();
+        let mut known = self.known.is_some().then(|| d.nodes.borrow_mut());
+        if let Some(k) = &mut known {
+            k.start_over();
+        }
+        let out = Writer { s: &s, doc: &doc, d: &d, known: known.as_deref_mut(), c: self.c }.node(doc.root(), 0);
+        drop(known);
+        Some((d, out))
+    }
     /// `depth` is how many levels of children to include, -1 for all.
     fn node(&mut self, id: NodeId, depth: i64) -> Json {
         let doc = self.doc;
@@ -120,11 +140,12 @@ impl Writer<'_> {
             NodeKind::Doctype(_) => (10, ""),
             NodeKind::Fragment { .. } | NodeKind::Shadow(_) => (11, ""),
         };
-        let mut out = json!({ "nodeId": if known { number_of(id) } else { 0 }, "backendNodeId": number_of(id), "nodeType": kind,
+        let number = self.d.number(id);
+        let mut out = json!({ "nodeId": if known { number } else { 0 }, "backendNodeId": number, "nodeType": kind,
             "nodeName": name(doc, id), "localName": "", "nodeValue": value });
         let mut copy = Copy::default();
         if let Some(p) = doc.parent(id) {
-            out["parentId"] = number_of(p).into();
+            out["parentId"] = self.d.number(p).into();
         }
         match &node.kind {
             NodeKind::Element(e) => {
@@ -135,7 +156,14 @@ impl Writer<'_> {
                     out["isSVG"] = true.into();
                 }
                 if e.is("html") {
-                    out["frameId"] = self.frame.into();
+                    out["frameId"] = self.d.frame_id(self.s, self.c).into();
+                }
+                if e.is("iframe")
+                    && let Some((d, content)) = self.frame(id)
+                {
+                    out["frameId"] = self.s.frame_of(id).and_then(|f| Some(d.frame_id(&*f.shared()?, self.c))).into();
+                    out["contentDocument"] = content;
+                    copy.frame = Some(d);
                 }
                 copy.shadow = doc.shadow_root(id);
                 if let Some(r) = copy.shadow {
@@ -209,11 +237,11 @@ impl Devtools {
             return;
         }
         let children: Vec<_> = shown(&doc, id).collect();
-        let mut w = Writer { s, doc: &doc, known: Some(&mut known), frame: c.frame() };
+        let mut w = Writer { s, doc: &doc, d: self, known: Some(&mut known), c };
         let nodes: Vec<_> = children.iter().map(|&n| w.node(n, below(depth))).collect();
         let copy = known.copies.entry(id).or_default();
         (copy.count, copy.children) = (children.len(), Some(children));
-        c.event("DOM.setChildNodes", json!({ "parentId": number_of(id), "nodes": nodes }));
+        c.event("DOM.setChildNodes", json!({ "parentId": self.number(id), "nodes": nodes }));
     }
 
     /// Makes sure that the client has a node.
@@ -223,16 +251,53 @@ impl Devtools {
             std::iter::successors(Some(id), |&n| holder(&doc, n)).collect()
         };
         let top = *path.last().unwrap();
-        if !self.nodes.borrow().copies.contains_key(&top) {
+        let has = |id| self.nodes.borrow().copies.contains_key(id);
+        if !has(&top)
+            && top == s.doc().root()
+            && let Some((outer, frame)) = s.hooks.outer.as_ref().and_then(|o| Some((o.s.upgrade()?, o.element)))
+            && let Some(d) = outer.devtools.get()
+        {
+            d.push(&outer, c, frame);
+        }
+        if !has(&top) {
             let mut known = self.nodes.borrow_mut();
             let doc = s.doc();
-            let node = Writer { s, doc: &doc, known: Some(&mut known), frame: c.frame() }.node(top, 0);
+            let node = Writer { s, doc: &doc, d: self, known: Some(&mut known), c }.node(top, 0);
             c.event("DOM.setChildNodes", json!({ "parentId": 0, "nodes": [node] }));
         }
         for n in path[1..].iter().rev() {
             self.send_children(s, c, *n, 1);
         }
-        if self.nodes.borrow().copies.contains_key(&id) { number_of(id) } else { 0 }
+        if has(&id) { self.number(id) } else { 0 }
+    }
+    /// The same by number, for nodes of any document. 0 if there is no such node.
+    fn push_number(&self, c: &Client, number: u64) -> u64 {
+        let Some((s, id)) = self.node(number) else { return 0 };
+        s.devtools.get().map_or(0, |d| d.push(&s, c, id))
+    }
+
+    /// A frame has another document.
+    pub fn frame_changed(&self, id: NodeId) {
+        if let Some(k) = self.nodes.borrow_mut().copies.get_mut(&id) {
+            k.frame = None;
+        }
+    }
+    /// Has the frames whose documents the client does not know sent anew.
+    fn renew_frames(&self, s: &Shared, c: &Client, known: &mut Known, doc: &Document) {
+        for f in s.frames.borrow().iter() {
+            let id = f.element;
+            let Some(now) = f.shared().and_then(|s| s.devtools.get().cloned()) else { continue };
+            if known.copies.get(&id).is_none_or(|k| k.frame.as_ref().is_some_and(|d| Rc::ptr_eq(d, &now))) {
+                continue;
+            }
+            let Some(parent) = doc.get(id).and_then(|_| doc.parent(id)) else { continue };
+            if let Some(list) = known.copies.get_mut(&parent).and_then(|k| k.children.as_mut()) {
+                list.retain(|n| *n != id);
+                known.forget(id);
+                known.children.insert(parent);
+                c.event("DOM.childNodeRemoved", json!({ "parentNodeId": self.number(parent), "nodeId": self.number(id) }));
+            }
+        }
     }
 
     pub fn flush_nodes(&self, s: &Shared, c: &Client) {
@@ -241,10 +306,11 @@ impl Devtools {
             return;
         }
         let doc = s.doc();
+        self.renew_frames(s, c, &mut known, &doc);
         for id in std::mem::take(&mut known.texts) {
             let Some(t) = doc.get(id).and_then(|n| n.as_text()) else { continue };
             if known.copies.contains_key(&id) {
-                c.event("DOM.characterDataModified", json!({ "nodeId": number_of(id), "characterData": t }));
+                c.event("DOM.characterDataModified", json!({ "nodeId": self.number(id), "characterData": t }));
             }
             // It may have become, or stopped to be, only white space.
             known.children.extend(doc.parent(id));
@@ -252,8 +318,8 @@ impl Devtools {
         for (id, name) in std::mem::take(&mut known.attributes) {
             let Some(e) = doc.get(id).and_then(|n| n.as_element()) else { continue };
             match e.attributes().iter().find(|a| nw_dom::html::qualified(&a.name) == name) {
-                Some(a) => c.event("DOM.attributeModified", json!({ "nodeId": number_of(id), "name": name, "value": a.value.to_string() })),
-                None => c.event("DOM.attributeRemoved", json!({ "nodeId": number_of(id), "name": name })),
+                Some(a) => c.event("DOM.attributeModified", json!({ "nodeId": self.number(id), "name": name, "value": a.value.to_string() })),
+                None => c.event("DOM.attributeRemoved", json!({ "nodeId": self.number(id), "name": name })),
             }
         }
         let changed: Vec<_> = std::mem::take(&mut known.children).into_iter().filter(|n| known.copies.contains_key(n)).collect();
@@ -264,7 +330,7 @@ impl Devtools {
             let gone: Vec<_> = old.extract_if(.., |n| !now.contains(n)).collect();
             for n in gone {
                 known.forget(n);
-                c.event("DOM.childNodeRemoved", json!({ "parentNodeId": number_of(id), "nodeId": number_of(n) }));
+                c.event("DOM.childNodeRemoved", json!({ "parentNodeId": self.number(id), "nodeId": self.number(n) }));
             }
         }
         for &id in changed.iter().filter(|n| doc.get(**n).is_some()) {
@@ -272,7 +338,7 @@ impl Devtools {
             let Some(copy) = known.copies.get_mut(&id) else { continue };
             let Some(mut have) = copy.children.take() else {
                 if std::mem::replace(&mut copy.count, now.len()) != now.len() {
-                    c.event("DOM.childNodeCountUpdated", json!({ "nodeId": number_of(id), "childNodeCount": now.len() }));
+                    c.event("DOM.childNodeCountUpdated", json!({ "nodeId": self.number(id), "childNodeCount": now.len() }));
                 }
                 continue;
             };
@@ -284,12 +350,12 @@ impl Devtools {
                 if !there.insert(n) {
                     have.retain(|h| *h != n);
                     known.forget(n);
-                    c.event("DOM.childNodeRemoved", json!({ "parentNodeId": number_of(id), "nodeId": number_of(n) }));
+                    c.event("DOM.childNodeRemoved", json!({ "parentNodeId": self.number(id), "nodeId": self.number(n) }));
                 }
                 have.insert(i, n);
-                let node = Writer { s, doc: &doc, known: Some(&mut known), frame: c.frame() }.node(n, 0);
-                let previous = i.checked_sub(1).map_or(0, |i| number_of(now[i]));
-                c.event("DOM.childNodeInserted", json!({ "parentNodeId": number_of(id), "previousNodeId": previous, "node": node }));
+                let node = Writer { s, doc: &doc, d: self, known: Some(&mut known), c }.node(n, 0);
+                let previous = i.checked_sub(1).map_or(0, |i| self.number(now[i]));
+                c.event("DOM.childNodeInserted", json!({ "parentNodeId": self.number(id), "previousNodeId": previous, "node": node }));
             }
             let copy = known.copies.entry(id).or_default();
             (copy.count, copy.children) = (now.len(), Some(now));
@@ -297,9 +363,9 @@ impl Devtools {
         // Attaching a shadow root is not a mutation.
         let new: Vec<_> = known.copies.iter().filter(|(_, k)| k.shadow.is_none()).filter_map(|(&n, _)| Some((n, doc.get(n).and_then(|_| doc.shadow_root(n))?))).collect();
         for (host, root) in new {
-            let node = Writer { s, doc: &doc, known: Some(&mut known), frame: c.frame() }.node(root, 0);
+            let node = Writer { s, doc: &doc, d: self, known: Some(&mut known), c }.node(root, 0);
             known.copies.entry(host).or_default().shadow = Some(root);
-            c.event("DOM.shadowRootPushed", json!({ "hostId": number_of(host), "root": node }));
+            c.event("DOM.shadowRootPushed", json!({ "hostId": self.number(host), "root": node }));
         }
     }
 
@@ -309,7 +375,11 @@ impl Devtools {
             let v = c.value(ctx, o)?;
             return node_of(&v).map(|h| h.id).ok_or_else(|| "Object id doesn't reference a Node".into());
         }
-        [&p["nodeId"], &p["backendNodeId"]].into_iter().find_map(|n| node_with(s, n)).ok_or_else(|| "Could not find node with given id".into())
+        [&p["nodeId"], &p["backendNodeId"]].into_iter().find_map(|n| self.own(s, n)).ok_or_else(|| "Could not find node with given id".into())
+    }
+    /// The node of this document with a number
+    fn own(&self, s: &Shared, number: &Json) -> Option<NodeId> {
+        self.node(number.as_u64()?).filter(|n| std::ptr::eq(&*n.0, s)).map(|n| n.1)
     }
 
     pub fn dom(&self, ctx: &mut Context, s: &Rc<Shared>, c: &Client, method: &str, p: &Json) -> Option<Answer> {
@@ -329,10 +399,9 @@ impl Devtools {
             "getDocument" | "getFlattenedDocument" => {
                 s.doc_mut().record_mutations(true);
                 let mut known = self.nodes.borrow_mut();
-                let searches = std::mem::take(&mut known.searches);
-                *known = Known { searches, next_search: known.next_search, ..Known::default() };
+                known.start_over();
                 let doc = s.doc();
-                Ok(json!({ "root": Writer { s, doc: &doc, known: Some(&mut known), frame: c.frame() }.node(doc.root(), depth(2)) }))
+                Ok(json!({ "root": Writer { s, doc: &doc, d: self, known: Some(&mut known), c }.node(doc.root(), depth(2)) }))
             }
             "requestChildNodes" => {
                 let n = subject(ctx)?;
@@ -343,7 +412,7 @@ impl Devtools {
             "describeNode" => {
                 let n = subject(ctx)?;
                 let doc = s.doc();
-                Ok(json!({ "node": Writer { s, doc: &doc, known: None, frame: c.frame() }.node(n, depth(0)) }))
+                Ok(json!({ "node": Writer { s, doc: &doc, d: self, known: None, c }.node(n, depth(0)) }))
             }
             "resolveNode" => {
                 let n = subject(ctx)?;
@@ -356,7 +425,7 @@ impl Devtools {
             }
             "pushNodesByBackendIdsToFrontend" => {
                 let ids = p["backendNodeIds"].as_array().ok_or("backendNodeIds expected")?;
-                let ids: Vec<_> = ids.iter().map(|i| node_with(s, i).map_or(0, |n| self.push(s, c, n))).collect();
+                let ids: Vec<_> = ids.iter().map(|i| self.push_number(c, i.as_u64().unwrap_or(0))).collect();
                 Ok(json!({ "nodeIds": ids }))
             }
             "querySelector" | "querySelectorAll" => {
@@ -382,7 +451,8 @@ impl Devtools {
                 Ok(json!({ "nodeIds": found.into_iter().map(|n| self.push(s, c, n)).collect::<Vec<_>>() }))
             }
             "performSearch" => {
-                let found = search(&s.doc(), text(p, "query")?);
+                let query = text(p, "query")?;
+                let found: Vec<_> = documents(s).iter().flat_map(|(s, d)| search(&s.doc(), query).into_iter().map(|n| d.number(n))).collect();
                 let mut known = self.nodes.borrow_mut();
                 known.next_search += 1;
                 let id = known.next_search.to_string();
@@ -395,8 +465,7 @@ impl Devtools {
                 let found = self.nodes.borrow().searches.iter().find(|x| x.0 == id).map(|x| x.1.clone()).ok_or("No search session with given id found")?;
                 let (from, to) = (number(p, "fromIndex", 0.0) as usize, number(p, "toIndex", 0.0) as usize);
                 let found = found.get(from..to).ok_or("Invalid search result range")?;
-                let alive = |n: &NodeId| s.doc().get(*n).is_some();
-                Ok(json!({ "nodeIds": found.iter().map(|n| if alive(n) { self.push(s, c, *n) } else { 0 }).collect::<Vec<_>>() }))
+                Ok(json!({ "nodeIds": found.iter().map(|n| self.push_number(c, *n)).collect::<Vec<_>>() }))
             }
             "discardSearchResults" => {
                 let id = text(p, "searchId")?;
@@ -487,8 +556,8 @@ impl Devtools {
             }
             "moveTo" | "copyTo" => {
                 let mut n = subject(ctx)?;
-                let target = node_with(s, &p["targetNodeId"]).ok_or("Could not find the target")?;
-                let before = node_with(s, &p["insertBeforeNodeId"]);
+                let target = self.own(s, &p["targetNodeId"]).ok_or("Could not find the target")?;
+                let before = self.own(s, &p["insertBeforeNodeId"]);
                 if method == "copyTo" {
                     n = s.doc_mut().clone_node(n, true);
                 }
@@ -520,7 +589,7 @@ impl Devtools {
             }
             "getBoxModel" => {
                 let n = subject(ctx)?;
-                let q = s.with_layout(|l, doc| l.quads(doc, n)).ok_or("Could not compute box model.")?;
+                let q = s.with_layout(|l, doc| l.quads(doc, n)).ok_or("Could not compute box model.")?.map(|q| moved(q, s.offset()));
                 let r = s.bounding_rect(n);
                 Ok(json!({ "model": { "margin": flat(&q[0]), "border": flat(&q[1]), "padding": flat(&q[2]), "content": flat(&q[3]),
                     "width": r.w.round(), "height": r.h.round() } }))
@@ -528,11 +597,14 @@ impl Devtools {
             "getContentQuads" => {
                 let n = subject(ctx)?;
                 let rects = s.client_rects(n);
+                let (x, y) = s.offset();
+                let rects: Vec<_> = rects.iter().map(|r| r.translate(x, y)).collect();
                 Ok(json!({ "quads": rects.iter().map(|r| flat(&[(r.x, r.y), (r.right(), r.y), (r.right(), r.bottom()), (r.x, r.bottom())])).collect::<Vec<_>>() }))
             }
             "getNodeForLocation" => {
-                let hit = s.hit_test(number(p, "x", 0.0), number(p, "y", 0.0)).ok_or("No node found at given location")?.node;
-                Ok(json!({ "backendNodeId": number_of(hit), "frameId": c.frame(), "nodeId": self.push(s, c, hit) }))
+                let (s, hit) = node_at(s, number(p, "x", 0.0), number(p, "y", 0.0)).ok_or("No node found at given location")?;
+                let d = s.devtools.get().ok_or("No node found at given location")?;
+                Ok(json!({ "backendNodeId": d.number(hit), "frameId": d.frame_id(&s, c), "nodeId": d.push(&s, c, hit) }))
             }
             "collectClassNamesFromSubtree" => {
                 let n = subject(ctx)?;
@@ -595,6 +667,10 @@ impl Devtools {
     }
 }
 
+pub type Quad = [(f32, f32); 4];
+pub fn moved(q: Quad, (x, y): (f32, f32)) -> Quad {
+    q.map(|p| (p.0 + x, p.1 + y))
+}
 pub fn flat(q: &[(f32, f32); 4]) -> Vec<f32> {
     q.iter().flat_map(|p| [p.0, p.1]).collect()
 }

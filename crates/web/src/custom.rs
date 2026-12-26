@@ -154,7 +154,7 @@ impl Shared {
             for &root in nodes.iter().filter(|&&n| doc.is_connected(n)) {
                 for id in std::iter::once(root).chain(doc.composed_descendants(root)) {
                     if let Some(e) = doc.element(id) {
-                        if e.is("script") || e.is("img") || e.is("link") || e.is("iframe") {
+                        if e.is("script") || e.is("img") || e.is("link") || e.is("style") || e.is("iframe") {
                             scripts.push(id);
                         } else if custom && e.local_name().contains('-') {
                             customs.push(id);

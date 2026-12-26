@@ -69,7 +69,7 @@ impl Frame {
         around.hooks.request_frame();
     }
     /// The document it shows.
-    fn shared(&self) -> Option<Rc<Shared>> {
+    pub fn shared(&self) -> Option<Rc<Shared>> {
         self.hooks.shown.borrow().upgrade()
     }
 }
@@ -186,6 +186,17 @@ impl Shared {
     pub fn frame_of(&self, id: NodeId) -> Option<Rc<Frame>> {
         self.frames.borrow().iter().find(|f| f.element == id).cloned()
     }
+    /// This document and those of all frames in it.
+    pub fn documents(self: &Rc<Self>) -> Vec<Rc<Shared>> {
+        let mut all = vec![self.clone()];
+        let mut i = 0;
+        while let Some(s) = all.get(i) {
+            let inner: Vec<_> = s.frames.borrow().iter().filter_map(|f| f.shared()).collect();
+            all.extend(inner);
+            i += 1;
+        }
+        all
+    }
     /// The frames as `window.frames` has them.
     fn frames_in_order(&self) -> Vec<Rc<Frame>> {
         let mut all = self.frames.borrow().clone();
@@ -282,7 +293,7 @@ impl Shared {
         self.frame_of(id)?.list.borrow().clone()
     }
     /// Content box in the viewport.
-    fn content_rect(&self, id: NodeId) -> Option<Rect> {
+    pub fn content_rect(&self, id: NodeId) -> Option<Rect> {
         self.with_layout(|l, doc| {
             let (r, u) = (l.bounding_rect(doc, id), l.used(id)?);
             let edge = |i: usize| u.border[i] + u.padding[i];
@@ -371,6 +382,9 @@ pub struct Routing {
 }
 
 impl Page {
+    pub(crate) fn inspect_frames(&self) {
+        self.frames().iter().for_each(|f| f.page.borrow_mut().inspect());
+    }
     fn frames(&self) -> Vec<Rc<Frame>> {
         self.shared().frames.borrow().clone()
     }
@@ -434,8 +448,7 @@ impl Page {
         if all.is_empty() {
             return;
         }
-        let (s, own) = (self.shared(), self.media());
-        s.update_layout();
+        let s = self.shared();
         for f in all {
             let size = s.content_rect(f.element).map_or((0.0, 0.0), |r| (r.w, r.h));
             if let Some(o) = &f.hooks.outer {
@@ -446,10 +459,7 @@ impl Page {
                 }
             }
             let mut page = f.page.borrow_mut();
-            let media = MediaContext { width: size.0, height: size.1, ..own };
-            if page.media() != media {
-                page.set_media(media);
-            }
+            page.set_media(MediaContext { width: size.0, height: size.1, ..self.media() });
             page.set_visible(s.view.visible.get());
             if page.wants_frame() {
                 page.run_frame();

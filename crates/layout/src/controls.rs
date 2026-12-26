@@ -77,9 +77,8 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
         "iframe" | "embed" | "object" => Kind::Replaced(Replaced::Frame),
         "textarea" => Kind::Control(Control::TextArea { rows: num("rows", 2), cols: num("cols", 20) }),
         "select" => {
-            let rows = num("size", if el.has_attr("multiple") { 4 } else { 1 });
-            if rows > 1 || el.has_attr("multiple") {
-                Kind::Control(Control::List { rows })
+            if is_list_box(el) {
+                Kind::Control(Control::List { rows: num("size", 4) })
             } else {
                 Kind::Control(Control::Select(doc.options(id).into_iter().map(|o| option_label(doc, o).into()).collect()))
             }
@@ -109,7 +108,16 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
     })
 }
 
-pub(crate) fn option_label(doc: &Document, o: NodeId) -> String {
+/// Whether a `<select>` shows its options all the time.
+pub fn is_list_box(select: &Element) -> bool {
+    select.has_attr("multiple") || select.attr("size").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|v| v > 1)
+}
+/// What a text field shows while it is empty.
+pub fn placeholder(field: &Element) -> Option<String> {
+    let p = field.attr("placeholder")?;
+    Some(if field.is("textarea") { p.to_owned() } else { p.replace(['\n', '\r'], "") })
+}
+pub fn option_label(doc: &Document, o: NodeId) -> String {
     match doc.attr(o, "label") {
         Some(l) if !l.is_empty() => l.to_string(),
         _ => doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "),
@@ -168,9 +176,9 @@ impl Builder<'_> {
                     v = date_text(ty, &v).0;
                 }
                 if v.is_empty()
-                    && let Some(p) = el.attr("placeholder")
+                    && let Some(p) = placeholder(el)
                 {
-                    v = p.replace(['\n', '\r'], "");
+                    v = p;
                     part = Part::Placeholder;
                 }
                 self.field(b, id, style, &v, part, false, kids);
@@ -179,9 +187,9 @@ impl Builder<'_> {
                 let mut v = self.doc.value(id);
                 let mut part = Part::Value;
                 if v.is_empty()
-                    && let Some(p) = el.attr("placeholder")
+                    && let Some(p) = placeholder(el)
                 {
-                    v = p.to_string();
+                    v = p;
                     part = Part::Placeholder;
                 }
                 self.field(b, id, style, &v, part, true, kids);
@@ -327,7 +335,7 @@ impl Layouter<'_> {
         let size = style.font.size;
         let by_content = style.misc.field_sizing == FieldSizing::Content;
         match c {
-            Control::Text { .. } | Control::TextArea { .. } if by_content => self.contribution(self.t[id].children[0]).1 + trailing_room(c, &style) + 1.0,
+            Control::Text { .. } | Control::TextArea { .. } if by_content => self.contribution(self.t[id].children[0], None).1 + trailing_room(c, &style) + 1.0,
             // The characters shown, spacing between the fields and the icon.
             Control::Text { cols, icon: Some(i) } => *cols as f32 * self.average_char(&style) + if *i == Icon::Clock { 27.0 } else { 36.0 },
             Control::Text { cols, .. } => {
@@ -340,13 +348,13 @@ impl Layouter<'_> {
                 let w = labels.iter().map(|l| nw_gfx::shape_line(self.fonts, &font, l, None).1).fold(0.0, f32::max);
                 w.ceil() + trailing_room(c, &style) + 2.0 * select_pad(&style).0
             }
-            Control::List { .. } => self.t[id].children.clone().into_iter().map(|k| self.contribution(k).1).fold(20.0, f32::max) + 11.0,
+            Control::List { .. } => self.t[id].children.clone().into_iter().map(|k| self.contribution(k, None).1).fold(20.0, f32::max) + 11.0,
             Control::Checkbox | Control::Radio => 13.0,
             Control::Range => 129.0,
             Control::Progress => size * 10.0,
             Control::Meter => size * 5.0,
             Control::Color => 44.0,
-            Control::File => self.contribution(self.t[id].children[0]).1.max(size * 17.0),
+            Control::File => self.contribution(self.t[id].children[0], None).1.max(size * 17.0),
         }
     }
 

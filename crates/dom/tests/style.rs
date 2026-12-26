@@ -508,6 +508,8 @@ fn transitions() {
     let frame = |p: &mut Page, now: f64| {
         let running = p.engine.tick(&mut p.doc, now);
         p.update();
+        // What the update made starts with the next frame.
+        p.engine.tick(&mut p.doc, now);
         let events: Vec<String> = p
             .engine
             .take_animation_events()
@@ -518,7 +520,7 @@ fn transitions() {
     };
     assert_eq!(frame(&mut p, 10.0), (false, String::new()));
     p.doc.set_attribute(b, "class", "b on");
-    assert_eq!(frame(&mut p, 10.0).1, "transitionrun:color transitionrun:width transitionrun::after:opacity");
+    assert_eq!(frame(&mut p, 10.0).1, "transitionrun:color transitionrun:width transitionrun::after:opacity transitionstart:width transitionstart::after:opacity");
     assert_eq!(p.get(".b", "width"), "0px");
     frame(&mut p, 10.25);
     assert_eq!((p.get(".b", "width").as_str(), p.get(".b", "color").as_str()), ("25px", RED));
@@ -542,6 +544,33 @@ fn transitions() {
 }
 
 #[test]
+fn discrete_transitions() {
+    let mut p = Page::css(
+        "div { display: none; opacity: 0; transition: opacity 1s linear, display 1s allow-discrete }
+         .on { display: block; opacity: 1 } @starting-style { .on { opacity: 0.5 } }",
+        "<div>x</div>",
+    );
+    let div = p.find("div");
+    let mut frame = |now: f64, class: &str| {
+        p.engine.tick(&mut p.doc, now);
+        p.doc.set_attribute(div, "class", class);
+        p.update();
+        p.engine.tick(&mut p.doc, now);
+        p.update();
+        (p.get("div", "display"), p.get("div", "opacity"))
+    };
+    let shown = |opacity: &str| ("block".to_string(), opacity.to_string());
+    assert_eq!(frame(0.0, "").0, "none");
+    assert_eq!(frame(1.0, "on"), shown("0.5"));
+    assert_eq!(frame(1.5, "on"), shown("0.75"));
+    assert_eq!(frame(2.5, "on"), shown("1"));
+    // It stays visible until it has faded out.
+    assert_eq!(frame(3.0, ""), shown("1"));
+    assert_eq!(frame(3.75, ""), shown("0.25"));
+    assert_eq!(frame(4.5, "").0, "none");
+}
+
+#[test]
 fn keyframe_animations() {
     let mut p = Page::css(
         "@keyframes k { from { width: 0; transform: rotate(0deg) } 50% { width: 100px } to { transform: rotate(180deg) } }
@@ -557,6 +586,7 @@ fn keyframe_animations() {
         r
     };
     assert_eq!(p.get(".k", "width"), "0px");
+    step(&mut p, 0.0);
     assert!(step(&mut p, 0.5));
     assert_eq!((p.get(".k", "width").as_str(), p.get(".v", "rotate").as_str()), ("50px", "45deg"));
     // The last frame lacks a width, so it heads for the underlying one.
