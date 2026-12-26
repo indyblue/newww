@@ -384,7 +384,7 @@ fn handle(w: &mut Window, at: (f32, f32), e: WindowEvent) -> Option<Key> {
         }
         // Synthetic: keys that were down already when the window got the focus.
         WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
-            let k = Key { key: dom_key(&event.logical_key), code: dom_code(&event.physical_key), repeat: event.repeat, modifiers: w.modifiers };
+            let k = Key { key: dom_key(&event.logical_key), code: dom_code(&event.physical_key), repeat: event.repeat, modifiers: w.modifiers, silent: false };
             let down = event.state == ElementState::Pressed;
             return (!w.key(down, &k) && down).then_some(k);
         }
