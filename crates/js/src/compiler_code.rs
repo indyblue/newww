@@ -29,11 +29,82 @@ fn key_name(k: &PropKey, prefix: &str) -> Option<JsStr> {
     Some(JsStr::from(prefix).concat(&base))
 }
 
+/// Whether a declaration is `await using`; None when it is not a `using` at all.
+fn is_async_using(kind: VarKind) -> Option<bool> {
+    match kind {
+        VarKind::Using => Some(false),
+        VarKind::AwaitUsing => Some(true),
+        _ => None,
+    }
+}
+
 impl Compiler<'_> {
     // ------------------------------------------------------------ statements
 
     fn statements(&mut self, body: &[Stmt]) -> Res {
         body.iter().try_for_each(|s| self.statement(s))
+    }
+
+    /// Statements of a block, function or module.
+    fn statements_with_resources(&mut self, body: &[Stmt]) -> Res {
+        let kinds = body.iter().filter_map(|s| match s.kind {
+            StmtKind::Var { kind, .. } => is_async_using(kind),
+            _ => None,
+        });
+        self.with_resources(kinds.reduce(|a, b| a | b), 0, |c| c.statements(body))
+    }
+    /// Compiles the code of a scope. When it holds `using` declarations, `is_async` says
+    /// whether any is `await using`, and every way out disposes the resources. An exception
+    /// drops `under` more values.
+    fn with_resources(&mut self, is_async: Option<bool>, under: u8, f: impl FnOnce(&mut Self) -> Res) -> Res {
+        let Some(is_async) = is_async else { return f(self) };
+        let scope = self.hidden();
+        let (handler, end) = (self.label(), self.label());
+        self.emit(Op::NewDisposeScope);
+        self.emit(Op::PutBind(scope));
+        self.emit(Op::PushHandler { target: handler, under });
+        self.f().blocks.push(Block::Using { scope, is_async });
+        f(self)?;
+        self.f().blocks.pop();
+        self.emit(Op::PopHandler);
+        self.emit(Op::Jump(end));
+        self.bind_label(handler);
+        self.emit(Op::GetBind(scope));
+        self.emit(Op::DisposeError);
+        self.bind_label(end);
+        self.dispose(scope, is_async);
+        Ok(())
+    }
+    fn dispose(&mut self, scope: u32, is_async: bool) {
+        let (next, done) = (self.label(), self.label());
+        self.bind_label(next);
+        self.emit(Op::GetBind(scope));
+        self.emit(Op::DisposeNext(done));
+        if is_async {
+            let handler = self.label();
+            self.emit(Op::PushHandler { target: handler, under: 1 });
+            self.emit(Op::Await);
+            self.emit(Op::Drop);
+            self.emit(Op::PopHandler);
+            self.emit(Op::Loop(next));
+            self.bind_label(handler);
+            self.emit(Op::GetBind(scope));
+            self.emit(Op::DisposeError);
+            self.emit(Op::Loop(next));
+        }
+        self.bind_label(done);
+    }
+    /// [v -> v] registers the value of a `using` declaration with the innermost scope.
+    fn add_resource(&mut self, kind: VarKind) {
+        let Some(is_async) = is_async_using(kind) else { return };
+        let scope = self.f().blocks.iter().rev().find_map(|b| match b {
+            Block::Using { scope, .. } => Some(*scope),
+            _ => None,
+        });
+        if let Some(scope) = scope {
+            self.emit(Op::GetBind(scope));
+            self.emit(Op::AddResource(is_async));
+        }
     }
 
     /// Resets the completion value, for statements that produce their own.
@@ -48,7 +119,7 @@ impl Compiler<'_> {
         self.push_scope();
         self.declare_lexicals(&b.scope, false);
         self.hoist_functions(&b.body, false)?;
-        self.statements(&b.body)?;
+        self.statements_with_resources(&b.body)?;
         self.pop_scope();
         Ok(())
     }
@@ -133,34 +204,15 @@ impl Compiler<'_> {
             }
             StmtKind::For { scope, init, test, update, body } => {
                 self.reset_completion();
-                let (brk, cont, start) = (self.label(), self.label(), self.label());
                 self.push_scope();
                 self.declare_lexicals(scope, false);
-                if let Some(i) = init {
-                    match &i.kind {
-                        StmtKind::Expr(e) => self.discard(e)?,
-                        _ => self.statement(i)?,
-                    }
-                }
-                let copies: Vec<u32> = scope
-                    .decls
-                    .iter()
-                    .filter(|d| d.kind == DeclKind::Let)
-                    .filter_map(|d| self.f().scopes.last().and_then(|s| s.names.get(&d.name)).copied())
-                    .collect();
-                copies.iter().for_each(|b| self.emit(Op::CopyBind(*b)));
-                self.bind_label(start);
-                if let Some(t) = test {
-                    self.jump_if_false(t, brk)?;
-                }
-                self.loop_body(labels, brk, cont, body)?;
-                self.bind_label(cont);
-                copies.iter().for_each(|b| self.emit(Op::CopyBind(*b)));
-                if let Some(u) = update {
-                    self.discard(u)?;
-                }
-                self.emit(Op::Loop(start));
-                self.bind_label(brk);
+                let is_async = match init.as_ref().map(|i| &i.kind) {
+                    Some(StmtKind::Var { kind, .. }) => is_async_using(*kind),
+                    _ => None,
+                };
+                self.with_resources(is_async, 0, |c| {
+                    c.for_loop(labels, scope, init.as_deref(), test.as_ref(), update.as_ref(), body)
+                })?;
                 self.pop_scope();
             }
             StmtKind::ForIn { scope, head, right, body } => {
@@ -176,9 +228,8 @@ impl Compiler<'_> {
                 self.f().blocks.push(Block::ForIn);
                 self.bind_label(cont);
                 self.emit(Op::ForInNext(done));
-                self.for_head(scope, head)?;
                 // `continue` targets the outer entry, so unwinding must not drop the enumerator.
-                self.for_each_body(body)?;
+                self.for_iteration(scope, head, body)?;
                 self.emit(Op::Loop(cont));
                 self.f().blocks.pop();
                 self.f().blocks.pop();
@@ -302,6 +353,36 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    fn for_loop(&mut self, labels: Vec<Name>, scope: &Scope, init: Option<&Stmt>, test: Option<&Expr>, update: Option<&Expr>, body: &Stmt) -> Res {
+        let (brk, cont, start) = (self.label(), self.label(), self.label());
+        if let Some(i) = init {
+            match &i.kind {
+                StmtKind::Expr(e) => self.discard(e)?,
+                _ => self.statement(i)?,
+            }
+        }
+        let copies: Vec<u32> = scope
+            .decls
+            .iter()
+            .filter(|d| d.kind == DeclKind::Let)
+            .filter_map(|d| self.f().scopes.last().and_then(|s| s.names.get(&d.name)).copied())
+            .collect();
+        copies.iter().for_each(|b| self.emit(Op::CopyBind(*b)));
+        self.bind_label(start);
+        if let Some(t) = test {
+            self.jump_if_false(t, brk)?;
+        }
+        self.loop_body(labels, brk, cont, body)?;
+        self.bind_label(cont);
+        copies.iter().for_each(|b| self.emit(Op::CopyBind(*b)));
+        if let Some(u) = update {
+            self.discard(u)?;
+        }
+        self.emit(Op::Loop(start));
+        self.bind_label(brk);
+        Ok(())
+    }
+
     fn var_decl(&mut self, kind: VarKind, d: &VarDecl) -> Res {
         self.mark(d.pos);
         let mode = if kind == VarKind::Var { BindMode::Assign } else { BindMode::Init };
@@ -309,6 +390,7 @@ impl Compiler<'_> {
             (Some(e), PatternKind::Ident(name)) => {
                 if mode == BindMode::Init {
                     self.named_expr(e, name)?;
+                    self.add_resource(kind);
                     self.init_name(name);
                 } else {
                     // The reference is resolved before the initializer runs.
@@ -365,20 +447,24 @@ impl Compiler<'_> {
         self.pop_scope();
         Ok(())
     }
-    /// [v ->] binds the loop variable; leaves the iteration scope open.
-    fn for_head(&mut self, scope: &Scope, head: &ForHead) -> Res {
+    /// [v ->] one iteration: binds the loop variable and runs the body.
+    fn for_iteration(&mut self, scope: &Scope, head: &ForHead, body: &Stmt) -> Res {
         self.push_scope();
         self.declare_lexicals(scope, false);
         match head {
             ForHead::Var { kind, target, .. } => {
                 let mode = if *kind == VarKind::Var { BindMode::Assign } else { BindMode::Init };
-                self.bind_pattern(target, mode)
+                self.with_resources(is_async_using(*kind), 1, |c| {
+                    c.add_resource(*kind);
+                    c.bind_pattern(target, mode)?;
+                    c.statement(body)
+                })?;
             }
-            ForHead::Pattern(p) => self.bind_pattern(p, BindMode::Assign),
+            ForHead::Pattern(p) => {
+                self.bind_pattern(p, BindMode::Assign)?;
+                self.statement(body)?;
+            }
         }
-    }
-    fn for_each_body(&mut self, body: &Stmt) -> Res {
-        self.statement(body)?;
         self.pop_scope();
         Ok(())
     }
@@ -399,8 +485,7 @@ impl Compiler<'_> {
             self.emit(Op::IterUnwrap(done));
             self.emit(Op::PushHandler { target: handler, under: 1 });
             self.f().blocks.push(Block::ForOf { is_async: true });
-            self.for_head(scope, head)?;
-            self.for_each_body(body)?;
+            self.for_iteration(scope, head, body)?;
             self.f().blocks.pop();
             self.bind_label(cont);
             self.emit(Op::PopHandler);
@@ -412,8 +497,7 @@ impl Compiler<'_> {
             self.f().blocks.push(Block::ForOf { is_async: false });
             self.bind_label(cont);
             self.emit(Op::ForOfNext(done));
-            self.for_head(scope, head)?;
-            self.for_each_body(body)?;
+            self.for_iteration(scope, head, body)?;
             self.emit(Op::Loop(cont));
             self.f().blocks.pop();
             self.f().blocks.pop();
@@ -461,6 +545,11 @@ impl Compiler<'_> {
             Block::Destructure => {
                 self.emit(Op::Unwind);
                 self.emit(Op::IterClose);
+            }
+            Block::Using { scope, is_async } => {
+                let (scope, is_async) = (*scope, *is_async);
+                self.emit(Op::Unwind);
+                self.dispose(scope, is_async);
             }
             Block::ForIn | Block::InFinally => self.emit(Op::Drop),
             Block::Try => self.emit(Op::Unwind),
@@ -561,6 +650,7 @@ impl Compiler<'_> {
             self.emit(Op::PopHandler);
             self.emit(Op::Jump(after));
             self.bind_label(catch);
+            self.reset_completion();
             self.push_scope();
             self.declare_lexicals(&h.scope, false);
             match &h.param {
@@ -1623,6 +1713,12 @@ impl Compiler<'_> {
                 if !r.dynamic.is_empty() {
                     self.bind_label(end);
                 }
+            }
+            // The chain may end inside this call, so nothing may be below it on the stack.
+            ExprKind::Call { .. } if !self.chains.is_empty() => {
+                self.expr(e)?;
+                self.emit(Op::Undef);
+                self.emit(Op::Swap);
             }
             _ => {
                 self.emit(Op::Undef);

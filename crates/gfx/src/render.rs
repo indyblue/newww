@@ -870,7 +870,7 @@ impl<'l, 'a> Renderer<'l, 'a> {
                 ring(self, &b, inner, color);
             }
             BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset => {
-                let dark = Color::rgba(color.r / 2, color.g / 2, color.b / 2, color.a);
+                let (color, dark) = relief(color);
                 let mid = part(0.5);
                 let top_dark = matches!(style, BorderStyle::Groove | BorderStyle::Inset);
                 for (region, first) in [([true, false, false, true], true), ([false, true, true, false], false)] {
@@ -1060,18 +1060,27 @@ fn side_region(outer: &RRect, w: &[f32; 4], sides: [bool; 4]) -> Path {
     p.finish().unwrap_or_else(|| rrect_path(outer))
 }
 
-/// Like Skia, thickens dark text slightly so it does not look washed out.
+/// Coverage as if blended with a gamma of 1.2 against the opposite color, plus a little contrast for dark text.
+/// This is what Chromium does on Linux, so text gets the same weight.
 fn contrast_lut(c: &Color) -> &'static [u8; 256] {
+    const GAMMA: f32 = 1.2;
+    const CONTRAST: f32 = 0.2;
     static LUTS: LazyLock<[[u8; 256]; 8]> = LazyLock::new(|| {
         std::array::from_fn(|l| {
-            let k = 0.35 * (1.0 - l as f32 / 7.0);
+            let src = l as f32 / 7.0;
+            let dst = 1.0 - src;
+            let (ls, ld) = (src.powf(GAMMA), dst.powf(GAMMA));
             std::array::from_fn(|i| {
                 let a = i as f32 / 255.0;
-                ((a + a * (1.0 - a) * k) * 255.0 + 0.5) as u8
+                let a = a + (1.0 - a) * a * CONTRAST * ld;
+                let out = (ls * a + ld * (1.0 - a)).powf(1.0 / GAMMA);
+                (((out - dst) / (src - dst)).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
             })
         })
     });
-    &LUTS[(c.luminance() * 7.0 + 0.5) as usize]
+    let l = c.luminance();
+    // Mid tones count as dark.
+    &LUTS[((l * l * 8.0) as usize).min(7)]
 }
 
 struct MaxMask<'a>(&'a mut Mask);
@@ -1330,4 +1339,18 @@ fn inset_shadow(own: &RRect, hole: &RRect, sigma: f32, b: &mut Blit) {
         }
         b.cov(y, r.x0, &buf);
     }
+}
+
+/// Light and dark edge colors for relief borders, computed as Chrome does.
+fn relief(c: Color) -> (Color, Color) {
+    let max = c.r.max(c.g).max(c.b) as f32 / 255.0;
+    let scale = |k: f32| {
+        let f = |v: u8| (v as f32 * k + 0.5) as u8;
+        Color::rgba(f(c.r), f(c.g), f(c.b), c.a)
+    };
+    let dark = if max >= 1.0 && c.r == c.g && c.g == c.b { Color::rgba(84, 84, 84, c.a) } else { scale(((max - 0.33) / max.max(0.01)).max(0.0)) };
+    let light = if max == 0.0 { Color::rgba(84, 84, 84, c.a) } else { scale((max + 0.33).min(1.0) / max) };
+    let lin = |v: u8| ((v as f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let lum = |c: Color| 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+    (if (lum(c) + 0.05) / (lum(dark) + 0.05) < 1.75 { light } else { c }, dark)
 }

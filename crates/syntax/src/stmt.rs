@@ -2,7 +2,7 @@
 
 use crate::ast::*;
 use crate::expr::is_identifier_name;
-use crate::lexer::{PResult, T, err, sym};
+use crate::lexer::{PResult, T, Token, err, sym};
 use crate::parser::{Label, Parser};
 
 /// Where a statement appears, which decides the declarations allowed.
@@ -136,6 +136,13 @@ impl Parser<'_> {
                     self.next()?;
                     return self.declarations(VarKind::Let);
                 }
+                if place == Place::List && let Some(kind) = self.using_kind(false)? {
+                    if self.scopes.len() == 1 && !self.is_module {
+                        return err(pos, "using declaration cannot appear at the top level of a script");
+                    }
+                    self.skip_using(kind)?;
+                    return self.declarations(kind);
+                }
                 if self.is_async_function()? {
                     return self.function_decl(true, place, false);
                 }
@@ -178,6 +185,50 @@ impl Parser<'_> {
         }
         let next = self.peek()?;
         Ok(next.kind == T::Function && !next.nl)
+    }
+
+    /// The kind of `using` declaration starting at the current token, if any. In a `for` head,
+    /// `using of` starts one only when `=` follows.
+    fn using_kind(&mut self, in_for: bool) -> PResult<Option<VarKind>> {
+        let is_await = self.f.is_async && self.is_word(sym::AWAIT);
+        if !is_await && !self.is_word(sym::USING) {
+            return Ok(None);
+        }
+        let pos = self.lx.pos;
+        let is_using = |t: &Token| t.kind == T::Ident && t.sym == sym::USING && !t.escaped && !t.nl;
+        let mut tok = self.lx.next_token()?;
+        let mut found = !is_await || is_using(&tok);
+        if found {
+            if is_await {
+                tok = self.lx.next_token()?;
+            }
+            found = tok.kind == T::Ident && !tok.nl;
+            if found && in_for && !is_await && tok.sym == sym::OF && !tok.escaped {
+                found = self.lx.next_token()?.kind == T::Assign;
+            }
+        }
+        self.lx.pos = pos;
+        let kind = if is_await { VarKind::AwaitUsing } else { VarKind::Using };
+        Ok(found.then_some(kind))
+    }
+
+    /// Moves to the first name of a `using` declaration.
+    fn skip_using(&mut self, kind: VarKind) -> PResult<()> {
+        if kind == VarKind::AwaitUsing {
+            if self.f.is_module_top {
+                self.has_tla = true;
+            }
+            self.next()?;
+        }
+        self.next()
+    }
+
+    /// What a declaration of this kind binds next.
+    fn declaration_target(&mut self, kind: VarKind) -> PResult<Pattern> {
+        if matches!(kind, VarKind::Using | VarKind::AwaitUsing) && self.tok.kind != T::Ident {
+            return self.unexpected();
+        }
+        self.binding_target()
     }
 
     /// Whether the word `let` at the current token starts a declaration.
@@ -282,11 +333,11 @@ impl Parser<'_> {
 
     // ------------------------------------------------------------ declarations
 
-    /// Declarators and the semicolon, after `var`, `let` or `const`.
+    /// Declarators and the semicolon, after `var`, `let`, `const` or `using`.
     pub fn declarations(&mut self, kind: VarKind) -> PResult<StmtKind> {
         let mut decls = Vec::new();
         loop {
-            let target = self.binding_target()?;
+            let target = self.declaration_target(kind)?;
             decls.push(self.declarator(kind, target)?);
             if !self.eat(T::Comma)? {
                 break;
@@ -311,8 +362,9 @@ impl Parser<'_> {
                     "Missing initializer in destructuring declaration",
                 );
             }
-            if kind == VarKind::Const {
-                return err(self.tok.start, "Missing initializer in const declaration");
+            if !matches!(kind, VarKind::Var | VarKind::Let) {
+                let what = if kind == VarKind::Const { "const" } else { "using" };
+                return err(self.tok.start, format!("Missing initializer in {what} declaration"));
             }
         }
         Ok(VarDecl {
@@ -590,7 +642,11 @@ impl Parser<'_> {
             self.expect(T::Colon)?;
             let mut body = Vec::new();
             while !matches!(self.tok.kind, T::Case | T::Default | T::RBrace) {
-                body.push(self.statement_list_item()?);
+                let s = self.statement_list_item()?;
+                if matches!(s.kind, StmtKind::Var { kind: VarKind::Using | VarKind::AwaitUsing, .. }) {
+                    return err(s.pos, "using declaration cannot appear directly in a switch case");
+                }
+                body.push(s);
             }
             cases.push(SwitchCase { test, body });
         }
@@ -632,7 +688,10 @@ impl Parser<'_> {
             {
                 self.for_declaration(VarKind::Let)?
             }
-            _ => self.for_expression(is_await)?,
+            _ => match self.using_kind(true)? {
+                Some(kind) => self.for_declaration(kind)?,
+                None => self.for_expression(is_await)?,
+            },
         };
         let init = match init {
             ForInit::Head(head) => {
@@ -701,9 +760,13 @@ impl Parser<'_> {
 
     fn for_declaration(&mut self, kind: VarKind) -> PResult<ForInit> {
         let pos = self.tok.start;
-        self.next()?;
-        let mut target = self.binding_target()?;
+        let is_using = matches!(kind, VarKind::Using | VarKind::AwaitUsing);
+        if is_using { self.skip_using(kind)? } else { self.next()? }
+        let mut target = self.declaration_target(kind)?;
         if self.at_in_or_of() {
+            if is_using && self.tok.kind == T::In {
+                return self.unexpected();
+            }
             self.declare_pattern(&target, kind)?;
             return Ok(ForInit::Head(ForHead::Var {
                 kind,
@@ -728,7 +791,7 @@ impl Parser<'_> {
             if !self.eat(T::Comma)? {
                 break;
             }
-            target = self.binding_target()?;
+            target = self.declaration_target(kind)?;
         }
         self.no_in = no_in;
         Ok(ForInit::Stmt(Stmt {

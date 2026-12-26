@@ -5,21 +5,21 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 ## 0. Setup
 - [x] Git repo, pinned Rust toolchain
 - [x] Fetch references: QuickJS, test262, html5lib-tests
-- [ ] Workspace of about 8-12 crates, wide and shallow, with build profiles tuned for fast rebuilds
-- [ ] Script to fetch `refs/`
+- [x] Workspace of about 8-12 crates, wide and shallow, with build profiles tuned for fast rebuilds
+- [x] Script to fetch `refs/`
 
 ## 1. JS engine (QuickJS design, rewritten in Rust)
-- [ ] Values, strings, atoms, shapes, objects
-- [ ] Reference counting plus cycle collector
+- [x] Values, strings, atoms, shapes, objects
+- [x] Reference counting plus cycle collector
 - [x] Lexer and parser, with early errors
-- [ ] Bytecode compiler and interpreter
-- [ ] Closures, classes, destructuring, generators, async, modules, eval
+- [x] Bytecode compiler and interpreter
+- [x] Closures, classes, destructuring, generators, async, modules, eval
 - [x] Regex: `libregexp` port as its own crate, with interrupt support
-- [ ] Built-ins: Object, Function, Array, String, Number, Math, BigInt, Date, JSON, Symbol, Promise, Map/Set, Weak*, typed arrays, Proxy, Reflect
-- [ ] Rust embedding API
-- [ ] test262 runner: parallel, filter, per-test timeout
+- [x] Built-ins: Object, Function, Array, String, Number, Math, BigInt, Date, JSON, Symbol, Promise, Map/Set, Weak*, typed arrays, Proxy, Reflect
+- [x] Rust embedding API
+- [x] test262 runner: parallel, filter, per-test timeout
 - [ ] QuickJS's own tests passing
-- [ ] 90% or more of core test262 (excluding `Intl`)
+- [x] 90% or more of core test262 (excluding `Intl`)
 
 ## 2. Node-style runtime
 - [ ] Event loop, timers, microtasks

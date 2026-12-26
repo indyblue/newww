@@ -343,6 +343,17 @@ pub(crate) enum Op {
     /// [awaited -> ] checks that the result is an object unless Uninit was given
     AsyncIterCloseCheck,
 
+    // Resource management
+    /// [-> scope] for the `using` declarations of a block
+    NewDisposeScope,
+    /// [v scope -> v] flag: `await using`
+    AddResource(bool),
+    /// [scope -> v] disposes until `v` must be awaited; [scope ->] and jump when done. Throws
+    /// the collected error at the end.
+    DisposeNext(u32),
+    /// [error scope ->] the error to throw once everything is disposed
+    DisposeError,
+
     // Suspension
     /// Generators and modules stop here after binding parameters
     InitialYield,
@@ -529,10 +540,14 @@ impl FunctionCode {
     pub(crate) fn is_constructor(&self) -> bool {
         self.is_ctor
     }
+    /// Source offset of an instruction.
+    pub(crate) fn offset(&self, pc: usize) -> u32 {
+        let i = self.lines.partition_point(|l| l.0 as usize <= pc);
+        if i == 0 { self.span.start } else { self.lines[i - 1].1 }
+    }
     /// 1-based line and column for an instruction.
     pub(crate) fn position(&self, pc: usize) -> (u32, u32) {
-        let i = self.lines.partition_point(|l| l.0 as usize <= pc);
-        let pos = if i == 0 { self.span.start } else { self.lines[i - 1].1 };
+        let pos = self.offset(pc);
         self.source.line_col(pos)
     }
     /// Source text for `Function.prototype.toString`.

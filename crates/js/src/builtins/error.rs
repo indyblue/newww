@@ -27,9 +27,16 @@ pub(crate) fn init(ctx: &mut Context) {
         ("TypeError", I::TypeErrorP, |c, a, nt| construct(c, a, nt, I::TypeErrorP)),
         ("URIError", I::UriErrorP, |c, a, nt| construct(c, a, nt, I::UriErrorP)),
     ];
-    let aggregate: (&str, I, NativeCtor) = ("AggregateError", I::AggregateErrorP, aggregate_ctor);
-    for (name, id, f) in list.into_iter().chain([aggregate]) {
-        let len = if name == "AggregateError" { 2 } else { 1 };
+    let more: [(&str, I, NativeCtor); 2] = [
+        ("AggregateError", I::AggregateErrorP, aggregate_ctor),
+        ("SuppressedError", I::SuppressedErrorP, suppressed_ctor),
+    ];
+    for (name, id, f) in list.into_iter().chain(more) {
+        let len = match id {
+            I::AggregateErrorP => 2,
+            I::SuppressedErrorP => 3,
+            _ => 1,
+        };
         let (ctor, proto) = ctx.new_class(name, len, f, I::ErrorP, Some(id));
         ctor.set_raw_proto(Some(error.clone()));
         ctx.def(&proto, K::name, name, HIDDEN);
@@ -67,6 +74,23 @@ fn aggregate_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsR
     ctx.def(&e, K::errors, list, HIDDEN);
     ctx.attach_stack(&e, 0);
     Ok(e.into())
+}
+
+fn suppressed_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsResult<Value> {
+    let e = create(ctx, args.at(2), &Value::Undefined, nt, I::SuppressedErrorP)?;
+    fill_suppressed(ctx, &e, args.at(0), args.at(1));
+    Ok(e.into())
+}
+fn fill_suppressed(ctx: &mut Context, e: &Object, error: &Value, suppressed: &Value) {
+    ctx.def(e, "error", error.clone(), HIDDEN);
+    ctx.def(e, "suppressed", suppressed.clone(), HIDDEN);
+    ctx.attach_stack(e, 0);
+}
+/// For an error thrown while `suppressed` was already on its way.
+pub(super) fn new_suppressed_error(ctx: &mut Context, error: &Value, suppressed: &Value) -> Value {
+    let e = Object::new(Kind::Error, Some(ctx.intr(I::SuppressedErrorP)));
+    fill_suppressed(ctx, &e, error, suppressed);
+    e.into()
 }
 
 fn to_string(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {

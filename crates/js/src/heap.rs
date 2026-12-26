@@ -1,4 +1,4 @@
-//! Memory management.as_ref() == Some(token)oken: reference counting plus a cycle collector, as in QuickJS.
+//! Memory management: reference counting plus a cycle collector, as in QuickJS.
 //!
 //! Every object is an `Rc`. The collector finds garbage cycles by trial deletion: for each live
 //! object it counts the references coming from other traced heap nodes. A node whose reference

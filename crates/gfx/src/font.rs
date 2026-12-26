@@ -218,7 +218,7 @@ impl Font {
             // Browsers round these so that lines land on whole pixels.
             ascent: m.ascent.round(),
             descent: (-m.descent).round(),
-            line_gap: m.leading.max(0.0),
+            line_gap: m.leading.max(0.0).round(),
             x_height,
             cap_height: m.cap_height.filter(|v| *v > 0.0).unwrap_or(size * 0.7),
             underline: if ul.offset < 0.0 { -ul.offset } else { size * 0.1 },
@@ -758,6 +758,19 @@ impl FontContext {
         Self(Arc::new(Mutex::new(State { db: Some(Database::new()), ..Default::default() })))
     }
 
+    /// Another context with the same installed fonts, without scanning them again, and no
+    /// registered ones.
+    pub fn separate(&self) -> Self {
+        let mut s = self.0.lock().unwrap();
+        s.load();
+        Self(Arc::new(Mutex::new(State {
+            db: s.db.clone(),
+            families: s.families.clone(),
+            aliases: s.aliases.clone(),
+            ..Default::default()
+        })))
+    }
+
     /// Registers a font file (ttf, otf, ttc, woff, woff2). Returns an error if it cannot be read.
     pub fn register(&self, desc: WebFont, bytes: Vec<u8>) -> Result<(), String> {
         let data = unpack(bytes)?;
@@ -1088,7 +1101,7 @@ impl State {
         }
         let face = harfrust::Font::new(data.clone(), index)?;
         let face = face.instance_builder().normalized_coords(loc.coords().iter().copied()).build();
-        let has_color = fr.color_palettes().len() > 0 || !fr.bitmap_strikes().is_empty();
+        let has_color = !fr.color_palettes().is_empty() || !fr.bitmap_strikes().is_empty();
         let cm = fr.charmap();
         let ascii = (0x21u32..0x7f).all(|c| cm.map(c).is_some());
         let upem = face.units_per_em().max(1) as f32;
