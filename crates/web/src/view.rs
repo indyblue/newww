@@ -484,6 +484,11 @@ impl Shared {
         }
         self.update_layout();
         crate::input::rehover(ctx, self);
+        let focused = self.doc().focused();
+        if focused.is_some_and(|id| !self.can_focus(id)) {
+            // It was hidden or disabled.
+            self.set_focus(ctx, None, false);
+        }
         self.update_images(ctx);
         crate::observe::after_layout(self, ctx, now);
         self.update_layout();

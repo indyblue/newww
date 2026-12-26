@@ -102,7 +102,11 @@ pub(crate) fn scroll_of(t: &Tree, doc: &Document, id: BoxId, viewport: (f32, f32
 /// The smallest and largest scroll offsets on both axes, for a view of `w` by `h`.
 pub(crate) fn scroll_limits(t: &Tree, id: BoxId, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
     let d = &t[id].d;
-    let (mx, my) = ((d.scroll_w - w).round().max(0.0), (d.scroll_h - h).round().max(0.0));
+    let l = &t[id].style.layout;
+    // The text of a field scrolls whatever the field says.
+    let field = matches!(t[id].kind, Kind::Control(_));
+    let room = |o: Overflow, v: f32| if o == Overflow::Clip && !field { 0.0 } else { v.round().max(0.0) };
+    let (mx, my) = (room(l.overflow_x, d.scroll_w - w), room(l.overflow_y, d.scroll_h - h));
     (if t.scrolls_left(id) { (-mx, 0.0) } else { (0.0, mx) }, (0.0, my))
 }
 

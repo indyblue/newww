@@ -206,3 +206,29 @@ test('Computed grid tracks are sizes', () => {
   g.style.display = 'block';
   eq(getComputedStyle(g).gridTemplateColumns, 'repeat(2, 1fr) 50px');
 });
+test('Boxes with a ratio in flex and grid containers', () => {
+  const size = (html) => {
+    const r = mount(html).querySelector('#x').getBoundingClientRect();
+    return [r.width, r.height];
+  };
+  eq(size('<div style="display:flex;height:50px;width:300px"><div id=x style="aspect-ratio:2"></div></div>'), [100, 50], 'stretched height');
+  eq(size('<div style="display:flex;width:300px"><div id=x style="aspect-ratio:2;width:60px"></div></div>'), [60, 30]);
+  eq(size('<div style="display:flex;align-items:start;width:300px"><div id=x style="aspect-ratio:2;height:100px;max-height:40px"></div></div>'), [80, 40], 'limits count through the ratio');
+  eq(size('<div style="display:grid;width:300px"><div id=x style="aspect-ratio:3"></div></div>'), [300, 100]);
+  eq(size('<div style="width:200px"><div id=x style="display:flex;aspect-ratio:4"></div></div>'), [200, 50], 'the container itself');
+});
+test('Positioned boxes without insets in a grid container', () => {
+  const g = mount('<div style="display:grid;grid-template-columns:50px 50px;height:40px;width:100px;position:relative;justify-items:end;align-items:end"><i id=x style="position:absolute;width:10px;height:10px"></i></div>').firstChild;
+  const [a, b] = [g.getBoundingClientRect(), x.getBoundingClientRect()];
+  eq([b.x - a.x, b.y - a.y], [90, 30]);
+});
+test('Clipped boxes do not scroll, the text of fields does', async () => {
+  mount(`<div id=c style="overflow:clip;width:50px;height:20px">${box(100)}</div><input id=f style="width:50px" value="much longer than the field is">`);
+  c.scrollTop = 10;
+  eq(c.scrollTop, 0);
+  f.focus();
+  await input.key('End');
+  ok(f.scrollLeft > 0);
+  await input.key('Home');
+  eq(f.scrollLeft, 0);
+});

@@ -550,11 +550,10 @@ fn adjust(i: &Inputs, style: &mut ComputedStyle, winners: &[Winner]) {
         display = display.blockify();
     }
     let float = if out_of_flow { Float::None } else { l.float };
-    // `visible` and `clip` only make sense when both axes agree not to scroll.
+    // `visible` only makes sense when the other axis does not scroll either.
     let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
     let fix = |a: Overflow, other: Overflow| match a {
         Overflow::Visible if scrolls(other) => Overflow::Auto,
-        Overflow::Clip if scrolls(other) => Overflow::Hidden,
         a => a,
     };
     let overflow = (fix(l.overflow_x, l.overflow_y), fix(l.overflow_y, l.overflow_x));

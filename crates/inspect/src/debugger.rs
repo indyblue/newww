@@ -31,6 +31,7 @@ pub(crate) enum BeforeScript {
 struct Script {
     source: Rc<Source>,
     id: u64,
+    context: u64,
     url: String,
     source_map: String,
     hash: String,
@@ -58,6 +59,9 @@ pub(crate) struct Pause {
 const PAUSE_GROUP: &str = "backtrace";
 
 impl Scripts {
+    pub fn forget(&mut self, context: u64) {
+        self.list.retain(|s| s.context != context);
+    }
     pub fn by_url(&self, url: &str) -> Option<u64> {
         let known = url_of(url);
         self.list.iter().rev().find(|s| s.url == known || s.source.name == url).map(|s| s.id)
@@ -159,6 +163,7 @@ impl Debugger for Agent {
         let mut script = Script {
             source: source.clone(),
             id: self.target.fresh_id(),
+            context: self.context(ctx),
             url: match (own_url.is_empty(), source.is_eval) {
                 (false, _) => own_url,
                 (_, true) => String::new(),
@@ -207,7 +212,9 @@ impl Debugger for Agent {
             let ids: Vec<String> = script.breaks.iter().filter(|b| b.0 == top.pos).map(|b| b.1.clone()).collect();
             (script.ignored, ids, scripts.temporary == Some((script.id, top.pos)))
         };
-        if self.session().skip_pauses {
+        // Every context was asked to stop, but once is enough.
+        let late = matches!(why, Stop::Request) && !self.stopping.take();
+        if late || self.session().skip_pauses {
             return Go::Ignore;
         }
         let inactive = self.session().inactive;
@@ -275,8 +282,8 @@ impl Agent {
             "startColumn": 0,
             "endLine": line - 1,
             "endColumn": col - 1,
-            "executionContextId": self.id,
-            "executionContextAuxData": self.context_data(),
+            "executionContextId": s.context,
+            "executionContextAuxData": self.context_data(s.context),
             "hash": s.hash,
             "sourceMapURL": s.source_map,
             "length": s.source.visible().len(),
@@ -287,13 +294,20 @@ impl Agent {
     pub fn location(&self, source: &Rc<Source>, pos: u32) -> Option<Json> {
         Some(self.scripts.borrow().by_source(source)?.location(pos))
     }
+    /// The context a script belongs to
+    pub fn context_of(&self, source: &Rc<Source>) -> Option<u64> {
+        Some(self.scripts.borrow().by_source(source)?.context)
+    }
+    fn script_url(&self, source: &Rc<Source>) -> String {
+        self.scripts.borrow().by_source(source).map_or_else(|| url_of(&source.name), |s| s.url.clone())
+    }
     /// A `StackTrace` of the code that is running
     pub fn stack(&self, ctx: &mut Context) -> Json {
         let mut out = Vec::new();
         for f in ctx.call_frames() {
             let Some(mut at) = self.location(&f.source, f.pos) else { continue };
             at["functionName"] = function_name(ctx, &f.func).into();
-            at["url"] = url_of(&f.source.name).into();
+            at["url"] = self.script_url(&f.source).into();
             out.push(at);
         }
         json!({ "callFrames": out })
@@ -345,8 +359,17 @@ impl Agent {
 
     /// Tells the client, then follows its requests until one says how to go on.
     fn stay(&self, ctx: &mut Context, frames: Vec<Rc<CallFrame>>, mut about: Json) -> Go {
+        // What a client runs meanwhile may lead to code in another context.
+        if self.pause.borrow().is_some() {
+            return Go::Ignore;
+        }
         let id = self.target.fresh_id();
-        about["callFrames"] = frames.iter().enumerate().map(|(i, f)| self.describe_frame(ctx, f, id, i)).collect();
+        let describe = |(i, f): (usize, &Rc<CallFrame>)| {
+            // A page and its frames can call each other.
+            let realm = self.context_of(&f.source).and_then(|c| self.realm(c).ok()).unwrap_or_else(|| ctx.home().clone());
+            ctx.with_realm(&realm, |ctx| self.describe_frame(ctx, f, id, i))
+        };
+        about["callFrames"] = frames.iter().enumerate().map(describe).collect();
         *self.pause.borrow_mut() = Some(Pause { frames, id, go: None });
         self.event("Debugger.paused", about);
         let go = loop {
@@ -379,11 +402,11 @@ impl Agent {
                 ScopeKind::Eval => "eval",
             };
             let held = object.filter(|_| kind == ScopeKind::With).map_or(Held::Scope(vars), Held::Value);
-            scopes.push(scope(name, self.hold(held, PAUSE_GROUP)));
+            scopes.push(scope(name, self.hold(ctx, held, PAUSE_GROUP)));
         }
         let script = ctx.global_lexicals();
         if !script.is_empty() {
-            scopes.push(scope("script", self.hold(Held::Scope(script), PAUSE_GROUP)));
+            scopes.push(scope("script", self.hold(ctx, Held::Scope(script), PAUSE_GROUP)));
         }
         let global = ctx.global().into();
         scopes.push(json!({ "type": "global", "object": self.remote(ctx, &global, &style).unwrap_or_default() }));
@@ -392,7 +415,7 @@ impl Agent {
             "callFrameId": format!("{pause}.{index}"),
             "functionName": function_name(ctx, &f.func),
             "location": self.location(&f.source, f.pos),
-            "url": url_of(&f.source.name),
+            "url": self.script_url(&f.source),
             "scopeChain": scopes,
             "this": self.remote(ctx, &f.this, &style).unwrap_or_default(),
             "canBeRestarted": false,
@@ -402,7 +425,7 @@ impl Agent {
         }
         d
     }
-    fn frame(&self, p: &Json) -> Result<Rc<CallFrame>, Fail> {
+    pub fn frame(&self, p: &Json) -> Result<Rc<CallFrame>, Fail> {
         let id = p["callFrameId"].as_str().and_then(|i| i.split_once('.'));
         let pause = self.pause.borrow();
         let pause = pause.as_ref().ok_or_else(|| fail("Can only perform operation while paused."))?;
@@ -523,9 +546,7 @@ impl Agent {
                 empty()
             }
             "pause" => {
-                if let Some(d) = self.debugging.get() {
-                    d.pause();
-                }
+                self.stop_soon();
                 empty()
             }
             "resume" => self.go(Go::Run),

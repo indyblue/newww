@@ -161,3 +161,13 @@ test('listeners added to the target while an event is on its way', () => {
   b.dispatchEvent(new Event('x', { bubbles: true }));
   eq(log, ['late']);
 });
+test('the focus leaves what can no longer have it', async () => {
+  mount('<div id=d><button id=b>x</button></div><input id=i>');
+  for (const [el, hide] of [[b, () => { d.style.display = 'none'; }], [i, () => { i.disabled = true; }]]) {
+    el.focus();
+    eq(document.activeElement, el);
+    hide();
+    await new Promise(ok => requestAnimationFrame(() => setTimeout(ok)));
+    eq(document.activeElement, document.body);
+  }
+});

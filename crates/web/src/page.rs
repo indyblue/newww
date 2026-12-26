@@ -589,6 +589,7 @@ impl Page {
         s.local_storage.save(&mut self.ctx);
         drop((s.frames.take(), s.closing.take(), s.retired.take()));
         crate::indexeddb::leave(&mut self.ctx);
+        nw_inspect::leave(&self.ctx);
         self.routing = Routing::default();
         s.dispose();
     }

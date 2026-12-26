@@ -8,6 +8,7 @@ use crate::stylesheet::DeclarationBlock;
 use crate::tree::*;
 use html5ever::{LocalName, QualName, local_name, ns};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -38,6 +39,8 @@ pub(crate) struct Tracking {
     /// See `Document::force_state`.
     pub forced: FxHashMap<NodeId, ElementState>,
     pub style_changes: Vec<StyleChange>,
+    /// Some element has a direction that follows from its text.
+    pub auto_direction: Cell<bool>,
     /// Bumped by every change that can affect style, layout or painting.
     pub version: u64,
     /// Bumped when something scrolls.
@@ -50,6 +53,16 @@ pub(crate) struct Tracking {
     pub removed: Vec<NodeId>,
     /// Roots of detached trees that may have become unreachable.
     pub garbage: Vec<NodeId>,
+}
+
+/// Whether the first letter with a direction is a right-to-left one.
+fn strong_direction(text: &str) -> Option<bool> {
+    use unicode_bidi::BidiClass::{AL, L, R};
+    text.chars().find_map(|c| match unicode_bidi::bidi_class(c) {
+        L => Some(false),
+        R | AL => Some(true),
+        _ => None,
+    })
 }
 
 /// Everything that makes the style engine visit a node.
@@ -509,6 +522,7 @@ impl Document {
 
     fn children_changed(&mut self, parent: NodeId) {
         self.track.style_changes.push(StyleChange::Children(parent));
+        self.direction_changed(parent);
         self.mark_boxes_dirty(parent);
         self.sheet_content_changed(parent);
         if let Some(root) = self.shadow_root(parent) {
@@ -667,8 +681,50 @@ impl Document {
             if emptiness_changed {
                 self.track.style_changes.push(StyleChange::Children(parent));
             }
+            self.direction_changed(parent);
             self.mark_layout_dirty(id);
             self.sheet_content_changed(parent);
+        }
+    }
+
+    /// The directionality of an element, from `dir` or its text.
+    pub fn is_rtl(&self, id: NodeId) -> bool {
+        let given = |n: NodeId| {
+            let e = self.element(n).filter(|e| e.is_html())?;
+            let dir = e.attr("dir").unwrap_or_default();
+            if dir.eq_ignore_ascii_case("ltr") || dir.eq_ignore_ascii_case("rtl") {
+                return Some(dir.eq_ignore_ascii_case("rtl"));
+            }
+            if dir.eq_ignore_ascii_case("auto") || e.is("bdi") {
+                self.track.auto_direction.set(true);
+                let own = (e.is("input") || e.is("textarea")).then(|| strong_direction(&self.value(n)));
+                return Some(own.unwrap_or_else(|| self.text_direction(n)).unwrap_or(false));
+            }
+            (e.is("input") && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("tel"))).then_some(false)
+        };
+        self.composed_ancestors(id).find_map(given).unwrap_or(false)
+    }
+
+    /// Whether the first letter below `id` with a direction is a right-to-left one.
+    fn text_direction(&self, id: NodeId) -> Option<bool> {
+        let slotted = self.element(id).filter(|e| e.is("slot")).and_then(|_| self.containing_shadow(id)).map(|_| self.assigned_nodes(id));
+        let children = slotted.filter(|l| !l.is_empty()).unwrap_or_else(|| self.children(id).collect());
+        children.into_iter().find_map(|c| match &self.node(c).kind {
+            NodeKind::Text(t) => strong_direction(t),
+            NodeKind::Element(e) if !e.has_attr("dir") && !["bdi", "script", "style", "textarea"].iter().any(|n| e.is(n)) => self.text_direction(c),
+            _ => None,
+        })
+    }
+
+    /// Text at or below `id` changed: `dir=auto` around it may mean something else now.
+    fn direction_changed(&mut self, id: NodeId) {
+        if !self.track.auto_direction.get() {
+            return;
+        }
+        let auto = |n: &NodeId| self.element(*n).is_some_and(|e| e.is("bdi") || e.attr("dir").is_some_and(|d| d.eq_ignore_ascii_case("auto")));
+        let root = self.composed_ancestors(id).find(auto);
+        if let Some(root) = root {
+            self.track.style_changes.push(StyleChange::Attr(root, local_name!("dir")));
         }
     }
 
@@ -1079,9 +1135,10 @@ impl Document {
             form.selection_direction = SelectionDirection::None;
         }
         if old != value {
-            if old.is_empty() != value.is_empty() && self.is_connected(id) {
-                self.track.style_changes.push(StyleChange::Attr(id, local_name!("placeholder")));
+            if self.is_connected(id) {
+                self.track.style_changes.push(StyleChange::Attr(id, local_name!("value")));
             }
+            self.direction_changed(id);
             self.mark_boxes_dirty(id);
         }
     }

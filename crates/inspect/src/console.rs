@@ -13,6 +13,7 @@ pub(crate) enum What {
     Error(Value, Uncaught),
 }
 pub(crate) struct Logged {
+    pub context: u64,
     what: What,
     time: f64,
     stack: Json,
@@ -75,7 +76,7 @@ impl Agent {
     }
     fn log(&self, ctx: &mut Context, what: What) {
         let time = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() * 1000.0);
-        let l = Logged { what, time, stack: self.stack(ctx) };
+        let l = Logged { context: self.context(ctx), what, time, stack: self.stack(ctx) };
         if self.session().runtime {
             self.send_logged(ctx, &l);
         }
@@ -87,7 +88,11 @@ impl Agent {
     }
     pub fn replay_log(&self, ctx: &mut Context) {
         let log = self.logged.take();
-        log.iter().for_each(|l| self.send_logged(ctx, l));
+        for l in &log {
+            if let Ok(realm) = self.realm(l.context) {
+                ctx.with_realm(&realm, |ctx| self.send_logged(ctx, l));
+            }
+        }
         self.logged.replace(log);
     }
     fn send_logged(&self, ctx: &mut Context, l: &Logged) {
@@ -96,7 +101,7 @@ impl Agent {
             What::Call(kind, args) => {
                 let args: Vec<Json> = args.iter().filter_map(|v| self.remote(ctx, v, &style).ok()).collect();
                 self.event("Runtime.consoleAPICalled", json!({
-                    "type": kind, "args": args, "executionContextId": self.id, "timestamp": l.time, "stackTrace": l.stack,
+                    "type": kind, "args": args, "executionContextId": l.context, "timestamp": l.time, "stackTrace": l.stack,
                 }));
             }
             What::Error(e, kind) => {

@@ -85,8 +85,8 @@ pub struct State {
     pub committed: RefCell<Option<(NodeId, String)>>,
     /// The user edited the focused control since then.
     pub edited: Cell<bool>,
-    /// The last focus change came from the keyboard.
-    keyboard: Cell<bool>,
+    /// The last input came from the mouse, so focus stays invisible.
+    mouse: Cell<bool>,
     pub composing: Cell<bool>,
     /// Length of the unfinished text before the caret.
     pub composed: Cell<u32>,
@@ -142,7 +142,9 @@ pub fn is_focusable(doc: &Document, id: NodeId) -> bool {
 impl Shared {
     /// `:focus-visible` for a script-driven focus change.
     pub fn focus_is_visible(&self, id: NodeId) -> bool {
-        self.input.keyboard.get() || self.doc().element(id).is_some_and(is_text_control)
+        let doc = self.doc();
+        let was = doc.focused().and_then(|old| doc.element(old)).map(|e| e.state().contains(nw_dom::ElementState::FOCUS_VISIBLE));
+        was.unwrap_or(!self.input.mouse.get()) || doc.element(id).is_some_and(is_text_control)
     }
 
     /// Moves focus with all its events: `change`, `blur`, `focusout`, `focus`, `focusin`.
@@ -247,7 +249,7 @@ impl Shared {
             None => 0,
         };
         let id = order[next];
-        self.input.keyboard.set(true);
+        self.input.mouse.set(false);
         self.set_focus(ctx, Some(id), true);
         if self.doc().focused() == Some(id) {
             if self.doc().element(id).is_some_and(|e| e.is("input") && is_text_control(e)) {
@@ -455,7 +457,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
         }
         MouseKind::Down => {
             s.input.buttons.set(s.input.buttons.get() | bit);
-            s.input.keyboard.set(false);
+            s.input.mouse.set(true);
             let now = nw_node::events::now(ctx);
             let (lx, ly, lt, count, last_button) = s.input.last_press.get();
             let same = s.input.last_target.replace(Some(id)) == Some(id);
@@ -902,7 +904,7 @@ fn move_radio(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, step: i64) -> bool 
         group[(i as i64 + step).rem_euclid(group.len() as i64) as usize]
     };
     if next != id {
-        s.input.keyboard.set(true);
+        s.input.mouse.set(false);
         s.set_focus(ctx, Some(next), true);
         synthetic_click(ctx, s, next);
     }

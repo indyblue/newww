@@ -677,9 +677,15 @@ impl Invalidation {
                     PseudoClass::ReadOnly | PseudoClass::ReadWrite => &["readonly", "disabled", "contenteditable", "type"],
                     PseudoClass::PlaceholderShown => &["placeholder", "value"],
                     PseudoClass::Link | PseudoClass::AnyLink => &["href"],
+                    PseudoClass::InRange | PseudoClass::OutOfRange => &["value", "min", "max", "type", "readonly", "disabled"],
+                    PseudoClass::Indeterminate => {
+                        self.note(Feature::State(ElementState::INDETERMINATE), effect());
+                        &["value"]
+                    }
                     PseudoClass::Open => &["open"],
                     PseudoClass::Lang(_) => &["lang"],
-                    PseudoClass::Dir(_) => &["dir"],
+                    PseudoClass::Dir(..) => &["dir"],
+                    PseudoClass::Heading(_) => &[],
                     PseudoClass::Valid | PseudoClass::Invalid => {
                         // Forms and fieldsets depend on their controls.
                         let effect = Effect { own: None, scope: Scope::Document, target: target.clone() };

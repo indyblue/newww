@@ -13,7 +13,8 @@ mod remote;
 mod server;
 
 use agent::Agent;
-pub use domains::{Client, Domains, Handler};
+pub use agent::leave;
+pub use domains::{Client, Domains, Frame, Handler};
 use nw_js::Context;
 use nw_node::event_loop::{EventLoop, LoopHandle};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -23,7 +24,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -67,6 +68,8 @@ pub struct Target(Rc<TargetState>);
 pub(crate) struct TargetState {
     pub shared: Arc<Shared>,
     pub session: RefCell<Session>,
+    /// The one of the current program or page
+    pub agent: RefCell<Weak<Agent>>,
     pub next_id: Cell<u64>,
     registry: Arc<Registry>,
 }
@@ -138,7 +141,7 @@ impl Inspector {
             wake: Mutex::default(),
         });
         lock(&self.0.targets).push(shared.clone());
-        let state = TargetState { shared, session: RefCell::default(), next_id: Cell::new(1), registry: self.0.clone() };
+        let state = TargetState { shared, session: RefCell::default(), agent: RefCell::default(), next_id: Cell::new(1), registry: self.0.clone() };
         Target(Rc::new(state))
     }
 }
@@ -240,9 +243,14 @@ impl Target {
     pub fn describe(&self, title: &str, url: &str) {
         *lock(&self.0.shared.about) = (title.into(), url.into());
     }
-    /// Debugs `ctx` from now on, in place of the context before it. Scripts compiled earlier
-    /// cannot be debugged.
+    /// Debugs `ctx` from now on, in place of the context before it, or as well if it is the one
+    /// of a frame. Scripts compiled earlier cannot be debugged.
     pub fn attach(&self, ctx: &mut Context) {
+        let page = self.0.agent.borrow().upgrade().map(Client);
+        let frame = page.as_ref().and_then(|p| Domains::of(ctx)?.frame(p));
+        if let (Some(p), Some(f)) = (page, frame) {
+            return p.0.join(ctx, f);
+        }
         Agent::start(ctx, &self.0);
         *lock(&self.0.shared.wake) = Some(EventLoop::of(ctx).handle());
         // For what arrived when there was nobody to wake.
@@ -251,7 +259,7 @@ impl Target {
     /// Waits until a client has set everything up and says to go on, then stops at the first
     /// statement.
     pub fn wait_for_client(&self, ctx: &mut Context) {
-        if let Some(a) = ctx.data::<Agent>() {
+        if let Some(a) = agent::agent(ctx) {
             a.wait_for_client(ctx);
         }
     }

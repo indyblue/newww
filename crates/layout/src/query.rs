@@ -397,7 +397,8 @@ impl LayoutEngine {
         let Some(id) = id else { return Default::default() };
         let b = &self.tree[id];
         let (ox, oy) = if root { self.tree.viewport_overflow } else { (b.style.layout.overflow_x, b.style.layout.overflow_y) };
-        let ok = |o| matches!(o, Overflow::Auto | Overflow::Scroll) || !user && o == Overflow::Hidden;
+        let field = matches!(b.kind, Kind::Control(_));
+        let ok = |o| matches!(o, Overflow::Auto | Overflow::Scroll) || !user && o == Overflow::Hidden || field && o == Overflow::Clip;
         let c = self.client_box(doc, node);
         let (x, y) = crate::scene::scroll_limits(&self.tree, id, c.w, c.h);
         (if ok(ox) { x } else { (0.0, 0.0) }, if ok(oy) { y } else { (0.0, 0.0) })

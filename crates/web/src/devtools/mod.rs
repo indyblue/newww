@@ -12,7 +12,7 @@ pub use network::{Network, Request};
 
 use crate::shared::*;
 use nw_dom::{MediaContext, MutationRecord, NodeId};
-use nw_inspect::{Client, Domains, Handler, Json, json};
+use nw_inspect::{Client, Domains, Frame, Handler, Json, json};
 use nw_js::{Context, Object};
 use nw_layout::PaintOptions;
 use std::cell::{Cell, RefCell};
@@ -122,6 +122,11 @@ impl Handler for Devtools {
             _ => None,
         }
     }
+    fn frame(&self, page: &Client) -> Option<Frame> {
+        let s = self.page.upgrade()?;
+        s.hooks.outer.as_ref()?;
+        Some(Frame { id: self.frame_id(&s, page), url: s.location.href() })
+    }
     fn detached(&self) {
         let Some(s) = self.page.upgrade() else { return };
         for (s, d) in frames::documents(&s) {
@@ -146,9 +151,13 @@ impl Devtools {
     pub fn note(&self, records: &[MutationRecord]) {
         self.nodes.borrow_mut().note(records);
     }
+    /// The client, for what only the page around all frames tells it.
+    fn client(ctx: &Context, s: &Shared) -> Option<Client> {
+        Client::of(ctx).filter(|_| s.hooks.outer.is_none())
+    }
     /// Tells the client what changed.
     pub fn flush(&self, ctx: &Context, s: &Rc<Shared>) {
-        let Some(c) = Client::of(ctx) else { return };
+        let Some(c) = Self::client(ctx, s) else { return };
         self.flush_frames(s, &c);
         for (s, d) in frames::documents(s) {
             if c.enabled("DOM") {
@@ -170,7 +179,7 @@ impl Devtools {
         if let (Some(_), Some(n)) = (&s.hooks.outer, s.hooks.network.get()) {
             n.document_shown(None);
         }
-        let Some(c) = Client::of(ctx) else { return };
+        let Some(c) = Self::client(ctx, s) else { return };
         self.network_started(s, &c);
         if c.enabled("Page") {
             c.event("Page.frameStartedLoading", json!({ "frameId": c.frame() }));
@@ -188,7 +197,7 @@ impl Devtools {
             }
             return;
         }
-        let Some(c) = Client::of(ctx) else { return };
+        let Some(c) = Self::client(ctx, s) else { return };
         if !loaded && c.enabled("DOM") {
             self.nodes.take();
             c.event("DOM.documentUpdated", json!({}));

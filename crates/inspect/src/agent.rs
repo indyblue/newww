@@ -1,18 +1,18 @@
-//! Answers a client's requests about one context.
+//! Answers a client's requests about a program or page, whose frames have contexts of their own.
 
 use crate::console::Logged;
 use crate::debugger::{Pause, Scripts};
-use crate::domains::Domains;
+use crate::domains::{Domains, Frame};
 use crate::remote::{Fail, Held, Style, fail};
 use crate::server::{In, Out};
 use crate::{Session, TargetState};
 use nw_js::debug::Debugging;
 use nw_js::promise::PromiseState;
-use nw_js::{Args, Context, JsResult, JsStr, Kind, Object, Value};
+use nw_js::{Args, Context, JsResult, JsStr, Kind, Object, Realm, Value};
 use serde_json::{Value as Json, json};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 /// Name of what the user runs in the console
 pub(crate) const CONSOLE: &str = "<console>";
@@ -24,22 +24,57 @@ pub(crate) type Reply = Result<Option<Json>, Fail>;
 
 pub(crate) struct Agent {
     pub target: Rc<TargetState>,
-    pub debugging: OnceCell<Rc<Debugging>>,
-    /// Id of the context
+    /// Id of the context of the program or page
     pub id: u64,
-    /// Values a client has ids for, each with its group
-    pub held: RefCell<HashMap<u64, (Held, String)>>,
+    worlds: RefCell<Vec<Weak<World>>>,
+    /// Values a client has ids for
+    pub held: RefCell<HashMap<u64, Kept>>,
     pub scripts: RefCell<Scripts>,
     /// While execution is stopped
     pub pause: RefCell<Option<Pause>>,
     pub logged: RefCell<VecDeque<Logged>>,
     pub logging: Cell<bool>,
+    /// To stop at the next statement in any context
+    pub stopping: Cell<bool>,
     /// The next stop is the one at the start.
     pub starting: Cell<bool>,
 }
 
+pub(crate) struct Kept {
+    pub value: Held,
+    pub group: String,
+    pub context: u64,
+}
+
+/// A context that is debugged: the one of the program or page, or of a frame. Goes with it.
+pub(crate) struct World {
+    pub id: u64,
+    pub agent: Rc<Agent>,
+    realm: Weak<Realm>,
+    debugging: Rc<Debugging>,
+    frame: Option<Frame>,
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        self.agent.forget(self);
+    }
+}
+impl World {
+    fn describe(&self) -> Json {
+        let id = self.frame.as_ref().map_or(&self.agent.target.shared.id, |f| &f.id);
+        json!({ "isDefault": true, "type": "default", "frameId": id })
+    }
+}
+
 pub(crate) fn agent(ctx: &Context) -> Option<Rc<Agent>> {
-    ctx.data::<Agent>()
+    ctx.data::<World>().map(|w| w.agent.clone())
+}
+
+/// The document of a context has ended, although scripts of others may still have a hold of it.
+pub fn leave(ctx: &Context) {
+    if let Some(w) = ctx.data::<World>() {
+        w.agent.forget(&w);
+    }
 }
 
 /// Handles everything in the inbox.
@@ -52,38 +87,93 @@ pub(crate) fn handle_messages(ctx: &mut Context) {
 }
 
 impl Agent {
+    /// Debugs the context of a program or page, in place of the one before it.
     pub fn start(ctx: &mut Context, target: &Rc<TargetState>) {
+        let id = target.fresh_id();
         let a = Rc::new(Agent {
             target: target.clone(),
-            debugging: OnceCell::new(),
-            id: target.fresh_id(),
+            id,
+            worlds: RefCell::default(),
             held: RefCell::default(),
             scripts: RefCell::default(),
             pause: RefCell::default(),
             logged: RefCell::default(),
             logging: Cell::default(),
+            stopping: Cell::default(),
             starting: Cell::default(),
         });
-        let d = ctx.attach_debugger(a.clone(), target.shared.attention.clone());
-        let _ = a.debugging.set(d);
-        ctx.set_data(a.clone());
-        a.apply();
-        a.watch_console(ctx);
-        let session = target.session.borrow();
-        if session.runtime {
-            a.send(&session, "Runtime.executionContextsCleared", json!({}));
-            a.announce_context(&session);
+        *target.agent.borrow_mut() = Rc::downgrade(&a);
+        if a.session().runtime {
+            a.event("Runtime.executionContextsCleared", json!({}));
         }
+        a.enter(ctx, id, None);
+    }
+    /// Debugs the context of a frame too.
+    pub fn join(self: &Rc<Self>, ctx: &mut Context, frame: Frame) {
+        self.enter(ctx, self.target.fresh_id(), Some(frame));
+    }
+    fn enter(self: &Rc<Self>, ctx: &mut Context, id: u64, frame: Option<Frame>) {
+        let debugging = ctx.attach_debugger(self.clone(), self.target.shared.attention.clone());
+        let world = Rc::new(World { id, agent: self.clone(), realm: Rc::downgrade(ctx.home()), debugging, frame });
+        self.worlds.borrow_mut().push(Rc::downgrade(&world));
+        ctx.set_data(world.clone());
+        self.apply();
+        self.watch_console(ctx);
+        if self.session().runtime {
+            self.announce(&world);
+        }
+    }
+    /// The context of a frame is gone, or no longer the one of its frame.
+    fn forget(&self, w: &World) {
+        if w.frame.is_none() || self.worlds.borrow_mut().extract_if(.., |x| std::ptr::eq(x.as_ptr(), w)).count() == 0 {
+            return;
+        }
+        if self.session().runtime {
+            self.event("Runtime.executionContextDestroyed", json!({ "executionContextId": w.id, "executionContextUniqueId": self.unique_id(w.id) }));
+        }
+        self.scripts.borrow_mut().forget(w.id);
+        // Dropped only when nothing is borrowed, as that may free objects.
+        let held: Vec<_> = self.held.borrow_mut().extract_if(|_, k| k.context == w.id).collect();
+        let (logged, rest): (VecDeque<_>, _) = self.logged.take().into_iter().partition(|l| l.context == w.id);
+        self.logged.replace(rest);
+        drop((held, logged));
+    }
+    fn worlds(&self) -> Vec<Rc<World>> {
+        self.worlds.borrow().iter().filter_map(Weak::upgrade).collect()
+    }
+    /// The realm of a context
+    pub fn realm(&self, context: u64) -> Result<Rc<Realm>, Fail> {
+        let world = self.worlds().into_iter().find(|w| w.id == context);
+        world.and_then(|w| w.realm.upgrade()).ok_or_else(|| fail("Cannot find context with specified id"))
+    }
+    /// Id of the context whose code runs
+    pub fn context(&self, ctx: &Context) -> u64 {
+        ctx.data::<World>().map_or(self.id, |w| w.id)
+    }
+    /// The context a request is about: the one it names, or that of the object or call it names.
+    fn concerned(&self, p: &Json) -> u64 {
+        let number = |s: &str| s.parse::<u64>().ok();
+        let named = || p["contextId"].as_u64().or(p["executionContextId"].as_u64());
+        let unique = || number(p["uniqueContextId"].as_str()?.rsplit_once('.')?.1);
+        let object = || number(p["objectId"].as_str().or(p["promiseObjectId"].as_str())?.split_once('.')?.0);
+        let call = || self.context_of(&self.frame(p).ok()?.source);
+        named().or_else(unique).or_else(object).or_else(call).unwrap_or(self.id)
     }
     pub fn session(&self) -> std::cell::Ref<'_, Session> {
         self.target.session.borrow()
     }
     /// Makes the engine follow the session.
     fn apply(&self) {
-        let Some(d) = self.debugging.get() else { return };
         let s = self.session();
-        d.enabled.set(s.debugger);
-        d.exceptions.set(s.exceptions);
+        for w in self.worlds() {
+            w.debugging.enabled.set(s.debugger);
+            w.debugging.exceptions.set(s.exceptions);
+        }
+    }
+    /// Stops at the next statement.
+    pub fn stop_soon(&self) {
+        self.stopping.set(true);
+        self.worlds().iter().for_each(|w| w.debugging.pause());
     }
     /// Sends an event.
     pub fn send(&self, s: &Session, method: &str, params: Json) {
@@ -124,8 +214,10 @@ impl Agent {
             _ => {}
         }
     }
-    fn end_session(&self, ctx: &Context) {
-        if let Some(d) = Domains::of(ctx) {
+    fn end_session(&self, ctx: &mut Context) {
+        if let Ok(page) = self.realm(self.id)
+            && let Some(d) = ctx.with_realm(&page, |ctx| Domains::of(ctx))
+        {
             d.detached();
         }
         let old = self.target.session.take();
@@ -144,27 +236,32 @@ impl Agent {
             let m = self.target.shared.wait();
             self.handle(ctx, m);
         }
-        if let Some(d) = self.debugging.get() {
-            self.starting.set(true);
-            d.pause();
-        }
+        self.starting.set(true);
+        self.stop_soon();
     }
 
     fn call(self: &Rc<Self>, ctx: &mut Context, id: &Json, method: &str, p: &Json) -> Reply {
-        let empty = || Ok(Some(json!({})));
         let Some((domain, name)) = method.split_once('.') else { return Err(unknown(method)) };
         match name {
             "enable" => drop(self.target.session.borrow_mut().domains.insert(domain.into())),
             "disable" => drop(self.target.session.borrow_mut().domains.remove(domain)),
             _ => {}
         }
-        if let Some(r) = self.others(ctx, method, p) {
+        // These know about frames themselves.
+        let page = self.realm(self.id)?;
+        if let Some(r) = ctx.with_realm(&page, |ctx| self.others(ctx, method, p)) {
             return r.map(Some);
         }
-        match (domain, name) {
+        let realm = self.realm(self.concerned(p))?;
+        ctx.with_realm(&realm, |ctx| self.answer(ctx, id, (domain, name), p))
+    }
+    /// With the context the request is about.
+    fn answer(self: &Rc<Self>, ctx: &mut Context, id: &Json, method: (&str, &str), p: &Json) -> Reply {
+        let empty = || Ok(Some(json!({})));
+        match method {
             ("Runtime", "enable") => {
                 self.target.session.borrow_mut().runtime = true;
-                self.announce_context(&self.session());
+                self.worlds().iter().for_each(|w| self.announce(w));
                 self.replay_log(ctx);
                 empty()
             }
@@ -209,7 +306,7 @@ impl Agent {
                 empty()
             }
             ("Runtime", "getIsolateId") => Ok(Some(json!({ "id": self.target.shared.id }))),
-            ("Debugger", _) => {
+            ("Debugger", name) => {
                 let r = self.debugger_call(ctx, id, name, p);
                 self.apply();
                 r
@@ -232,23 +329,28 @@ impl Agent {
             ] }))),
             // Front ends set up far more than they need, and wait for the answers.
             (_, "enable" | "disable" | "notifyWhenWaitingForDisconnect") => empty(),
-            _ if name.starts_with("set") => empty(),
-            _ => Err(unknown(method)),
+            (_, name) if name.starts_with("set") => empty(),
+            (domain, name) => Err(unknown(&format!("{domain}.{name}"))),
         }
     }
 
-    pub fn announce_context(&self, s: &Session) {
-        let (title, url) = crate::lock(&self.target.shared.about).clone();
-        self.send(s, "Runtime.executionContextCreated", json!({ "context": {
-            "id": self.id,
+    fn announce(&self, w: &World) {
+        let page = || crate::lock(&self.target.shared.about).clone();
+        let (title, url) = w.frame.as_ref().map_or_else(page, |f| (String::new(), f.url.clone()));
+        self.event("Runtime.executionContextCreated", json!({ "context": {
+            "id": w.id,
             "origin": url,
             "name": title,
-            "uniqueId": format!("{}.{}", self.target.shared.id, self.id),
-            "auxData": self.context_data(),
+            "uniqueId": self.unique_id(w.id),
+            "auxData": w.describe(),
         } }));
     }
-    pub fn context_data(&self) -> Json {
-        json!({ "isDefault": true, "type": "default", "frameId": self.target.shared.id })
+    fn unique_id(&self, context: u64) -> String {
+        format!("{}.{context}", self.target.shared.id)
+    }
+    /// What clients get to know about a context besides its id
+    pub fn context_data(&self, context: u64) -> Json {
+        self.worlds().iter().find(|w| w.id == context).map(|w| w.describe()).unwrap_or_default()
     }
 
     // ------------------------------------------------------------ running code
@@ -271,10 +373,15 @@ impl Agent {
     }
     /// Without stopping at exceptions if the request asks for that.
     fn quietly<R>(&self, p: &Json, f: impl FnOnce() -> R) -> R {
-        let Some(d) = self.debugging.get().filter(|_| p["silent"] == true) else { return f() };
-        let old = d.exceptions.take();
+        if p["silent"] != true {
+            return f();
+        }
+        let set = |e| std::mem::replace(&mut self.target.session.borrow_mut().exceptions, e);
+        let old = set(Default::default());
+        self.apply();
         let r = f();
-        d.exceptions.set(old);
+        set(old);
+        self.apply();
         r
     }
     fn call_function(self: &Rc<Self>, ctx: &mut Context, id: &Json, p: &Json) -> Reply {
@@ -349,7 +456,7 @@ impl Agent {
             "columnNumber": col - 1,
             "scriptId": script,
             "url": url,
-            "executionContextId": self.id,
+            "executionContextId": self.context(ctx),
             "exception": self.remote(ctx, e, &style).unwrap_or_default(),
         })
     }
