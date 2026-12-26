@@ -285,8 +285,8 @@ impl Layout for PageLayout {
     fn scroll_offset(&self, doc: &Document, node: NodeId) -> (f32, f32) {
         self.engine.scroll_offset(doc, node)
     }
-    fn scroll_range(&self, doc: &Document, node: NodeId) -> (f32, f32) {
-        self.engine.scroll_range(doc, node)
+    fn scroll_range(&self, doc: &Document, node: NodeId, user: bool) -> (f32, f32) {
+        self.engine.scroll_range(doc, node, user)
     }
     fn is_none(&self) -> bool {
         false

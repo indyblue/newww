@@ -1299,6 +1299,7 @@ pub(crate) fn same_layout(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> bool 
             || x.overflow_wrap != y.overflow_wrap
             || x.line_break != y.line_break
             || x.hyphens != y.hyphens
+            || x.hyphenate_character != y.hyphenate_character
             || x.tab_size != y.tab_size
             || x.direction != y.direction
             || x.writing_mode != y.writing_mode

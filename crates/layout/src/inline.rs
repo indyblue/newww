@@ -77,7 +77,8 @@ pub(crate) struct InlineContent {
     pub pos: Vec<f32>,
     runs: Vec<ShapedRun>,
     levels: Option<Vec<unicode_bidi::Level>>,
-    pub rtl: bool,
+    /// Ends of the paragraphs, and whether they run from right to left.
+    paragraphs: Vec<(u32, bool)>,
     /// Font of each inline box, by index into `LBox::inline_boxes`.
     fonts: Vec<Option<Arc<FontSet>>>,
 }
@@ -156,6 +157,28 @@ fn preserves(s: &ComputedStyle) -> bool {
 
 pub(crate) fn no_wrap(s: &ComputedStyle) -> bool {
     s.text.wrap_mode == TextWrapMode::NoWrap
+}
+
+/// Do spaces at the end of a line take no room?
+fn hangs(s: &ComputedStyle) -> bool {
+    s.text.white_space_collapse != WhiteSpaceCollapse::BreakSpaces && !(preserves(s) && no_wrap(s))
+}
+
+/// Spaces, apart from those that forbid a line break.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{205f}' | '\u{3000}')
+}
+
+/// Is there nothing instead of a space for a newline in the source between these characters?
+fn joins(before: char, after: char) -> bool {
+    let wide = |c| is_cjk(c) && !matches!(c, '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7ff}' | '\u{ffa0}'..='\u{ffdc}' | '\u{ffe8}'..='\u{ffef}');
+    before == '\u{200b}' || after == '\u{200b}' || wide(before) && wide(after)
+}
+
+/// Does the character stick to a box next to it?
+fn is_glue(c: char) -> bool {
+    use unicode_linebreak::BreakClass::*;
+    c != '\u{a0}' && matches!(unicode_linebreak::break_property(c as u32), NonBreakingGlue | WordJoiner | ZeroWidthJoiner)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -244,7 +267,8 @@ impl Collector<'_> {
         // Expected DOM offset if the mapping stays linear.
         let mut expect = u32::MAX;
         let mut start = self.text.len();
-        // Fast path: ordinary words separated by single spaces.
+        // The white space before this character has a newline.
+        let mut newline = false;
         for c in t.chars() {
             let at = dom;
             dom += c.len_utf16() as u32;
@@ -264,6 +288,7 @@ impl Collector<'_> {
                     expect = dom;
                     continue;
                 }
+                newline |= c == '\n';
                 if self.after_space {
                     continue;
                 }
@@ -291,6 +316,14 @@ impl Collector<'_> {
                 self.after_space = false;
                 expect = dom;
                 continue;
+            }
+            if std::mem::take(&mut newline)
+                && self.text.len() > start
+                && self.text.ends_with(' ')
+                && self.text.chars().rev().nth(1).is_some_and(|before| joins(before, c))
+            {
+                self.text.pop();
+                expect = u32::MAX;
             }
             if at != expect {
                 map.push(MapSeg { text: self.text.len() as u32, dom: at });
@@ -447,14 +480,17 @@ impl Layouter<'_> {
         let boxes = b.inline_boxes.clone();
 
         let base_rtl = style.text.direction == Direction::Rtl;
-        let mut rtl = base_rtl;
+        let mut paragraphs = Vec::new();
         let levels = (base_rtl || may_be_rtl(&text)).then(|| {
             let level = if base_rtl { unicode_bidi::Level::rtl() } else { unicode_bidi::Level::ltr() };
             let base = (style.misc.unicode_bidi != UnicodeBidi::Plaintext).then_some(level);
             let info = unicode_bidi::BidiInfo::new(&text, base);
-            rtl = info.paragraphs.first().map_or(base_rtl, |p| p.level.is_rtl());
+            paragraphs.extend(info.paragraphs.iter().map(|p| (p.range.end as u32, p.level.is_rtl())));
             info.levels
         });
+        if paragraphs.is_empty() {
+            paragraphs.push((0, base_rtl));
+        }
 
         let mut fonts: Vec<Option<Arc<FontSet>>> = vec![None; boxes.len()];
         for (i, &b) in boxes.iter().enumerate() {
@@ -511,13 +547,20 @@ impl Layouter<'_> {
         }
 
         let pieces = self.pieces(id, &boxes, &text, &items);
-        InlineContent { text, items, maps, pieces, pos, runs, levels, rtl, fonts }
+        InlineContent { text, items, maps, pieces, pos, runs, levels, paragraphs, fonts }
     }
 
     fn pieces(&self, id: BoxId, boxes: &[BoxId], text: &str, items: &[Item]) -> Vec<Piece> {
         let mut breaks = unicode_linebreak::linebreaks(text).peekable();
         let mut out: Vec<Piece> = Vec::with_capacity(items.len() * 4);
-        for it in items {
+        // Does the text wrap right after item `i`? What encloses both sides of that place decides.
+        let wraps_after = |i: usize| {
+            let closed = items[i + 1..].iter().take_while(|n| n.kind == ItemKind::Close).last();
+            let own = boxes[items[i].bx as usize];
+            let own = if self.t[own].kind == Kind::Inline { own } else { self.t[own].parent };
+            !no_wrap(&self.t[closed.map_or(own, |n| self.t[boxes[n.bx as usize]].parent)].style)
+        };
+        for (i, it) in items.iter().enumerate() {
             let (bx, start, end) = (it.bx, it.start, it.end);
             let plain = Piece { kind: it.kind, bx, start, end, ws: end, brk: Brk::No, emergency: false };
             match it.kind {
@@ -533,19 +576,13 @@ impl Layouter<'_> {
                     out.push(Piece { brk: Brk::Must, ..plain });
                 }
                 ItemKind::Atomic | ItemKind::Control => {
-                    // The wrapping of the parent applies around an atomic box.
-                    let p = self.t[boxes[bx as usize]].parent;
-                    let wrap = !no_wrap(&self.t[p].style) && it.kind == ItemKind::Atomic;
-                    let mut brk = Brk::No;
+                    let mut allowed = text[end as usize..].starts_with(|c: char| !is_glue(c) && !c.is_whitespace() && !c.is_control() || c == '\u{a0}');
                     while let Some(b) = breaks.next_if(|b| b.0 as u32 <= end) {
-                        if b.0 as u32 == end && wrap {
-                            brk = Brk::Allow;
-                        }
+                        allowed |= b.0 as u32 == end;
                     }
                     // Markers stick to what follows.
-                    if self.t[boxes[bx as usize]].part == crate::boxes::Part::Marker {
-                        brk = Brk::No;
-                    }
+                    let marker = self.t[boxes[bx as usize]].part == crate::boxes::Part::Marker;
+                    let brk = if allowed && it.kind == ItemKind::Atomic && !marker && wraps_after(i) { Brk::Allow } else { Brk::No };
                     out.push(Piece { brk, ..plain });
                 }
                 ItemKind::Text | ItemKind::Tab => {
@@ -555,10 +592,11 @@ impl Layouter<'_> {
                     let break_all = tx.word_break == WordBreak::BreakAll || tx.line_break == LineBreak::Anywhere;
                     let emergency = wrap
                         && (tx.overflow_wrap != OverflowWrap::Normal || tx.word_break == WordBreak::BreakWord || break_all);
-                    let hang = tx.white_space_collapse != WhiteSpaceCollapse::BreakSpaces;
+                    let hang = hangs(style);
+                    let before_box = text[end as usize..].starts_with('\u{fffc}') && !text[..end as usize].ends_with(is_glue);
                     let mut cut = |s: u32, e: u32, brk: Brk| {
                         let t = &text[s as usize..e as usize];
-                        let ws = if hang { s + t.trim_end_matches(' ').len() as u32 } else { e };
+                        let ws = if hang { s + t.trim_end_matches(is_space).len() as u32 } else { e };
                         out.push(Piece { start: s, end: e, ws, brk, emergency, ..plain });
                     };
                     let mut s = start;
@@ -572,9 +610,17 @@ impl Layouter<'_> {
                         }
                         continue;
                     }
+                    let mut last = before_box;
                     while let Some(b) = breaks.next_if(|b| b.0 as u32 <= end) {
                         let e = b.0 as u32;
-                        if !wrap || e <= s || e == text.len() as u32 && b.1 == unicode_linebreak::BreakOpportunity::Mandatory {
+                        if tx.hyphens == Hyphens::None && text[..e as usize].ends_with('\u{ad}') {
+                            continue;
+                        }
+                        if e == end {
+                            last |= e < text.len() as u32;
+                            continue;
+                        }
+                        if !wrap || e <= s {
                             continue;
                         }
                         if tx.word_break == WordBreak::KeepAll {
@@ -588,7 +634,7 @@ impl Layouter<'_> {
                         s = e;
                     }
                     if s < end {
-                        cut(s, end, Brk::No);
+                        cut(s, end, if last && wraps_after(i) { Brk::Allow } else { Brk::No });
                     }
                 }
                 _ => out.push(plain),
@@ -602,10 +648,15 @@ impl Layouter<'_> {
     pub(crate) fn inline_min_max(&mut self, id: BoxId, h: Option<f32>) -> (f32, f32) {
         let c = self.inline_content(id);
         let boxes = self.t[id].inline_boxes.clone();
-        let indent = match &self.t[id].style.text.indent.length {
+        let ti = &self.t[id].style.text.indent;
+        let length = match &ti.length {
             LengthPercentage::Px(v) => *v,
             _ => 0.0,
         };
+        // Indents of the first line, of lines after a forced break, and of other lines.
+        let [indent, forced, soft] = [true, ti.each_line, false].map(|applies| if applies != ti.hanging { length } else { 0.0 });
+        // The spaces at the end only hang if there is no room for them.
+        let mut preserved = false;
         let (mut min, mut max) = (0f32, 0f32);
         // Current unbreakable unit, current line, and the hanging space at its end.
         let (mut unit, mut line, mut hang, mut floats) = (indent, indent, 0f32, 0f32);
@@ -628,6 +679,7 @@ impl Layouter<'_> {
                     if first.is_some() {
                         in_unit = Some(size(unit_first.unwrap_or(&c)));
                     }
+                    preserved = preserves(&self.t[boxes[p.bx as usize]].style);
                     if p.emergency && !matches!(self.t[boxes[p.bx as usize]].style.text.overflow_wrap, OverflowWrap::BreakWord) {
                         for (i, g) in c.text[p.start as usize..p.ws as usize].grapheme_indices(true) {
                             let s = p.start + i as u32;
@@ -650,7 +702,7 @@ impl Layouter<'_> {
                     min = min.max(unit);
                     max = max.max(line);
                     if p.brk != Brk::No {
-                        (unit, unit_first) = (0.0, None);
+                        (unit, unit_first) = (soft, None);
                     }
                     continue;
                 }
@@ -658,7 +710,7 @@ impl Layouter<'_> {
                     let (a, b) = self.contribution(boxes[p.bx as usize], h);
                     min = min.max(a);
                     max = max.max(b);
-                    (unit, line, hang) = (0.0, 0.0, 0.0);
+                    (unit, line, hang) = (soft, forced, 0.0);
                     (unit_first, line_first) = (None, None);
                     continue;
                 }
@@ -679,10 +731,13 @@ impl Layouter<'_> {
             min = min.max(unit - unit_trail);
             max = max.max(line - hang);
             if p.brk != Brk::No {
-                (unit, unit_first) = (0.0, None);
+                (unit, unit_first) = (soft, None);
+            }
+            if preserved && (p.brk == Brk::Must || i + 1 == c.pieces.len()) {
+                max = max.max(line);
             }
             if p.brk == Brk::Must {
-                (line, hang, line_first) = (0.0, 0.0, None);
+                (line, hang, line_first) = (forced, 0.0, None);
             }
         }
         // Avoid wrapping from rounding when the result comes back as the available width.
@@ -742,6 +797,12 @@ fn spread_ligatures(text: &str, run: &ShapedRun, adv: &mut [f32]) {
 }
 
 impl InlineContent {
+    /// Does the paragraph at a byte offset run from right to left?
+    fn rtl_at(&self, byte: u32) -> bool {
+        let i = self.paragraphs.partition_point(|p| p.0 <= byte);
+        self.paragraphs.get(i).or(self.paragraphs.last()).is_some_and(|p| p.1)
+    }
+
     pub fn width(&self, a: u32, b: u32) -> f32 {
         self.pos[b as usize] - self.pos[a as usize]
     }
@@ -855,7 +916,8 @@ struct Cell {
     w: f32,
     x: f32,
     level: u8,
-    /// Index into the shaped runs, for text.
+    /// Added to every space for justified text.
+    extra: f32,
     /// Edges at `Open`/`Close` really belong to this line.
     real: bool,
 }
@@ -1129,6 +1191,7 @@ impl Layouter<'_> {
         }
         let n = c.pieces.len();
         let mut count = 0usize;
+        let mut after_hard = false;
         while cur.p < n {
             if count == 1 && l.first.take().is_some() {
                 strut = strut_of(self, &style);
@@ -1138,7 +1201,8 @@ impl Layouter<'_> {
                 }
                 l.c = &c;
             }
-            let ind = if count == 0 || style.text.indent.each_line { indent } else { 0.0 };
+            let ti = &style.text.indent;
+            let ind = if (count == 0 || ti.each_line && after_hard) != ti.hanging { indent } else { 0.0 };
             let (mut left, mut right);
             let mut later: Vec<usize> = Vec::new();
             let mut y = l.here();
@@ -1175,6 +1239,7 @@ impl Layouter<'_> {
             };
             let last_line = end.p >= n;
             let hard = last_line || end.off == 0 && end.p > 0 && c.pieces[..end.p].iter().rev().find(|p| p.kind != ItemKind::Close).is_some_and(|p| p.brk == Brk::Must);
+            after_hard = hard;
             count += 1;
             let clamped = clamp == Some(count) && !last_line;
             let cut = if clamped {
@@ -1239,7 +1304,7 @@ impl Layouter<'_> {
         for (i, p) in l.c.pieces.iter().enumerate().skip(from.p) {
             let Some(&b) = l.boxes.get(p.bx as usize) else { continue };
             match p.kind {
-                ItemKind::Abs => self.static_position(b, 0.0, y, y),
+                ItemKind::Abs => self.static_position(b, 0.0, (y, y), l.width, false),
                 ItemKind::Atomic | ItemKind::Block | ItemKind::Float if !placed[i] => {
                     self.atom(l, p.bx, h, true);
                     let y = self.content_offset.1 + y;
@@ -1288,7 +1353,7 @@ impl Layouter<'_> {
         let c = l.c;
         let boxes = l.boxes;
         let mut cells: Vec<Cell> = Vec::new();
-        let cell = |kind, bx, start, end, w, real| Cell { kind, bx, start, end, w, x: 0.0, level: 0, real };
+        let cell = |kind, bx, start, end, w, real| Cell { kind, bx, start, end, w, x: 0.0, level: 0, extra: 0.0, real };
         for &b in open.iter() {
             cells.push(cell(ItemKind::Open, b, 0, 0, 0.0, false));
         }
@@ -1296,7 +1361,8 @@ impl Layouter<'_> {
         let mut ends_with_br = false;
         let mut block = false;
         let mut x = lb.indent;
-        let base_level = c.rtl as u8;
+        let rtl = c.rtl_at(from.off.max(c.pieces[from.p].start));
+        let base_level = rtl as u8;
         let level_at = |b: u32| c.levels.as_ref().map_or(0, |l| l[b as usize].number());
         let mut last_byte = 0;
         for i in from.p..(to.p + (to.off > 0) as usize).min(c.pieces.len()) {
@@ -1372,13 +1438,14 @@ impl Layouter<'_> {
             }
         }
         if block && !visible {
-            return self.block_line(l, &cells, lb, perform, out);
+            return self.block_line(l, &cells, lb, h, perform, out);
         }
         if !visible {
             // Nothing to show, but positioned boxes still need their static position.
             if perform {
+                let x = empty_line(&self.t[id].style, lb.left + lb.indent, lb.right);
                 for q in cells.iter().filter(|q| q.kind == ItemKind::Abs) {
-                    self.static_position(boxes[q.bx as usize], lb.left, lb.y, lb.y);
+                    self.static_position(boxes[q.bx as usize], x, (lb.y, lb.y), l.width, rtl);
                 }
             }
             return None;
@@ -1386,30 +1453,47 @@ impl Layouter<'_> {
 
         // Spaces at the end of the line hang.
         let mut hang = 0.0;
-        for q in cells.iter_mut().rev() {
+        // They only do before a forced break if there is no room for them.
+        let mut may_fit = false;
+        // Where they start.
+        let mut solid = u32::MAX;
+        let mut split = None;
+        for (i, q) in cells.iter_mut().enumerate().rev() {
             match q.kind {
                 ItemKind::Close | ItemKind::Open | ItemKind::Abs | ItemKind::Newline => continue,
                 ItemKind::Text => {
                     let s = &self.t[boxes[q.bx as usize]].style;
-                    if s.text.white_space_collapse == WhiteSpaceCollapse::BreakSpaces {
+                    if !hangs(s) {
                         break;
                     }
-                    let t = &c.text[q.start as usize..q.end as usize];
-                    let keep = q.start + t.trim_end_matches(' ').len() as u32;
-                    let w = c.width(keep, q.end);
+                    let trimmed = |end: u32, f: fn(char) -> bool| q.start + c.text[q.start as usize..end as usize].trim_end_matches(f).len() as u32;
                     if preserves(s) {
-                        hang += w;
+                        may_fit = lb.hard;
                     } else {
-                        q.w -= w;
-                        q.end = keep;
+                        let end = trimmed(q.end, |c| c == ' ');
+                        q.w -= c.width(end, q.end);
+                        q.end = end;
                     }
-                    if keep > q.start {
-                        // A soft hyphen at the break becomes visible.
+                    solid = trimmed(q.end, is_space);
+                    hang += c.width(solid, q.end);
+                    if solid > q.start {
+                        if solid < q.end && q.level != base_level {
+                            split = Some(i);
+                        }
                         break;
                     }
+                    q.level = base_level;
                 }
                 _ => break,
             }
+        }
+        if let Some(i) = split {
+            let q = &mut cells[i];
+            let w = c.width(solid, q.end);
+            let rest = Cell { level: base_level, ..cell(ItemKind::Text, q.bx, solid, q.end, w, true) };
+            q.end = solid;
+            q.w -= w;
+            cells.insert(i + 1, rest);
         }
         for &b in open.iter().rev() {
             cells.push(cell(ItemKind::Close, b, 0, 0, 0.0, false));
@@ -1517,48 +1601,59 @@ impl Layouter<'_> {
             && c.text[..q.end as usize].ends_with('\u{ad}')
         {
             let set = c.fonts[q.bx as usize].clone().unwrap();
-            hyphen = Some((q.bx, nw_gfx::shape_line(self.fonts, &set, "-", Some(false))));
+            let sign = match &l.style(self.t, q.bx).text.hyphenate_character {
+                HyphenateCharacter::String(s) => s,
+                HyphenateCharacter::Auto if set.primary().is_some_and(|f| f.has_char('\u{2010}')) => "\u{2010}",
+                HyphenateCharacter::Auto => "-",
+            };
+            hyphen = Some((q.bx, nw_gfx::shape_line(self.fonts, &set, sign, Some(false))));
         }
-        let total: f32 = cells.iter().map(|q| q.w).sum::<f32>() - hang + hyphen.as_ref().map_or(0.0, |h| h.1.1);
         let style = self.t[id].style.clone();
-        let space = lb.right - lb.left - lb.indent - total;
-        let mut extra = 0.0;
-        let offset = match line_align(&style, lb.hard, c.rtl) {
+        let avail = lb.right - lb.left - lb.indent;
+        let total: f32 = cells.iter().map(|q| q.w).sum::<f32>() + hyphen.as_ref().map_or(0.0, |h| h.1.1);
+        if may_fit {
+            hang = (total - avail).clamp(0.0, hang);
+        }
+        let total = total - hang;
+        let space = avail - total;
+        let offset = match line_align(&style, lb.hard, rtl) {
             Align::Justify if space > 0.0 => {
-                let n: usize = cells.iter().filter(|q| q.kind == ItemKind::Text).map(|q| spaces(&c.text[q.start as usize..q.end as usize])).sum();
+                // What comes before a tab must not move it.
+                let from = cells.iter().rposition(|q| q.kind == ItemKind::Tab).map_or(0, |i| i + 1);
+                let counts = |q: &Cell| if q.kind == ItemKind::Text { spaces(&c.text[q.start as usize..q.end.min(solid).max(q.start) as usize]) } else { 0 };
+                let n: usize = cells[from..].iter().map(counts).sum();
                 if n > 0 {
-                    extra = space / n as f32;
+                    for q in &mut cells[from..] {
+                        q.extra = space / n as f32;
+                        q.w += q.extra * counts(q) as f32;
+                    }
                 }
-                if c.rtl && n == 0 { space } else { 0.0 }
+                if rtl && n == 0 { space } else { 0.0 }
             }
-            Align::Justify if c.rtl => space,
+            Align::Justify if rtl => space,
             Align::Justify | Align::Left => 0.0,
             Align::Right => space,
             Align::Center => space / 2.0,
         };
         // Overflowing lines start at the start edge.
-        let offset = if space < 0.0 { if c.rtl { space } else { 0.0 } } else { offset };
-        let indent = if c.rtl { 0.0 } else { lb.indent };
-        if extra != 0.0 {
-            for q in cells.iter_mut().filter(|q| q.kind == ItemKind::Text) {
-                q.w += extra * spaces(&c.text[q.start as usize..q.end as usize]) as f32;
-            }
-        }
-        let order = visual_order(&mut cells, c);
-        let mut x = lb.left + indent + offset;
-        let x0 = x;
+        let offset = if space < 0.0 { if rtl { space } else { 0.0 } } else { offset };
+        let indent = if rtl { 0.0 } else { lb.indent };
+        let order = visual_order(&mut cells, c, base_level);
+        let x0 = lb.left + indent + offset;
+        let hyphen_w = hyphen.as_ref().map_or(0.0, |h| h.1.1);
+        let mut x = if rtl { x0 - hang + hyphen_w } else { x0 };
         for &i in &order {
             cells[i].x = x;
             x += cells[i].w;
         }
-        let x1 = x - hang.min(x - x0);
+        let x1 = if rtl { x } else { x - hang + hyphen_w };
 
         // Ellipsis: everything past the cut disappears.
         let mut dots = None;
         let mut limit = f32::INFINITY;
         if let Some(force) = cut
             && (force || total + lb.indent > lb.right - lb.left + 0.5)
-            && !c.rtl
+            && !rtl
         {
             let set = self.font(&style);
             let mark = match &style.misc.text_overflow {
@@ -1647,7 +1742,7 @@ impl Layouter<'_> {
                             bx: q.bx, x: q.x, y, w: q.w, h, base: fb,
                         });
                     } else {
-                        c.text_frags(q, extra, y, h, fb, out);
+                        c.text_frags(q, y, h, fb, out);
                     }
                 }
                 ItemKind::Atomic if q.w >= 0.0 => {
@@ -1668,7 +1763,7 @@ impl Layouter<'_> {
                     let d = &mut self.t[b].d;
                     (d.x, d.y, d.rel) = (-1e6, y, (0.0, 0.0));
                 }
-                ItemKind::Abs => self.static_position(boxes[q.bx as usize], q.x, lb.y, lb.y + height),
+                ItemKind::Abs => self.static_position(boxes[q.bx as usize], q.x, (lb.y, lb.y + height), l.width, rtl),
                 _ => {}
             }
             if !matches!(q.kind, ItemKind::Open)
@@ -1690,7 +1785,7 @@ impl Layouter<'_> {
         if let Some((x, (runs, w))) = dots {
             extra_run(NONE, runs, x, w, strut);
         } else if let Some((bx, (runs, w))) = hyphen {
-            extra_run(bx, runs, x1 - w, w, strut);
+            extra_run(bx, runs, if rtl { x0 } else { x1 - w }, w, strut);
         }
         let _ = ends_with_br;
         let x1 = if limit.is_finite() { lb.right.min(x1) } else { x1 };
@@ -1699,7 +1794,7 @@ impl Layouter<'_> {
     }
 
     /// A line holding a block-level box.
-    fn block_line(&mut self, l: &mut LineCtx, cells: &[Cell], lb: LineBox, perform: bool, out: &mut Lines) -> Option<f32> {
+    fn block_line(&mut self, l: &mut LineCtx, cells: &[Cell], lb: LineBox, h: Option<f32>, perform: bool, out: &mut Lines) -> Option<f32> {
         let q = cells.iter().find(|q| q.kind == ItemKind::Block).unwrap();
         let a = l.atoms[q.bx as usize].unwrap();
         // Vertical margins of neighbouring blocks collapse.
@@ -1724,11 +1819,11 @@ impl Layouter<'_> {
             .max(0.0);
             let x = a.margin.left + dx;
             let off = self.content_offset;
-            let rel = self.relative_offset(b, l.width, None);
+            let rel = self.relative_offset(b, l.width, h);
             let d = &mut self.t[b].d;
             (d.x, d.y, d.rel) = (off.0 + x, off.1 + y, rel);
             for o in cells.iter().filter(|q| q.kind == ItemKind::Abs) {
-                self.static_position(l.boxes[o.bx as usize], lb.left, lb.y, lb.y);
+                self.static_position(l.boxes[o.bx as usize], lb.left, (lb.y, lb.y), l.width, false);
             }
             let ff = out.frags.len() as u32;
             for o in cells.iter().filter(|q| q.kind == ItemKind::Open) {
@@ -1740,12 +1835,12 @@ impl Layouter<'_> {
         (!empty).then_some(base)
     }
 
-    fn static_position(&mut self, b: BoxId, x: f32, top: f32, bottom: f32) {
+    fn static_position(&mut self, b: BoxId, x: f32, (top, bottom): (f32, f32), width: f32, rtl: bool) {
         let off = self.content_offset;
         // Blocks would have started a new line below; inline boxes continue the current one.
-        let (x, y) = if self.t[b].style.layout.was_inline { (x, top) } else { (0.0, bottom) };
+        let (x0, x1, y) = if self.t[b].style.layout.was_inline { (x, x, top) } else { (0.0, width, bottom) };
         let d = &mut self.t[b].d;
-        d.static_x = StaticAxis { start: off.0 + x, end: off.0 + x, align: StaticAlign::Start };
+        d.static_x = StaticAxis { start: off.0 + x0, end: off.0 + x1, align: if rtl { StaticAlign::End } else { StaticAlign::Start } };
         d.static_y = StaticAxis { start: off.1 + y, end: off.1 + y, align: StaticAlign::Start };
     }
 }
@@ -1776,13 +1871,13 @@ fn line_align(s: &ComputedStyle, hard: bool, rtl: bool) -> Align {
         TextAlign::Left | TextAlign::WebkitLeft => Align::Left,
         TextAlign::Right | TextAlign::WebkitRight => Align::Right,
         TextAlign::Center | TextAlign::WebkitCenter => Align::Center,
-        TextAlign::Justify => Align::Justify,
+        TextAlign::Justify | TextAlign::JustifyAll => Align::Justify,
     };
     if !hard {
         return a;
     }
     match s.text.align_last {
-        TextAlignLast::Auto if a == Align::Justify => start,
+        TextAlignLast::Auto if s.text.align == TextAlign::Justify => start,
         TextAlignLast::Auto => a,
         TextAlignLast::Start => start,
         TextAlignLast::End => end,
@@ -1790,6 +1885,17 @@ fn line_align(s: &ComputedStyle, hard: bool, rtl: bool) -> Align {
         TextAlignLast::Right => Align::Right,
         TextAlignLast::Center => Align::Center,
         TextAlignLast::Justify => Align::Justify,
+    }
+}
+
+/// Where an empty line in this block starts.
+pub(crate) fn empty_line(s: &ComputedStyle, left: f32, right: f32) -> f32 {
+    let rtl = s.text.direction == Direction::Rtl;
+    match line_align(s, true, rtl) {
+        Align::Center => (left + right) / 2.0,
+        Align::Right => right,
+        Align::Justify if rtl => right,
+        _ => left,
     }
 }
 
@@ -1812,13 +1918,12 @@ fn align_shift(a: &VerticalAlign, p: &Vert, top: f32, bottom: f32, lh: f32) -> O
 }
 
 /// Bidi reordering (rule L2) over the cells of a line.
-fn visual_order(cells: &mut [Cell], c: &InlineContent) -> Vec<usize> {
+fn visual_order(cells: &mut [Cell], c: &InlineContent, base: u8) -> Vec<usize> {
     let mut order: Vec<usize> = (0..cells.len()).collect();
     if c.levels.is_none() {
         return order;
     }
     // Box edges go with the content they enclose.
-    let base = c.rtl as u8;
     for i in (0..cells.len()).rev() {
         if cells[i].kind == ItemKind::Open {
             cells[i].level = cells.get(i + 1).map_or(base, |n| n.level);
@@ -1857,8 +1962,8 @@ impl InlineContent {
     }
 
     /// Turn a text cell into paintable fragments, one per shaped run.
-    fn text_frags(&self, q: &Cell, extra: f32, y: f32, h: f32, base: f32, out: &mut Lines) {
-        let rtl = q.level % 2 == 1;
+    fn text_frags(&self, q: &Cell, y: f32, h: f32, base: f32, out: &mut Lines) {
+        let (rtl, extra) = (q.level % 2 == 1, q.extra);
         let runs = self.runs_in(q.start, q.end);
         let mut x = q.x;
         if runs.is_empty() || q.start == q.end {

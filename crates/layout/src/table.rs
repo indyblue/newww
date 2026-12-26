@@ -508,8 +508,9 @@ impl Layouter<'_> {
                     (Some(&a), Some(&b)) => (ys[a].0, ys[b].0 + ys[b].1),
                     _ => (top + frame.top + sy, top + frame.top + sy),
                 };
+                let rel = self.relative_offset(grp, gw, None);
                 let d = &mut self.t[grp].d;
-                (d.x, d.y, d.w, d.h) = (gx, a, gw, b - a);
+                (d.x, d.y, d.w, d.h, d.rel) = (gx, a, gw, b - a, rel);
                 for r in mine {
                     let row = g.rows[r].0;
                     let rel = self.relative_offset(row, gw, None);
@@ -530,7 +531,7 @@ impl Layouter<'_> {
                     _ => 0.0,
                 };
                 let x = if rtl { xs[(c.col + c.cols).min(n) - 1].0 } else { xs[c.col].0 };
-                let rel = self.relative_offset(c.bx, cw, None);
+                let rel = self.relative_offset(c.bx, gw, None);
                 let d = &mut self.t[c.bx].d;
                 (d.x, d.y, d.rel) = (x - gx, 0.0, rel);
                 self.shift_content(c.bx, dy.max(0.0));
@@ -550,8 +551,9 @@ impl Layouter<'_> {
         let cw = self.used_width(c, w, None, w - m.w(), true);
         let out = self.sized(c, cw, None, (w, None), perform);
         if perform {
+            let rel = self.relative_offset(c, w, None);
             let d = &mut self.t[c].d;
-            (d.x, d.y, d.margin) = (m.left, y + m.top, m);
+            (d.x, d.y, d.margin, d.rel) = (m.left, y + m.top, m, rel);
         }
         out.size.height + m.h()
     }

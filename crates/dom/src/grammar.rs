@@ -545,6 +545,18 @@ impl Css for TextIndent {
     }
 }
 
+impl Css for HyphenateCharacter {
+    fn parse(p: &mut Parser, _: &Cx) -> Res<Self> {
+        if ident(p, "auto") { Ok(Self::Auto) } else { Ok(Self::String((&**p.expect_string()?).into())) }
+    }
+    fn write(&self, out: &mut String) {
+        match self {
+            Self::Auto => out.push_str("auto"),
+            Self::String(s) => write_string(out, s),
+        }
+    }
+}
+
 impl Css for TextOverflow {
     fn parse(p: &mut Parser, _: &Cx) -> Res<Self> {
         if ident(p, "clip") {

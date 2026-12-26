@@ -479,7 +479,8 @@ keywords! {
     TextRendering { Auto = "auto", OptimizeSpeed = "optimizeSpeed", OptimizeLegibility = "optimizeLegibility", GeometricPrecision = "geometricPrecision" }
     FontSmoothing { Auto = "auto", None = "none", Antialiased = "antialiased" | "grayscale", SubpixelAntialiased = "subpixel-antialiased" }
     TextAlign {
-        Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify", MatchParent = "match-parent",
+        Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify", JustifyAll = "justify-all",
+        MatchParent = "match-parent",
         WebkitLeft = "-webkit-left", WebkitRight = "-webkit-right", WebkitCenter = "-webkit-center",
     }
     TextAlignLast { Auto = "auto", Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify" }
@@ -561,6 +562,13 @@ pub struct TextIndent {
     pub length: LengthPercentage,
     pub hanging: bool,
     pub each_line: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HyphenateCharacter {
+    #[default]
+    Auto,
+    String(Str),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

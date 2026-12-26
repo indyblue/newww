@@ -707,8 +707,14 @@ impl Layouter<'_> {
             let here = if at_top { y } else { y + pending.resolve() };
             if self.t[c].abspos() {
                 if perform {
+                    let (mut x0, mut x1) = (0.0, w);
+                    if self.t[c].style.layout.was_inline {
+                        let (left, right) = bfc.band(by + here, 0.0, bx, bx + w);
+                        x0 = crate::inline::empty_line(&self.t[id].style, left - bx, right - bx);
+                        x1 = x0;
+                    }
                     let d = &mut self.t[c].d;
-                    d.static_x = StaticAxis { start: off.0, end: off.0 + w, align: if rtl { StaticAlign::End } else { StaticAlign::Start } };
+                    d.static_x = StaticAxis { start: off.0 + x0, end: off.0 + x1, align: if rtl { StaticAlign::End } else { StaticAlign::Start } };
                     d.static_y = StaticAxis { start: off.1 + here, end: off.1 + here, align: StaticAlign::Start };
                 }
                 continue;

@@ -370,13 +370,13 @@ impl LayoutEngine {
         id.map_or((0.0, 0.0), |i| self.scene(doc).geo[i.ix()].scroll)
     }
 
-    /// How far `node` can scroll by user input: (horizontal, vertical).
-    pub fn scroll_range(&self, doc: &Document, node: NodeId) -> (f32, f32) {
+    /// How far `node` scrolls by user input or by scripts: (horizontal, vertical).
+    pub fn scroll_range(&self, doc: &Document, node: NodeId, user: bool) -> (f32, f32) {
         let root = Some(node) == doc.document_element();
         let id = if root { Some(BoxId::ROOT) } else { self.tree.by_node.get(&node).copied() };
         let Some(b) = id.map(|i| &self.tree[i]) else { return (0.0, 0.0) };
         let (ox, oy) = if root { self.tree.viewport_overflow } else { (b.style.layout.overflow_x, b.style.layout.overflow_y) };
-        let ok = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
+        let ok = |o| matches!(o, Overflow::Auto | Overflow::Scroll) || !user && o == Overflow::Hidden;
         let c = self.client_box(doc, node);
         (if ok(ox) { (b.d.scroll_w - c.w).max(0.0) } else { 0.0 }, if ok(oy) { (b.d.scroll_h - c.h).max(0.0) } else { 0.0 })
     }

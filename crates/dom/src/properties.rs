@@ -125,6 +125,7 @@ longhands! {
     OverflowWrap "overflow-wrap" text.overflow_wrap: K<crate::values::OverflowWrap>;
     LineBreak "line-break" text.line_break: K<crate::values::LineBreak>;
     Hyphens "hyphens" text.hyphens: K<crate::values::Hyphens>;
+    HyphenateCharacter "hyphenate-character" text.hyphenate_character: K<crate::values::HyphenateCharacter>;
     TabSize "tab-size" text.tab_size: K<crate::values::TabSize>;
     TextOrientation "text-orientation" text.orientation: K<crate::values::TextOrientation>;
     TextShadow "text-shadow" text.shadow: Shadows<false>;

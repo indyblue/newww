@@ -276,7 +276,7 @@ impl Scene {
             Rect { x: 0.0, y: 0.0, w: viewport.0, h: viewport.1 }
         } else {
             let (g, d) = (self.geo[scroller.ix()], &t[scroller].d);
-            geometry::inset(Rect { x: g.x, y: g.y, w: d.w, h: d.h }, &d.border)
+            geometry::inset(Rect { x: g.x, y: g.y, w: d.w, h: d.h }, &d.border.plus(&d.padding))
         };
         let mut around = b.container;
         // Parts of a table stay in the whole of it.
@@ -299,7 +299,13 @@ impl Scene {
             }
             p - pos
         };
-        let m = b.d.margin;
+        let (mut m, own) = (b.d.margin, &b.style.layout.margin);
+        // Automatic margins may shrink.
+        for (m, own) in [(&mut m.left, &own.left), (&mut m.right, &own.right), (&mut m.top, &own.top), (&mut m.bottom, &own.bottom)] {
+            if own.is_auto() {
+                *m = 0.0;
+            }
+        }
         (
             axis(at.0, b.d.w, m.left, m.right, view.x, view.right(), area.x, area.right(), i.left.resolve(view.w), i.right.resolve(view.w)),
             axis(at.1, b.d.h, m.top, m.bottom, view.y, view.bottom(), area.y, area.bottom(), i.top.resolve(view.h), i.bottom.resolve(view.h)),

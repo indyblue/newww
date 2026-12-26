@@ -36,7 +36,7 @@ impl Glide {
 impl Shared {
     /// Scrolls as a script or link asks. Without `smooth`, `scroll-behavior` decides.
     pub fn scroll_to(&self, id: NodeId, x: f32, y: f32, smooth: Option<bool>) {
-        let (now, range) = self.with_layout(|l, doc| (l.scroll_offset(doc, id), l.scroll_range(doc, id)));
+        let (now, range) = self.with_layout(|l, doc| (l.scroll_offset(doc, id), l.scroll_range(doc, id, false)));
         let (x, y) = self.snapped(id, x.clamp(0.0, range.0), y.clamp(0.0, range.1));
         let css = || self.styles.borrow().style_of(id).is_some_and(|s| s.misc.scroll_behavior == ScrollBehavior::Smooth);
         self.stop_glide(id);
@@ -109,7 +109,7 @@ impl Shared {
                 let (r, c) = (l.bounding_rect(doc, id), l.client_box(doc, id));
                 nw_gfx::Rect::new(r.x + c.x, r.y + c.y, c.w, c.h)
             };
-            let (now, range) = (l.scroll_offset(doc, id), l.scroll_range(doc, id));
+            let (now, range) = (l.scroll_offset(doc, id), l.scroll_range(doc, id, false));
             let pad = |side: &nw_dom::values::LengthPercentageAuto, size: f32| side.resolve(size).unwrap_or(0.0);
             let pads = {
                 let p = &style.misc.scroll_padding;

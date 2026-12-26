@@ -108,8 +108,8 @@ pub trait Layout {
     fn scroll_offset(&self, _doc: &Document, _node: NodeId) -> (f32, f32) {
         (0.0, 0.0)
     }
-    /// How far the user can scroll a node.
-    fn scroll_range(&self, _doc: &Document, _node: NodeId) -> (f32, f32) {
+    /// How far a node scrolls, by the user or by scripts, which also move `overflow: hidden`.
+    fn scroll_range(&self, _doc: &Document, _node: NodeId, _user: bool) -> (f32, f32) {
         (0.0, 0.0)
     }
     fn used(&self, _node: NodeId) -> Option<Used> {
@@ -346,7 +346,7 @@ impl Shared {
             let room = |at: f32, max: f32, d: f32| d > 0.0 && at < max - 0.5 || d < 0.0 && at > 0.5;
             let styles = self.styles.borrow();
             for n in doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()) {
-                let (range, at) = (l.scroll_range(doc, n), l.scroll_offset(doc, n));
+                let (range, at) = (l.scroll_range(doc, n, true), l.scroll_offset(doc, n));
                 let (x, y) = (room(at.0, range.0, dx), room(at.1, range.1, dy));
                 if x || y {
                     return Some((n, at.0 + if x { dx } else { 0.0 }, at.1 + if y { dy } else { 0.0 }));

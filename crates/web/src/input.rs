@@ -647,7 +647,7 @@ fn scrollbar(s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButto
     if kind != MouseKind::Down || button != MouseButton::Left {
         return kind != MouseKind::Move;
     }
-    let (now, range, view) = s.with_layout(|l, doc| (l.scroll_offset(doc, id), l.scroll_range(doc, id), l.client_box(doc, id)));
+    let (now, range, view) = s.with_layout(|l, doc| (l.scroll_offset(doc, id), l.scroll_range(doc, id, true), l.client_box(doc, id)));
     let (at, max, page) = if b.vertical { (now.1, range.1, view.h) } else { (now.0, range.0, view.w) };
     if b.at < b.thumb.0 || b.at > b.thumb.1 {
         let to = if b.at < b.thumb.0 { at - page * 0.875 } else { at + page * 0.875 };
