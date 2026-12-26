@@ -928,7 +928,7 @@ function finished(stream, options, cb) {
   const readable = options.readable ?? isReadableNode(stream), writable = options.writable ?? isWritableNode(stream);
   let willClose = !!st && st.autoDestroy && st.emitClose && st.closed === false && isReadableNode(stream) === readable && isWritableNode(stream) === writable;
   let wDone = w ? w.finished : stream.writableFinished ?? false, rDone = r ? r.endEmitted : stream.readableEnded ?? false;
-  const onFinish = () => { wDone = true; if (stream.destroyed) willClose = false; if (willClose && (!stream.writable || readable)) return; if (!readable || rDone) cb(); };
+  const onFinish = () => { wDone = true; if (stream.destroyed) willClose = false; if (willClose) return; if (!readable || rDone) cb(); };
   const onEnd = () => { rDone = true; if (stream.destroyed) willClose = false; if (willClose && (!stream.readable || writable)) return; if (!writable || wDone) cb(); };
   const onError = (e) => cb(e);
   const onClose = () => {

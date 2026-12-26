@@ -2,7 +2,7 @@
 const { invalidArgType } = require('internal/errors');
 const check = (s, name) => { if (typeof s !== 'string') throw invalidArgType(name, 'string', s); };
 const isWindows = native('os').platform === 'win32';
-const cwd = () => native('modules').cwd();
+const cwd = () => require('process').cwd();
 
 function normalizeParts(p, absolute, sep) {
   const out = [];
@@ -94,8 +94,9 @@ Object.assign(posix, {
       check(parts[i], `paths[${i}]`);
       if (parts[i] !== '') s = s ? `${parts[i]}/${s}` : parts[i];
     }
-    if (s[0] !== '/') s = `${cwd()}/${s}`;
-    return `/${normalizeParts(s, true, '/')}`;
+    if (s[0] !== '/') { const dir = cwd(); s = dir ? `${dir}/${s}` : s; }
+    const abs = s[0] === '/';
+    return `${abs ? '/' : ''}${normalizeParts(s, abs, '/')}` || '.';
   },
   relative(from, to) {
     check(from, 'from'); check(to, 'to');

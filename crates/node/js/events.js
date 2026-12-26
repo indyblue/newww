@@ -247,9 +247,10 @@ Object.assign(EventEmitter, {
     checkSignal(signal, 'signal');
     if (signal === undefined) throw invalidArgType('signal', 'AbortSignal', signal);
     checkFunction(f, 'listener');
-    if (signal.aborted) queueMicrotask(() => f({ type: 'abort', target: signal, currentTarget: signal }));
+    let gone = false;
+    if (signal.aborted) queueMicrotask(() => { if (!gone) f({ type: 'abort', target: signal, currentTarget: signal, isTrusted: true }); });
     else signal.addEventListener('abort', f, { once: true });
-    return { [Symbol.dispose]() { signal.removeEventListener('abort', f); } };
+    return { [Symbol.dispose]() { gone = true; signal.removeEventListener('abort', f); } };
   },
 });
 Object.defineProperty(EventEmitter, 'defaultMaxListeners', { enumerable: true, get: () => defaultMax, set: (n) => { defaultMax = count(n, 'defaultMaxListeners'); } });

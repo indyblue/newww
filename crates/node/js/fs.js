@@ -171,7 +171,7 @@ function readArgs(fd, buffer, offset, length, pos) {
 function writeArgs(fd, data, offset, length, pos) {
   fd = toFd(fd);
   // (fd, string, position, encoding)
-  if (typeof data === 'string') return ['write', [fd, Buffer.from(data, length ?? 'utf8'), position(offset)], (bytesWritten) => ({ bytesWritten, buffer: data })];
+  if (typeof data === 'string') return ['write', [fd, Buffer.from(data, String(length || 'utf8')), position(offset)], (bytesWritten) => ({ bytesWritten, buffer: data })];
   if (offset !== null && typeof offset === 'object') ({ offset, length, position: pos } = offset);
   const view = viewOf(data, ['string', 'Buffer', 'TypedArray', 'DataView']);
   offset ??= 0;
@@ -308,7 +308,7 @@ fs.exists = (p, cb) => {
   try { p = toPath(p); } catch { process.nextTick(cb, false); return; }
   n.async('exists', (e, r) => cb(!e && r === 1), p);
 };
-Object.defineProperty(fs.exists, Symbol.for('nodejs.util.promisify.custom'), { value: (p) => new Promise((r) => { fs.exists(p, r); }) });
+Object.defineProperty(fs.exists, Symbol.for('nodejs.util.promisify.custom'), { value: function exists(p) { return new Promise((r) => { fs.exists(p, r); }); } });
 fs.openAsBlob = async (p, o) => new Blob([await runPromise(ops.readFile(p))], o);
 
 // ---------------------------------------------------------------- directories

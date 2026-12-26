@@ -16,6 +16,8 @@ const warnBare = (name) => require('util').deprecate(() => {}, `Instantiating ${
 const TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const EMPTY = new Uint8Array(0);
 const reset = (message) => codedError(Error, 'ECONNRESET', message);
+/** What a response that is cut off fails with. */
+const aborted = (cause) => (cause ? Object.defineProperty(reset('aborted'), 'cause', { value: cause, writable: true, enumerable: false, configurable: true }) : reset('aborted'));
 /** Any duplex stream may stand in for a socket. */
 const endSocket = (s) => { if (s.destroySoon) s.destroySoon(); else s.end(); };
 const parseError = ([code, reason, bytesParsed], rawPacket) => codedError(Error, code, `Parse Error: ${reason}`, { reason, bytesParsed, rawPacket });
@@ -88,8 +90,9 @@ Object.defineProperties(IncomingMessage.prototype, {
   },
 });
 Object.assign(IncomingMessage.prototype, {
-  _read() { if (this._paused) { this._paused = false; this.socket?.resume(); } },
+  _read() { this._consumed = true; if (this._paused) { this._paused = false; this.socket?.resume(); } },
   _addHeaderLine(name, value, out) { addHeader(out, name, value, this.joinDuplicateHeaders); },
+  _addHeaderLines(list, n) { for (let i = 0; i < n; i += 2) this._addHeaderLine(list[i], list[i + 1], this.complete ? this.trailers : this.headers); },
   _giveUp() { this[kAbort]?.abort(); },
   _head([method, url, status, minor, raw, , upgrade]) {
     this.upgrade = upgrade;
@@ -119,8 +122,19 @@ Object.assign(IncomingMessage.prototype, {
     if (e && this.listenerCount('error') === 0) e = null;
     nextTick(cb, e);
   },
-  setTimeout(ms, cb) { if (cb) this.on('timeout', cb); this.socket.setTimeout(ms, () => this.emit('timeout')); return this; },
-  _dump() { if (!this._dumped) { this._dumped = true; this.resume(); } },
+  setTimeout(ms, cb) {
+    if (cb) this.on('timeout', cb);
+    // On a server it is told by whoever serves the connection.
+    this.socket.setTimeout(ms, this.req ? () => this.emit('timeout') : undefined);
+    return this;
+  },
+  _dump() {
+    if (this._dumped) return;
+    this._dumped = true;
+    // What is there already would go to them.
+    this.removeAllListeners('data');
+    this.resume();
+  },
 });
 
 // ---------------------------------------------------------------- OutgoingMessage
@@ -134,7 +148,13 @@ function validateHeaderValue(name, v) {
 }
 const passes = (check, ...args) => { try { check(...args); return true; } catch { return false; } };
 /** `relaxed` forbids only what could end the header, as `fetch` does. */
-const isValidHeaderValue = (v, options) => (options?.httpValidation === 'relaxed' ? v !== undefined && !/[^\x01-\x09\x0b\x0c\x0e-\xff]/.test(v) : passes(validateHeaderValue, '', v));
+function isValidHeaderValue(v, options) {
+  if (options === undefined) return passes(validateHeaderValue, '', v);
+  checkObject(options, 'options');
+  const { httpValidation = 'strict' } = options;
+  if (httpValidation !== 'strict' && httpValidation !== 'relaxed') throw invalidArgValue('options.httpValidation', httpValidation, "must be one of: 'strict', 'relaxed'");
+  return httpValidation === 'relaxed' ? v !== undefined && !/[^\x01-\x09\x0b\x0c\x0e-\xff]/.test(v) : passes(validateHeaderValue, '', v);
+}
 /** Lists are copied, so that later changes to the caller's own do nothing. */
 const ownValue = (v) => (Array.isArray(v) ? [...v] : v);
 const sent = (what) => codedError(Error, 'ERR_HTTP_HEADERS_SENT', `Cannot ${what} headers after they are sent to the client`);
@@ -196,8 +216,9 @@ Object.assign(OutgoingMessage.prototype, {
   },
   getHeader(name) { checkString(name, 'name'); return this._fields.get(name.toLowerCase())?.[1]; },
   getHeaders() { const o = { __proto__: null }; for (const [k, [, v]] of this._fields) o[k] = v; return o; },
-  getHeaderNames() { return [...this._fields.keys()]; },
-  getRawHeaderNames() { return [...this._fields.values()].map((x) => x[0]); },
+  // In the order that the keys of an object have.
+  getHeaderNames() { return Object.keys(this.getHeaders()); },
+  getRawHeaderNames() { return this.getHeaderNames().map((k) => this._fields.get(k)[0]); },
   hasHeader(name) { checkString(name, 'name'); return this._fields.has(name.toLowerCase()); },
   removeHeader(name) {
     checkString(name, 'name');
@@ -269,12 +290,14 @@ Object.assign(OutgoingMessage.prototype, {
   },
   _headBytes() { this._headSent = true; return Buffer.from(this._header ?? '', 'latin1'); },
   _withSocket(f) {
-    if (this.socket) f(); else if (this._waiting) { const g = this._waiting; this._waiting = () => { g(); f(); }; } else this._waiting = f;
+    if (this._waiting) { const g = this._waiting; this._waiting = () => { g(); f(); }; } else if (this.socket) f(); else this._waiting = f;
   },
   _put(b, cb) {
     const { socket } = this;
     if (socket.destroyed) { cb(); return; }
     this._inflight++;
+    // What is written in one go is sent in one go.
+    if (!this._corked && socket.cork) { this._corked = true; socket.cork(); nextTick(() => { this._corked = false; socket.uncork(); }); }
     const ok = socket.write(b, () => { if (--this._inflight === 0 && this._idle) { const f = this._idle; this._idle = null; f(); } });
     if (ok !== false || typeof socket.once !== 'function') { cb(); return; }
     const done = () => { socket.removeListener('drain', done); socket.removeListener('close', done); cb(); };
@@ -360,6 +383,9 @@ const mismatch = () => codedError(Error, 'ERR_HTTP_CONTENT_LENGTH_MISMATCH', "Re
 Object.defineProperties(OutgoingMessage.prototype, {
   headersSent: { configurable: true, enumerable: true, get() { return !!this._header; } },
   finished: { configurable: true, get() { return this.writableEnded; }, set() {} },
+  /** Always, as it has been from the start. `writableEnded` tells more. */
+  writable: { configurable: true, get() { return true; }, set() {} },
+  outputSize: { configurable: true, get() { return this.writableLength; } },
   connection: { configurable: true, get() { return this.socket; }, set(v) { this.socket = v; } },
 });
 
@@ -495,7 +521,7 @@ function serve(socket) {
     const taken = (req && !req.complete && req.emit('timeout', socket)) | (c.res && c.res.emit('timeout', socket)) | server.emit('timeout', socket);
     if (!taken) socket.destroy();
   };
-  if (server.timeout) socket.setTimeout(server.timeout);
+  if (server.timeout) socket.setTimeout?.(server.timeout);
   /** Requests may not take for ever to arrive. */
   function check(now) {
     const { requestTimeout, headersTimeout } = server, inBody = req && !req.complete;
@@ -520,13 +546,15 @@ function serve(socket) {
   };
   const listeners = [['data', onData], ['end', onEnd], ['error', onError], ['close', onClose], ['timeout', onTimeout]];
   for (const [ev, f] of listeners) socket.on(ev, f);
+  socket.setEncoding = () => { throw codedError(Error, 'ERR_HTTP_SOCKET_ENCODING', 'Changing the socket encoding is not allowed per RFC7230 Section 3.'); };
 
   function detach() {
     detached = true;
     socket.parser = null;
+    delete socket.setEncoding;
     server._open.delete(c);
     for (const [ev, f] of listeners) socket.removeListener(ev, f);
-    socket.setTimeout(0);
+    socket.setTimeout?.(0);
     socket.pause();
     socket._readableState.flowing = null;
     socket._readableState.paused = null;
@@ -616,9 +644,9 @@ function serve(socket) {
     c.started = at < events.length;
     res.detachSocket(socket);
     // What the handler did not read has to go, to get to the next request.
-    if (!req.readableEnded) req._dump();
+    if (!req.readableEnded) { if (req._consumed) req.resume(); else req._dump(); }
     if (res._last || (over && !more()) || server._closing) { endSocket(socket); return; }
-    if (server.timeout) socket.setTimeout(server.timeout);
+    if (server.timeout) socket.setTimeout?.(server.timeout);
     if (server.keepAliveTimeout && !c.started) idle = setTimeout(() => { if (!c.started) endSocket(socket); }, server.keepAliveTimeout + 1000).unref();
     nextTick(() => { if (!socket.destroyed && !detached) { drain(); if (!c.res) socket.resume(); } });
   }
@@ -684,10 +712,11 @@ Object.assign(Agent.prototype, {
     if (options.socketPath) options.path = options.socketPath;
     this._serverName(options, req);
     const name = this.getName(options), free = this.freeSockets[name];
-    let socket;
-    while (free?.length && (!socket || socket.destroyed)) socket = this.scheduling === 'fifo' ? free.shift() : free.pop();
-    if (free && !free.length) delete this.freeSockets[name];
-    if (socket && !socket.destroyed) {
+    // Who checks the server in another way has to do so on a connection of its own.
+    const fits = (s) => !s.destroyed && s._checkIdentity === options.checkServerIdentity;
+    const socket = this.scheduling === 'fifo' ? free?.find(fits) : free?.findLast(fits);
+    if (socket) {
+      drop(this.freeSockets, name, socket);
       this.reuseSocket(socket, req);
       (this.sockets[name] ??= []).push(socket);
       this._assign(req, socket);
@@ -714,6 +743,7 @@ Object.assign(Agent.prototype, {
       if (called) return;
       called = true;
       if (e) { cb(e); return; }
+      s._checkIdentity = options.checkServerIdentity;
       (this.sockets[name] ??= []).push(s);
       const onFree = () => this.emit('free', s, options);
       const onClose = () => this.removeSocket(s, options);
@@ -783,7 +813,7 @@ function ClientRequest(input, options, cb) {
   const protocol = options.protocol || fallback.protocol, expected = agent?.protocol || fallback.protocol;
   if (options.path) options.path = checkPath(String(options.path));
   if (protocol !== expected) throw codedError(TypeError, 'ERR_INVALID_PROTOCOL', `Protocol "${protocol}" not supported. Expected "${expected}"`);
-  const defaultPort = options.defaultPort || agent?.defaultPort || fallback.defaultPort;
+  const defaultPort = options.defaultPort || agent?.defaultPort;
   options.port = options.port || defaultPort || 80;
   for (const k of ['hostname', 'host']) if (options[k] != null && typeof options[k] !== 'string') throw invalidArgType(`options.${k}`, ['string', 'undefined', 'null'], options[k]);
   const host = (options.host = options.hostname || options.host || 'localhost');
@@ -820,17 +850,17 @@ function ClientRequest(input, options, cb) {
   if (given) checkString(options.headers[given], 'options.headers.host');
   if (list) for (const [k, v] of list) this.appendHeader(k, v);
   else if (options.headers) for (const k of Object.keys(options.headers)) this.setHeader(k, options.headers[k]);
-  if (host && !list && !this.hasHeader('host') && (options.setHost ?? defaults)) {
+  if (host && !list && !this.hasHeader('host') && (options.setHost === undefined ? defaults : options.setHost)) {
     let h = net.isIPv6(host) ? `[${host}]` : host;
     if (+options.port !== defaultPort) h += `:${options.port}`;
     // With CONNECT it is about the server behind the one that is asked.
     this.setHeader('Host', this.method === 'CONNECT' && options.path ? options.path : h);
   }
-  if (options.auth && !this.hasHeader('authorization')) this.setHeader('Authorization', `Basic ${Buffer.from(options.auth).toString('base64')}`);
+  if (options.auth && !list && !this.hasHeader('authorization')) this.setHeader('Authorization', `Basic ${Buffer.from(options.auth).toString('base64')}`);
   if (list) {
     // Sent before it is known whether there is a body.
     this._noFraming = !this.useChunkedEncodingByDefault;
-    this._storeHeader(this._first(), this.hasHeader('authorization') ? this._fields.values() : list);
+    this._storeHeader(this._first(), list);
   }
   if (this.hasHeader('expect')) nextTick(() => { if (!this._header && !this.destroyed) this.flushHeaders(); });
   if (options.signal) require('stream').addAbortSignal(options.signal, this);
@@ -859,7 +889,7 @@ Object.assign(ClientRequest.prototype, {
     if (socket && !socket.listeners('error').includes(ignore)) socket.on('error', ignore);
     nextTick(() => {
       if (this.destroyed || e) {
-        if (socket) { if (this.agent && !e) socket.emit('free'); else socket.destroy(e); }
+        if (socket) { if (this.agent && !e) { socket._httpMessage = this; socket.emit('free'); } else socket.destroy(e); }
         if (!this.destroyed) this.destroy(e);
         return;
       }
@@ -902,12 +932,12 @@ Object.assign(ClientRequest.prototype, {
     const fail = (e) => {
       req._failed = true;
       for (const [ev, f] of listeners) if (ev !== 'close') socket.removeListener(ev, f);
-      if (res && !res.complete) res.destroy(e); else if (!res) req.destroy(e);
+      if (!res) req.destroy(e); else if (!res.complete) res.destroy(e); else if (!req.destroyed) req.emit('error', e);
       socket.destroy();
     };
     const onData = (b) => run(n.feed(parser, b, req.method), b);
     const onEnd = () => { run(n.finish(parser).filter((_, i, a) => a[i - (i % 2)] !== 4)); if (!req._released) onClose(); };
-    const onError = (e) => { if (res && !res.complete) res.destroy(e); if (!req.destroyed) req.destroy(e); };
+    const onError = (e) => { if (res && !res.complete) res.destroy(aborted(e)); if (!req.destroyed) req.destroy(e); };
     const onClose = () => {
       if (!res) { if (!req.destroyed) req.destroy(reset('socket hang up')); }
       else if (!res.complete) {
@@ -917,7 +947,8 @@ Object.assign(ClientRequest.prototype, {
         res.destroy(reset('aborted'));
       } else if (!req._ended) release(res);
     };
-    const onTimeout = () => req.emit('timeout');
+    const onTimeout = () => { socket.removeListener('timeout', onTimeout); req.emit('timeout'); };
+    this.timeoutCb = onTimeout;
     const listeners = [['data', onData], ['end', onEnd], ['error', onError], ['close', onClose], ['timeout', onTimeout]];
     const detach = () => {
       req._released = true;
@@ -947,7 +978,7 @@ Object.assign(ClientRequest.prototype, {
         // The answer may come before the request is all sent.
         if (!req.writableFinished) { req.once('finish', () => release(res)); return; }
         detach();
-        socket.setTimeout(0);
+        socket.setTimeout?.(0);
         // Notices when the server hangs up. Whatever else it says now belongs to no request.
         socket._pooled = true;
         socket.resume();
@@ -966,7 +997,8 @@ Object.assign(ClientRequest.prototype, {
     socket._pooled = false;
     socket.parser = parser;
     for (const [ev, f] of listeners) socket.on(ev, f);
-    if (this.timeout) socket.setTimeout(this.timeout);
+    if (this.timeout) socket.setTimeout?.(this.timeout);
+    this.socket = socket;
     this.emit('socket', socket);
     if (this.destroyed) return;
     this._setSocket(socket);
@@ -976,8 +1008,8 @@ Object.assign(ClientRequest.prototype, {
     const { socket } = this;
     if (!this._ended) {
       this._ended = true;
-      if (this.res?.complete) e = null;
-      else if (this.res) this.res.destroy(e ?? reset('aborted'));
+      if (this.res?.complete) { e = null; this.res._dump(); }
+      else if (this.res) this.res.destroy(aborted(e));
       // Giving up before there is a connection is no error.
       else if (!this.aborted || socket) e ??= reset('socket hang up');
       if (socket && !socket.destroyed) socket.destroy(this._failed ? undefined : e);

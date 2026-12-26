@@ -22,10 +22,10 @@ pub(crate) fn options(args: &mut Vec<String>) -> Result<Options, String> {
     let mut o = Options::default();
     let mut args_left = args.drain(..).peekable();
     while let Some(a) = args_left.next_if(|a| a.starts_with('-') && a != "-") {
-        o.all.push(a.clone());
         if a == "--" {
             break;
         }
+        o.all.push(a.clone());
         let (name, inline) = a.split_once('=').map_or((&*a, None), |(n, v)| (n, Some(v.to_owned())));
         let evaluates = matches!(name, "-e" | "--eval" | "-p" | "--print" | "-pe");
         let value = inline.or_else(|| {
