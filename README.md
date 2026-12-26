@@ -25,7 +25,7 @@ app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFi
 
 Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell` and `screen`. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it.
 
-- `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run.
+- `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `--prod` leaves out `devDependencies`, and `electron` is always skipped.
 - `newww types` writes `newww.d.ts` for editors.
 - `newww package <app>` makes a folder that runs on machines without newww.
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
