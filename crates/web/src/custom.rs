@@ -254,6 +254,11 @@ impl Shared {
         if name.ns.is_empty() {
             if name.local.starts_with("on") {
                 self.handler_attribute(ctx, id, &name.local, new);
+            } else if &*name.local == "open" && old.is_some() != new.is_some() && self.doc().element(id).is_some_and(|e| e.is("details")) {
+                self.toggled(ctx, id, new.is_some());
+                if new.is_some() {
+                    self.close_other_details(ctx, id);
+                }
             } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type" | "srcdoc") {
                 let tag = self.doc().element(id).map(|e| e.local_name().to_string()).unwrap_or_default();
                 match &*tag {
@@ -264,6 +269,21 @@ impl Shared {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+impl Shared {
+    /// Only one `<details>` of a name is open at a time.
+    fn close_other_details(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        let others: Vec<_> = {
+            let doc = self.doc();
+            let Some(name) = doc.attr(id, "name").filter(|n| !n.is_empty()) else { return };
+            let same = |&n: &NodeId| n != id && doc.element(n).is_some_and(|e| e.is("details") && e.has_attr("open") && e.attr("name") == Some(name));
+            doc.descendants(doc.root_of(id)).filter(same).collect()
+        };
+        for n in others {
+            self.set_attr(ctx, n, "open", None);
         }
     }
 }

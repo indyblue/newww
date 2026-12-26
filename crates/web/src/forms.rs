@@ -167,9 +167,7 @@ impl Shared {
                 return Err(exception(ctx, "InvalidStateError", "This input element accepts a filename, which may only be set to the empty string."));
             }
         } else if select {
-            let options = self.doc().options(id);
-            let index = options.iter().position(|&o| self.doc().value(o) == v);
-            self.select_index(id, index);
+            self.doc_mut().set_value(id, &v);
         } else if live {
             self.doc_mut().set_value(id, &v);
             self.forget_edits(id);
@@ -182,11 +180,8 @@ impl Shared {
 
     /// Makes one option of a `<select>` the only selected one.
     pub fn select_index(&self, select: NodeId, index: Option<usize>) {
-        let mut doc = self.doc_mut();
-        for (i, o) in doc.options(select).into_iter().enumerate() {
-            doc.set_checked(o, Some(i) == index);
-        }
-        doc.mark_boxes_dirty(select);
+        let option = index.and_then(|i| self.doc().options(select).get(i).copied());
+        self.doc_mut().select_option(select, option);
         self.version.set(self.version.get() + 1);
     }
 
@@ -209,6 +204,10 @@ pub fn reset(ctx: &mut Context, s: &Rc<Shared>, form: NodeId) {
         s.reset_form(form);
         let all = controls(&s.doc(), form);
         for c in all {
+            let text = s.existing(c).and_then(|o| o.host::<NodeHost>()?.extra().default_value.take());
+            if let Some(text) = text {
+                s.set_text_content(ctx, c, &text);
+            }
             crate::shadow::form_callback(ctx, s, c, "formResetCallback", &[]);
         }
     }
@@ -260,7 +259,11 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
             match ty {
                 "checkbox" if !checked(id) => fail(0, "Please check this box if you want to proceed.".into()),
                 "checkbox" => {}
-                "select-one" | "select-multiple" if value.is_empty() => fail(0, "Please select an item in the list.".into()),
+                "select-one" | "select-multiple" => {
+                    if doc.selected_options(id).iter().all(|&o| doc.is_placeholder(id, o)) {
+                        fail(0, "Please select an item in the list.".into());
+                    }
+                }
                 _ if value.is_empty() && is_mutable(&doc, id) => fail(0, "Please fill out this field.".into()),
                 _ => {}
             }
@@ -431,14 +434,12 @@ pub fn entries(s: &Shared, form: NodeId, submitter: Option<NodeId>) -> Vec<(Stri
         }
         let Some(name) = name else { continue };
         if e.is("select") {
-            let selected: Vec<_> = if e.has_attr("multiple") {
-                doc.options(c).into_iter().filter(|&o| doc.element(o).unwrap().state().contains(ElementState::CHECKED)).collect()
-            } else {
-                doc.selected_option(c).into_iter().collect()
-            };
-            out.extend(selected.into_iter().filter(|&o| !doc.is_disabled(o)).map(|o| (name.to_owned(), doc.value(o))));
+            out.extend(doc.selected_options(c).into_iter().filter(|&o| !doc.is_disabled(o)).map(|o| (name.to_owned(), doc.value(o))));
         } else {
             out.push((name.to_owned(), s.value(c)));
+            if let Some(name) = e.attr("dirname").filter(|n| !n.is_empty() && (e.is("textarea") || has_selection(e) || matches!(ty, "email" | "hidden"))) {
+                out.push((name.to_owned(), if doc.is_rtl(c) { "rtl" } else { "ltr" }.to_owned()));
+            }
         }
     }
     out
@@ -572,8 +573,18 @@ fn get_form(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let form = h.s.doc().form_owner(h.id);
     Ok(node_value(&h.s, form))
 }
+fn form_of(ctx: &mut Context, this: &Value, control: fn(&Document, NodeId) -> Option<NodeId>) -> R {
+    let h = this_element(ctx, this)?;
+    let doc = h.s.doc();
+    let form = control(&doc, h.id).and_then(|c| doc.form_owner(c));
+    drop(doc);
+    Ok(node_value(&h.s, form))
+}
 fn get_labels(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
+    if control_type(h.s.doc().element(h.id).unwrap()) == "hidden" {
+        return Ok(Value::Null);
+    }
     Ok(collection::live(&h.s, this, Query::Labels).into())
 }
 fn get_state(ctx: &mut Context, this: &Value, bit: ElementState) -> R {
@@ -604,6 +615,11 @@ fn set_selection(ctx: &mut Context, h: &NodeHost, start: u32, end: u32, dir: Sel
     h.s.doc_mut().set_selection(h.id, start.min(end), end, dir);
     if selection(h) != Some(old) {
         h.s.selection_changed(ctx, Some(h.id));
+        let o = h.s.wrap(h.id);
+        nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| {
+            fire(ctx, &o, "Event", "select", BUBBLE, &[]);
+            Ok(())
+        });
     }
     Ok(())
 }
@@ -690,12 +706,7 @@ fn date_object(ctx: &mut Context, n: f64) -> R {
 fn selected_index(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     let doc = h.s.doc();
-    let i = if doc.element(h.id).unwrap().has_attr("multiple") {
-        doc.options(h.id).iter().position(|&o| doc.element(o).unwrap().state().contains(ElementState::CHECKED))
-    } else {
-        let selected = doc.selected_option(h.id);
-        doc.options(h.id).iter().position(|&o| Some(o) == selected)
-    };
+    let i = doc.selected_option(h.id).and_then(|s| doc.options(h.id).iter().position(|&o| o == s));
     Ok(i.map_or(Value::Int(-1), Value::from))
 }
 fn options(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
@@ -845,9 +856,13 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     for p in [&textarea, &select, &fieldset, &output] {
         getters(ctx, p, &[("type", get_type)]);
     }
-    for p in [&input, &textarea, &select, &button, &output, &fieldset, &label, &option, &s.proto("HTMLLegendElement"), &s.proto("HTMLObjectElement")] {
+    for p in [&input, &textarea, &select, &button, &output, &fieldset, &s.proto("HTMLObjectElement")] {
         getters(ctx, p, &[("form", get_form)]);
     }
+    // These belong to the form of another element.
+    getters(ctx, &label, &[("form", |ctx, this, _| form_of(ctx, this, labeled_control))]);
+    getters(ctx, &option, &[("form", |ctx, this, _| form_of(ctx, this, owner_select))]);
+    getters(ctx, &s.proto("HTMLLegendElement"), &[("form", |ctx, this, _| form_of(ctx, this, |doc, id| doc.parent(id).filter(|&p| doc.element(p).is_some_and(|e| e.is("fieldset")))))]);
     for p in [&input, &textarea, &select, &button, &output, &s.proto("HTMLProgressElement"), &s.proto("HTMLMeterElement")] {
         getters(ctx, p, &[("labels", get_labels)]);
     }
@@ -874,7 +889,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("list", |ctx, this, _| {
                 let h = this_element(ctx, this)?;
                 let list = h.s.attr(h.id, "list").and_then(|l| h.s.doc().element_by_id_near(h.id, &l));
-                Ok(node_value(&h.s, list))
+                Ok(node_value(&h.s, list.filter(|&l| h.s.doc().element(l).is_some_and(|e| e.is("datalist")))))
             }),
         ],
     );
@@ -966,7 +981,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                     let h = this_element(ctx, this)?;
                     if selection(h).is_some() {
                         set_selection(ctx, h, 0, u32::MAX, SelectionDirection::None)?;
-                        fire(ctx, this.as_object().unwrap(), "Event", "select", BUBBLE, &[]);
                     }
                     Ok(U)
                 }),
@@ -1120,7 +1134,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 "label",
                 |ctx, this, _| {
                     let h = this_element(ctx, this)?;
-                    match h.s.attr(h.id, "label").filter(|l| !l.is_empty()) {
+                    match h.s.attr(h.id, "label") {
                         Some(l) => Ok(js_str(&l)),
                         None => ctx.get_v(this, "text"),
                     }
@@ -1137,10 +1151,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 |ctx, this, _| {
                     let h = this_element(ctx, this)?;
                     let doc = h.s.doc();
-                    if doc.element(h.id).unwrap().state().contains(ElementState::CHECKED) {
-                        return Ok(true.into());
-                    }
-                    Ok(owner_select(&doc, h.id).is_some_and(|s| doc.selected_option(s) == Some(h.id)).into())
+                    let checked = || doc.element(h.id).unwrap().state().contains(ElementState::CHECKED);
+                    Ok(owner_select(&doc, h.id).map_or_else(checked, |s| doc.selected_options(s).contains(&h.id)).into())
                 },
                 |ctx, this, args| {
                     let h = this_element(ctx, this)?;
@@ -1215,6 +1227,10 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("requestSubmit", 0, |ctx, this, args| {
                 let h = this_element(ctx, this)?;
                 let by = opt_node_arg(ctx, args, 0)?;
+                let submits = |b: NodeId| h.s.doc().element(b).is_some_and(|e| matches!(control_type(e), "submit" | "image"));
+                if by.is_some_and(|b| !submits(b)) {
+                    return Err(ctx.type_error("The specified element is not a submit button."));
+                }
                 if by.is_some_and(|b| h.s.doc().form_owner(b) != Some(h.id)) {
                     return Err(exception(ctx, "NotFoundError", "The specified element is not owned by this form element."));
                 }
@@ -1251,16 +1267,44 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     accessors(
         ctx,
         &output,
-        &[(
-            "value",
-            |ctx, this, _| ctx.get_v(this, "textContent"),
-            |ctx, this, args| {
-                let v = string(ctx, args.at(0))?;
-                let h = this_element(ctx, this)?;
-                h.s.set_text_content(ctx, h.id, &v);
-                Ok(U)
-            },
-        )],
+        &[
+            (
+                "value",
+                |ctx, this, _| ctx.get_v(this, "textContent"),
+                |ctx, this, args| {
+                    let v = string(ctx, args.at(0))?;
+                    let h = this_element(ctx, this)?;
+                    let text = h.s.doc().text_content(h.id);
+                    h.extra().default_value.get_or_insert(text);
+                    h.s.set_text_content(ctx, h.id, &v);
+                    Ok(U)
+                },
+            ),
+            (
+                "defaultValue",
+                |ctx, this, _| {
+                    let h = this_element(ctx, this)?;
+                    let own = h.extra().default_value.clone();
+                    Ok(js_str(&own.unwrap_or_else(|| h.s.doc().text_content(h.id))))
+                },
+                |ctx, this, args| {
+                    let v = string(ctx, args.at(0))?;
+                    let h = this_element(ctx, this)?;
+                    if h.extra().default_value.is_some() {
+                        h.extra().default_value = Some(v);
+                    } else {
+                        h.s.set_text_content(ctx, h.id, &v);
+                    }
+                    Ok(U)
+                },
+            ),
+            ("htmlFor", |ctx, this, _| crate::element::token_list(ctx, this, "for"), |ctx, this, args| crate::element::set_from(ctx, this, args, "for")),
+        ],
+    );
+    getters(
+        ctx,
+        &s.proto("HTMLDataListElement"),
+        &[("options", |ctx, this, _| Ok(collection::live(&this_element(ctx, this)?.s, this, Query::Options).into()))],
     );
     let progress = s.proto("HTMLProgressElement");
     crate::reflect::define(ctx, &progress, "f:max~1");

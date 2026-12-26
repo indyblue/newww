@@ -154,7 +154,8 @@ pub enum SelectionDirection {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormControl {
     pub value: String,
-    /// The value no longer follows the `value` attribute / text content.
+    /// The value no longer follows the `value` attribute / text content. On a `<select>`: no
+    /// option is selected, and that is on purpose.
     pub dirty: bool,
     /// The user changed it last.
     pub edited: bool,

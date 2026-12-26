@@ -683,6 +683,10 @@ fn dialog_show(ctx: &mut Context, this: &Value, modal: bool) -> R {
     if modal && !h.s.doc().is_connected(h.id) {
         return Err(exception(ctx, "InvalidStateError", "The element is not in a Document."));
     }
+    if !h.s.before_toggle(ctx, h.id, true) || h.s.attr(h.id, "open").is_some() {
+        return Ok(U);
+    }
+    h.s.toggled(ctx, h.id, true);
     h.s.set_attr(ctx, h.id, "open", Some(""));
     h.s.doc_mut().set_state(h.id, nw_dom::ElementState::MODAL, modal);
     h.s.dialog_opened(ctx, h.id);

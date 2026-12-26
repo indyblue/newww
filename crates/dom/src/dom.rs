@@ -914,6 +914,13 @@ impl Document {
                 let relevant = if name.local == local_name!("checked") { e.is("input") } else { e.is("option") };
                 if relevant && !e.state.contains(ElementState::CHECKED_DIRTY) {
                     self.set_state(id, ElementState::CHECKED, value.is_some());
+                    let single = |n: &NodeId| self.element(*n).is_some_and(|e| e.is("select") && !e.has_attr("multiple"));
+                    let select = self.ancestors_or_self(id).find(single).filter(|_| value.is_some());
+                    if let Some(select) = select {
+                        for o in self.options(select).into_iter().filter(|&o| o != id) {
+                            self.set_state(o, ElementState::CHECKED, false);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1138,25 +1145,40 @@ impl Document {
         self.elements_below(select, |e| e.is("option"))
     }
 
-    /// The selected option, or the first enabled one for a drop-down.
-    pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+    /// At most one unless there may be several. A drop-down selects its first enabled option by itself.
+    pub fn selected_options(&self, select: NodeId) -> Vec<NodeId> {
+        let Some(e) = self.element(select) else { return Vec::new() };
         let options = self.options(select);
-        let selected = options.iter().rev().find(|&&o| self.element(o).unwrap().state.contains(ElementState::CHECKED));
-        if selected.is_some() || self.element(select)?.has_attr("multiple") {
-            return selected.copied();
+        let mut selected = options.iter().copied().filter(|&o| self.element(o).unwrap().state.contains(ElementState::CHECKED));
+        if e.has_attr("multiple") {
+            return selected.collect();
         }
-        options.iter().find(|&&o| !self.element(o).unwrap().has_attr("disabled")).copied()
+        let blank = !is_drop_down(e) || e.form.as_ref().is_some_and(|f| f.dirty);
+        let first = || options.iter().copied().find(|&o| !blank && !self.is_disabled(o));
+        selected.next_back().or_else(first).into_iter().collect()
+    }
+    pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+        self.selected_options(select).first().copied()
+    }
+    /// Makes one option of a `<select>` the only selected one, or none.
+    pub fn select_option(&mut self, select: NodeId, option: Option<NodeId>) {
+        for o in self.options(select) {
+            self.set_checked(o, Some(o) == option);
+        }
+        self.element_mut(select).form.get_or_insert_default().dirty = option.is_none();
+        self.mark_boxes_dirty(select);
+    }
+    /// The first option if it only says that something is to be chosen.
+    pub fn is_placeholder(&self, select: NodeId, option: NodeId) -> bool {
+        let single = self.element(select).is_some_and(|e| !e.has_attr("multiple") && is_drop_down(e));
+        single && self.options(select).first() == Some(&option) && self.value(option).is_empty() && self.parent(option) == Some(select)
     }
 
     /// Set a control's value and mark it dirty. The caret moves to the end if it changed.
     pub fn set_value(&mut self, id: NodeId, value: &str) {
         if self.element(id).is_some_and(|e| e.is("select")) {
-            for o in self.options(id) {
-                let on = self.value(o) == value;
-                self.set_checked(o, on);
-            }
-            self.mark_boxes_dirty(id);
-            return;
+            let option = self.options(id).into_iter().find(|&o| self.value(o) == value);
+            return self.select_option(id, option);
         }
         let old = self.value(id);
         let form = self.element_mut(id).form.get_or_insert_default();
@@ -1427,6 +1449,11 @@ impl Document {
     pub fn node_count(&self) -> usize {
         self.slots.len() - self.free.len()
     }
+}
+
+/// Whether a `<select>` shows one option at a time.
+fn is_drop_down(e: &Element) -> bool {
+    e.attr("size").and_then(|s| s.trim().parse::<u32>().ok()).is_none_or(|n| n <= 1)
 }
 
 /// Attributes that layout reads directly rather than through CSS.
