@@ -2012,7 +2012,7 @@ impl Compiler<'_> {
         self.debug_stop(StatementKind::Entry, 0);
     }
     fn finish_synthetic(&mut self, name: JsStr, span: Span) -> Res<u32> {
-        let (code, _, _) = self.finish(name, 0, span)?;
+        let (code, _) = self.finish(name, 0, span)?;
         let f = self.f();
         f.children.push(code);
         Ok(f.children.len() as u32 - 1)
