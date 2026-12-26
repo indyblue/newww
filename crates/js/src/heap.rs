@@ -159,7 +159,7 @@ thread_local! {
         objects: RefCell::new(Registry { all: Vec::new(), old: Vec::new(), free: Vec::new() }),
         live: Cell::new(0),
         young_at: Cell::new(YOUNG_MIN),
-        full_at: Cell::new(YOUNG_MIN),
+        full_at: Cell::new(YOUNG_MIN * 4),
         old: Cell::new(0),
         idle: Cell::new(false),
         epoch: Cell::new(0),
@@ -497,11 +497,11 @@ fn collect_some(all: bool) {
     HEAP.with(|h| {
         let live = h.live.get();
         h.old.set(live);
-        h.young_at.set(live + if h.idle.get() { live.max(YOUNG_MIN * 2) } else { (live / 2).max(YOUNG_MIN) });
+        // Reference counts free the rest, so look less often when there are few cycles.
+        let few = found < seen / 8;
+        h.young_at.set(live + if few || h.idle.get() { live.max(YOUNG_MIN * 2) } else { (live / 2).max(YOUNG_MIN) });
         if all {
-            // Reference counts free the rest, so look less often when there are few cycles.
-            let growth = if found < seen / 8 { 4 } else { 2 };
-            h.full_at.set((live * growth).max(YOUNG_MIN * 2));
+            h.full_at.set((live * if few { 4 } else { 2 }).max(YOUNG_MIN * 2));
         }
         h.collecting.set(false);
     });
