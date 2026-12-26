@@ -50,7 +50,13 @@ fn main() {
     let body = doc.body().unwrap();
     let li = doc.get_elements_by_tag_name(body, "li")[250];
     // For attaching a profiler.
-    while std::env::var_os("LOOP").is_some() {
+    while let Ok(what) = std::env::var("LOOP") {
+        if what == "dark" {
+            let on = doc.attr(body, "class") == Some("dark");
+            doc.set_attribute(body, "class", if on { "" } else { "dark" });
+            engine.update(&mut doc, &media);
+            continue;
+        }
         let id = engine.add_sheet(Default::default());
         engine.remove_sheet(id);
         engine.update(&mut doc, &media);
