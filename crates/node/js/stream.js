@@ -120,6 +120,12 @@ function errorOrDestroy(self, e, sync) {
 const sharedMethods = {
   destroy,
   _destroy(e, cb) { cb(e); },
+  /** For those whose streams can start anew, such as sockets. */
+  _undestroy() {
+    const r = this._readableState, w = this._writableState, fresh = { constructed: true, destroyed: false, closed: false, closeEmitted: false, errored: null, errorEmitted: false };
+    if (r) { const over = r.readable === false; Object.assign(r, fresh, { reading: false, ended: over, endEmitted: over }); }
+    if (w) { const over = w.writable === false; Object.assign(w, fresh, { finalCalled: false, prefinished: false, ending: over, ended: over, finished: over }); }
+  },
   [EE.captureRejectionSymbol](e) { this.destroy(e); },
   async [Symbol.asyncDispose]() {
     let e = null;

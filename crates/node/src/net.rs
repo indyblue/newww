@@ -8,6 +8,7 @@ use mio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 use nw_js::{ALL, Args, Context, Host, I, JsResult, Object, Value};
 use rustls::Connection;
+use socket2::{Domain, SockRef, TcpKeepalive, Type};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
@@ -15,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 /// A connected socket's stream.
 enum Stream {
@@ -111,6 +113,10 @@ enum Command {
     Read(bool),
     Tls(Box<Connection>),
     NoDelay(bool),
+    /// On or off, with the seconds of silence before the first probe (0: as the system has it).
+    KeepAlive(bool, u32),
+    /// Closing is to tell the other side that something went wrong.
+    Reset,
     /// Answers when it is done.
     Close(SyncSender<()>),
 }
@@ -377,7 +383,7 @@ fn serve(mut poll: Poll) {
     // Sockets to look at, whether or not the system has news about them.
     let mut busy: Vec<usize> = Vec::new();
     loop {
-        let timeout = (!busy.is_empty()).then_some(std::time::Duration::ZERO);
+        let timeout = (!busy.is_empty()).then_some(Duration::ZERO);
         match poll.poll(&mut events, timeout) {
             Err(e) if e.kind() != io::ErrorKind::Interrupted => return,
             _ => {}
@@ -450,9 +456,9 @@ fn command(poll: &Poll, entries: &mut HashMap<usize, Entry>, id: usize, c: Comma
             r.map_err(|e| (e, tx))
         }
         Command::Close(done) => {
-            // Closing right after `end` still has to say goodbye.
+            // What was written before closing is sent, as far as the system takes it now.
             if let Some(Entry::Socket(s)) = entries.get_mut(&id)
-                && s.shutdown.is_some()
+                && !s.connecting
             {
                 let _ = s.write();
             }
@@ -474,6 +480,21 @@ fn command(poll: &Poll, entries: &mut HashMap<usize, Entry>, id: usize, c: Comma
                     Command::NoDelay(on) => {
                         if let Stream::Tcp(t) = &s.io {
                             let _ = t.set_nodelay(on);
+                        }
+                    }
+                    Command::KeepAlive(on, secs) => {
+                        if let Stream::Tcp(t) = &s.io {
+                            let sock = SockRef::from(t);
+                            let _ = if on && secs > 0 {
+                                sock.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(secs.into())))
+                            } else {
+                                sock.set_keepalive(on)
+                            };
+                        }
+                    }
+                    Command::Reset => {
+                        if let Stream::Tcp(t) = &s.io {
+                            let _ = SockRef::from(t).set_linger(Some(Duration::ZERO));
                         }
                     }
                     _ => {}
@@ -612,12 +633,22 @@ fn tls_error(ctx: &mut Context, e: &io::Error) -> Value {
 
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
     Ok(functions(ctx, &[
-        // (address, port, callback)
+        // (address, port, callback, own address?, own port?)
         ("connect", 3, |ctx, _, args| {
             let (ip, port) = (string_arg(ctx, args.at(0))?, ctx.to_u32(args.at(1))? as u16);
             let addr = address(ctx, &ip, port)?;
+            let own = if args.at(3).is_nullish() {
+                None
+            } else {
+                let (ip, port) = (string_arg(ctx, args.at(3))?, ctx.to_u32(args.at(4))? as u16);
+                Some(address(ctx, &ip, port)?)
+            };
             let id = start(ctx)?;
-            let s = TcpStream::connect(addr).map_err(|e| io_error(ctx, &e, "connect", None))?;
+            let s = match own {
+                Some(own) => connect_from(own, addr),
+                None => TcpStream::connect(addr),
+            };
+            let s = s.map_err(|e| io_error(ctx, &e, "connect", None))?;
             Ok(open(ctx, id, args.at(2).clone(), |tx| Command::Connect(Stream::Tcp(s), tx)))
         }),
         ("connectPath", 2, |ctx, _, args| {
@@ -659,6 +690,16 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         }),
         ("setNoDelay", 2, |ctx, _, args| {
             send(handle(ctx, args.at(0))?.id, Command::NoDelay(args.at(1).truthy()));
+            Ok(Value::Undefined)
+        }),
+        ("setKeepAlive", 3, |ctx, _, args| {
+            let secs = ctx.to_u32(args.at(2))?;
+            send(handle(ctx, args.at(0))?.id, Command::KeepAlive(args.at(1).truthy(), secs));
+            Ok(Value::Undefined)
+        }),
+        // To be followed by `close`.
+        ("reset", 1, |ctx, _, args| {
+            send(handle(ctx, args.at(0))?.id, Command::Reset);
             Ok(Value::Undefined)
         }),
         ("setRef", 2, |ctx, _, args| {
@@ -744,7 +785,8 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         // 4, 6 or 0
         ("isIP", 1, |ctx, _, args| {
             let s = string_arg(ctx, args.at(0))?;
-            let s = s.split_once('%').map_or(s.as_str(), |x| x.0);
+            // Only IPv6 addresses may name an interface.
+            let s = s.split_once('%').filter(|x| x.0.contains(':') && !x.1.is_empty()).map_or(s.as_str(), |x| x.0);
             Ok(match s.parse::<std::net::IpAddr>() {
                 Ok(std::net::IpAddr::V4(_)) => 4,
                 Ok(_) => 6,
@@ -753,6 +795,15 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             .into())
         }),
     ]))
+}
+fn connect_from(own: SocketAddr, to: SocketAddr) -> io::Result<TcpStream> {
+    let s = socket2::Socket::new(Domain::for_address(to), Type::STREAM, None)?;
+    s.set_nonblocking(true)?;
+    s.bind(&own.into())?;
+    match s.connect(&to.into()) {
+        Err(e) if e.raw_os_error() != Some(nix::errno::Errno::EINPROGRESS as i32) => Err(e),
+        _ => Ok(TcpStream::from_std(s.into())),
+    }
 }
 /// A leading zero byte means a name outside of the file system, which only Linux has.
 fn unix_connect(path: &str) -> io::Result<UnixStream> {

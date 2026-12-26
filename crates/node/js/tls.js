@@ -39,6 +39,7 @@ function TLSSocket(socket, options = {}) {
     socket.ref = () => { this.ref(); return socket; };
     socket.unref = () => { this.unref(); return socket; };
     this._refed = socket._refed;
+    this._alive = socket._alive;
     this._connected(socket._ends);
   };
   const pass = (e) => this.destroy(e);
