@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Todo Mini</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: light-dark(#fff, #20232a);
+        --text: light-dark(#1d2129, #e8eaee);
+        --soft: light-dark(#6a7280, #969eab);
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        box-sizing: border-box;
+        margin: 0;
+        border: 1px solid light-dark(#d5d9de, #3a3f49);
+        background: var(--bg);
+        color: var(--text);
+        font: 14px/1.45 system-ui, 'Inter', 'Noto Sans', sans-serif;
+        user-select: none;
+      }
+      /* Drawn by the page: the window has no frame. */
+      header {
+        display: flex;
+        align-items: center;
+        padding: 6px 6px 6px 14px;
+        background: #5b5bd6;
+        color: #fff;
+        font-weight: 600;
+        -webkit-app-region: drag;
+      }
+      header button {
+        margin-left: auto;
+        width: 26px;
+        height: 26px;
+        border: 0;
+        border-radius: 6px;
+        background: none;
+        color: inherit;
+        font-size: 17px;
+        line-height: 1;
+        -webkit-app-region: no-drag;
+      }
+      header button:hover {
+        background: #fff3;
+      }
+      ul {
+        flex: 1;
+        margin: 0;
+        padding: 6px 0;
+        overflow-y: auto;
+        list-style: none;
+      }
+      label {
+        display: flex;
+        gap: 10px;
+        padding: 6px 14px;
+      }
+      label:hover {
+        background: light-dark(#f1f3f5, #2a2e37);
+      }
+      input {
+        flex: none;
+        accent-color: #5b5bd6;
+      }
+      li:only-child.none {
+        padding: 6px 14px;
+        color: var(--soft);
+      }
+    </style>
+  </head>
+  <body>
+    <header><span></span><button title="Close">×</button></header>
+    <ul></ul>
+    <script>
+      const list = document.querySelector('ul');
+      function show({ todos }) {
+        const open = todos.filter((t) => !t.done);
+        document.querySelector('header span').textContent = `${open.length} open`;
+        list.innerHTML = open.length ? '' : '<li class="none">All done!</li>';
+        for (const { id, text } of open) {
+          const item = document.createElement('li');
+          item.innerHTML = '<label><input type="checkbox"><span></span></label>';
+          item.querySelector('span').textContent = text;
+          item.querySelector('input').onchange = () => store.change({ id, done: true });
+          list.append(item);
+        }
+      }
+      document.querySelector('header button').onclick = () => close();
+      store.load().then(show);
+      store.onChange(show);
+    </script>
+  </body>
+</html>

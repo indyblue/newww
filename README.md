@@ -23,6 +23,8 @@ const { app, BrowserWindow } = require('newww');
 app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFile('index.html'));
 ```
 
+Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell` and `screen`. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it.
+
 - `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run.
 - `newww types` writes `newww.d.ts` for editors.
 - `newww package <app>` makes a folder that runs on machines without newww.
@@ -51,7 +53,7 @@ Main process and windows run on separate threads and talk through structured clo
 - **For your own code only.** There is no sandbox. Do not open untrusted web pages.
 - Linux is the only system tried so far.
 - No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
-- No video, WebRTC, WebGL, accessibility tree, devtools or native addons.
+- No video, WebRTC, WebGL, accessibility tree, devtools or native addons. No global shortcuts, translucent windows or `BrowserView`.
 - `Intl` formats like `en-US`.
 - Node modules without an implementation: `http2`, `dgram`, `cluster`, `inspector`. No WebAssembly, public-key crypto or brotli compression.
 

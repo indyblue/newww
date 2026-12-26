@@ -3,6 +3,7 @@
 
 const EventEmitter = require('events');
 const page = native('page');
+if (typeof process === 'object') process.type = 'renderer';
 
 const calls = new Map();
 let nextCall = 1;

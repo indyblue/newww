@@ -34,6 +34,12 @@ declare module 'newww' {
     /** `userData` is created when first asked for. */
     getPath(name: PathName): string;
     setPath(name: PathName, path: string): void;
+    /** False if the app runs already: quit then. That run gets `second-instance`. */
+    requestSingleInstanceLock(additionalData?: any): boolean;
+    releaseSingleInstanceLock(): void;
+    setAboutPanelOptions(options: { applicationName?: string; applicationVersion?: string; copyright?: string; credits?: string }): void;
+    showAboutPanel(): void;
+    on(event: 'second-instance', listener: (event: object, argv: string[], workingDirectory: string, additionalData: any) => void): this;
     on(event: 'ready' | 'window-all-closed' | 'will-finish-launching', listener: () => void): this;
     on(event: 'before-quit' | 'will-quit', listener: (event: Preventable) => void): this;
     on(event: 'quit', listener: (event: object, exitCode: number) => void): this;
@@ -62,10 +68,14 @@ declare module 'newww' {
     maxWidth?: number;
     maxHeight?: number;
     title?: string;
-    /** Path of a PNG file. */
-    icon?: string;
+    icon?: string | NativeImage;
     show?: boolean;
+    /** Without a frame, pages mark what moves the window with `-webkit-app-region: drag`. */
     frame?: boolean;
+    /** `hidden` is the same as `frame: false`. */
+    titleBarStyle?: 'default' | 'hidden';
+    /** The Alt key shows the menu bar. */
+    autoHideMenuBar?: boolean;
     resizable?: boolean;
     fullscreen?: boolean;
     alwaysOnTop?: boolean;
@@ -90,8 +100,7 @@ declare module 'newww' {
     loadURL(url: string): Promise<void>;
     loadHTML(html: string, baseURL?: string): Promise<void>;
     reload(): void;
-    capturePage(): Promise<NativeImage>;
-    forcefullyCrashRenderer(): void;
+    capturePage(rect?: Rectangle): Promise<NativeImage>;
 
     /** Asks the window to close; a `close` listener can prevent it. */
     close(): void;
@@ -128,6 +137,12 @@ declare module 'newww' {
     setMenu(menu: Menu | null): void;
     removeMenu(): void;
     setMenuBarVisibility(visible: boolean): void;
+    isMenuBarVisible(): boolean;
+    setAutoHideMenuBar(hide: boolean): void;
+    getParentWindow(): BrowserWindow | null;
+    getChildWindows(): BrowserWindow[];
+    isResizable(): boolean;
+    isAlwaysOnTop(): boolean;
 
     on(event: 'close', listener: (event: Preventable) => void): this;
     on(event: 'page-title-updated', listener: (event: Preventable, title: string) => void): this;
@@ -161,9 +176,24 @@ declare module 'newww' {
     sendInputEvent(event: InputEvent): void;
     /** Resolves once loading, pending work and painting are done. For tests. */
     settle(): Promise<void>;
-    capturePage(): Promise<NativeImage>;
+    /** `rect` is in device pixels. */
+    capturePage(rect?: Rectangle): Promise<NativeImage>;
     setZoomFactor(factor: number): void;
     getZoomFactor(): number;
+    setZoomLevel(level: number): void;
+    getZoomLevel(): number;
+    isLoading(): boolean;
+    focus(): void;
+    undo(): void;
+    redo(): void;
+    cut(): void;
+    copy(): void;
+    paste(): void;
+    delete(): void;
+    selectAll(): void;
+    readonly session: Session;
+    /** Closes the window as a bug in newww would, to test for that. */
+    forcefullyCrashRenderer(): void;
     getURL(): string;
     getTitle(): string;
     isDestroyed(): boolean;
@@ -172,7 +202,7 @@ declare module 'newww' {
         | { action: 'deny' }
         | { action: 'allow'; overrideBrowserWindowOptions?: BrowserWindowOptions },
     ): void;
-    on(event: 'did-finish-load' | 'dom-ready', listener: (event: object) => void): this;
+    on(event: 'did-finish-load' | 'dom-ready' | 'did-start-loading' | 'did-stop-loading', listener: (event: object) => void): this;
     on(event: 'did-fail-load', listener: (event: object, code: number, reason: string, url: string) => void): this;
     /** A bug in newww closed the window; the app goes on. */
     on(event: 'render-process-gone', listener: (event: object, details: { reason: 'crashed'; exitCode: number }) => void): this;
@@ -185,7 +215,38 @@ declare module 'newww' {
     toDataURL(): string;
     getSize(): { width: number; height: number };
     isEmpty(): boolean;
+    crop(rect: Rectangle): NativeImage;
+    resize(options: { width?: number; height?: number }): NativeImage;
+    getAspectRatio(): number;
   }
+  export const nativeImage: {
+    createEmpty(): NativeImage;
+    /** Empty if the file cannot be read. */
+    createFromPath(path: string): NativeImage;
+    createFromBuffer(buffer: Uint8Array): NativeImage;
+    createFromDataURL(url: string): NativeImage;
+  };
+
+  export const protocol: {
+    /** Answers all requests of pages for `scheme://...`. */
+    handle(scheme: string, handler: (request: Request) => Response | Promise<Response>): void;
+    unhandle(scheme: string): void;
+    isProtocolHandled(scheme: string): boolean;
+    /** Does nothing: all schemes have the same rights. */
+    registerSchemesAsPrivileged(schemes: object[]): void;
+  };
+  export const net: {
+    /** `fetch` that also knows `file:` and handled schemes. */
+    fetch(input: string | URL | Request, options?: RequestInit): Promise<Response>;
+    isOnline(): boolean;
+  };
+  export interface Session extends EventEmitter {
+    protocol: typeof protocol;
+    fetch: (typeof net)['fetch'];
+  }
+  export const session: { defaultSession: Session };
+  /** Not supported: `register` returns false. */
+  export const globalShortcut: { register(accelerator: string, callback: () => void): boolean; unregisterAll(): void };
 
   export interface IpcMainEvent {
     readonly sender: WebContents;
@@ -262,11 +323,16 @@ declare module 'newww' {
     properties?: ('openFile' | 'openDirectory' | 'multiSelections' | 'showHiddenFiles')[];
   }
   type Dialog<O, R> = { (options: O): Promise<R>; (window: BrowserWindow, options: O): Promise<R> };
+  type DialogSync<O, R> = { (options: O): R; (window: BrowserWindow, options: O): R };
   export const dialog: {
     showMessageBox: Dialog<MessageBoxOptions, { response: number; checkboxChecked: boolean }>;
     showOpenDialog: Dialog<OpenDialogOptions, { canceled: boolean; filePaths: string[] }>;
     showSaveDialog: Dialog<FileDialogOptions, { canceled: boolean; filePath: string }>;
     showErrorBox(title: string, content: string): void;
+    /** These block the main process until the user answers. */
+    showMessageBoxSync: DialogSync<MessageBoxOptions, number>;
+    showOpenDialogSync: DialogSync<OpenDialogOptions, string[] | undefined>;
+    showSaveDialogSync: DialogSync<FileDialogOptions, string>;
   };
 
   export const shell: {
@@ -298,8 +364,8 @@ declare module 'newww' {
   /** Icon in the desktop's tray. On a desktop without one it does nothing. */
   export class Tray extends EventEmitter {
     /** A path, or a picture such as `nativeImage` makes. Relative paths start at the app's folder. */
-    constructor(image: string | TrayImage);
-    setImage(image: string | TrayImage): void;
+    constructor(image: string | NativeImage);
+    setImage(image: string | NativeImage): void;
     setToolTip(text: string): void;
     setTitle(title: string): void;
     getTitle(): string;
@@ -311,10 +377,6 @@ declare module 'newww' {
       event: 'click' | 'right-click' | 'middle-click',
       listener: (event: object, bounds: Rectangle, position: { x: number; y: number }) => void,
     ): this;
-  }
-  export interface TrayImage {
-    toPNG(): Uint8Array;
-    isEmpty(): boolean;
   }
   export interface Display {
     id: number;

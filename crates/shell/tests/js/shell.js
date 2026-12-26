@@ -1,5 +1,7 @@
 // The shell's own features, each as one test. Run by tests/js.rs.
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage } = require('electron');
+const { spawn } = require('child_process');
+const { pathToFileURL } = require('url');
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -56,6 +58,88 @@ const tests = {
     assert.strictEqual(await win.js('api.silent()'), null);
     const got = await win.js(`api.ping({ map: new Map([[1, new Date(5)]]), bytes: new Uint8Array([1, 2]) })`);
     assert.deepStrictEqual(got, { map: new Map([[1, new Date(5)]]), bytes: new Uint8Array([1, 2]) });
+  },
+  async 'custom protocols'() {
+    write('style.css', 'p { color: rgb(1, 2, 3) }');
+    protocol.handle('app', async (request) => {
+      const { pathname } = new URL(request.url);
+      if (pathname === '/') return new Response('<!doctype html><title>x</title><link rel=stylesheet href=/style.css><p>hi<script type=module>import v from "./v.js"; window.v = v</script>');
+      if (pathname === '/v.js') return new Response('export default 42');
+      if (pathname === '/style.css') return net.fetch(pathToFileURL(path.join(dir, pathname)).href);
+      return new Response('', { status: 404 });
+    });
+    const win = new BrowserWindow();
+    await win.loadURL('app://bundle/');
+    const js = (code) => win.webContents.executeJavaScript(code);
+    assert.strictEqual(win.webContents.getURL(), 'app://bundle/');
+    assert.strictEqual(await js('getComputedStyle(document.querySelector("p")).color'), 'rgb(1, 2, 3)');
+    assert.strictEqual(await js('window.v'), 42);
+    await assert.rejects(win.loadURL('app://bundle/none'), /404/);
+    await assert.rejects(win.loadURL('other://x/'), /unsupported URL scheme 'other'/);
+    assert.strictEqual((await net.fetch(pathToFileURL(path.join(dir, 'style.css')).href)).headers.get('content-type'), 'text/css');
+  },
+  async 'single instance'() {
+    const main = write('second.js', `
+      const { app } = require('electron');
+      app.setPath('userData', ${JSON.stringify(app.getPath('userData'))});
+      const first = app.requestSingleInstanceLock({ hello: 1 });
+      console.log(first);
+      app.exit(0);`);
+    const run = (...args) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--headless', main, ...args]);
+      let out = '';
+      child.stdout.on('data', (d) => (out += d));
+      child.stderr.on('data', (d) => (out += d));
+      child.on('error', reject).on('close', () => resolve(out.trim()));
+    });
+    assert.strictEqual(app.requestSingleInstanceLock(), true);
+    assert.strictEqual(app.requestSingleInstanceLock(), true);
+    const second = new Promise((resolve) => app.once('second-instance', (_e, ...rest) => resolve(rest)));
+    assert.strictEqual(await run('--open', 'x'), 'false');
+    const [argv, cwd, data] = await second;
+    assert.deepStrictEqual(argv.slice(-2), ['--open', 'x']);
+    assert.strictEqual(cwd, process.cwd());
+    assert.deepStrictEqual(data, { hello: 1 });
+    app.releaseSingleInstanceLock();
+    assert.strictEqual(await run(), 'true');
+  },
+  async 'frameless windows'() {
+    const win = await open(`<style>body { margin: 0 } header { height: 40px; -webkit-app-region: drag } button { -webkit-app-region: no-drag }</style>
+      <header><button id=b>x</button></header><script>var clicks = []; onclick = (e) => clicks.push(e.target.id || e.target.localName)</script>`, { frame: false });
+    const click = (x, y) => {
+      for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x, y });
+    };
+    click(10, 15); // the button
+    click(200, 20); // the header, which moves the window
+    assert.deepStrictEqual(await win.js('clicks'), ['b']);
+    assert.strictEqual(win.isMaximized(), false);
+    click(200, 20);
+    await sleep(20);
+    assert.strictEqual(win.isMaximized(), true);
+  },
+  async 'hidden menu bars'() {
+    let picked = 0;
+    const menu = Menu.buildFromTemplate([{ label: 'A', submenu: [{ label: 'B', accelerator: 'Ctrl+B', click: () => picked++ }] }]);
+    const win = await open('', { autoHideMenuBar: true });
+    const height = () => win.js('innerHeight');
+    win.setMenu(menu);
+    assert.strictEqual(await height(), 300);
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'B', modifiers: ['control'] });
+    for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode: 'Alt' });
+    assert.ok((await height()) < 300);
+    assert.strictEqual(picked, 1);
+    win.setMenuBarVisibility(false);
+    assert.strictEqual(await height(), 300);
+  },
+  async 'pictures'() {
+    const win = await open('<style>html { background: #f00 }</style>');
+    const all = await win.capturePage();
+    assert.deepStrictEqual(all.getSize(), { width: 400, height: 300 });
+    const part = await win.capturePage({ x: 10, y: 10, width: 40, height: 20 });
+    assert.deepStrictEqual(part.getSize(), { width: 40, height: 20 });
+    assert.deepStrictEqual(part.resize({ width: 20 }).getSize(), { width: 20, height: 10 });
+    assert.deepStrictEqual(nativeImage.createFromDataURL(part.toDataURL()).getSize(), part.getSize());
+    assert.ok(nativeImage.createFromPath('/does/not/exist').isEmpty());
   },
   async 'dropped files'() {
     const win = await open(`<div id=zone style="height:200px"></div><script>

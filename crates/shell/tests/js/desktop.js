@@ -1,5 +1,5 @@
 // Tray icons and notifications, against a bus of our own. Run by tests/js.rs.
-const { app, Tray, Notification, Menu } = require('electron');
+const { app, Tray, Notification, Menu, nativeImage } = require('electron');
 const assert = require('assert');
 const { spawn, spawnSync } = require('child_process');
 const { once } = require('events');
@@ -137,7 +137,7 @@ const tests = {
 
     // Two at once, and leaving.
     const second = once(host, 'item');
-    const other = new Tray(image);
+    const other = new Tray(nativeImage.createFromPath(image));
     const [otherName] = await within(second, 'second icon');
     assert.notStrictEqual(otherName, name);
     tray.destroy();

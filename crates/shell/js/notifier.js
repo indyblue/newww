@@ -36,7 +36,7 @@ async function connect() {
 }
 
 /** Shows a notification and returns its number. `onAction` gets the key of what was chosen. */
-async function show(n, { id = 0, onAction, onClose }) {
+async function show(n, { id = 0, icon = '', onAction, onClose }) {
   current ??= connect().catch((e) => {
     current = undefined;
     throw e;
@@ -50,7 +50,7 @@ async function show(n, { id = 0, onAction, onClose }) {
     ...SERVICE,
     member: 'Notify',
     signature: 'susssasa{sv}i',
-    body: [app.name, id, n.icon ?? '', String(n.title), markup ? body.replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`) : body, actions, hints, n.timeoutType === 'never' ? 0 : -1],
+    body: [app.name, id, icon, String(n.title), markup ? body.replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`) : body, actions, hints, n.timeoutType === 'never' ? 0 : -1],
   });
   shown.set(given, { onAction, onClose });
   return given;
