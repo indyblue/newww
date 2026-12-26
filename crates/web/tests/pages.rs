@@ -805,3 +805,35 @@ fn windows_of_one_app() {
     drop((a, b, other));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn finds_text() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 400.0, height: 300.0, ..Default::default() }, ..Default::default() });
+    page.load_html(
+        "<p>One f<b>is</b>h, two\n  FISH</p><div>fi</div><div>sh</div><p style='display:none'>fish</p><p style='visibility:hidden'>fish</p>
+         <div style='height:2000px'></div><script>var a = 'fish'</script><p id=last>😀fish😀</p>",
+        "file:///find.html",
+    );
+    page.turn();
+    let mut find = |text: &str, forward: bool, case: bool| {
+        let f = page.find(text, forward, case);
+        page.turn();
+        (f.matches, f.active, f.area)
+    };
+    let (n, active, first) = find("fish", true, false);
+    assert_eq!((n, active), (3, 1));
+    assert!(first.w > 10.0 && first.y > 0.0, "{first:?}");
+    assert_eq!(find("fish", true, false).1, 2);
+    let (_, active, last) = find("fish", true, false);
+    assert_eq!(active, 3);
+    assert!(last.y > 50.0 && last.bottom() <= 300.0, "scrolled there: {last:?}");
+    assert_eq!(find("fish", true, false).1, 1, "starts over");
+    assert_eq!(find("fish", false, false).1, 3);
+    assert_eq!(find("two fish", true, false).0, 1);
+    assert_eq!(find("FISH", true, true).0, 1);
+    assert_eq!(find("sharks", true, false), (0, 0, Default::default()));
+    find("sh😀", true, false);
+    page.stop_find(true);
+    let v = page.eval("getSelection() + '|' + (scrollY > 1000)").ok().unwrap();
+    assert_eq!(page.context().to_string(&v).ok().unwrap().to_string(), "sh😀|true");
+}

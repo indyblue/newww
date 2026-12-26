@@ -220,6 +220,7 @@ struct Painted {
 #[derive(Clone, PartialEq)]
 struct Paint {
     selection: Option<TextRange>,
+    highlights: Vec<(TextRange, Option<Color>, Color)>,
     caret: Option<(NodeId, u32)>,
     caret_visible: bool,
     background: Color,
@@ -285,6 +286,17 @@ impl Page {
     }
     pub fn can_go(&self, delta: i64) -> bool {
         self.hooks.session.can_go(delta)
+    }
+    pub fn history(&self) -> crate::HistoryPosition {
+        self.hooks.session.position()
+    }
+    /// The address of an entry of the session history.
+    pub fn history_url(&self, index: usize) -> Option<String> {
+        self.hooks.session.url(index)
+    }
+    /// Forgets where the page was before and could go forward to.
+    pub fn clear_history(&self) {
+        self.hooks.session.forget();
     }
     fn load_entry(&mut self, url: &str, entry: Option<usize>) {
         self.ticket += 1;
@@ -426,6 +438,7 @@ impl Page {
         let caret = selection.filter(|(a, b)| a == b && doc.focused().is_some_and(|f| crate::editing::is_editable(&doc, f))).map(|p| p.0);
         let options = Paint {
             selection: selection.filter(|(a, b)| a != b).map(|(start, end)| TextRange { start, end }),
+            highlights: s.found_text(),
             caret,
             caret_visible: self.focused && self.caret_phase().is_multiple_of(2),
             background: self.options.background,
@@ -442,7 +455,7 @@ impl Page {
         let o = &from.2;
         let paint = PaintOptions {
             selection: o.selection,
-            highlights: vec![],
+            highlights: o.highlights.clone(),
             caret: o.caret,
             caret_visible: o.caret_visible,
             scrollbars: true,
@@ -508,7 +521,10 @@ impl Page {
             self.hooks.emit(Event::Cursor(cursor));
         }
     }
-    fn task<T: Default>(&mut self, f: impl FnOnce(&mut Context, &Rc<Shared>) -> T) -> T {
+    pub(crate) fn shared(&self) -> Rc<Shared> {
+        self.s.clone()
+    }
+    pub(crate) fn task<T: Default>(&mut self, f: impl FnOnce(&mut Context, &Rc<Shared>) -> T) -> T {
         let s = self.s.clone();
         let r = enter(&mut self.ctx, |ctx| Ok(f(ctx, &s)));
         self.after();
