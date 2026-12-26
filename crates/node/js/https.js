@@ -12,6 +12,7 @@ function Server(options, listener) {
   tls.Server.call(this, { ALPNProtocols: ['http/1.1'], ...options, allowHalfOpen: true, noDelay: true });
   setup(this, options ?? {}, listener);
   this.on('secureConnection', serve);
+  this.on('tlsClientError', (e, socket) => { if (!this.emit('clientError', e, socket)) socket.destroy(e); });
 }
 inherit(Server, tls.Server);
 Object.assign(Server.prototype, serverMethods, {
@@ -24,11 +25,17 @@ function Agent(options) {
   http.Agent.call(this, options);
 }
 inherit(Agent, http.Agent);
-Agent.prototype.createConnection = function (options, ...rest) { return tls.connect({ ...options, ALPNProtocols: options.ALPNProtocols ?? ['http/1.1'] }, ...rest.filter((x) => typeof x !== 'function')); };
+Agent.prototype.createConnection = function (...args) {
+  const options = Object.assign({}, ...args.map((a, i) => (typeof a === 'object' ? a : typeof a === 'function' ? null : { [i ? 'host' : 'port']: a })));
+  return tls.connect({ ALPNProtocols: ['http/1.1'], ...options });
+};
 /** Connections with different security settings must not be mixed up. */
 Agent.prototype.getName = function (o = {}) {
   let s = http.Agent.prototype.getName.call(this, o);
-  for (const k of ['ca', 'cert', 'key', 'rejectUnauthorized', 'servername', 'ALPNProtocols']) s += `:${o[k] === undefined ? '' : Array.isArray(o[k]) ? o[k].join() : o[k]}`;
+  for (const k of ['ca', 'cert', 'clientCertEngine', 'ciphers', 'key', 'pfx', 'rejectUnauthorized', 'servername', 'minVersion', 'maxVersion', 'secureProtocol', 'crl', 'honorCipherOrder', 'ecdhCurve', 'dhparam', 'secureOptions', 'sessionIdContext', 'sigalgs', 'privateKeyIdentifier', 'privateKeyEngine']) {
+    s += ':';
+    if (k === 'servername' ? o[k] && o[k] !== o.host : o[k] !== undefined && o[k] !== null) s += o[k];
+  }
   return s;
 };
 let globalAgent = new Agent({ keepAlive: true, scheduling: 'lifo', timeout: 5000 });

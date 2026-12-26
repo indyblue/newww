@@ -4,7 +4,7 @@ use crate::util::{functions, string_arg, uint8_array, with_bytes};
 use nw_js::{Args, Context, Host, I, JsResult, JsStr, Object, Value};
 use std::cell::RefCell;
 
-/// As in Node, all headers together.
+/// Limit for all headers together, as in Node.
 const MAX_HEAD: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,6 +51,7 @@ enum Answers {
 
 struct Parser {
     requests: bool,
+    max_head: usize,
     state: State,
     /// Input that is not a complete head or line yet.
     buf: Vec<u8>,
@@ -162,14 +163,14 @@ impl Parser {
             (p, String::new(), r.reason.unwrap_or("").to_string(), r.code.unwrap_or(0), r.version.unwrap_or(1), &*r.headers)
         };
         let n = match parsed {
-            Ok(httparse::Status::Complete(n)) if n <= MAX_HEAD => n,
-            Ok(httparse::Status::Partial) if b.len() <= MAX_HEAD => return Ok(false),
+            Ok(httparse::Status::Complete(n)) if n <= self.max_head => n,
+            Ok(httparse::Status::Partial) if b.len() <= self.max_head => return Ok(false),
             Ok(_) | Err(httparse::Error::TooManyHeaders) => return Err(("HPE_HEADER_OVERFLOW", "Header overflow")),
             Err(httparse::Error::HeaderName) => return Err(("HPE_INVALID_HEADER_TOKEN", "Invalid header token")),
             Err(httparse::Error::HeaderValue) => return Err(("HPE_INVALID_HEADER_TOKEN", "Invalid header value char")),
             Err(httparse::Error::Status) => return Err(("HPE_INVALID_STATUS", "Invalid status code")),
             Err(_) if self.requests => return Err(("HPE_INVALID_METHOD", "Invalid method encountered")),
-            Err(_) => return Err(("HPE_INVALID_CONSTANT", "Expected HTTP/")),
+            Err(_) => return Err(("HPE_INVALID_CONSTANT", "Expected HTTP/, RTSP/ or ICE/")),
         };
         let headers: HeaderList = list.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect();
         *b = &b[n..];
@@ -179,8 +180,11 @@ impl Parser {
         for v in all("content-length") {
             let digits = !v.is_empty() && v.iter().all(u8::is_ascii_digit);
             let v = std::str::from_utf8(v).ok().and_then(|v| v.parse::<u64>().ok()).filter(|_| digits);
-            // Two different lengths, like a length next to chunks, is how requests get smuggled.
-            if v.is_none() || length.is_some_and(|l| Some(l) != v) {
+            // Two lengths, like a length next to chunks, is how requests get smuggled.
+            if length.is_some() {
+                return Err(("HPE_UNEXPECTED_CONTENT_LENGTH", "Content-Length already present"));
+            }
+            if v.is_none() {
                 return Err(("HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length"));
             }
             length = v;
@@ -274,9 +278,10 @@ fn parser(ctx: &mut Context, v: &Value, f: impl FnOnce(&mut Parser, &mut Vec<Eve
 
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
     Ok(functions(ctx, &[
-        // (whether to parse requests rather than responses)
-        ("parser", 1, |ctx, _, args| {
-            let p = Parser { requests: args.at(0).truthy(), state: State::Head, buf: Vec::new() };
+        // (whether to parse requests rather than responses, limit for the head or 0)
+        ("parser", 2, |ctx, _, args| {
+            let max_head = Some(ctx.to_u32(args.at(1))? as usize).filter(|n| *n > 0).unwrap_or(MAX_HEAD);
+            let p = Parser { requests: args.at(0).truthy(), max_head, state: State::Head, buf: Vec::new() };
             Ok(ctx.new_host(Handle(RefCell::new(p)), ctx.intr(I::ObjectP)).into())
         }),
         // (parser, bytes, method the responses are to)

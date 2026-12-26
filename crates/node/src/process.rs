@@ -18,6 +18,7 @@ type ExitHook = Rc<dyn Fn(&mut Context, i32)>;
 #[derive(Default)]
 pub struct Process {
     pub argv: RefCell<Vec<String>>,
+    pub exec_argv: RefCell<Vec<String>>,
     /// Environment of its own, for workers and embedders; the real one otherwise.
     pub env: RefCell<Option<Vec<(String, String)>>>,
     /// `process.type` of a window.
@@ -203,6 +204,10 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let l = process(ctx).argv.borrow().iter().map(|s| s.as_str().into()).collect();
             Ok(ctx.new_array(l).into())
         }),
+        ("execArgv", 0, |ctx, _, _| {
+            let l = process(ctx).exec_argv.borrow().iter().map(|s| s.as_str().into()).collect();
+            Ok(ctx.new_array(l).into())
+        }),
         ("kind", 0, |ctx, _, _| Ok(process(ctx).kind.get().map_or(Value::Undefined, Into::into))),
         ("execPath", 0, |_, _, _| Ok(std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned().into())),
         ("pid", 0, |_, _, _| Ok(std::process::id().into())),
@@ -216,6 +221,12 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             std::env::set_current_dir(&d).map_err(|e| io_error(ctx, &e, "chdir", Some(&d)))?;
             Ok(Value::Undefined)
         }),
+        ("setTimeZone", 1, |ctx, _, args| {
+            let tz = if args.at(0).is_undefined() { None } else { Some(string_arg(ctx, args.at(0))?) };
+            nw_js::set_time_zone(tz);
+            Ok(Value::Undefined)
+        }),
+        ("argv0", 0, |_, _, _| Ok(std::env::args_os().next().unwrap_or_default().to_string_lossy().into_owned().into())),
         ("umask", 1, |ctx, _, args| {
             let m = if args.at(0).is_undefined() { None } else { Some(ctx.to_u32(args.at(0))?) };
             Ok(crate::fs::umask(m).into())
@@ -249,8 +260,7 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         }),
         ("kill", 2, |ctx, _, args| {
             let (pid, n) = (ctx.to_number(args.at(0))? as i32, ctx.to_number(args.at(1))? as i32);
-            kill(pid, n).map_err(|e| io_error(ctx, &e, "kill", None))?;
-            Ok(Value::Undefined)
+            Ok(kill(pid, n).err().map_or(0, |e| -e.raw_os_error().unwrap_or(0)).into())
         }),
         ("ids", 0, |ctx, _, _| {
             let ids = [unistd::getuid().as_raw(), unistd::geteuid().as_raw(), unistd::getgid().as_raw(), unistd::getegid().as_raw()];

@@ -329,6 +329,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "command-fds"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f7cac61f94c3dde1a995a8819fa609572d309118648f02d166c21ed1bdfd977"
+dependencies = [
+ "nix",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "compact_str"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1422,9 +1432,9 @@ dependencies = [
 
 [[package]]
 name = "nix"
-version = "0.31.4"
+version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -1590,6 +1600,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "brotli-decompressor",
+ "command-fds",
  "flate2",
  "ghash",
  "httparse",
@@ -1603,12 +1614,13 @@ dependencies = [
  "ring",
  "rusqlite",
  "rustls",
+ "rustls-webpki",
  "scoped-tls-hkt",
  "self_cell",
  "signal-hook",
  "socket2",
  "wasmi",
- "webpki-roots",
+ "webpki-root-certs",
 ]
 
 [[package]]
@@ -3739,10 +3751,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "webpki-roots"
+name = "webpki-root-certs"
 version = "1.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
+checksum = "293198dcebfb821155b5092ab94b5a82ff180eddd7241df3bd6e66a4ffd1a585"
 dependencies = [
  "rustls-pki-types",
 ]

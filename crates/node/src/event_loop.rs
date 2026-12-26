@@ -154,7 +154,8 @@ pub struct EventLoop {
     shared: Arc<Shared>,
     timers: RefCell<HashMap<u64, Timer>>,
     timer_order: RefCell<BTreeMap<(Instant, u64), u64>>,
-    immediates: RefCell<VecDeque<(u64, TimerFn)>>,
+    /// (id, whether it keeps the loop going, callback)
+    immediates: RefCell<VecDeque<(u64, bool, TimerFn)>>,
     ticks: RefCell<VecDeque<TimerFn>>,
     handlers: RefCell<HashMap<u64, Rc<dyn Any>>>,
     rejections: RefCell<Vec<(Object, Value)>>,
@@ -266,7 +267,7 @@ impl EventLoop {
     /// Whether [`run`] still has something to wait for.
     pub fn is_alive(&self) -> bool {
         self.refs.get() > 0
-            || !self.immediates.borrow().is_empty()
+            || self.immediates.borrow().iter().any(|i| i.1)
             || !self.ticks.borrow().is_empty()
             || self.timers.borrow().values().any(|t| t.refed)
     }
@@ -365,13 +366,19 @@ impl EventLoop {
     }
     pub fn add_immediate(&self, f: impl Fn(&mut Context) -> JsResult<()> + 'static) -> u64 {
         let id = self.fresh_id();
-        self.immediates.borrow_mut().push_back((id, Rc::new(f)));
+        self.immediates.borrow_mut().push_back((id, true, Rc::new(f)));
         id
+    }
+    /// Whether the immediate keeps [`run`] going.
+    pub fn set_immediate_ref(&self, id: u64, refed: bool) {
+        if let Some(i) = self.immediates.borrow_mut().iter_mut().find(|i| i.0 == id) {
+            i.1 = refed;
+        }
     }
     pub fn clear_immediate(&self, id: u64) {
         let old = {
             let mut q = self.immediates.borrow_mut();
-            q.iter().position(|(i, _)| *i == id).and_then(|i| q.remove(i))
+            q.iter().position(|i| i.0 == id).and_then(|i| q.remove(i))
         };
         drop(old);
     }
@@ -428,9 +435,11 @@ impl EventLoop {
         }
     }
     fn run_immediates(&self, ctx: &mut Context) {
-        let n = self.immediates.borrow().len();
-        for _ in 0..n {
-            let Some((_, f)) = self.immediates.borrow_mut().pop_front() else { break };
+        // Only those that are there now.
+        let Some(last) = self.immediates.borrow().back().map(|i| i.0) else { return };
+        loop {
+            let next = self.immediates.borrow_mut().pop_front_if(|i| i.0 <= last);
+            let Some((.., f)) = next else { break };
             enter(ctx, |ctx| f(ctx));
             if self.stopped.get() {
                 break;

@@ -18,7 +18,7 @@ const server = http.createServer((request, response) => {
 
 app.once('browser-window-created', (_event, win) => {
   server.listen(0, '127.0.0.1', () => {
-    run(win, `http://127.0.0.1:${server.address().port}`).then(
+    run(win, `http://127.0.0.1:${/** @type {import('net').AddressInfo} */ (server.address()).port}`).then(
       () => (console.log('All steps passed.'), app.exit(0)),
       (e) => (console.log(e), app.exit(1)),
     );

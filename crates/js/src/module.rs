@@ -307,10 +307,11 @@ impl Context {
                 return Err(self.type_error(&format!("Import attribute '{k}' is not supported")));
             }
         }
-        if let Some(m) = self.realm.modules.borrow().get(spec) {
-            return Ok(Some(m.clone()));
-        }
+        // What a name stands for is up to the loader.
         let Some(loader) = self.loader.clone() else {
+            if let Some(m) = self.realm.modules.borrow().get(spec) {
+                return Ok(Some(m.clone()));
+            }
             return Err(self.type_error(&format!("Cannot import '{spec}': no module loader")));
         };
         let name = loader.resolve(self, spec, referrer)?;

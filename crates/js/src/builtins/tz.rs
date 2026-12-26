@@ -1,7 +1,7 @@
 //! Time zones from the system's TZif files (RFC 8536) and POSIX `TZ` rules.
 
 use super::date::{civil_from_days, days_from_civil};
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -44,6 +44,14 @@ enum Day {
 
 const ZONE_DIR: &str = "/usr/share/zoneinfo/";
 
+thread_local! {
+    static LOCAL: RefCell<Option<Rc<Zone>>> = const { RefCell::new(None) };
+}
+/// Changes the local time zone of this thread to what `TZ=tz` means; without a value it is the system's.
+pub fn set_time_zone(tz: Option<String>) {
+    LOCAL.set(Some(Rc::new(Zone::detect(tz))));
+}
+
 impl Zone {
     fn fixed(name: &str, offset: i32, abbr: &str) -> Zone {
         let ty = LocalType { offset, dst: false, abbr: abbr.into() };
@@ -52,14 +60,11 @@ impl Zone {
 
     /// The system's time zone: `TZ`, else `/etc/localtime`, else UTC. Read once per thread.
     pub fn local() -> Rc<Zone> {
-        thread_local! {
-            static LOCAL: OnceCell<Rc<Zone>> = const { OnceCell::new() };
-        }
-        LOCAL.with(|l| l.get_or_init(|| Rc::new(Zone::detect())).clone())
+        LOCAL.with_borrow_mut(|l| l.get_or_insert_with(|| Rc::new(Zone::detect(std::env::var("TZ").ok()))).clone())
     }
 
-    fn detect() -> Zone {
-        let Ok(tz) = std::env::var("TZ") else {
+    fn detect(tz: Option<String>) -> Zone {
+        let Some(tz) = tz else {
             let link = std::fs::canonicalize("/etc/localtime").ok();
             let name = link.as_ref().and_then(|p| p.to_str()?.split_once("zoneinfo/")).map_or("UTC", |p| p.1);
             return std::fs::read("/etc/localtime")

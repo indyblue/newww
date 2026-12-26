@@ -2,7 +2,7 @@
 // Messages between `child_process.fork` and its child, over a Unix socket whose path the child
 // finds in its environment. They are lines of JSON, or with `serialization: 'advanced'`, structured
 // clones after their length. A path for those starts with `ADVANCED`.
-const { codedError, invalidArgType, checkFunction } = require('internal/errors');
+const { codedError, invalidArgType, checkFunction, checkObject } = require('internal/errors');
 const VARIABLE = 'NEWWW_IPC', ADVANCED = 'advanced:';
 const nextTick = (f, ...a) => native('timers').nextTick(f, ...a);
 
@@ -54,6 +54,8 @@ function setup(target, advanced, write, close, setRef) {
     if (typeof handle === 'function') { cb = handle; handle = undefined; } else if (typeof options === 'function') { cb = options; options = undefined; }
     if (message === undefined) throw codedError(TypeError, 'ERR_MISSING_ARGS', 'The "message" argument must be specified');
     if (!['string', 'object', 'number', 'boolean', ...(advanced ? ['bigint'] : [])].includes(typeof message)) throw invalidArgType('message', ['string', 'object', 'number', 'boolean'], message);
+    if (options !== undefined) checkObject(options, 'options');
+    if (handle && !['Server', 'Socket'].includes(handle.constructor?.name)) throw codedError(TypeError, 'ERR_INVALID_HANDLE_TYPE', 'This handle type cannot be sent');
     if (handle != null) throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'Sending handles is not supported');
     if (cb !== undefined) checkFunction(cb);
     if (!target.connected) {

@@ -71,6 +71,12 @@ fn interfaces(ctx: &Context) -> Value {
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
     let o = functions(ctx, &[
         ("release", 0, |_, _, _| Ok(uname(|u| u.release().to_string_lossy().into_owned()))),
+        // The name and the text of an error number.
+        ("errno", 1, |ctx, _, args| {
+            let n = ctx.to_number(&args[0])? as i32;
+            let (code, text) = crate::util::errno_name(&std::io::Error::from_raw_os_error(n));
+            Ok(ctx.new_array(vec![code.into(), text.into()]).into())
+        }),
         ("version", 0, |_, _, _| Ok(uname(|u| u.version().to_string_lossy().into_owned()))),
         ("hostname", 0, |_, _, _| Ok(nix::unistd::gethostname().unwrap_or_default().to_string_lossy().into_owned().into())),
         ("userInfo", 0, |ctx, _, _| {

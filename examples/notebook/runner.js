@@ -28,7 +28,7 @@ process.parentPort.once('message', ({ ports: [port] }) => {
     if (complete !== undefined) return server.completer(complete, (_error, [hits, base]) => port.postMessage({ id, hits, base }));
     cell = id;
     server.eval(run, context, `cell`, (e, value) => {
-      if (e) failed(e.err ?? e);
+      if (e) failed(/** @type {any} */ (e).err ?? e);
       else if (value !== undefined) {
         context._ = value;
         send({ text: inspect(value, { colors: true }) + '\n' });
@@ -39,10 +39,11 @@ process.parentPort.once('message', ({ ports: [port] }) => {
   port.start();
 });
 
-const escape = (text) => String(text).replace(/[&<"]/g, (c) => `&#${c.charCodeAt()};`);
+const escape = (text) => String(text).replace(/[&<"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
 /** Lines for a list of numbers, or for several by name. */
 function plot(data) {
+  /** @type {[string, number[]][]} */
   const lines = Object.entries(Array.isArray(data) || ArrayBuffer.isView(data) ? { '': data } : data).map(([name, values]) => [name, Array.from(values, Number)]);
   const all = lines.flatMap(([, values]) => values).filter(Number.isFinite);
   if (!all.length) throw new TypeError('There is nothing to plot');

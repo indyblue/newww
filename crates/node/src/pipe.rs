@@ -24,6 +24,11 @@ impl Pipe {
     pub fn from_file(f: Arc<File>) -> Pipe {
         Pipe { file: RefCell::new(Some(f)), refed: Cell::new(true), reading: RefCell::default() }
     }
+    /// Another descriptor for the same end, such as for a child process.
+    pub fn try_clone(&self) -> std::io::Result<OwnedFd> {
+        let f = self.file.borrow().clone().ok_or(std::io::ErrorKind::NotConnected)?;
+        Ok(f.try_clone()?.into())
+    }
 }
 pub fn wrap(ctx: &mut Context, p: Pipe) -> Value {
     ctx.new_host(p, ctx.intr(I::ObjectP)).into()
@@ -57,6 +62,12 @@ fn read(ctx: &mut Context, p: &Pipe, cb: Value) {
         enter(ctx, |ctx| ctx.call(&cb, &Value::Undefined, &args));
     });
     *p.reading.borrow_mut() = Some(pending);
+}
+fn shutdown(p: &Pipe, how: Shutdown) {
+    if let Ok(fd) = p.try_clone() {
+        // Fails when the other side is gone, which is as good.
+        let _ = UnixStream::from(fd).shutdown(how);
+    }
 }
 fn with(v: &Value, f: impl FnOnce(&Pipe)) -> Value {
     if let Some(p) = v.as_object().and_then(|o| o.host::<Pipe>()) {
@@ -96,12 +107,9 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             Ok(wrap(ctx, Pipe::from_file(Arc::new(File::from(OwnedFd::from(s))))))
         }),
         // Ends a socket for both sides. A read in progress sees the end.
-        ("hangUp", 1, |_, _, args| Ok(with(args.at(0), |p| {
-            if let Some(Ok(f)) = p.file.borrow().as_ref().map(|f| f.try_clone()) {
-                // Fails when the other side is gone, which is as good.
-                let _ = UnixStream::from(OwnedFd::from(f)).shutdown(Shutdown::Both);
-            }
-        }))),
+        ("hangUp", 1, |_, _, args| Ok(with(args.at(0), |p| shutdown(p, Shutdown::Both)))),
+        // Ends what we write to a socket.
+        ("endWrite", 1, |_, _, args| Ok(with(args.at(0), |p| shutdown(p, Shutdown::Write)))),
         ("close", 1, |_, _, args| Ok(with(args.at(0), |p| drop(p.file.take())))),
         ("setRef", 2, |ctx, _, args| {
             let on = args.at(1).truthy();

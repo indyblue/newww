@@ -1,6 +1,7 @@
 //! Contexts of one thread that call each other.
 
-use nw_js::{Context, HIDDEN};
+use nw_js::heap::{collect, live_objects};
+use nw_js::{Context, HIDDEN, Value};
 use std::rc::Rc;
 
 struct Name(&'static str);
@@ -40,6 +41,31 @@ fn siblings() {
     assert_eq!(a.with_realm(&realm, |ctx| ctx.data::<Name>().unwrap().0), "a");
     drop(b);
     assert!(a.eval(b"other.list.length", "a").is_ok());
+}
+
+#[test]
+fn realms_go_when_unused() {
+    let mut ctx = Context::new();
+    let code = b"var self = this; let x = { self }; class A { m() { return x; } } globalThis.a = new A; /x/.exec('x'); () => x";
+    collect();
+    let before = live_objects();
+    for _ in 0..3 {
+        let realm = ctx.new_realm();
+        ctx.with_realm(&realm, |ctx| ctx.eval(code, "a")).unwrap();
+    }
+    let realm = ctx.new_realm();
+    let f = ctx.with_realm(&realm, |ctx| ctx.eval(code, "a")).unwrap();
+    drop(realm);
+    collect();
+    let with_one = live_objects() - before;
+    // One function keeps its realm.
+    let x = ctx.call(&f, &Value::Undefined, &[]).unwrap();
+    let a = ctx.get(x.as_object().unwrap(), "self").and_then(|g| ctx.get(g.as_object().unwrap(), "a")).unwrap();
+    assert!(a.as_object().is_some());
+    drop((f, x, a));
+    collect();
+    let left = live_objects() - before;
+    assert!(with_one > 500 && left < 10, "{with_one} objects with one realm, {left} without");
 }
 
 #[test]
