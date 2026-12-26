@@ -411,5 +411,5 @@ const keyPair = (k) => ({ publicKey: new KeyObject(make, 'public', { ...k, priv:
 
 module.exports = {
   KeyObject, createSecretKey, createPrivateKey, createPublicKey, parse, privateMaterial, encode, keyPair, generate, sign, verify, agree, rsaEncrypt, rsaDecrypt,
-  decoders, encoders, fromJwk, toJwk, curveOf, ecKey, material: (o) => material(o),
+  Reader, decoders, encoders, fromJwk, toJwk, curveOf, ecKey, material: (o) => material(o),
 };

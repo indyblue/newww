@@ -204,14 +204,17 @@ Object.assign(Socket.prototype, {
     n.read(this._handle, true);
     this._keepAlive(true);
   },
+  /** The event that has to come before anything is sent, if any. */
+  _awaited() { return this.connecting ? 'connect' : null; },
   _write(chunk, enc, cb) { this._send([chunk], cb); },
   _writev(list, cb) { this._send(list.map((x) => x.chunk), cb); },
   _send(chunks, cb) {
     const b = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
     this._written += b.length;
-    if (!this.connecting) { this._put(b, cb); return; }
+    const event = this._awaited();
+    if (!event) { this._put(b, cb); return; }
     const closed = () => cb(codedError(Error, 'ERR_SOCKET_CLOSED_BEFORE_CONNECTION', 'Socket closed before the connection was established'));
-    this.once('connect', () => { this.off('close', closed); this._put(b, cb); });
+    this.once(event, () => { this.off('close', closed); this._put(b, cb); });
     this.once('close', closed);
   },
   _put(b, cb) {
@@ -222,7 +225,8 @@ Object.assign(Socket.prototype, {
     n.write(this._handle, b);
   },
   _final(cb) {
-    if (this.connecting) { this.once('connect', () => this._final(cb)); return; }
+    const event = this._awaited();
+    if (event) { this.once(event, () => this._final(cb)); return; }
     if (this._handle) n.shutdown(this._handle);
     cb();
   },
@@ -434,10 +438,17 @@ function v6(a) {
   return all.reduce((x, y) => (x << 16n) | BigInt(`0x${y}`), 0n);
 }
 
+/** Two sockets connected with each other. */
+function pair(options) {
+  const both = [new Socket(options), new Socket(options)];
+  const handles = n.pair(...both.map((s) => open((f) => f, s)));
+  both.forEach((s, i) => { s._handle = handles[i]; });
+  return both;
+}
 module.exports = {
   Socket, Stream: Socket, Server, BlockList, connect, createConnection: connect, createServer: (options, listener) => new Server(options, listener),
   isIP, isIPv4: (s) => isIP(s) === 4, isIPv6: (s) => isIP(s) === 6,
   getDefaultAutoSelectFamily: () => auto.on, setDefaultAutoSelectFamily(on) { checkBoolean(on, 'value'); auto.on = on; },
   getDefaultAutoSelectFamilyAttemptTimeout: () => auto.timeout, setDefaultAutoSelectFamilyAttemptTimeout(ms) { checkInteger(ms, 'value', 1); auto.timeout = Math.max(ms, 10); },
-  _normalizeArgs: normalize,
+  _normalizeArgs: normalize, _pair: pair,
 };

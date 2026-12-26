@@ -115,16 +115,34 @@ test('tls', async () => {
   assert.deepEqual(seen, ['localhost', 'a']);
 
   // Unknown authority, wrong name, and not caring.
-  const failed = once(server, 'tlsClientError');
   const [e] = await once(tls.connect({ port, host: 'localhost' }), 'error');
   assert.equal(e.code, 'UNABLE_TO_VERIFY_LEAF_SIGNATURE');
-  await failed;
   const [wrong] = await once(tls.connect({ port, host: '127.0.0.1', servername: 'example.org', ca: pem('ca.pem') }), 'error');
   assert.equal(wrong.code, 'ERR_TLS_CERT_ALTNAME_INVALID');
   const lax = tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false, ALPNProtocols: ['a'] });
   lax.end('ok');
   assert.equal(await text(lax), 'ok');
   assert.equal(lax.authorized, false);
+  assert.equal(lax.authorizationError, 'UNABLE_TO_VERIFY_LEAF_SIGNATURE');
+  // What was written is not sent to the wrong server.
+  const received = [];
+  server.on('secureConnection', (s) => s.on('data', (b) => received.push(b)));
+  const early = tls.connect({ port, host: '127.0.0.1', servername: 'example.org', ca: pem('ca.pem') });
+  early.write('secret', () => {});
+  await once(early, 'close').catch(() => {});
+  const own = tls.connect({ port, host: '127.0.0.1', ca: pem('ca.pem'), checkServerIdentity: (host, cert) => { seen.push(host, cert.subject.CN); } });
+  own.end('mine');
+  assert.equal(await text(own), 'mine');
+  assert.equal(String(received), 'mine');
+
+  // Inside another stream than a socket.
+  const { Duplex } = require('stream');
+  const raw = net.connect(port, '127.0.0.1');
+  const around = new Duplex({ read() { raw.resume(); }, write(b, enc, cb) { raw.write(b, cb); }, final(cb) { raw.end(cb); } });
+  raw.on('data', (b) => { if (!around.push(b)) raw.pause(); }).on('end', () => around.push(null));
+  const inside = tls.connect({ socket: around, servername: 'localhost', ca: pem('ca.pem') });
+  inside.end(big);
+  assert.equal(await text(inside), big);
 
   // Upgrading a plain socket.
   const plain = net.connect(port, '127.0.0.1');

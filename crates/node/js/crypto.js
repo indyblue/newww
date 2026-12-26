@@ -2,6 +2,7 @@
 const n = native('crypto');
 const { Transform, Writable } = require('stream');
 const keys = require('internal/keys');
+const { X509Certificate } = require('internal/x509');
 const { KeyObject } = keys;
 const { codedError, invalidArgType, invalidArgValue, outOfRange, checkFunction, checkInteger, checkString } = require('internal/errors');
 const { Buffer } = require('buffer');
@@ -316,7 +317,7 @@ module.exports = {
   Sign, Verify, createSign: (alg, options) => new Sign(alg, options), createVerify: (alg, options) => new Verify(alg, options), sign, verify,
   createPrivateKey: keys.createPrivateKey, createPublicKey: keys.createPublicKey, generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
   getCurves: () => ['prime256v1', 'secp384r1'],
-  ECDH, createECDH, diffieHellman, publicEncrypt, privateDecrypt, privateEncrypt, publicDecrypt,
+  X509Certificate, ECDH, createECDH, diffieHellman, publicEncrypt, privateDecrypt, privateEncrypt, publicDecrypt,
   constants: { RSA_PKCS1_PADDING: 1, RSA_NO_PADDING: 3, RSA_PKCS1_OAEP_PADDING: 4, RSA_PKCS1_PSS_PADDING: 6, RSA_PSS_SALTLEN_DIGEST: -1, RSA_PSS_SALTLEN_MAX_SIGN: -2, RSA_PSS_SALTLEN_AUTO: -2 },
 };
 for (const name of ['createDiffieHellman', 'getDiffieHellman']) {

@@ -27,7 +27,8 @@ scoped-tls-hkt = { version = "0.1", optional = true }
 self_cell = { version = "1.3", optional = true }
 wasmi = { version = "2.0", default-features = false, features = ["auto-dispatch", "std", "validate"], optional = true }
 socket2 = { version = "0.6", features = ["all"] }
-webpki-roots = "1"
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false }
+webpki-root-certs = "1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32", default-features = false, features = ["feature", "fs", "hostname", "inotify", "net", "process", "resource", "signal", "term", "time", "user"] }

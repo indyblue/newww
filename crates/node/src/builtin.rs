@@ -68,6 +68,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/web_streams",
     "internal/webcrypto",
     "internal/websocket",
+    "internal/x509",
     "module",
     "net",
     "os",
