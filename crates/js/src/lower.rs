@@ -232,7 +232,9 @@ enum Slot {
     Prim(Prim),
 }
 
-struct Lowering {
+struct Lowering<'a> {
+    /// Which constants are strings.
+    strings: &'a [bool],
     ops: Vec<Op>,
     info: Vec<OpInfo>,
     cur: OpInfo,
@@ -248,13 +250,13 @@ struct Lowering {
 
 /// Translates finished stack code whose variables have register numbers below `nvars`. None
 /// when the function has too many variables or too deep a stack.
-pub(crate) fn lower(code: &[Op], nvars: u32, literals: &[ObjectLit]) -> Option<Lowered> {
+pub(crate) fn lower(code: &[Op], nvars: u32, literals: &[ObjectLit], strings: &[bool]) -> Option<Lowered> {
     let a = analyze(code, literals);
     let frame_size = nvars + a.max_depth + 1;
     if frame_size >= u16::MAX as u32 || a.nodes.len() >= u16::MAX as usize {
         return None;
     }
-    let l = translate(code, nvars as u16, &a, false).or_else(|| translate(code, nvars as u16, &a, true))?;
+    let l = translate(code, nvars as u16, &a, strings, false).or_else(|| translate(code, nvars as u16, &a, strings, true))?;
     let handlers = a
         .nodes
         .iter()
@@ -264,8 +266,15 @@ pub(crate) fn lower(code: &[Op], nvars: u32, literals: &[ObjectLit]) -> Option<L
 }
 
 /// Fails when a jump is too long for the short form, unless `long` avoids that form.
-fn translate(code: &[Op], nvars: u16, a: &Analysis, long: bool) -> Option<(Lowering, Vec<u32>)> {
+fn translate<'a>(
+    code: &[Op],
+    nvars: u16,
+    a: &Analysis,
+    strings: &'a [bool],
+    long: bool,
+) -> Option<(Lowering<'a>, Vec<u32>)> {
     let mut t = Lowering {
+        strings,
         ops: Vec::with_capacity(code.len()),
         info: Vec::with_capacity(code.len()),
         cur: OpInfo { depth: 0, handler: 0 },
@@ -338,7 +347,13 @@ fn translate(code: &[Op], nvars: u16, a: &Analysis, long: bool) -> Option<(Lower
         | Op::JumpNotGtK(.., r)
         | Op::JumpNotGeK(.., r)
         | Op::JumpNotStrictEqK(.., r)
-        | Op::JumpNotStrictNeK(.., r) = &mut t.ops[i]
+        | Op::JumpNotStrictNeK(.., r)
+        | Op::JumpType(.., r)
+        | Op::JumpIs(.., r)
+        | Op::JumpStrictEqStr(.., r)
+        | Op::JumpStrictNeStr(.., r)
+        | Op::JumpEqStr(.., r)
+        | Op::JumpNeStr(.., r) = &mut t.ops[i]
         {
             *r = rel;
         }
@@ -347,9 +362,15 @@ fn translate(code: &[Op], nvars: u16, a: &Analysis, long: bool) -> Option<(Lower
 }
 
 type Regs3 = fn(u16, u16, u16) -> Op;
+/// A comparison with a constant.
+#[derive(Clone, Copy)]
+enum Test {
+    Is(Is),
+    Str(u16),
+}
 type WithInt = fn(u16, u16, i16) -> Op;
 
-impl Lowering {
+impl Lowering<'_> {
     fn emit(&mut self, op: Op) {
         self.ops.push(op);
         self.info.push(self.cur);
@@ -457,6 +478,9 @@ impl Lowering {
                 | Op::StrictNeR(d, ..)
                 | Op::NotR(d, _)
                 | Op::TypeIsR(d, ..)
+                | Op::IsR(d, ..)
+                | Op::StrictEqStr(d, ..)
+                | Op::EqStr(d, ..)
                 | Op::IncR(d, _)
                 | Op::DecR(d, _)
                 | Op::PostIncR(_, d, _)
@@ -486,7 +510,7 @@ impl Lowering {
     fn compare_jump(&mut self, op: fn(u16, u16, i16) -> Op, with_int: fn(u16, i16, i16) -> Op, plain: Regs3, target: u32, long: bool) {
         if long {
             self.binary(plain);
-            return self.branch(Op::BranchIfNot, target);
+            return self.branch(false, target, long);
         }
         let n = self.stack.len();
         let k = self.small_int(n - 1);
@@ -500,8 +524,80 @@ impl Lowering {
             None => op(a, b, 0),
         });
     }
-    fn branch(&mut self, op: fn(u16, u32) -> Op, target: u32) {
+    /// How to compare the two values on top when one is a constant, and where the other one is.
+    fn constant_test(&self, strict: bool) -> Option<(usize, Test)> {
         let n = self.stack.len();
+        let test = |s: Slot| match s {
+            Slot::Const(i) if self.strings[i as usize] => Some(Test::Str(u16::try_from(i).ok()?)),
+            Slot::Prim(Prim::Undefined | Prim::Null) if !strict => Some(Test::Is(Is::Nullish)),
+            Slot::Prim(p) if strict => Some(Test::Is(Is::Prim(p))),
+            _ => None,
+        };
+        match test(self.stack[n - 1]) {
+            Some(t) => Some((n - 2, t)),
+            None => Some((n - 1, test(self.stack[n - 2])?)),
+        }
+    }
+    /// `==` or `===`.
+    fn equal(&mut self, strict: bool) {
+        let Some((at, test)) = self.constant_test(strict) else {
+            return self.binary(if strict { Op::StrictEqR } else { Op::EqR });
+        };
+        let n = self.stack.len();
+        let a = self.operand(at);
+        let d = self.temp(n - 2);
+        self.emit(match test {
+            Test::Is(is) => Op::IsR(d, a, is),
+            Test::Str(c) if strict => Op::StrictEqStr(d, a, c),
+            Test::Str(c) => Op::EqStr(d, a, c),
+        });
+        self.result(2);
+    }
+    /// Negates the comparison just made.
+    fn invert(&mut self) {
+        match self.ops.last_mut() {
+            Some(op) if let Op::EqR(d, a, b) = *op => *op = Op::NeR(d, a, b),
+            Some(op) if let Op::StrictEqR(d, a, b) = *op => *op = Op::StrictNeR(d, a, b),
+            _ => self.unary(Op::NotR),
+        }
+    }
+    /// Jumps when the value on top is as `wanted`.
+    fn branch(&mut self, mut wanted: bool, target: u32, long: bool) {
+        let n = self.stack.len();
+        while self.ops.len() > self.barrier
+            && self.stack[n - 1] == Slot::Temp
+            && let Some(&Op::NotR(d, a)) = self.ops.last()
+            && d == self.temp(n - 1)
+        {
+            self.ops.pop();
+            self.info.pop();
+            wanted = !wanted;
+            if a != d {
+                self.stack[n - 1] = Slot::Var(a);
+            }
+        }
+        // Together with the test before.
+        if !long && self.ops.len() > self.barrier && self.stack[n - 1] == Slot::Temp {
+            let top = self.temp(n - 1);
+            let fused = match self.ops[self.ops.len() - 1] {
+                Op::TypeIsR(d, a, t) if d == top => Some(Op::JumpType(a, t, wanted, 0)),
+                Op::IsR(d, a, is) if d == top => Some(Op::JumpIs(a, is, wanted, 0)),
+                Op::StrictEqStr(d, a, c) if d == top && wanted => Some(Op::JumpStrictEqStr(a, c, 0)),
+                Op::StrictEqStr(d, a, c) if d == top => Some(Op::JumpStrictNeStr(a, c, 0)),
+                Op::EqStr(d, a, c) if d == top && wanted => Some(Op::JumpEqStr(a, c, 0)),
+                Op::EqStr(d, a, c) if d == top => Some(Op::JumpNeStr(a, c, 0)),
+                _ => None,
+            };
+            if let Some(op) = fused {
+                self.ops.pop();
+                self.info.pop();
+                self.stack.pop();
+                self.flush();
+                self.short.push((self.ops.len(), target));
+                return self.emit(op);
+            }
+        }
+        let op = if wanted { Op::BranchIf } else { Op::BranchIfNot };
         let v = self.operand(n - 1);
         self.stack.pop();
         self.flush();
@@ -708,10 +804,12 @@ impl Lowering {
             Op::Le => self.binary(Op::LeR),
             Op::Gt => self.binary(Op::GtR),
             Op::Ge => self.binary(Op::GeR),
-            Op::Eq => self.binary(Op::EqR),
-            Op::Ne => self.binary(Op::NeR),
-            Op::StrictEq => self.binary(Op::StrictEqR),
-            Op::StrictNe => self.binary(Op::StrictNeR),
+            Op::Eq => self.equal(false),
+            Op::StrictEq => self.equal(true),
+            Op::Ne | Op::StrictNe => {
+                self.equal(op == Op::StrictNe);
+                self.invert();
+            }
             Op::Not => self.unary(Op::NotR),
             Op::TypeIs(t) => self.unary(|d, a| Op::TypeIsR(d, a, t)),
             Op::Inc => self.unary(Op::IncR),
@@ -724,12 +822,20 @@ impl Lowering {
                 self.stack.push(Slot::Temp);
             }
 
-            Op::JumpIf(l) => self.branch(Op::BranchIf, l),
-            Op::JumpIfNot(l) => self.branch(Op::BranchIfNot, l),
+            Op::JumpIf(l) => self.branch(true, l, long),
+            Op::JumpIfNot(l) => self.branch(false, l, long),
             Op::JumpNotLt(l) => self.compare_jump(Op::JumpNotLtR, Op::JumpNotLtK, Op::LtR, l, long),
             Op::JumpNotLe(l) => self.compare_jump(Op::JumpNotLeR, Op::JumpNotLeK, Op::LeR, l, long),
             Op::JumpNotGt(l) => self.compare_jump(Op::JumpNotGtR, Op::JumpNotGtK, Op::GtR, l, long),
             Op::JumpNotGe(l) => self.compare_jump(Op::JumpNotGeR, Op::JumpNotGeK, Op::GeR, l, long),
+            Op::JumpNotStrictEq(l) if self.constant_test(true).is_some() => {
+                self.equal(true);
+                self.branch(false, l, long);
+            }
+            Op::JumpNotStrictNe(l) if self.constant_test(true).is_some() => {
+                self.equal(true);
+                self.branch(true, l, long);
+            }
             Op::JumpNotStrictEq(l) => {
                 self.compare_jump(Op::JumpNotStrictEqR, Op::JumpNotStrictEqK, Op::StrictEqR, l, long)
             }

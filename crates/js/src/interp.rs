@@ -16,7 +16,7 @@ use crate::generator::GeneratorData;
 use crate::heap::{CellRef, Tracer, VarCell};
 use crate::object::*;
 use crate::string::JsStr;
-use crate::value::{JsResult, JsType, Value};
+use crate::value::{Bool, JsResult, JsType, Value};
 use std::cmp::Ordering;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
@@ -689,6 +689,42 @@ impl Context {
                         }
                     }};
                 }
+                macro_rules! is {
+                    ($a:expr, $is:expr) => {{
+                        let a = &reg!($a);
+                        let r = match $is {
+                            Is::Nullish => a.is_nullish() || matches!(a, Value::Object(o) if o.is_htmldda()),
+                            Is::Prim(Prim::Undefined) => a.is_undefined(),
+                            Is::Prim(Prim::Null) => a.is_null(),
+                            Is::Prim(Prim::True) => matches!(a, Value::Bool(Bool::True)),
+                            Is::Prim(Prim::False) => matches!(a, Value::Bool(Bool::False)),
+                            Is::Prim(Prim::Uninit) => false,
+                        };
+                        release_temp(regs, $a, callee.code.first_temp);
+                        r
+                    }};
+                }
+                macro_rules! strict_eq_str {
+                    ($a:expr, $c:expr) => {{
+                        let r = match (&reg!($a), &callee.code.consts[$c as usize]) {
+                            (Value::String(a), Value::String(c)) => a.ptr_eq(c) || a == c,
+                            _ => false,
+                        };
+                        release_temp(regs, $a, callee.code.first_temp);
+                        r
+                    }};
+                }
+                macro_rules! eq_str {
+                    ($a:expr, $c:expr) => {{
+                        let r = match (&reg!($a), &callee.code.consts[$c as usize]) {
+                            (Value::String(a), Value::String(c)) => a.ptr_eq(c) || a == c,
+                            (Value::Undefined | Value::Null, _) => false,
+                            (a, c) => ok!(self.loose_eq(a, c)),
+                        };
+                        release_temp(regs, $a, callee.code.first_temp);
+                        r
+                    }};
+                }
                 macro_rules! strict_eq_k {
                     ($a:expr, $k:expr) => {{
                         match &reg!($a) {
@@ -942,6 +978,18 @@ impl Context {
                         Op::TypeIsR(d, a, t) => {
                             type_is_register(regs, d, a, t, callee.code.first_temp);
                         }
+                        Op::IsR(d, a, is) => {
+                            let r = is!(a, is);
+                            reg!(d).store(Value::bool(r));
+                        }
+                        Op::StrictEqStr(d, a, c) => {
+                            let r = strict_eq_str!(a, c);
+                            reg!(d).store(Value::bool(r));
+                        }
+                        Op::EqStr(d, a, c) => {
+                            let r = eq_str!(a, c);
+                            reg!(d).store(Value::bool(r));
+                        }
                         Op::IncR(d, a) => step!(d, a, checked_add, 1),
                         Op::DecR(d, a) => step!(d, a, checked_sub, -1),
                         Op::PostIncR(old, new, a) => post_step!(old, new, a, checked_add, 1),
@@ -988,6 +1036,16 @@ impl Context {
                         Op::JumpNotGeR(a, b, r) => skip_unless!(compare!(a, b, >=, Ordering::Greater | Ordering::Equal), r),
                         Op::JumpNotStrictEqR(a, b, r) => skip_unless!(strict_eq!(a, b), r),
                         Op::JumpNotStrictNeR(a, b, r) => skip_unless!(!strict_eq!(a, b), r),
+                        Op::JumpType(a, t, wanted, r) => {
+                            let is = reg!(a).js_type() == t;
+                            release_temp(regs, a, callee.code.first_temp);
+                            skip_unless!(is != wanted, r);
+                        }
+                        Op::JumpIs(a, is, wanted, r) => skip_unless!(is!(a, is) != wanted, r),
+                        Op::JumpStrictEqStr(a, c, r) => skip_unless!(!strict_eq_str!(a, c), r),
+                        Op::JumpStrictNeStr(a, c, r) => skip_unless!(strict_eq_str!(a, c), r),
+                        Op::JumpEqStr(a, c, r) => skip_unless!(!eq_str!(a, c), r),
+                        Op::JumpNeStr(a, c, r) => skip_unless!(eq_str!(a, c), r),
                         Op::JumpNotLtK(a, k, r) => skip_unless!(compare_k!(a, k, <, Ordering::Less), r),
                         Op::JumpNotLeK(a, k, r) => skip_unless!(compare_k!(a, k, <=, Ordering::Less | Ordering::Equal), r),
                         Op::JumpNotGtK(a, k, r) => skip_unless!(compare_k!(a, k, >, Ordering::Greater), r),

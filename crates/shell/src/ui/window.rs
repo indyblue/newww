@@ -965,7 +965,11 @@ impl Windows {
     /// Runs everything due in all windows. Returns when to call again at the latest.
     pub fn turn(&mut self) -> Option<Instant> {
         let ids: Vec<_> = self.all.keys().copied().collect();
-        ids.into_iter().filter_map(|id| self.with(id, Window::turn)?).min()
+        let next = ids.into_iter().filter_map(|id| self.with(id, Window::turn)?).min();
+        if !self.all.values().any(|w| w.page.wants_frame()) {
+            nw_js::heap::collect_idle(next);
+        }
+        next
     }
     /// Calls into a window. A bug that panics there closes only that window.
     pub fn with<R>(&mut self, id: u32, f: impl FnOnce(&mut Window) -> R) -> Option<R> {

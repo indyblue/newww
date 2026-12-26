@@ -561,7 +561,9 @@ pub fn run(ctx: &mut Context) {
     let l = EventLoop::of(ctx);
     checkpoint(ctx);
     while !l.stopped.get() && !ctx.is_terminated() && (l.is_alive() || ctx.has_async_waits()) {
-        l.wait(l.next_deadline(ctx));
+        let next = l.next_deadline(ctx);
+        nw_js::heap::collect_idle(next);
+        l.wait(next);
         turn(ctx);
     }
 }

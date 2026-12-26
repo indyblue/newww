@@ -13,19 +13,21 @@ use crate::value::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 /// A heap-allocated variable captured by closures.
 pub struct VarCell {
     pub(crate) v: RefCell<Value>,
-    refs: Cell<u32>,
+    /// Collection that saw it last, and its node there.
     epoch: Cell<u32>,
+    node: Cell<u32>,
 }
 
 pub type CellRef = Rc<VarCell>;
 
 impl VarCell {
     pub fn new(v: Value) -> CellRef {
-        Rc::new(VarCell { v: RefCell::new(v), refs: Cell::new(0), epoch: Cell::new(0) })
+        Rc::new(VarCell { v: RefCell::new(v), epoch: Cell::new(0), node: Cell::new(0) })
     }
     #[inline]
     pub fn get(&self) -> Value {
@@ -42,8 +44,7 @@ impl VarCell {
 #[derive(Default)]
 pub(crate) struct Header {
     slot: Cell<u32>,
-    refs: Cell<u32>,
-    epoch: Cell<u32>,
+    pub(crate) flags: Cell<u8>,
     /// Entry in `Heap::weak` (weak collection values or finalizers).
     has_weak: Cell<bool>,
 }
@@ -123,13 +124,22 @@ pub trait HostRoots {
 /// All objects, and the unused entries.
 struct Registry {
     all: Vec<Weak<ObjInner>>,
+    /// Which entries survived a collection.
+    old: Vec<bool>,
     free: Vec<u32>,
 }
 
 struct Heap {
     objects: RefCell<Registry>,
     live: Cell<usize>,
-    threshold: Cell<usize>,
+    /// Number of live objects at which to collect the young ones.
+    young_at: Cell<usize>,
+    /// Number of old objects at which to collect all.
+    full_at: Cell<usize>,
+    /// Objects left by the last collection.
+    old: Cell<usize>,
+    /// The embedder calls [`collect_idle`].
+    idle: Cell<bool>,
     epoch: Cell<u32>,
     weak: RefCell<HashMap<usize, WeakInfo>>,
     /// Nesting of objects being freed.
@@ -146,9 +156,12 @@ struct Heap {
 
 thread_local! {
     static HEAP: Heap = Heap {
-        objects: RefCell::new(Registry { all: Vec::new(), free: Vec::new() }),
+        objects: RefCell::new(Registry { all: Vec::new(), old: Vec::new(), free: Vec::new() }),
         live: Cell::new(0),
-        threshold: Cell::new(20_000),
+        young_at: Cell::new(YOUNG_MIN),
+        full_at: Cell::new(YOUNG_MIN),
+        old: Cell::new(0),
+        idle: Cell::new(false),
         epoch: Cell::new(0),
         weak: RefCell::new(HashMap::new()),
         dropping: Cell::new(0),
@@ -170,10 +183,12 @@ pub(crate) fn register(o: &Object) {
         let slot = match r.free.pop() {
             Some(i) => {
                 r.all[i as usize] = w;
+                r.old[i as usize] = false;
                 i
             }
             None => {
                 r.all.push(w);
+                r.old.push(false);
                 (r.all.len() - 1) as u32
             }
         };
@@ -221,9 +236,14 @@ impl Drop for ObjInner {
                 return;
             }
             h.dropping.set(depth + 1);
-            d.slots.clear();
+            for s in std::mem::take(&mut d.slots) {
+                match s {
+                    Slot::Value(v) => v.discard(),
+                    s => drop(s),
+                }
+            }
             match &mut d.elems {
-                Elems::Dense(v) => v.clear(),
+                Elems::Dense(v) => std::mem::take(v).into_iter().for_each(Value::discard),
                 sparse => *sparse = Elems::Dense(Vec::new()),
             }
             d.proto = None;
@@ -241,20 +261,33 @@ impl Drop for ObjInner {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
-enum Mode {
-    Count,
-    Mark,
-}
-
 /// Visits references held by a heap node. Implementors of `trace` must report each strong
 /// reference they own exactly once.
+///
+/// Objects are nodes by registry entry, and the cells found on the way get the numbers after
+/// those. Tracing all objects once collects the edges between nodes, so that marking does not
+/// have to visit the objects again. Old objects are left out of a young collection: they count
+/// as alive, and their references to young objects show up in the reference counts.
 pub struct Tracer {
-    mode: Mode,
+    /// Following the edges now.
+    marking: bool,
     epoch: u32,
-    work: Vec<Object>,
+    nodes: Vec<Node>,
+    edges: Vec<u32>,
     cells: Vec<CellRef>,
+    work: Vec<u32>,
     marked_any: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Node {
+    /// References that no traced object accounts for. Goes below zero when they are found
+    /// before the object itself.
+    outside: i32,
+    /// Range of `Tracer::edges`.
+    start: u32,
+    end: u32,
+    marked: bool,
 }
 
 impl Tracer {
@@ -267,46 +300,55 @@ impl Tracer {
         vs.iter().for_each(|v| self.value(v));
     }
     pub fn object(&mut self, o: &Object) {
-        let h = &o.0.header;
-        match self.mode {
-            Mode::Count => h.refs.set(h.refs.get() + 1),
-            Mode::Mark => {
-                if h.epoch.get() != self.epoch {
-                    h.epoch.set(self.epoch);
-                    self.marked_any = true;
-                    self.work.push(o.clone());
-                }
-            }
-        }
+        self.reference(o.0.header.slot.get());
     }
     pub fn cell(&mut self, c: &CellRef) {
-        match self.mode {
-            Mode::Count => {
-                // Cells are not registered; they are discovered here.
-                if c.epoch.get() != self.epoch {
-                    c.epoch.set(self.epoch);
-                    c.refs.set(0);
-                    self.cells.push(c.clone());
-                    self.value(&c.v.borrow());
-                }
-                c.refs.set(c.refs.get() + 1);
+        // Cells are not registered; they are discovered here.
+        if c.epoch.get() != self.epoch {
+            if self.marking {
+                return self.value(&c.v.borrow());
             }
-            Mode::Mark => {
-                if c.epoch.get() != self.epoch {
-                    c.epoch.set(self.epoch);
-                    self.value(&c.v.borrow());
-                }
-            }
+            c.epoch.set(self.epoch);
+            c.node.set(self.nodes.len() as u32);
+            self.nodes.push(Node { outside: Rc::strong_count(c) as i32, ..Node::default() });
+            self.cells.push(c.clone());
         }
+        self.reference(c.node.get());
+    }
+    fn reference(&mut self, to: u32) {
+        // Objects made during the collection have no node.
+        let Some(node) = self.nodes.get_mut(to as usize) else { return };
+        if node.marked {
+            return;
+        }
+        if self.marking {
+            node.marked = true;
+            self.marked_any = true;
+            self.work.push(to);
+        } else {
+            node.outside -= 1;
+            self.edges.push(to);
+        }
+    }
+    /// Collects the edges reported by `f` for a node.
+    fn node(&mut self, i: usize, count: usize, f: impl FnOnce(&mut Tracer)) {
+        let start = self.edges.len() as u32;
+        f(self);
+        let node = &mut self.nodes[i];
+        node.outside += count as i32;
+        node.start = start;
+        node.end = self.edges.len() as u32;
     }
     /// During `HostRoots::mark` and `sweep`: whether the object is known to be alive.
     pub fn is_marked(&self, o: &Object) -> bool {
-        o.0.header.epoch.get() == self.epoch
+        self.nodes.get(o.0.header.slot.get() as usize).is_none_or(|n| n.marked)
     }
     fn drain(&mut self) {
-        while let Some(o) = self.work.pop() {
-            o.trace(self);
-            trace_weak(&o, self);
+        while let Some(i) = self.work.pop() {
+            let Node { start, end, .. } = self.nodes[i as usize];
+            for e in start..end {
+                self.reference(self.edges[e as usize]);
+            }
         }
     }
 }
@@ -322,10 +364,31 @@ fn trace_weak(o: &Object, t: &mut Tracer) {
     }
 }
 
+/// Young objects worth a collection.
+const YOUNG_MIN: usize = 20_000;
+
 /// True when enough objects were allocated to make a collection worthwhile.
 #[inline]
 pub fn gc_due() -> bool {
-    HEAP.with(|h| h.live.get() > h.threshold.get())
+    HEAP.with(|h| h.live.get() > h.young_at.get())
+}
+
+/// For embedders to call when they have nothing to do until `next`, if they know. Collects
+/// earlier than while code runs, which in turn makes it rare that code has to wait for it.
+pub fn collect_idle(next: Option<Instant>) {
+    const ENOUGH: Duration = Duration::from_millis(30);
+    if next.is_some_and(|t| t < Instant::now() + ENOUGH) {
+        return;
+    }
+    let (young, all) = HEAP.with(|h| {
+        h.idle.set(true);
+        let new = h.live.get().saturating_sub(h.old.get());
+        // Garbage among the old objects shows in the total.
+        (new > YOUNG_MIN / 2, h.live.get() > h.full_at.get() / 4 * 3)
+    });
+    if young || all {
+        collect_some(all);
+    }
 }
 
 /// Number of live objects on this thread.
@@ -340,50 +403,65 @@ pub fn add_host_roots(h: &HostHook) {
 
 /// Collects garbage cycles now. Must not run while an object is mutably borrowed.
 pub fn collect() {
+    collect_some(true);
+}
+
+/// Collects when [`gc_due`]: the objects made since the last time, or all of them now and then.
+pub(crate) fn collect_due() {
+    collect_some(HEAP.with(|h| {
+        let (old, limit) = (h.old.get().min(h.live.get()), h.full_at.get());
+        old > if h.idle.get() { limit * 2 } else { limit }
+    }));
+}
+
+fn collect_some(all: bool) {
     if HEAP.with(|h| h.collecting.replace(true) || h.dropping.get() > 0) {
         HEAP.with(|h| h.collecting.set(false));
         return;
     }
     sweep_weak_ids();
-    let objs: Vec<Object> = HEAP.with(|h| {
-        h.objects.borrow().all.iter().filter_map(|w| w.upgrade().map(Object)).collect()
-    });
     let hosts: Vec<HostHook> = HEAP.with(|h| {
         h.hosts.borrow_mut().retain(|w| w.strong_count() > 0);
         h.hosts.borrow().iter().filter_map(|w| w.upgrade()).collect()
     });
-    let next_epoch = || {
-        HEAP.with(|h| {
-            h.epoch.set(h.epoch.get().wrapping_add(1).max(1));
-            h.epoch.get()
-        })
-    };
-    let mut t = Tracer {
-        mode: Mode::Count,
-        epoch: next_epoch(),
-        work: Vec::new(),
-        cells: Vec::new(),
-        marked_any: false,
-    };
-    objs.iter().for_each(|o| o.0.header.refs.set(0));
-    for o in &objs {
-        o.trace(&mut t);
-        trace_weak(o, &mut t);
-    }
-    hosts.iter().for_each(|h| h.count(&mut t));
-
-    t.mode = Mode::Mark;
-    t.epoch = next_epoch();
-    let cells = std::mem::take(&mut t.cells);
-    for o in &objs {
-        // One reference is ours.
-        if Rc::strong_count(&o.0) - 1 > o.0.header.refs.get() as usize {
-            t.object(o);
+    let mut objs: Vec<Object> = Vec::new();
+    let mut t = HEAP.with(|h| {
+        h.epoch.set(h.epoch.get().wrapping_add(1).max(1));
+        let r = h.objects.borrow();
+        let old = |i: usize| !all && r.old[i];
+        let mut t = Tracer {
+            marking: false,
+            epoch: h.epoch.get(),
+            nodes: (0..r.all.len()).map(|i| Node { marked: old(i), ..Node::default() }).collect(),
+            edges: Vec::new(),
+            cells: Vec::new(),
+            work: Vec::new(),
+            marked_any: false,
+        };
+        for (i, w) in r.all.iter().enumerate().filter(|&(i, _)| !old(i)) {
+            let Some(o) = w.upgrade().map(Object) else { continue };
+            // One reference is ours.
+            t.node(i, Rc::strong_count(&o.0) - 1, |t| {
+                o.trace(t);
+                trace_weak(&o, t);
+            });
+            objs.push(o);
         }
+        t
+    });
+    hosts.iter().for_each(|h| h.count(&mut t));
+    let first_cell = t.nodes.len() - t.cells.len();
+    let mut i = 0;
+    while let Some(c) = t.cells.get(i).cloned() {
+        t.node(first_cell + i, 0, |t| t.value(&c.v.borrow()));
+        i += 1;
     }
-    for c in &cells {
-        if Rc::strong_count(c) - 1 > c.refs.get() as usize {
-            t.cell(c);
+
+    t.marking = true;
+    let cells = std::mem::take(&mut t.cells);
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].outside > 0 {
+            t.reference(i as u32);
         }
     }
     t.drain();
@@ -399,27 +477,32 @@ pub fn collect() {
         }
     }
     hosts.iter().for_each(|h| h.sweep(&t));
-    for c in &cells {
-        if c.epoch.get() != t.epoch {
+    for (c, node) in cells.iter().zip(&t.nodes[first_cell..]) {
+        if !node.marked {
             c.set(Value::Undefined);
         }
     }
     // Hold everything until all garbage is cleared, then let reference counts do the rest.
-    let (alive, dead): (Vec<_>, Vec<_>) =
-        objs.into_iter().partition(|o| o.0.header.epoch.get() == t.epoch);
-    let live = alive.len();
-    // Reference counts free the rest, so look less often when there are few cycles.
-    let growth = if dead.len() < live / 8 { 4 } else { 2 };
-    drop(alive);
+    let seen = objs.len();
+    let dead: Vec<Object> = objs.into_iter().filter(|o| !t.is_marked(o)).collect();
+    HEAP.with(|h| h.objects.borrow_mut().old.fill(true));
     for o in &dead {
         o.clear();
     }
     drop(cells);
+    let found = dead.len();
     drop(dead);
     crate::shape::sweep_shapes();
     crate::atom::sweep_atoms();
     HEAP.with(|h| {
-        h.threshold.set((live * growth).max(20_000));
+        let live = h.live.get();
+        h.old.set(live);
+        h.young_at.set(live + if h.idle.get() { live.max(YOUNG_MIN * 2) } else { (live / 2).max(YOUNG_MIN) });
+        if all {
+            // Reference counts free the rest, so look less often when there are few cycles.
+            let growth = if found < seen / 8 { 4 } else { 2 };
+            h.full_at.set((live * growth).max(YOUNG_MIN * 2));
+        }
         h.collecting.set(false);
     });
 }
