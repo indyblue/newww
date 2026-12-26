@@ -124,6 +124,8 @@ bitflags! {
         const POPOVER_OPEN = 8192;
         /// A custom element that takes part in forms.
         const FORM_CONTROL = 16384;
+        /// A custom element whose class has been applied, for `:defined`.
+        const DEFINED = 32768;
     }
 }
 

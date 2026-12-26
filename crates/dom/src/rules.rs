@@ -663,6 +663,7 @@ impl Invalidation {
                 let attrs: &[&str] = match pc {
                     PseudoClass::Custom(n) => return self.note(Feature::Attr(format!(":{n}").into()), effect()),
                     PseudoClass::State(_, s) => return self.note(Feature::State(*s), effect()),
+                    PseudoClass::Defined => return self.note(Feature::State(ElementState::DEFINED), effect()),
                     PseudoClass::Enabled | PseudoClass::Disabled => &["disabled"],
                     PseudoClass::Default => &["checked", "selected"],
                     PseudoClass::Required | PseudoClass::Optional => &["required"],
@@ -681,7 +682,7 @@ impl Invalidation {
                         }
                         return;
                     }
-                    PseudoClass::Defined | PseudoClass::Always(_) | PseudoClass::Never(_) => &[],
+                    PseudoClass::Always(_) | PseudoClass::Never(_) => &[],
                 };
                 for a in attrs {
                     self.note(Feature::Attr((*a).into()), effect());
