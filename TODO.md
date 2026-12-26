@@ -93,7 +93,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Network panel (requests, bodies, WebSocket messages), event listeners, local and session storage
 - [x] Type checking (`newww check`)
 - [x] Node's own tests: a runner, and pass rates per module in the README
-- [x] CSS tests of web-platform-tests: a runner, and pass rates per folder in [crates/wpt](crates/wpt/README.md)
+- [x] web-platform-tests for CSS and the DOM: a runner, and pass rates per folder in [crates/wpt](crates/wpt/README.md)
 - [x] Elements and Network panels, and find in page, look into frames
 - [ ] macOS and Windows testing
 
