@@ -572,6 +572,9 @@ fn insert_adjacent(ctx: &mut Context, this: &Value, args: &[Value], make: fn(&mu
     Ok(args[1].clone())
 }
 fn insert_adjacent_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, insert_adjacent_html) {
+        return r;
+    }
     insert_adjacent(ctx, this, args, |ctx, h, parent, v| {
         let html = string(ctx, v)?;
         Ok(h.s.fragment(ctx, parent, &html, false))
@@ -579,6 +582,9 @@ fn insert_adjacent_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 fn insert_adjacent_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, insert_adjacent_text) {
+        return r;
+    }
     insert_adjacent(ctx, this, args, |ctx, h, _, v| {
         let text = string(ctx, v)?;
         Ok(h.s.doc_mut().create_text(&text))
@@ -586,7 +592,13 @@ fn insert_adjacent_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 fn insert_adjacent_element(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
-    insert_adjacent(ctx, this, args, |ctx, _, _, v| Ok(this_element(ctx, v)?.id))
+    if let Some(r) = elsewhere(ctx, this, args, insert_adjacent_element) {
+        return r;
+    }
+    insert_adjacent(ctx, this, args, |ctx, _, _, v| {
+        let h = this_element(ctx, v)?;
+        Ok(adopted(ctx, h))
+    })
 }
 
 fn by_tag(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
@@ -615,7 +627,7 @@ fn attr_accessor(name: &'static str) -> impl Fn(&mut Context, &Value) -> R {
         Ok(js_str(doc.attr(h.id, name).unwrap_or("")))
     }
 }
-fn set_from(ctx: &mut Context, this: &Value, args: &[Value], name: &str) -> R {
+pub fn set_from(ctx: &mut Context, this: &Value, args: &[Value], name: &str) -> R {
     let h = this_element(ctx, this)?;
     let v = string(ctx, args.at(0))?;
     h.s.set_attr(ctx, h.id, name, Some(&v));
@@ -653,7 +665,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) -> (Ob
                 Ok(h.s.doc().element(h.id).unwrap().prefix().map_or(Value::Null, |p| js_str(p)))
             }),
             ("attributes", attributes),
-            ("part", |ctx, this, _| token_list(ctx, this, "part")),
         ],
     );
     accessors(
@@ -663,6 +674,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) -> (Ob
             ("id", |ctx, this, _| attr_accessor("id")(ctx, this), |ctx, this, args| set_from(ctx, this, args, "id")),
             ("className", |ctx, this, _| attr_accessor("class")(ctx, this), |ctx, this, args| set_from(ctx, this, args, "class")),
             ("slot", |ctx, this, _| attr_accessor("slot")(ctx, this), |ctx, this, args| set_from(ctx, this, args, "slot")),
+            ("part", |ctx, this, _| token_list(ctx, this, "part"), |ctx, this, args| set_from(ctx, this, args, "part")),
             ("classList", class_list, |ctx, this, args| set_from(ctx, this, args, "class")),
             ("innerHTML", inner_html, set_inner_html),
             ("outerHTML", outer_html, set_outer_html),

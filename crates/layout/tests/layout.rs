@@ -49,11 +49,32 @@ impl Page {
         e.id().map_or(e.local_name().to_string(), |i| i.to_string())
     }
     fn draw(&self, opts: &PaintOptions) -> Canvas {
-        let list = self.engine.borrow().paint(&self.doc, &self.styles, &(), opts);
+        self.draw_with(&(), opts)
+    }
+    fn draw_with(&self, res: &dyn nw_layout::Resources, opts: &PaintOptions) -> Canvas {
+        let list = self.engine.borrow().paint(&self.doc, &self.styles, res, opts);
         let mut c = Canvas::new(self.media.width as u32, self.media.height as u32);
         render(&list, &mut c, 1.0, None);
         c
     }
+}
+
+#[test]
+fn around_a_block_in_an_inline_box() {
+    // The inline box is as wide as its line, also as a containing block.
+    let p = Page::new("<div style='margin-left:10px'><code id=a style='position:relative'><span id=b style='display:block;margin-left:30px'>x<i id=c style='position:absolute;left:0;width:20px'>1</i></span></code></div>");
+    assert_eq!(p.rect("a").0, 10.0);
+    assert_eq!(p.rect("a").2, 390.0);
+    assert_eq!(p.rect("b").0, 40.0);
+    assert_eq!(p.rect("c").0, 10.0);
+}
+
+#[test]
+fn fixed_tables_ignore_their_content() {
+    let p = Page::new("<div style='width:200px'><table id=t style='table-layout:fixed;width:100%;border-spacing:0;white-space:nowrap'><tr><td id=a style='width:40%;padding:0'>a<td id=b style='padding:0'>content that is far too long for this column<td style='width:50px;padding:0'>c</table></div>");
+    assert_eq!(p.rect("t").2, 200.0);
+    assert_eq!(p.rect("a").2, 80.0);
+    assert_eq!(p.rect("b").2, 70.0);
 }
 
 #[test]
@@ -190,7 +211,7 @@ fn scrolling_and_sticky() {
     assert_eq!(p.rect("x").1, -30.0);
     p.doc.set_scroll(s, 0.0, 9999.0);
     assert_eq!(p.engine.borrow().scroll_offset(&p.doc, s), (0.0, 420.0));
-    assert_eq!(p.engine.borrow().scroll_range(&p.doc, s), (0.0, 420.0));
+    assert_eq!(p.engine.borrow().scroll_range(&p.doc, s, true), ((0.0, 0.0), (0.0, 420.0)));
     // The scrollbar is on top of the sticky header.
     let hit = p.engine.borrow().hit_test(&p.doc, &p.styles, 396.0, 5.0).unwrap();
     assert_eq!(hit.node, s);
@@ -198,6 +219,60 @@ fn scrolling_and_sticky() {
     p.doc.set_scroll(s, 0.0, 0.0);
     let at = p.engine.borrow().reveal(&p.doc, p.id("x"), Rect::new(0.0, 300.0, 10.0, 20.0), None);
     assert_eq!(at, [(s, 0.0, 220.0)]);
+}
+
+#[test]
+fn smallest_sizes() {
+    let p = Page::new(
+        "<div style='display:flex;white-space:pre'><span id=a>ab </span><span id=b style='white-space:pre-wrap'>ab  </span><span id=c style='white-space:normal'>ab </span></div>
+        <div style='display:grid;grid-template-columns:1fr 1fr;width:200px'><canvas id=d width=300 height=30 style='max-width:100%'></canvas><div id=e style='display:flex;flex-direction:column'><canvas width=300 height=30 style='width:100%'></canvas></div></div>",
+    );
+    let c = p.rect("c").2 / 2.0;
+    assert_eq!(["a", "b"].map(|i| (p.rect(i).2 / c).round()), [3.0, 4.0]);
+    assert_eq!(["d", "e"].map(|i| p.rect(i).2), [100.0, 100.0]);
+    let p = Page::new("<div style='display:flex;width:80px'><div id=a><input style='width:100%'></div><b style='flex:none;width:20px'></b></div>");
+    assert_eq!(p.rect("a").2, 60.0);
+}
+
+#[test]
+fn empty_markers() {
+    let p = Page::new("<style>li::marker{content:''}</style><ul style='margin:0'><li id=a>x");
+    assert_eq!(p.rect("a").3, 20.0);
+}
+
+#[test]
+fn items_with_content_keywords_as_limits() {
+    let p = Page::new(
+        "<style>.f{display:flex;width:100px} .f *{word-break:break-word} b{flex:none;width:90px}</style>
+        <div class=f><b></b><div id=a style='display:flex'><i id=b style='min-width:max-content;padding:0 3px'><span>hello world foo</span></i></div></div>
+        <div class=f><div id=c style='max-width:min-content;word-break:normal'>hello world</div></div><div style='width:max-content'><span id=d>hello</span></div>",
+    );
+    let letter = p.rect("d").2 / 5.0;
+    let chars = |id| ((p.rect(id).2 - 6.0) / letter).round();
+    assert_eq!([chars("a"), chars("b")], [15.0, 15.0]);
+    assert_eq!((p.rect("c").2 / letter).round(), 5.0);
+}
+
+#[test]
+fn clipped_and_isolated() {
+    let p = Page::new(
+        "<body style='margin:0;background:#fff'><div style='position:absolute;top:0;width:20px;height:20px;background:#000;clip:rect(5px,20px,20px,0)'></div>
+        <div style='position:absolute;top:0;left:20px;width:20px;height:20px;background:#000;clip:rect(1px 1px 1px 1px)'></div><div style='width:9px;height:9px;margin:30px 0;background:#000;clip:rect(0,0,0,0)'></div>
+        <div style='position:absolute;left:40px;top:0;width:20px;height:20px;isolation:isolate'><p style='margin:0;height:20px;background:#fff;mix-blend-mode:difference'></p></div>",
+    );
+    let at = |c: &nw_gfx::Canvas, x: u32, y: u32| c.data[(y * c.w + x) as usize] & 0xffffff;
+    let c = p.draw(&Default::default());
+    assert_eq!([at(&c, 10, 2), at(&c, 10, 10), at(&c, 30, 10), at(&c, 4, 34), at(&c, 50, 10)], [0xffffff, 0, 0xffffff, 0, 0xffffff]);
+}
+
+#[test]
+fn svg_filters_on_boxes() {
+    let p = Page::new(
+        "<body style='margin:0;background:#fff'><svg width=0 height=0 style='position:absolute'><filter id=f color-interpolation-filters=sRGB><feColorMatrix values='0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 1 0'/></filter></svg>
+        <div style='width:20px;height:20px;background:#f00;filter:url(#f)'></div><svg style='display:block' width=20 height=20><g filter='url(#f)'><rect width=20 height=20 /></g></svg>",
+    );
+    let c = p.draw(&Default::default());
+    assert_eq!([10, 30].map(|y| c.data[y * c.w as usize + 10] & 0xffffff), [0x00ff00; 2]);
 }
 
 #[test]
@@ -532,4 +607,86 @@ fn random_styles_do_not_panic() {
             p.update();
         }
     }
+}
+
+#[test]
+fn grid_items_with_auto_margins_fit_their_area() {
+    let text = "some words ".repeat(20);
+    let p = Page::new(&format!("<div style='display:grid;grid-template-columns:repeat(2,1fr)'><i>x</i><div id=a style='margin:0 auto;display:grid;grid-template-columns:repeat(2,1fr)'><p>{text}<p>{text}</div><i>x</i><div id=b style='margin:0 auto'>{text}</div><i>x</i><div id=c style='margin:0 auto;display:flex'><p>{text}<p>{text}</div></div>"));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2], [200.0; 3]);
+}
+
+#[test]
+fn flex_items_are_no_wider_than_their_column() {
+    let text = "some words ".repeat(40);
+    let boxes = ["flex", "grid"].map(|d| format!("<div id={d} style='display:{d}'><p>{text}</p></div>")).concat();
+    let p = Page::new(&format!("<div style='display:flex;flex-direction:column;align-items:center;width:300px'>{boxes}<div id=c style='display:flex'>x</div></div>"));
+    assert_eq!([p.rect("flex").2, p.rect("grid").2], [300.0; 2]);
+    assert!(p.rect("c").2 < 30.0);
+}
+
+#[test]
+fn masks_apply_to_backdrop_filters() {
+    let p = Page::new("<body style='margin:0'><div style='position:absolute;inset:0;background:#fff'></div><div style='position:absolute;width:100px;height:100px;backdrop-filter:invert(1);mask-image:linear-gradient(#000 50%,transparent 50%)'></div>");
+    let c = p.draw(&PaintOptions::default());
+    let at = |x: u32, y: u32| c.data[(y * c.w + x) as usize] & 0xffffff;
+    assert_eq!([at(10, 10), at(10, 90), at(110, 10)], [0, 0xffffff, 0xffffff]);
+    let p = Page::new("<body style='margin:0;background:#fff'><div style='height:50px;background:#000'></div><div style='position:absolute;top:50px;width:100px;height:50px;backdrop-filter:blur(8px)'></div>");
+    let c = p.draw(&PaintOptions::default());
+    assert_eq!(c.data[(51 * c.w + 50) as usize] & 0xffffff, 0xffffff, "only what is behind the element");
+}
+
+#[test]
+fn svg_parts_of_other_files() {
+    struct Sprites;
+    impl nw_layout::Resources for Sprites {
+        fn image(&self, url: &str) -> Option<nw_layout::Picture> {
+            let file = r##"<svg xmlns="http://www.w3.org/2000/svg" id="all" viewBox="0 0 20 20"><defs><linearGradient id="g"><stop stop-color="lime"/></linearGradient></defs>
+                <symbol id="a" viewBox="0 0 2 2"><path fill="var(--c, #00f)" d="M0 0h2v2H0z"/></symbol><rect id="b" width="20" height="20" fill="url(#g)"/><g id="c"><use href="#a"/></g></svg>"##;
+            (url == "s.svg").then(|| nw_layout::Picture::Svg(std::sync::Arc::new(nw_gfx::Svg::parse(file.as_bytes()).unwrap())))
+        }
+    }
+    let uses = ["s.svg#a", "s.svg#b", "s.svg#c", "s.svg", "s.svg#none", "none.svg#a", "#s.svg"].map(|u| format!("<svg width=20 height=20><use href='{u}'/></svg>")).concat();
+    let p = Page::new(&format!("<style>svg{{display:block;float:left}}</style>{uses}<svg width=20 height=20 style='--c:red'><use href='s.svg#a'/></svg>"));
+    let c = p.draw_with(&Sprites, &PaintOptions::default());
+    let colors: Vec<_> = (0..8).map(|i| c.data[(10 * c.w + i * 20 + 10) as usize] & 0xffffff).collect();
+    let blank = c.data[(200 * c.w + 200) as usize] & 0xffffff;
+    // Pixels are BGR.
+    assert_eq!(colors, [0xff0000, 0x00ff00, 0xff0000, 0xff0000, blank, blank, blank, 0x0000ff]);
+}
+
+#[test]
+fn pictures_limited_in_percent_do_not_hold_columns_open() {
+    let img = "<img width=300 height=30 style='max-width:100%;height:auto'>";
+    let p = Page::new(&format!(
+        "<style>.g{{display:grid;grid-template-columns:1fr 1fr;width:200px}} .f{{display:flex;width:200px}}</style>
+        <div class=g><i></i><div id=a>{img}</div></div><div class=g><i></i>{}</div>
+        <div class=f><b style='flex:0 0 100px'></b><div id=c>{img}</div></div><div style='width:max-content'><div id=d>{img}</div></div>",
+        img.replace("<img", "<img id=b"),
+    ));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2, p.rect("d").2], [100.0, 100.0, 100.0, 300.0]);
+    let id = |i: &str| img.replace("<img", &format!("<img id={i}"));
+    let p = Page::new(&format!(
+        "<div style='display:grid;grid-template-columns:1fr 1fr;width:200px'><div id=a style='display:grid;grid-template-columns:repeat(4,1fr)'>{}</div></div>
+        <div style='display:grid;grid-template-columns:1fr 1fr;width:800px'>{}</div><div style='display:grid;width:200px'>{}</div>",
+        id("b").replace("style='", "style='grid-column:1/4;"), id("c"), id("d"),
+    ));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2, p.rect("d").2], [100.0, 75.0, 300.0, 200.0]);
+}
+
+#[test]
+fn wrapping_flex_boxes_with_max_width_shrink() {
+    let items = "<b style='width:50px'>x</b>".repeat(9);
+    let p = Page::new(&format!("<div style='display:flex;width:300px'><i style='flex:none;width:100px'></i><div id=a style='width:100%;max-width:350px;display:flex;flex-wrap:wrap'>{items}</div></div>"));
+    assert_eq!(p.rect("a").2, 200.0);
+}
+
+#[test]
+fn wrapped_inline_boxes_share_their_pictures() {
+    let p = Page::new("<body style='background:#fff'><div style='width:60px'><span id=s style='color:transparent;background:linear-gradient(#000,#000) left/4px 4px no-repeat,linear-gradient(#000,#000) right/4px 4px no-repeat'>aaaa bbbb cccc</span></div>");
+    let c = p.draw(&PaintOptions::default());
+    let dark = |y: u32| (0..100).filter(|x| (y * 20..y * 20 + 20).any(|y| c.data[(y * c.w + x) as usize] & 0xffffff == 0)).collect::<Vec<_>>();
+    assert_eq!(dark(0), [0, 1, 2, 3]);
+    assert!(dark(1).is_empty());
+    assert!(dark(2).len() == 4 && dark(2)[0] > 20);
 }

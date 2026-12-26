@@ -43,6 +43,7 @@ impl NativeFunc {
     }
     pub(crate) fn trace(&self, t: &mut Tracer) {
         t.values(&self.data);
+        t.realm(&self.realm);
     }
 }
 
@@ -81,6 +82,7 @@ impl Closure {
     }
     pub(crate) fn trace(&self, t: &mut Tracer) {
         self.cells.iter().for_each(|c| t.cell(c));
+        t.realm(&self.realm);
         if let Some(l) = self.links.get() {
             l.home.borrow().iter().chain(l.fields.borrow().iter()).for_each(|o| t.object(o));
         }

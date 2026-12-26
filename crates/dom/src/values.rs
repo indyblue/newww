@@ -180,6 +180,10 @@ pub enum Size {
 }
 
 impl Size {
+    /// Does it depend on the content?
+    pub fn is_intrinsic(&self) -> bool {
+        matches!(self, Self::MinContent | Self::MaxContent | Self::FitContent(_))
+    }
     pub fn is_auto(&self) -> bool {
         matches!(self, Self::Auto)
     }
@@ -253,6 +257,7 @@ keywords! {
     Visibility { Visible = "visible", Hidden = "hidden", Collapse = "collapse" }
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" }
     Isolation { Auto = "auto", Isolate = "isolate" }
+    ContentVisibility { Visible = "visible", Auto = "auto", Hidden = "hidden" }
     ContainerType { Normal = "normal", Size = "size", InlineSize = "inline-size" }
     BreakValue {
         Auto = "auto", Avoid = "avoid", Always = "always", Page = "page", Left = "left", Right = "right", Column = "column",
@@ -334,6 +339,27 @@ pub enum VerticalAlign {
     Length(LengthPercentage),
 }
 
+/// How far content shows beyond a box with `overflow: clip`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverflowClipMargin {
+    pub edge: GeometryBox,
+    pub margin: f32,
+}
+
+impl Default for OverflowClipMargin {
+    fn default() -> Self {
+        Self { edge: GeometryBox::PaddingBox, margin: 0.0 }
+    }
+}
+
+/// What stands in for the content of a box with size containment. `auto` asks for the size it had
+/// when it was last visible, which only matters for boxes that skip their content.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContainIntrinsicSize {
+    pub auto: bool,
+    pub length: Option<f32>,
+}
+
 bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Contain: u8 {
@@ -363,7 +389,16 @@ keywords! {
         FlexStart = "flex-start", FlexEnd = "flex-end", Center = "center" | "anchor-center", Baseline = "baseline" | "first baseline",
         LastBaseline = "last baseline", Left = "left", Right = "right",
     }
+    /// What happens to an aligned box that is too large. `Default` differs only for positioned boxes.
+    Safety { Default = "", Safe = "safe", Unsafe = "unsafe" }
     GridAutoFlow { Row = "row", Column = "column", RowDense = "row dense" | "dense" | "dense row", ColumnDense = "column dense" | "dense column" }
+}
+
+/// An alignment keyword that may have `safe` or `unsafe` in front.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Aligned<T> {
+    pub to: T,
+    pub safety: Safety,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -470,7 +505,8 @@ keywords! {
     TextRendering { Auto = "auto", OptimizeSpeed = "optimizeSpeed", OptimizeLegibility = "optimizeLegibility", GeometricPrecision = "geometricPrecision" }
     FontSmoothing { Auto = "auto", None = "none", Antialiased = "antialiased" | "grayscale", SubpixelAntialiased = "subpixel-antialiased" }
     TextAlign {
-        Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify", MatchParent = "match-parent",
+        Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify", JustifyAll = "justify-all",
+        MatchParent = "match-parent",
         WebkitLeft = "-webkit-left", WebkitRight = "-webkit-right", WebkitCenter = "-webkit-center",
     }
     TextAlignLast { Auto = "auto", Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify" }
@@ -552,6 +588,13 @@ pub struct TextIndent {
     pub length: LengthPercentage,
     pub hanging: bool,
     pub each_line: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HyphenateCharacter {
+    #[default]
+    Auto,
+    String(Str),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -111,6 +111,7 @@ function showNotes() {
   notes.loadFile('notes.html');
   notes.on('closed', () => (notes = null));
   notes.webContents.on('context-menu', (_event, { linkURL, selectionText, editFlags }) => {
+    /** @type {import('newww').MenuItemOptions[]} */
     const link = [
       { label: 'Open Link', click: () => shell.openExternal(linkURL) },
       { label: 'Copy Address', click: () => clipboard.writeText(linkURL) },

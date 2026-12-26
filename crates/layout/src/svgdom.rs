@@ -1,6 +1,6 @@
 //! Inline `<svg>`: DOM elements and their computed styles as an `nw_gfx::Svg`.
 
-use crate::convert;
+use crate::{Picture, Resources, convert};
 use nw_dom::style::ComputedStyle;
 use nw_dom::values::*;
 use nw_dom::{Document, NodeId, NodeKind, StyleEngine};
@@ -101,6 +101,11 @@ fn style(s: &ComputedStyle, transform: Option<&str>, root: bool) -> SvgStyle {
             Some(Image::Url(u)) if !root => u.trim_start_matches('#').to_string(),
             _ => String::new(),
         },
+        filter: match e.filter.last() {
+            Some(FilterOp::Url(u)) if !root => u.trim_start_matches('#').to_string(),
+            _ => String::new(),
+        },
+        filters: if root { vec![] } else { crate::paint::filters(s, &e.filter, |_| None) },
         stop_color: SvgPaint::Color(convert::color(s, s.misc.stop_color)),
         stop_opacity: s.misc.stop_opacity,
         non_scaling: s.misc.vector_effect == VectorEffect::NonScalingStroke,
@@ -118,7 +123,33 @@ pub(crate) fn plain(doc: &Document, id: NodeId) -> SvgNode {
     }
 }
 
-fn node(doc: &Document, styles: &StyleEngine, id: NodeId, inherited: &Rc<ComputedStyle>, root: bool, refs: &mut Vec<String>, keys: &mut Vec<NodeId>) -> SvgNode {
+/// References that are still to be found, the style of the element that has them, and whether they are to other files.
+type Refs = Vec<(String, Rc<ComputedStyle>, bool)>;
+
+/// An element of another file, whose ids become `file#id`.
+fn import(n: &SvgNode, file: &str, user: &Rc<ComputedStyle>, refs: &mut Refs) -> SvgNode {
+    let attr = |(k, v): &(String, String)| {
+        let mut v = if v.contains("var(") { user.substitute(v).unwrap_or_else(|| v.clone()) } else { v.clone() };
+        if k == "id" || k == "href" && v.starts_with('#') {
+            v = format!("{file}#{}", v.trim_start_matches('#'));
+            if k == "href" {
+                refs.push((v.clone(), user.clone(), true));
+            }
+        } else if v.contains("url(") {
+            v = v.replace("url(\"#", "url(#").replace("url('#", "url(#").replace("url(#", &format!("url({file}#"));
+            for u in v.split("url(").skip(1) {
+                refs.push((u.split([')', '"', '\'']).next().unwrap_or("").to_string(), user.clone(), true));
+            }
+        }
+        (k.clone(), v)
+    };
+    let attrs = n.attrs.iter().map(attr).collect();
+    let children = n.children.iter().map(|c| import(c, file, user, refs)).collect();
+    SvgNode { attrs, children, tag: n.tag.clone(), text: n.text.clone(), ..Default::default() }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node(doc: &Document, styles: &StyleEngine, id: NodeId, inherited: &Rc<ComputedStyle>, root: bool, user: &ComputedStyle, refs: &mut Refs, keys: &mut Vec<NodeId>) -> SvgNode {
     let el = match &doc.node(id).kind {
         NodeKind::Text(t) => return SvgNode { text: t.clone(), ..Default::default() },
         NodeKind::Element(e) => e,
@@ -127,46 +158,60 @@ fn node(doc: &Document, styles: &StyleEngine, id: NodeId, inherited: &Rc<Compute
     keys.push(id);
     let key = keys.len() as u32;
     let s = styles.style_of(id).unwrap_or(inherited);
-    let attrs: Vec<(String, String)> = el.attributes().iter().map(|a| (a.name.local.to_string(), a.value.clone())).collect();
+    let attr = |v: &String| if v.contains("var(") { user.substitute(v).unwrap_or_else(|| v.clone()) } else { v.clone() };
+    let attrs: Vec<(String, String)> = el.attributes().iter().map(|a| (a.name.local.to_string(), attr(&a.value))).collect();
     let st = style(s, el.attr("transform"), root);
-    let mut note = |u: &str| {
+    let mut note = |u: &str, file: bool| {
         if !u.is_empty() {
-            refs.push(u.to_string());
+            refs.push((u.to_string(), s.clone(), file));
         }
     };
     if let Some((_, h)) = attrs.iter().find(|a| a.0 == "href") {
-        note(h.strip_prefix('#').unwrap_or(""));
+        match h.strip_prefix('#') {
+            Some(id) => note(id, false),
+            None if el.local_name() == "use" => note(h, true),
+            None => {}
+        }
     }
     for p in [&st.fill, &st.stroke] {
         if let SvgPaint::Url(u, _) = p {
-            note(u);
+            note(u, false);
         }
     }
-    note(&st.clip_path);
-    note(&st.mask);
+    note(&st.clip_path, false);
+    note(&st.mask, false);
+    note(&st.filter, false);
     let children = doc
         .children(id)
         .filter(|c| matches!(doc.node(*c).kind, NodeKind::Element(_) | NodeKind::Text(_)))
-        .map(|c| node(doc, styles, c, s, false, refs, keys))
+        .map(|c| node(doc, styles, c, s, false, user, refs, keys))
         .collect();
     SvgNode { key, tag: el.local_name().to_string(), attrs, text: String::new(), children, style: Some(Box::new(st)) }
 }
 
 /// The element as a picture, the style it inherits from, and the nodes that keys 1, 2… stand for.
-pub(crate) fn build(doc: &Document, styles: &StyleEngine, id: NodeId, s: &Rc<ComputedStyle>) -> (Svg, SvgStyle, Vec<NodeId>) {
+pub(crate) fn build(doc: &Document, styles: &StyleEngine, res: &dyn Resources, id: NodeId, s: &Rc<ComputedStyle>) -> (Svg, SvgStyle, Vec<NodeId>) {
     let (mut refs, mut keys) = (Vec::new(), Vec::new());
-    let root = node(doc, styles, id, s, true, &mut refs, &mut keys);
+    let root = node(doc, styles, id, s, true, s, &mut refs, &mut keys);
     let mut svg = Svg { root, ..Default::default() };
     // Sprites live in other `<svg>` elements of the page.
     let mut i = 0;
     while i < refs.len() && i < 1000 {
-        let r = refs[i].clone();
+        let (r, user, file) = refs[i].clone();
         i += 1;
         if svg.external.contains_key(&r) {
             continue;
         }
-        if let Some(n) = doc.element_by_id_near(id, &r).filter(|n| !doc.contains(id, *n)) {
-            let x = node(doc, styles, n, s, false, &mut refs, &mut keys);
+        if file {
+            let (file, id) = r.rsplit_once('#').map_or((&*r, None), |(f, i)| (f, Some(i)));
+            if let Some(Picture::Svg(f)) = Some(file).filter(|f| !f.trim().is_empty()).and_then(|f| res.image(f))
+                && let Some(n) = f.find(id)
+            {
+                let x = import(n, file, &user, &mut refs);
+                svg.external.insert(r, x);
+            }
+        } else if let Some(n) = doc.element_by_id_near(id, &r).filter(|n| !doc.contains(id, *n)) {
+            let x = node(doc, styles, n, s, false, &user, &mut refs, &mut keys);
             svg.external.insert(r, x);
         }
     }

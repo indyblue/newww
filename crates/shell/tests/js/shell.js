@@ -351,6 +351,7 @@ const tests = {
     const red = await (await open('<style>html { background: #f00 }</style>')).capturePage({ x: 0, y: 0, width: 4, height: 2 });
     clipboard.write({ text: 'plain', html: '<b>rich</b>', image: red });
     assert.deepStrictEqual(clipboard.availableFormats(), ['text/plain', 'text/html', 'image/png']);
+    assert.strictEqual(clipboard.read('text/html'), '<b>rich</b>');
     assert.deepStrictEqual([clipboard.readText(), clipboard.readHTML(), clipboard.readImage().getSize()], ['plain', '<b>rich</b>', { width: 4, height: 2 }]);
     const win = await open(
       `<div id=e contenteditable></div><script>var got; e.addEventListener('paste', (ev) => got = [...ev.clipboardData.types])</script>`,

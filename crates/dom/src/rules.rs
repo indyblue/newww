@@ -24,6 +24,8 @@ pub(crate) struct FlatRule {
     pub block: Rc<DeclarationBlock>,
     /// Enclosing `@container` conditions.
     pub containers: Rc<[Rc<ContainerCondition>]>,
+    /// In `@starting-style`.
+    pub starting: bool,
     pub has_custom: bool,
     pub has_important: bool,
     pub has_content: bool,
@@ -79,10 +81,15 @@ pub(crate) struct RuleSet {
 struct Flattener<'a> {
     set: &'a mut RuleSet,
     rules: Vec<FlatRule>,
-    keyframes: FxHashMap<Str, Rc<Keyframes>>,
+    /// Rules that define something, with their layers. The last one of a name wins.
+    keyframes: Vec<(usize, Rc<Keyframes>)>,
+    font_faces: Vec<(usize, Rc<FontFace>)>,
+    properties: Vec<(usize, Rc<PropertyRule>)>,
     context: &'a MediaContext,
     /// `(parent, name)`; index 0 is the unlayered root.
     layers: Vec<(usize, Str)>,
+    /// Inside `@starting-style`.
+    starting: bool,
     order: u32,
     /// Sort keys parallel to `rules`: origin, layer (index until ranked), specificity, order.
     keys: Vec<(Origin, usize, u32, u32)>,
@@ -102,7 +109,8 @@ impl RuleSet {
 
     fn add_scope<'s>(&mut self, sheets: impl Iterator<Item = &'s StyleSheet>, context: &MediaContext) -> usize {
         let layers = vec![(usize::MAX, "".into())];
-        let mut f = Flattener { set: self, rules: Vec::new(), keyframes: FxHashMap::default(), context, layers, order: 0, keys: Vec::new() };
+        let (keyframes, font_faces, properties) = Default::default();
+        let mut f = Flattener { set: self, rules: Vec::new(), keyframes, font_faces, properties, context, layers, starting: false, order: 0, keys: Vec::new() };
         for sheet in sheets {
             f.sheet(sheet, 0);
         }
@@ -145,7 +153,7 @@ impl RuleSet {
                 }
             }
         }
-        self.scopes.get(DOCUMENT)?.keyframes.get(name)
+        [DOCUMENT, UA].iter().find_map(|&s| self.scopes.get(s)?.keyframes.get(name))
     }
 
     pub fn media_flipped(&self, context: &MediaContext) -> bool {
@@ -332,6 +340,11 @@ impl Flattener<'_> {
                     self.set.has_containers = true;
                     self.rules(rules, origin, layer, parent, &inner);
                 }
+                Rule::StartingStyle(rules) => {
+                    let outer = std::mem::replace(&mut self.starting, true);
+                    self.rules(rules, origin, layer, parent, containers);
+                    self.starting = outer;
+                }
                 Rule::Layer { name, rules } => {
                     let layer = self.layer(layer, name);
                     self.rules(rules, origin, layer, parent, containers);
@@ -348,13 +361,9 @@ impl Flattener<'_> {
                         self.sheet(sheet, layer);
                     }
                 }
-                Rule::FontFace(f) => self.set.font_faces.push(f.clone()),
-                Rule::Keyframes(k) => {
-                    self.keyframes.insert(k.name.clone(), k.clone());
-                }
-                Rule::Property(p) => {
-                    self.set.properties.insert(p.name.clone(), p.clone());
-                }
+                Rule::FontFace(f) => self.font_faces.push((layer, f.clone())),
+                Rule::Keyframes(k) => self.keyframes.push((layer, k.clone())),
+                Rule::Property(p) => self.properties.push((layer, p.clone())),
                 Rule::Page(_) | Rule::Other(_) => {}
             }
         }
@@ -373,6 +382,7 @@ impl Flattener<'_> {
                 layer: 0,
                 block: rule.style.clone(),
                 containers: containers.clone(),
+                starting: self.starting,
                 has_custom: decls.iter().any(|d| matches!(d.property, DeclaredProperty::Custom(_))),
                 has_important: decls.iter().any(|d| d.important),
                 has_content: decls.iter().any(|d| d.property.name() == "content"),
@@ -381,7 +391,7 @@ impl Flattener<'_> {
         }
     }
 
-    fn finish(self) {
+    fn finish(mut self) {
         // A layer's own rules beat its sublayers, and later siblings beat earlier ones: rank
         // by post-order. The root, holding unlayered rules, comes last.
         let mut ranks = vec![0u32; self.layers.len()];
@@ -397,6 +407,11 @@ impl Flattener<'_> {
             *next += 1;
         }
         rank(0, &children, &mut 0, &mut ranks);
+        self.keyframes.sort_by_key(|k| ranks[k.0]);
+        self.font_faces.sort_by_key(|f| ranks[f.0]);
+        self.properties.sort_by_key(|p| ranks[p.0]);
+        self.set.font_faces.extend(self.font_faces.into_iter().map(|f| f.1));
+        self.set.properties.extend(self.properties.into_iter().map(|p| (p.1.name.clone(), p.1)));
 
         let mut rules: Vec<_> = self.keys.into_iter().zip(self.rules).collect();
         for ((_, layer, ..), rule) in &mut rules {
@@ -406,7 +421,8 @@ impl Flattener<'_> {
         rules.sort_by_key(|(k, _)| *k);
         self.set.layers += self.layers.len() as u32;
 
-        let mut scope = Compiled { keyframes: self.keyframes, ..Compiled::default() };
+        let keyframes = self.keyframes.into_iter().map(|k| (k.1.name.clone(), k.1)).collect();
+        let mut scope = Compiled { keyframes, ..Compiled::default() };
         scope.buckets.resize_with(PseudoElement::Unknown as usize + 1, Buckets::default);
         for (_, rule) in rules {
             let i = self.set.rules.len() as u32;
@@ -663,6 +679,7 @@ impl Invalidation {
                 let attrs: &[&str] = match pc {
                     PseudoClass::Custom(n) => return self.note(Feature::Attr(format!(":{n}").into()), effect()),
                     PseudoClass::State(_, s) => return self.note(Feature::State(*s), effect()),
+                    PseudoClass::Defined => return self.note(Feature::State(ElementState::DEFINED), effect()),
                     PseudoClass::Enabled | PseudoClass::Disabled => &["disabled"],
                     PseudoClass::Default => &["checked", "selected"],
                     PseudoClass::Required | PseudoClass::Optional => &["required"],
@@ -681,7 +698,7 @@ impl Invalidation {
                         }
                         return;
                     }
-                    PseudoClass::Defined | PseudoClass::Always(_) | PseudoClass::Never(_) => &[],
+                    PseudoClass::Always(_) | PseudoClass::Never(_) => &[],
                 };
                 for a in attrs {
                     self.note(Feature::Attr((*a).into()), effect());

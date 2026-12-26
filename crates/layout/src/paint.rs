@@ -46,11 +46,15 @@ pub struct PaintOptions {
     pub base: Color,
     /// The user prefers dark colors.
     pub dark: bool,
+    /// Paints this stacking context, and nothing around it.
+    pub only: Option<NodeId>,
+    /// Stacking contexts to leave out, unless it is that one.
+    pub hidden: Vec<NodeId>,
 }
 
 impl Default for PaintOptions {
     fn default() -> Self {
-        Self { selection: None, highlights: Vec::new(), caret: None, caret_visible: true, scrollbars: true, base: Color::WHITE, dark: false }
+        Self { selection: None, highlights: Vec::new(), caret: None, caret_visible: true, scrollbars: true, base: Color::WHITE, dark: false, only: None, hidden: Vec::new() }
     }
 }
 
@@ -124,8 +128,8 @@ pub(crate) struct Painter<'a> {
 /// Text selected per node between two positions.
 pub(crate) fn selected_text(doc: &Document, r: &TextRange) -> FxHashMap<NodeId, (u32, u32)> {
     let mut out = FxHashMap::default();
-    // Within the value of a control.
-    if r.start.0 == r.end.0 && doc.element(r.start.0).is_some_and(|e| e.is("input") || e.is("textarea")) {
+    // Within the text of a control or an entry of a list box.
+    if r.start.0 == r.end.0 && doc.element(r.start.0).is_some_and(|e| e.is("input") || e.is("textarea") || e.is("option")) {
         out.insert(r.start.0, (r.start.1, r.end.1));
         return out;
     }
@@ -219,6 +223,12 @@ impl<'a> Painter<'a> {
 
     fn walk(&mut self) {
         if self.t.boxes.is_empty() {
+            return;
+        }
+        if let Some(only) = self.opts.only {
+            if let Some(&id) = self.t.by_node.get(&only) {
+                self.context(id);
+            }
             return;
         }
         self.canvas();
@@ -375,6 +385,9 @@ impl<'a> Painter<'a> {
         let stacking = b.stacking() && b.kind != Kind::Inline;
         let own = self.s.geo[id.ix()].own;
         let e = &b.style.effects;
+        if self.opts.hidden.contains(&b.node) && self.opts.only != Some(b.node) {
+            return;
+        }
         if e.opacity <= 0.0 && self.probe.is_none() {
             return;
         }
@@ -431,8 +444,11 @@ impl<'a> Painter<'a> {
         let b = &self.t[id];
         let e = &b.style.effects;
         let blend = blend_mode(e.mix_blend_mode);
-        let filters = self.filters(&b.style, &e.filter);
-        let backdrop = self.filters(&b.style, &e.backdrop_filter);
+        let by_id = |u: &str| {
+            let n = self.doc.get_element_by_id(u).filter(|&n| self.doc.element(n).is_some_and(|e| e.is_svg() && e.local_name() == "filter"))?;
+            Some(gfx::Filter::Graph(Arc::new(gfx::svgfilter::FilterGraph::parse(&crate::svgdom::plain(self.doc, n)))))
+        };
+        let (filters, backdrop) = (filters(&b.style, &e.filter, by_id), filters(&b.style, &e.backdrop_filter, by_id));
         let r = self.rect(id);
         let mask = if e.mask_layers().next().is_some() { self.mask(&b.style, &Frame::of(b, r)) } else { vec![] };
         // An isolated group only matters to blend modes inside it.
@@ -443,28 +459,6 @@ impl<'a> Painter<'a> {
         }
         // A box without descendants to overlap could skip the group, but text over background is common.
         Some(gfx::Layer { opacity: e.opacity, blend, filters, backdrop, backdrop_shape: rounded(&b.style, r), mask })
-    }
-
-    fn filters(&self, style: &ComputedStyle, f: &[FilterOp]) -> Vec<gfx::Filter> {
-        use gfx::Filter as F;
-        f.iter()
-            .filter_map(|f| {
-                Some(match f {
-                    FilterOp::Blur(r) if *r <= 0.0 => return None,
-                    FilterOp::Blur(r) => F::Blur(*r),
-                    FilterOp::Brightness(v) => F::Brightness(*v),
-                    FilterOp::Contrast(v) => F::Contrast(*v),
-                    FilterOp::Grayscale(v) => F::Grayscale(*v),
-                    FilterOp::HueRotate(d) => F::HueRotate(d.to_radians()),
-                    FilterOp::Invert(v) => F::Invert(*v),
-                    FilterOp::Opacity(v) => F::Opacity(*v),
-                    FilterOp::Saturate(v) => F::Saturate(*v),
-                    FilterOp::Sepia(v) => F::Sepia(*v),
-                    FilterOp::DropShadow(s) => F::DropShadow { dx: s.x, dy: s.y, sigma: s.blur, color: convert::color(style, s.color) },
-                    FilterOp::Url(_) => return None,
-                })
-            })
-            .collect()
     }
 
     /// Children that take part in the parent's phases instead of being painted as a unit.
@@ -830,7 +824,7 @@ impl<'a> Painter<'a> {
                 let (a, z) = (info.cols[from], info.cols[end - 1]);
                 let (a, z) = if a.0 <= z.0 { (a, z) } else { (z, a) };
                 let rect = Rect { x: r.x + a.0, y, w: z.0 + z.1 - a.0, h };
-                me.background(&t[c].style, &Frame { rect, border: Edges::default(), padding: Edges::default() });
+                me.background(&t[c].style, &Frame { rect, border: Edges::default(), padding: Edges::default(), joined: None });
             }
         };
         for &c in &t[id].children {
@@ -930,7 +924,7 @@ impl<'a> Painter<'a> {
             Replaced::Node => self.res.node_image(b.node).map(|image| Picture::Bitmap { image, density: 1.0 }),
             Replaced::Svg => {
                 self.state(g.inner);
-                let (svg, base, _) = crate::svgdom::build(self.doc, self.styles, b.node, &b.style);
+                let (svg, base, _) = crate::svgdom::build(self.doc, self.styles, self.res, b.node, &b.style);
                 svg.draw(&mut self.list, content, &base, self.fonts);
                 return;
             }
@@ -1051,7 +1045,7 @@ impl<'a> Painter<'a> {
                 if y1 > y0 {
                     self.state(g.inner);
                     let rect = Rect { x: ox + l.x0, y: oy + y0, w: l.x1 - l.x0, h: y1 - y0 };
-                    self.background(s, &Frame { rect, border: Edges::default(), padding: Edges::default() });
+                    self.background(s, &Frame { rect, border: Edges::default(), padding: Edges::default(), joined: None });
                 }
             }
             let mut group: Option<BoxId> = None;
@@ -1082,7 +1076,14 @@ impl<'a> Painter<'a> {
                     }
                     FragKind::Box { first, last } => {
                         let r = Rect { x, y, w: f.w, h: f.h };
-                        self.inline_decor(bx, r, *first, *last, g.inner);
+                        let mut joined = None;
+                        if !(*first && *last) && fb.style.background.layers().next().is_some() {
+                            let part = |o: &&Frag| o.bx == f.bx && matches!(o.kind, FragKind::Box { .. });
+                            let parts = || lines.lines.iter().flat_map(|l| lines.frags(l)).filter(part);
+                            let before: f32 = parts().take_while(|o| !std::ptr::eq(*o, f)).map(|o| o.w).sum();
+                            joined = Some((x - before, parts().map(|o| o.w).sum()));
+                        }
+                        self.inline_decor(bx, r, *first, *last, joined, g.inner);
                     }
                     FragKind::Around => {}
                     FragKind::Text { start, end, run, .. } => {
@@ -1113,11 +1114,17 @@ impl<'a> Painter<'a> {
             }
             // Outlines of inline boxes go above the text.
             if self.probe.is_none() {
-                for f in frags {
-                    let (FragKind::Box { .. } | FragKind::Around) = &f.kind else { continue };
-                    let fb = &t[b.inline_boxes[f.bx as usize]];
+                for (i, f) in frags.iter().enumerate() {
+                    let Some(&own) = b.inline_boxes.get(f.bx as usize) else { continue };
+                    let fb = &t[own];
+                    let f = match f.kind {
+                        FragKind::Box { .. } => f,
+                        // Around the block itself rather than its line.
+                        FragKind::Around => frags[i..].iter().find(|f| matches!(f.kind, FragKind::Atomic)).unwrap_or(f),
+                        _ => continue,
+                    };
                     if fb.style.border.outline_width > 0.0 && self.shown(fb) {
-                        let off = self.s.geo[b.inline_boxes[f.bx as usize].ix()].off;
+                        let off = self.s.geo[own.ix()].off;
                         self.state(g.inner);
                         let r = Rect { x: ox + f.x + off.0, y: oy + f.y + off.1, w: f.w, h: f.h };
                         self.draw_outline(&fb.style, rounded(&fb.style, r), false);
@@ -1171,7 +1178,7 @@ impl<'a> Painter<'a> {
         Some((Rect { w: 1.0, ..r }, convert::abs_color(c)))
     }
 
-    fn inline_decor(&mut self, id: BoxId, r: Rect, first: bool, last: bool, state: u32) {
+    fn inline_decor(&mut self, id: BoxId, r: Rect, first: bool, last: bool, joined: Option<(f32, f32)>, state: u32) {
         let t = self.t;
         let b = &t[id];
         let style = &b.style;
@@ -1187,6 +1194,12 @@ impl<'a> Painter<'a> {
         let ltr = style.text.direction == Direction::Ltr;
         let (left, right) = if ltr { (first, last) } else { (last, first) };
         let mut f = Frame::of(b, r);
+        // Without the border and padding at the real ends.
+        f.joined = joined.map(|(x, w)| match style.background.layers().next().map(|l| l.origin) {
+            Some(GeometryBox::PaddingBox) => (x + f.border.left, w - f.border.w()),
+            Some(GeometryBox::ContentBox) => (x + f.border.left + f.padding.left, w - f.border.w() - f.padding.w()),
+            _ => (x, w),
+        });
         if !left {
             (f.border.left, f.padding.left) = (0.0, 0.0);
         }
@@ -1497,6 +1510,29 @@ impl<'a> Painter<'a> {
 /// The DOM node that positions inside a text box refer to.
 pub(crate) fn text_node(b: &LBox) -> Option<NodeId> {
     matches!(b.part, Part::Main | Part::Value).then_some(b.node)
+}
+
+/// `find` looks for `url(#…)`.
+pub(crate) fn filters(style: &ComputedStyle, f: &[FilterOp], find: impl Fn(&str) -> Option<gfx::Filter>) -> Vec<gfx::Filter> {
+    use gfx::Filter as F;
+    f.iter()
+        .filter_map(|f| {
+            Some(match f {
+                FilterOp::Blur(r) if *r <= 0.0 => return None,
+                FilterOp::Blur(r) => F::Blur(*r),
+                FilterOp::Brightness(v) => F::Brightness(*v),
+                FilterOp::Contrast(v) => F::Contrast(*v),
+                FilterOp::Grayscale(v) => F::Grayscale(*v),
+                FilterOp::HueRotate(d) => F::HueRotate(d.to_radians()),
+                FilterOp::Invert(v) => F::Invert(*v),
+                FilterOp::Opacity(v) => F::Opacity(*v),
+                FilterOp::Saturate(v) => F::Saturate(*v),
+                FilterOp::Sepia(v) => F::Sepia(*v),
+                FilterOp::DropShadow(s) => F::DropShadow { dx: s.x, dy: s.y, sigma: s.blur, color: convert::color(style, s.color) },
+                FilterOp::Url(u) => find(u.trim_start_matches('#'))?,
+            })
+        })
+        .collect()
 }
 
 fn controls_native(p: &Painter, id: BoxId) -> bool {

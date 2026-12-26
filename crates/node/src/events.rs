@@ -137,14 +137,19 @@ struct Listener {
 #[derive(Default)]
 pub struct EventTarget {
     listeners: RefCell<Vec<Rc<Listener>>>,
+    /// Gets the events after this one, see [`set_parent`].
+    parent: RefCell<Option<Object>>,
 }
 impl Host for EventTarget {
     fn trace(&self, t: &mut Tracer) {
         // Each Rc is shared only while a dispatch runs, and then counts once.
         self.listeners.borrow().iter().for_each(|l| t.value(&l.callback));
+        if let Some(p) = &*self.parent.borrow() {
+            t.object(p);
+        }
     }
     fn clear(&self) {
-        let old = self.listeners.take();
+        let old = (self.listeners.take(), self.parent.take());
         drop(old);
     }
     fn class_name(&self) -> &'static str {
@@ -339,6 +344,12 @@ pub fn set_handler(ctx: &mut Context, target: &Object, ty: &str, v: &Value) {
         l.removed.set(true);
     }
 }
+/// Events at `target`, a `new EventTarget()`, go on to `parent`.
+pub fn set_parent(target: &Object, parent: Object) {
+    if let Some(t) = target.host::<EventTarget>() {
+        set(&t.parent, Some(parent));
+    }
+}
 /// Defines `onfoo` accessors on `proto` for the given event types.
 pub fn define_handlers(ctx: &mut Context, proto: &Object, types: &[&str]) {
     for ty in types {
@@ -369,6 +380,9 @@ pub fn dispatch(ctx: &mut Context, target: &Object, event: &Object) -> bool {
     ev.stopped.set(ev.stopped_now.get());
     set(&ev.target, Some(target.clone()));
     let mut path = vec![target.clone()];
+    while let Some(p) = path.last().and_then(|last| last.host::<EventTarget>()?.parent.borrow().clone()) {
+        path.push(p);
+    }
     if let Some(h) = &hooks {
         while let Some(p) = path.last().and_then(|last| h.parent(ctx, last, event)) {
             path.push(p);

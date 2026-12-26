@@ -12,7 +12,7 @@ nw-dom.workspace = true
 nw-gfx.workspace = true
 bitflags = "2"
 rustc-hash = "2"
-taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "grid", "calc", "content_size"] }
+taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "grid", "calc", "content_size", "detailed_layout_info"] }
 unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }
 unicode-linebreak = "0.1"
 unicode-segmentation = "1"

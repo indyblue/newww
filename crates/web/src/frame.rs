@@ -29,6 +29,8 @@ pub struct Outer {
     pub element: NodeId,
     /// `None` without a `sandbox` attribute.
     sandbox: RefCell<Option<String>>,
+    /// `scrolling=no`
+    pub fixed: Cell<bool>,
 }
 impl Outer {
     pub fn allows(&self, what: &str) -> bool {
@@ -37,7 +39,7 @@ impl Outer {
 }
 
 enum Source {
-    Url(String),
+    Url(String, Option<crate::Post>),
     Html(String),
 }
 
@@ -59,12 +61,15 @@ impl Frame {
         f(&self.page.borrow())
     }
     fn go(&self, to: Source, around: &Shared) {
+        if matches!(&to, Source::Url(u, _) if u.starts_with("javascript:")) && self.shared().is_none_or(|s| s.site != around.site) {
+            return;
+        }
         self.loading.set(true);
         self.pending.replace(Some(to));
         around.hooks.request_frame();
     }
     /// The document it shows.
-    fn shared(&self) -> Option<Rc<Shared>> {
+    pub fn shared(&self) -> Option<Rc<Shared>> {
         self.hooks.shown.borrow().upgrade()
     }
 }
@@ -127,10 +132,10 @@ fn send_to(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let is = |s: Option<Rc<Shared>>| s.is_some_and(|s| Rc::ptr_eq(&s, &target));
     let inside = from.frames.borrow().iter().find(|f| is(f.shared())).cloned();
     if let Some(f) = inside {
-        f.go(Source::Url(url), &from);
+        f.go(Source::Url(url, None), &from);
     } else if from.hooks.outer.is_some() {
         let parent = is(from.hooks.outer.as_ref().and_then(|o| o.s.upgrade()));
-        from.hooks.navigate(&Navigation { url, target: if parent { "_parent" } else { "_top" }.into(), post_body: None });
+        from.hooks.navigate(&Navigation { url, target: if parent { "_parent" } else { "_top" }.into(), post: None });
     }
     Ok(U)
 }
@@ -150,6 +155,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     for (name, target) in [("parent", &parent), ("top", &top)] {
         let w = window_of(ctx, s, target);
         ctx.def(&g, name, w, ALL);
+    }
+    if let Some(name) = parent.attr(outer.element, "name") {
+        let _ = ctx.put(&g, "name", js_str(&name));
     }
     if s.site == parent.site {
         ctx.def(&g, "frameElement", parent.wrap(outer.element), ALL);
@@ -178,6 +186,17 @@ impl Shared {
     pub fn frame_of(&self, id: NodeId) -> Option<Rc<Frame>> {
         self.frames.borrow().iter().find(|f| f.element == id).cloned()
     }
+    /// This document and those of all frames in it.
+    pub fn documents(self: &Rc<Self>) -> Vec<Rc<Shared>> {
+        let mut all = vec![self.clone()];
+        let mut i = 0;
+        while let Some(s) = all.get(i) {
+            let inner: Vec<_> = s.frames.borrow().iter().filter_map(|f| f.shared()).collect();
+            all.extend(inner);
+            i += 1;
+        }
+        all
+    }
     /// The frames as `window.frames` has them.
     fn frames_in_order(&self) -> Vec<Rc<Frame>> {
         let mut all = self.frames.borrow().clone();
@@ -203,8 +222,7 @@ impl Shared {
         }
         let url = self.resolve_url(self.attr(id, "src").as_deref().map(str::trim).filter(|s| !s.is_empty())?);
         let parsed = Url::parse(&url, None)?;
-        // Scripts in addresses are not run.
-        if matches!(parsed.scheme.as_str(), "about" | "javascript") || !may_show(self, &url) {
+        if parsed.scheme == "about" || !may_show(self, &url) {
             return None;
         }
         // A page does not contain itself.
@@ -218,7 +236,7 @@ impl Shared {
             around = outer.as_ref().map(|s| s.location.href());
             outer = outer.and_then(|s| s.hooks.outer.as_ref()?.s.upgrade());
         }
-        Some(Source::Url(url))
+        Some(Source::Url(url, None))
     }
     /// An `<iframe>` came into the document. Its window is there right away, empty at first.
     pub fn frame_inserted(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
@@ -229,7 +247,7 @@ impl Shared {
         if depth >= MAX_DEPTH {
             return;
         }
-        let outer = Outer { s: Rc::downgrade(self), element: id, sandbox: RefCell::new(self.attr(id, "sandbox")) };
+        let outer = Outer { s: Rc::downgrade(self), element: id, sandbox: RefCell::new(self.attr(id, "sandbox")), fixed: Cell::default() };
         let page = Page::embedded(ctx, self, outer);
         let pending = self.frame_source(id);
         let frame = Frame {
@@ -275,7 +293,7 @@ impl Shared {
         self.frame_of(id)?.list.borrow().clone()
     }
     /// Content box in the viewport.
-    fn content_rect(&self, id: NodeId) -> Option<Rect> {
+    pub fn content_rect(&self, id: NodeId) -> Option<Rect> {
         self.with_layout(|l, doc| {
             let (r, u) = (l.bounding_rect(doc, id), l.used(id)?);
             let edge = |i: usize| u.border[i] + u.padding[i];
@@ -284,7 +302,7 @@ impl Shared {
     }
 
     /// Follows a link or submits a form. A target may be the name of a frame of this window.
-    pub fn navigate(&self, n: &Navigation) {
+    pub fn navigate(self: &Rc<Self>, n: &Navigation) {
         if self.hooks.outer.is_some() && !may_show(self, &n.url) {
             return;
         }
@@ -295,28 +313,43 @@ impl Shared {
         }
         if !n.target.is_empty() && !n.target.starts_with('_') {
             let mut top = None;
-            while let Some(up) = top.as_deref().unwrap_or(self).hooks.outer.as_ref().and_then(|o| o.s.upgrade()).filter(|s| s.site == self.site) {
+            while let Some(up) = top.as_ref().unwrap_or(self).hooks.outer.as_ref().and_then(|o| o.s.upgrade()).filter(|s| s.site == self.site) {
                 top = Some(up);
             }
-            if let Some(f) = find(top.as_deref().unwrap_or(self), &n.target) {
-                return f.go(Source::Url(n.url.clone()), self);
+            if let Some(f) = find(top.as_ref().unwrap_or(self), &n.target) {
+                return f.go(Source::Url(n.url.clone(), n.post.clone()), self);
             }
+        }
+        if n.url.starts_with("javascript:") {
+            if matches!(n.target.as_str(), "" | "_self") {
+                let (s, url) = (self.clone(), n.url.clone());
+                self.resources.event_loop.add_timer(std::time::Duration::ZERO, false, move |ctx| {
+                    s.run_url(ctx, &url);
+                    Ok(())
+                });
+            }
+            return;
         }
         self.hooks.navigate(n);
     }
 }
 
-/// A copy of a node that belongs to the document of another window, for this one.
+/// Takes a node of another window out of its place there and gives a copy of it for this one.
 pub fn import_foreign(ctx: &mut Context, s: &Rc<Shared>, h: &NodeHost) -> NodeId {
-    let html = {
-        let doc = h.s.doc();
-        if let Some(t) = doc.text(h.id) { Err(t.to_owned()) } else { Ok(if doc.element(h.id).is_some() { doc.outer_html(h.id) } else { doc.inner_html(h.id) }) }
-    };
+    let copy = copy_foreign(ctx, s, h);
     let text = "A node of another window was copied. Changes to the original do not show; create it with the document it is for.";
     s.hooks.emit(Event::Console(ConsoleLevel::Warn, text.into()));
     if h.s.doc().parent(h.id).is_some() {
         h.s.remove(ctx, h.id);
     }
+    copy
+}
+/// A copy of a node of another window.
+pub fn copy_foreign(ctx: &mut Context, s: &Rc<Shared>, h: &NodeHost) -> NodeId {
+    let html = {
+        let doc = h.s.doc();
+        if let Some(t) = doc.text(h.id) { Err(t.to_owned()) } else { Ok(if doc.element(h.id).is_some() { doc.outer_html(h.id) } else { doc.inner_html(h.id) }) }
+    };
     let html = match html {
         Ok(h) => h,
         Err(text) => return s.doc_mut().create_text(&text),
@@ -349,6 +382,9 @@ pub struct Routing {
 }
 
 impl Page {
+    pub(crate) fn inspect_frames(&self) {
+        self.frames().iter().for_each(|f| f.page.borrow_mut().inspect());
+    }
     fn frames(&self) -> Vec<Rc<Frame>> {
         self.shared().frames.borrow().clone()
     }
@@ -412,15 +448,18 @@ impl Page {
         if all.is_empty() {
             return;
         }
-        let (s, own) = (self.shared(), self.media());
-        s.update_layout();
+        let s = self.shared();
         for f in all {
             let size = s.content_rect(f.element).map_or((0.0, 0.0), |r| (r.w, r.h));
-            let mut page = f.page.borrow_mut();
-            let media = MediaContext { width: size.0, height: size.1, ..own };
-            if page.media() != media {
-                page.set_media(media);
+            if let Some(o) = &f.hooks.outer {
+                let fixed = |v: String| ["no", "off", "noscroll"].iter().any(|k| v.eq_ignore_ascii_case(k));
+                let now = s.attr(f.element, "scrolling").is_some_and(fixed);
+                if o.fixed.replace(now) != now && let Some(inside) = f.shared() {
+                    inside.view.stale.set(true);
+                }
             }
+            let mut page = f.page.borrow_mut();
+            page.set_media(MediaContext { width: size.0, height: size.1, ..self.media() });
             page.set_visible(s.view.visible.get());
             if page.wants_frame() {
                 page.run_frame();
@@ -461,7 +500,16 @@ impl Page {
             let source = f.pending.take();
             let mut page = f.page.borrow_mut();
             match source {
-                Some(Source::Url(url)) => page.load(&url),
+                Some(Source::Url(url, _)) if url.starts_with("javascript:") => {
+                    // A new document says itself when it has loaded.
+                    if page.task(|ctx, s| s.run_url(ctx, &url)) {
+                        f.loading.set(false);
+                    } else {
+                        f.hooks.emit(Event::Loaded { url });
+                    }
+                }
+                Some(Source::Url(url, None)) => page.load(&url),
+                Some(Source::Url(url, Some(post))) => page.load_post(&url, post),
                 Some(Source::Html(html)) => page.load_html(&html, "about:srcdoc"),
                 None => {}
             }
@@ -512,7 +560,11 @@ impl Page {
             }
             Event::Navigate(n) if matches!(n.target.as_str(), "" | "_self") => {
                 f.loading.set(true);
-                f.page.borrow_mut().load(&n.url);
+                let mut page = f.page.borrow_mut();
+                match n.post {
+                    Some(p) => page.load_post(&n.url, p),
+                    None => page.load(&n.url),
+                }
             }
             Event::Navigate(n) => {
                 let same = f.shared().is_some_and(|i| i.site == s.site);

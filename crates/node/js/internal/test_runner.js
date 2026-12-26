@@ -3,21 +3,14 @@
 const { AsyncLocalStorage } = require('async_hooks');
 const { codedError, invalidArgType, AbortError } = require('internal/errors');
 const { MockTracker } = require('internal/mock');
+const { location } = require('internal/stack');
 // Tests may replace the globals.
 const { setTimeout, clearTimeout, setImmediate } = require('timers');
 const now = performance.now.bind(performance);
 
 const current = new AsyncLocalStorage();
 const noop = () => {};
-const places = /\(?((?:file:\/\/)?\/[^()]*?):(\d+):(\d+)\)?$/;
-/** Where the test's own code called us. */
-function location() {
-  for (const line of String(new Error().stack).split('\n')) {
-    const m = line.includes('node:') ? null : places.exec(line);
-    if (m) return { file: m[1].startsWith('file:') ? require('url').fileURLToPath(m[1]) : m[1], line: +m[2], column: +m[3] };
-  }
-  return { file: process.argv[1], line: 1, column: 1 };
-}
+
 /** `failureType` tells reporters whether the test itself went wrong. */
 const failure = (cause, failureType, message = cause?.message ?? String(cause)) => Object.assign(codedError(Error, 'ERR_TEST_FAILURE', message, { failureType }), { cause });
 const cancelled = (message) => failure(message, 'cancelledByParent');

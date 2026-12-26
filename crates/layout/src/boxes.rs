@@ -155,6 +155,8 @@ pub(crate) struct Data {
     pub first: Option<Rc<FirstLine>>,
     pub lines: Option<Rc<Lines>>,
     pub table: Option<Rc<TableInfo>>,
+    /// Tracks and lines of a grid container.
+    pub grid: Option<Box<taffy::DetailedGridInfo<Rc<str>>>>,
     pub cache: crate::cache::Cache,
 }
 
@@ -245,8 +247,6 @@ pub(crate) struct LBox {
     pub cell_border: Option<Edges>,
     /// The boxes of an inline formatting context, see `inline::inline_boxes`.
     pub inline_boxes: Vec<BoxId>,
-    /// An out-of-flow box that would have been inline-level.
-    pub inline_abs: bool,
     /// Where the text of the box starts in its node, in UTF-16 units.
     pub from: u32,
     /// The box with the other part of a text node whose first letter this is.
@@ -282,7 +282,6 @@ impl LBox {
             natural: Natural::default(),
             cell_border: None,
             inline_boxes: Vec::new(),
-            inline_abs: false,
             from: 0,
             rest: None,
             first_line: None,
@@ -316,11 +315,11 @@ impl LBox {
             || e.perspective.is_some()
             || e.transform_style == TransformStyle::Preserve3d
             || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER)
-            || l.contain.intersects(Contain::LAYOUT | Contain::PAINT);
+            || l.containment().intersects(Contain::LAYOUT | Contain::PAINT);
         is.set(Is::HOLDS_FIXED, holds_fixed);
         let inline = self.kind == Kind::Inline;
-        if !inline {
-            let paint = l.contain.contains(Contain::PAINT) || matches!(self.kind, Kind::Control(_) | Kind::Replaced(_));
+        if !matches!(self.kind, Kind::Inline | Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup) {
+            let paint = l.containment().contains(Contain::PAINT) || matches!(self.kind, Kind::Control(_) | Kind::Replaced(_));
             is.set(Is::CLIPS_X, paint || l.overflow_x != Overflow::Visible);
             is.set(Is::CLIPS_Y, paint || l.overflow_y != Overflow::Visible);
             let s = |o| matches!(o, Overflow::Scroll | Overflow::Auto | Overflow::Hidden);
@@ -333,6 +332,8 @@ impl LBox {
             || e.opacity < 1.0
             || e.mix_blend_mode != BlendMode::Normal
             || e.isolation == Isolation::Isolate
+            // The root is one in any case.
+            || e.transition_name.first().is_some_and(|n| **n != *"root")
             || e.clip_path != ClipPath::None
             || e.mask_images.iter().any(|i| *i != Image::None)
             || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER | WillChange::OPACITY)
@@ -411,7 +412,7 @@ impl LBox {
             || l.display == Display::FlowRoot
             || !matches!(l.overflow_x, Overflow::Visible | Overflow::Clip)
             || !matches!(l.overflow_y, Overflow::Visible | Overflow::Clip)
-            || l.contain.intersects(Contain::LAYOUT | Contain::PAINT)
+            || l.containment().intersects(Contain::LAYOUT | Contain::PAINT)
             || self.style.misc.line_clamp.is_some()
     }
     pub fn stacking(&self) -> bool {
@@ -446,6 +447,12 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
+    /// Does content that is too wide stick out to the left?
+    pub fn scrolls_left(&self, id: BoxId) -> bool {
+        let id = if id == BoxId::ROOT { self[id].children.first().copied().unwrap_or(id) } else { id };
+        self[id].style.text.direction == Direction::Rtl
+    }
+
     /// The text box at an offset into a text node, or the one in a text control.
     pub fn text_box(&self, node: NodeId, at: u32) -> Option<BoxId> {
         let id = *self.by_node.get(&node)?;
@@ -756,7 +763,6 @@ impl<'a> Builder<'a> {
         x.inline_level = display.is_inline_level();
         x.item = item;
         x.top_layer = top;
-        x.inline_abs = !el.is_html() || is_inline_tag(el.local_name());
         if el.is("input") && x.kind == Kind::Inline {
             x.kind = Kind::Block;
         }
@@ -783,7 +789,9 @@ impl<'a> Builder<'a> {
             if display == Display::ListItem {
                 self.list_marker(b, id, &style, &mut kids);
             }
-            self.child_nodes(id, &style, is_item_parent, &mut kids);
+            if style.layout.content_visibility != ContentVisibility::Hidden {
+                self.child_nodes(id, &style, is_item_parent, &mut kids);
+            }
             if el.is("fieldset") && self.tree[b].kind == Kind::Block {
                 self.tree[b].legend = kids.iter().copied().find(|&k| {
                     let k = &self.tree[k];
@@ -1007,7 +1015,6 @@ impl<'a> Builder<'a> {
         let b = self.push(id, part, Self::kind_for(display, false), style);
         self.tree[b].inline_level = display.is_inline_level();
         self.tree[b].item = item;
-        self.tree[b].inline_abs = true;
         self.finish(b, kids);
         out.push(b);
     }
@@ -1273,16 +1280,6 @@ fn marks_of(c: &ContentItem) -> Marks {
     }
 }
 
-/// Elements that are inline by default. Computed styles of positioned boxes are already
-/// blockified, so this is the best guess at where they would have been in the flow.
-fn is_inline_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "a" | "abbr" | "b" | "bdi" | "bdo" | "button" | "canvas" | "cite" | "code" | "em" | "i" | "iframe" | "img" | "input" | "kbd" | "label" | "mark"
-            | "meter" | "progress" | "q" | "s" | "samp" | "select" | "small" | "span" | "strong" | "sub" | "sup" | "textarea" | "time" | "u" | "var" | "video"
-    )
-}
-
 fn same<T: PartialEq>(a: &Rc<T>, b: &Rc<T>) -> bool {
     Rc::ptr_eq(a, b) || a == b
 }
@@ -1312,6 +1309,7 @@ pub(crate) fn same_layout(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> bool 
             || x.overflow_wrap != y.overflow_wrap
             || x.line_break != y.line_break
             || x.hyphens != y.hyphens
+            || x.hyphenate_character != y.hyphenate_character
             || x.tab_size != y.tab_size
             || x.direction != y.direction
             || x.writing_mode != y.writing_mode

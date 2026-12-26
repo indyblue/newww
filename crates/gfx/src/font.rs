@@ -12,7 +12,7 @@ use skrifa::outline::{DrawSettings, HintingInstance, HintingOptions, OutlinePen,
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use tiny_skia_path::{Path, PathBuilder};
 
@@ -71,6 +71,8 @@ pub struct Metrics {
     pub strike_thickness: f32,
     /// Advance of `0`, the CSS `ch` unit.
     pub zero_width: f32,
+    /// Advance of `水`, the CSS `ic` unit.
+    pub ideograph_width: f32,
     pub space_width: f32,
     /// Average advance and widest glyph according to the font's tables.
     pub average_width: f32,
@@ -243,6 +245,7 @@ impl Font {
             strike: if st.offset > 0.0 { st.offset } else { x_height * 0.6 },
             strike_thickness: thick(st.thickness),
             zero_width: adv('0').unwrap_or(size * 0.5),
+            ideograph_width: adv('水').unwrap_or(size),
             space_width: adv(' ').unwrap_or(size * 0.25),
             average_width: m.average_width.filter(|v| *v > 0.0).or_else(|| adv('x')).unwrap_or(size * 0.5),
             max_width: m.bounds.map_or(0.0, |b| b.x_max - b.x_min),
@@ -630,7 +633,21 @@ pub struct FontSet {
     pub id: u32,
     pub desc: FontDesc,
     pub fonts: Vec<(Arc<Font>, Ranges)>,
+    /// Announced web fonts that text in this set could need.
+    pub(crate) pending: Vec<Pending>,
     pub metrics: Metrics,
+}
+
+pub(crate) struct Pending {
+    id: u32,
+    ranges: Ranges,
+    /// How many of the fonts come first.
+    before: usize,
+    wanted: AtomicBool,
+}
+
+fn covers(ranges: &Ranges, c: char) -> bool {
+    ranges.as_ref().is_none_or(|r| r.iter().any(|&(a, b)| (a..=b).contains(&(c as u32))))
 }
 
 impl std::fmt::Debug for FontSet {
@@ -675,9 +692,12 @@ impl WebFont {
 }
 
 struct WebFace {
+    id: u32,
     desc: WebFont,
-    data: Bytes,
+    /// `None` until somebody provides it.
+    data: Option<Bytes>,
     ranges: Ranges,
+    wanted: bool,
 }
 
 /// What matching needs to know about one face.
@@ -697,6 +717,13 @@ enum FaceSource {
     Web(usize),
 }
 
+/// What contexts with the same installed fonts share for as long as one of them uses it.
+#[derive(Default)]
+struct Installed {
+    files: HashMap<PathBuf, Weak<Vec<u8>>>,
+    fonts: HashMap<String, Weak<Font>>,
+}
+
 #[derive(Default)]
 struct State {
     db: Option<Database>,
@@ -704,7 +731,7 @@ struct State {
     families: HashMap<String, Vec<ID>>,
     aliases: Vec<fontconfig_parser::Alias>,
     candidates: HashMap<ID, Candidate>,
-    files: HashMap<PathBuf, Weak<Vec<u8>>>,
+    installed: Arc<Mutex<Installed>>,
     web: Vec<WebFace>,
     fonts: HashMap<String, Arc<Font>>,
     sets: Vec<Arc<FontSet>>,
@@ -795,19 +822,66 @@ impl FontContext {
             db: s.db.clone(),
             families: s.families.clone(),
             aliases: s.aliases.clone(),
+            installed: s.installed.clone(),
             ..Default::default()
         })))
     }
 
     /// Registers a font file (ttf, otf, ttc, woff, woff2). Returns an error if it cannot be read.
-    pub fn register(&self, desc: WebFont, bytes: Vec<u8>) -> Result<(), String> {
+    pub fn register(&self, desc: WebFont, bytes: Vec<u8>) -> Result<u32, String> {
+        let id = self.announce(desc);
+        self.provide(id, bytes).inspect_err(|_| self.remove(id)).map(|()| id)
+    }
+
+    /// Registers a font whose file is still to come. [`Self::wanted`] tells when text needs it.
+    pub fn announce(&self, desc: WebFont) -> u32 {
+        let mut s = self.0.lock().unwrap();
+        let ranges = (!desc.unicode_range.is_empty()).then(|| Arc::new(desc.unicode_range.clone()));
+        let id = NEXT_FONT.fetch_add(1, Ordering::Relaxed);
+        s.web.push(WebFace { id, desc, data: None, ranges, wanted: false });
+        s.forget_sets();
+        id
+    }
+    /// The file of an announced font.
+    pub fn provide(&self, id: u32, bytes: Vec<u8>) -> Result<(), String> {
         let data = unpack(bytes)?;
         FontRef::from_index(&data, 0).map_err(|e| e.to_string())?;
         let mut s = self.0.lock().unwrap();
-        let ranges = (!desc.unicode_range.is_empty()).then(|| Arc::new(desc.unicode_range.clone()));
-        s.web.push(WebFace { desc, data: Arc::new(data), ranges });
+        if let Some(w) = s.web.iter_mut().find(|w| w.id == id) {
+            w.data = Some(Arc::new(data));
+        }
         s.forget_sets();
         Ok(())
+    }
+    pub fn want(&self, id: u32) {
+        if let Some(w) = self.0.lock().unwrap().web.iter_mut().find(|w| w.id == id) {
+            w.wanted = true;
+        }
+    }
+    /// Announced fonts that text needs and that have no file yet.
+    pub fn wanted(&self) -> Vec<u32> {
+        self.0.lock().unwrap().web.iter().filter(|w| w.wanted && w.data.is_none()).map(|w| w.id).collect()
+    }
+    /// Notes which announced fonts `text` needs.
+    pub(crate) fn want_for(&self, set: &FontSet, text: &str) {
+        for p in set.pending.iter().filter(|p| !p.wanted.load(Ordering::Relaxed)) {
+            let needs = |c: char| !c.is_whitespace() && !c.is_control() && covers(&p.ranges, c) && !set.fonts[..p.before].iter().any(|(f, r)| covers(r, c) && f.has_char(c));
+            if text.chars().any(needs) {
+                p.wanted.store(true, Ordering::Relaxed);
+                self.want(p.id);
+            }
+        }
+    }
+    pub fn remove(&self, id: u32) {
+        let mut s = self.0.lock().unwrap();
+        s.web.retain(|w| w.id != id);
+        s.forget_web_fonts();
+    }
+    /// Puts registered fonts in this order; the last of equals counts. Others come after them.
+    pub fn arrange(&self, ids: &[u32]) {
+        let mut s = self.0.lock().unwrap();
+        s.web.sort_by_key(|w| ids.iter().position(|i| *i == w.id).unwrap_or(usize::MAX));
+        s.forget_web_fonts();
     }
 
     /// Registers a font under the family name stored inside the file.
@@ -829,8 +903,7 @@ impl FontContext {
     pub fn clear_registered(&self) {
         let mut s = self.0.lock().unwrap();
         s.web.clear();
-        s.fonts.retain(|k, _| !k.starts_with("Web"));
-        s.forget_sets();
+        s.forget_web_fonts();
     }
 
     /// Installed family names, sorted.
@@ -853,7 +926,9 @@ impl FontContext {
         }
         s.load();
         let mut fonts: Vec<(Arc<Font>, Ranges)> = Vec::new();
+        let mut pending = Vec::new();
         for f in &desc.families {
+            s.push_pending(f, desc, fonts.len(), &mut pending);
             s.push_family(f, desc, &mut fonts);
         }
         if !fonts.iter().any(|f| f.1.is_none()) {
@@ -869,7 +944,7 @@ impl FontContext {
                 f.0.metrics(desc.size)
             });
         let id = NEXT_FONT.fetch_add(1, Ordering::Relaxed);
-        let set = Arc::new(FontSet { id, desc: desc.clone(), fonts, metrics });
+        let set = Arc::new(FontSet { id, desc: desc.clone(), fonts, pending, metrics });
         let i = s.sets.len();
         s.sets.push(set.clone());
         s.set_index.insert(key, i);
@@ -880,8 +955,7 @@ impl FontContext {
     pub fn font_for(&self, set: &FontSet, c: char, emoji: bool) -> Option<Arc<Font>> {
         let in_set = |want_color: bool| {
             set.fonts.iter().find(|(f, r)| {
-                let ok = r.as_ref().is_none_or(|r| r.iter().any(|&(a, b)| (a..=b).contains(&(c as u32))));
-                ok && f.has_char(c) && (!want_color || f.is_color())
+                covers(r, c) && f.has_char(c) && (!want_color || f.is_color())
             })
         };
         if let Some(f) = in_set(emoji) {
@@ -919,6 +993,11 @@ fn unpack(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
 }
 
 impl State {
+    /// Fonts are remembered by their place in the list.
+    fn forget_web_fonts(&mut self) {
+        self.fonts.retain(|k, _| !k.starts_with("Web"));
+        self.forget_sets();
+    }
     fn forget_sets(&mut self) {
         self.sets.clear();
         self.set_index.clear();
@@ -1046,22 +1125,36 @@ impl State {
         Some(c)
     }
 
-    fn push_family(&mut self, name: &str, desc: &FontDesc, out: &mut Vec<(Arc<Font>, Ranges)>) {
-        let lower = name.to_lowercase();
-        // Registered fonts shadow installed ones of the same name.
-        let web: Vec<Candidate> = self
-            .web
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| w.desc.family.eq_ignore_ascii_case(name))
-            .map(|(i, w)| Candidate {
+    /// Registered fonts of a family.
+    fn web_candidates(&self, name: &str) -> Vec<Candidate> {
+        let own = self.web.iter().enumerate().filter(|(_, w)| w.desc.family.eq_ignore_ascii_case(name));
+        own.map(|(i, w)| Candidate {
                 source: FaceSource::Web(i),
                 weight: w.desc.weight,
                 stretch: w.desc.stretch,
                 style: w.desc.style,
                 slant_axis: false,
             })
-            .collect();
+            .collect()
+    }
+    fn is_ready(&self, c: &Candidate) -> bool {
+        !matches!(c.source, FaceSource::Web(i) if self.web[i].data.is_none())
+    }
+    /// Fonts without a file that would be used if they had one.
+    fn push_pending(&self, name: &str, desc: &FontDesc, before: usize, out: &mut Vec<Pending>) {
+        let web = self.web_candidates(name);
+        let best = best_match(&web, desc).map(|b| (b.weight, b.stretch, b.style));
+        for c in web.iter().filter(|c| Some((c.weight, c.stretch, c.style)) == best && !self.is_ready(c)) {
+            let FaceSource::Web(i) = c.source else { continue };
+            out.push(Pending { id: self.web[i].id, ranges: self.web[i].ranges.clone(), before, wanted: AtomicBool::new(self.web[i].wanted) });
+        }
+    }
+
+    fn push_family(&mut self, name: &str, desc: &FontDesc, out: &mut Vec<(Arc<Font>, Ranges)>) {
+        let lower = name.to_lowercase();
+        // Registered fonts shadow installed ones of the same name.
+        let mut web = self.web_candidates(name);
+        web.retain(|c| self.is_ready(c));
         if !web.is_empty() {
             // Faces split by unicode-range all stay in play; the best match of each range is used.
             let best = best_match(&web, desc).map(|b| (b.weight, b.stretch, b.style));
@@ -1107,18 +1200,20 @@ impl State {
         // Optical size follows the font size, as `font-optical-sizing: auto` says.
         vars.push((*b"opsz", desc.size));
         vars.extend(desc.variations.iter().copied());
+        let installed = self.installed.clone();
+        let mut installed = installed.lock().unwrap();
         let (data, index): (Bytes, u32) = match c.source {
-            FaceSource::Web(i) => (self.web[i].data.clone(), 0),
+            FaceSource::Web(i) => (self.web[i].data.clone()?, 0),
             FaceSource::System(id) => {
                 let (src, index) = self.db.as_ref()?.face_source(id)?;
                 match src {
                     fontdb::Source::Binary(b) | fontdb::Source::SharedFile(_, b) => (b, index),
                     fontdb::Source::File(p) => {
-                        let data = match self.files.get(&p).and_then(Weak::upgrade) {
+                        let data = match installed.files.get(&p).and_then(Weak::upgrade) {
                             Some(d) => d,
                             None => {
                                 let d = Arc::new(std::fs::read(&p).ok()?);
-                                self.files.insert(p, Arc::downgrade(&d));
+                                installed.files.insert(p, Arc::downgrade(&d));
                                 d
                             }
                         };
@@ -1134,6 +1229,11 @@ impl State {
         let key = format!("{:?}/{index}/{:?}/{synth_bold}/{skew}", c.source, loc.coords());
         if let Some(f) = self.fonts.get(&key) {
             return Some(f.clone());
+        }
+        let system = matches!(c.source, FaceSource::System(_));
+        if system && let Some(f) = installed.fonts.get(&key).and_then(Weak::upgrade) {
+            self.fonts.insert(key, f.clone());
+            return Some(f);
         }
         let face = harfrust::Font::new(data.clone(), index)?;
         let face = face.instance_builder().normalized_coords(loc.coords().iter().copied()).build();
@@ -1158,6 +1258,9 @@ impl State {
             hinting: Mutex::default(),
             plans: Mutex::default(),
         });
+        if system {
+            installed.fonts.insert(key.clone(), Arc::downgrade(&font));
+        }
         self.fonts.insert(key, font.clone());
         Some(font)
     }

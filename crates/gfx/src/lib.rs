@@ -12,6 +12,7 @@ pub mod raster;
 pub mod render;
 pub mod canvas;
 pub mod svg;
+pub mod svgfilter;
 pub mod text;
 
 pub use blur::Filter;

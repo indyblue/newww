@@ -223,7 +223,7 @@ pub fn blur_rgba(buf: &mut Vec<u32>, w: usize, sigma: f32, edge: bool) {
 }
 
 /// A CSS filter function. Lengths are in user space.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Filter {
     /// Standard deviation.
     Blur(f32),
@@ -237,6 +237,10 @@ pub enum Filter {
     Saturate(f32),
     Sepia(f32),
     DropShadow { dx: f32, dy: f32, sigma: f32, color: crate::Color },
+    /// Luminance becomes opacity, for masks.
+    Luminance,
+    /// An SVG `<filter>`
+    Graph(std::sync::Arc<crate::svgfilter::FilterGraph>),
 }
 
 impl Filter {
@@ -247,12 +251,13 @@ impl Filter {
             Filter::DropShadow { dx, dy, sigma, .. } => {
                 extent(sigma * scale) + (dx.abs().max(dy.abs()) * scale).ceil() as i32
             }
+            Filter::Graph(ref g) => g.extent(scale),
             _ => 0,
         }
     }
 
     /// Row-major 3x4 color matrix (straight alpha, 0..1).
-    fn matrix(&self) -> Option<[f32; 12]> {
+    pub(crate) fn matrix(&self) -> Option<[f32; 12]> {
         let diag = |k: f32, o: f32| [k, 0., 0., o, 0., k, 0., o, 0., 0., k, o];
         let sat = |s: f32| {
             [
@@ -298,6 +303,11 @@ impl Filter {
     pub fn apply(&self, buf: &mut Vec<u32>, w: usize, scale: f32, edge: bool) {
         match *self {
             Filter::Blur(s) => blur_rgba(buf, w, s * scale, edge),
+            Filter::Graph(ref g) => g.apply(buf, w, scale),
+            Filter::Luminance => buf.iter_mut().for_each(|p| {
+                let c = p.to_le_bytes().map(u32::from);
+                *p = (c[0] * 54 + c[1] * 183 + c[2] * 19) >> 8 << 24;
+            }),
             Filter::Opacity(a) => {
                 let a = (a.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
                 buf.iter_mut().for_each(|p| *p = crate::pixel::scale(*p, a));

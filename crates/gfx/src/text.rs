@@ -97,6 +97,9 @@ struct Item {
 fn itemize(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>) -> Vec<Item> {
     let Some((first, ranges)) = set.fonts.first() else { return vec![] };
     let t = &text[range.clone()];
+    if !set.pending.is_empty() {
+        ctx.want_for(set, t);
+    }
     // Plain ASCII in the primary font is by far the most common case.
     if ranges.is_none() && t.bytes().all(|b| b.is_ascii_graphic() || b == b' ') && first.has_char('a') && first.has_char('~') {
         return vec![Item { range, font: first.clone(), script: Some(unicode_script::Script::Latin) }];
@@ -284,5 +287,12 @@ mod tests {
         let set = ctx.resolve(&crate::FontDesc::default());
         assert_eq!(shape_line(&ctx, &set, "", None).1, 0.0);
         assert!(shape_line(&ctx, &set, " ", None).1 > 0.0);
+    }
+
+    #[test]
+    fn contexts_share_installed_fonts() {
+        let a = FontContext::new();
+        let fonts = [a.separate(), a.separate()].map(|c| c.resolve(&crate::FontDesc::default()).primary().cloned());
+        assert_eq!(fonts[0], fonts[1]);
     }
 }

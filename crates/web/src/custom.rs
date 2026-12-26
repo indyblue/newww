@@ -59,6 +59,7 @@ pub fn construct_element(ctx: &mut Context, _: &[Value], nt: Option<&Object>) ->
         }
     };
     if let Some(h) = o.host::<NodeHost>() {
+        s.doc_mut().set_state(h.id, ElementState::DEFINED, true);
         if def.form_associated {
             s.doc_mut().set_state(h.id, ElementState::FORM_CONTROL, true);
         }
@@ -116,6 +117,7 @@ impl Shared {
         let r = ctx.construct(&def.ctor, &[], None);
         self.custom.upgrading.borrow_mut().truncate(depth);
         if let Err(e) = r {
+            self.doc_mut().set_state(id, ElementState::DEFINED, false);
             nw_node::event_loop::report_uncaught(ctx, &e);
             return;
         }
@@ -152,7 +154,7 @@ impl Shared {
             for &root in nodes.iter().filter(|&&n| doc.is_connected(n)) {
                 for id in std::iter::once(root).chain(doc.composed_descendants(root)) {
                     if let Some(e) = doc.element(id) {
-                        if e.is("script") || e.is("img") || e.is("link") || e.is("iframe") {
+                        if e.is("script") || e.is("img") || e.is("link") || e.is("style") || e.is("iframe") {
                             scripts.push(id);
                         } else if custom && e.local_name().contains('-') {
                             customs.push(id);

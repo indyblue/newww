@@ -179,6 +179,11 @@ pub(crate) fn timers_native(ctx: &mut Context) -> JsResult<Object> {
             EventLoop::of(ctx).set_timer_ref(id, args.at(1).truthy());
             Ok(Value::Undefined)
         }),
+        ("setImmediateRef", 2, |ctx, _, args| {
+            let id = timer_id(ctx, args.at(0))?.unwrap_or(0);
+            EventLoop::of(ctx).set_immediate_ref(id, args.at(1).truthy());
+            Ok(Value::Undefined)
+        }),
         ("nextTick", 1, |ctx, _, args| {
             let f = callback(ctx, args, 1)?;
             EventLoop::of(ctx).next_tick(f);
@@ -230,6 +235,24 @@ pub(crate) fn inspect_native(ctx: &mut Context) -> JsResult<Object> {
             let Some(Kind::Proxy(p)) = args.at(0).as_object().map(|o| o.kind()) else { return Ok(Value::Undefined) };
             let pair = p.pair.borrow().clone();
             Ok(pair.map_or(Value::Null, |(t, h)| ctx.new_array(vec![t.into(), h.into()]).into()))
+        }),
+        // Enumerable names of a typed array or buffer, without its indexes, which can be millions.
+        ("namedKeys", 1, |ctx, _, args| {
+            let Some(o) = args.at(0).as_object().filter(|o| !matches!(o.kind(), Kind::Proxy(_))) else { return Ok(ctx.new_array(Vec::new()).into()) };
+            let mut names = Vec::new();
+            for k in o.raw_keys() {
+                if k.is_string() && !matches!(k, nw_js::PropKey::Index(_)) && ctx.get_own(o, &k)?.is_some_and(|p| p.enumerable()) {
+                    names.push(k.to_value());
+                }
+            }
+            Ok(ctx.new_array(names).into())
+        }),
+        // (event target, type)
+        ("listeners", 2, |ctx, _, args| {
+            let Some(o) = args.at(0).as_object() else { return Ok(Value::Undefined) };
+            let ty = ctx.to_string(args.at(1))?;
+            let all = events::listeners(ctx, o).into_iter().filter(|l| l.ty == ty).map(|l| l.callback).collect();
+            Ok(ctx.new_array(all).into())
         }),
         // The internal class, whatever prototypes and tags say.
         ("classOf", 1, |_, _, args| {
@@ -295,6 +318,7 @@ fn structured_clone(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Va
 const LAZY: &[(&str, &[&str])] = &[
     ("internal/abort", &["AbortController", "AbortSignal"]),
     ("internal/blob", &["Blob", "File", "FormData"]),
+    ("internal/compression", &["CompressionStream", "DecompressionStream"]),
     ("internal/dom_exception", &["DOMException"]),
     ("internal/fetch", &["fetch", "Headers", "Request", "Response"]),
     ("internal/performance", &["PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserver"]),

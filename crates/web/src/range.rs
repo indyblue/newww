@@ -620,14 +620,14 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
                 Ok(U)
             }),
             ("insertNode", 1, |ctx, this, args| {
-                let (r, id) = (this_range(ctx, this)?, node_arg(ctx, args, 0)?);
+                let (r, id) = (this_range(ctx, this)?, new_node_arg(ctx, args, 0)?);
                 let s = shared(ctx);
                 let start = r.points().0;
                 insert_at(ctx, &s, start, id)
             .map(|_| U)
             }),
             ("surroundContents", 1, |ctx, this, args| {
-                let (r, id) = (this_range(ctx, this)?, node_arg(ctx, args, 0)?);
+                let (r, id) = (this_range(ctx, this)?, new_node_arg(ctx, args, 0)?);
                 let s = shared(ctx);
                 let (a, b) = r.points();
                 let (f, at) = cut_out(ctx, &s, a, b)?;
@@ -1041,7 +1041,7 @@ fn iterate(ctx: &mut Context, this: &Value, forward: bool) -> R {
 }
 
 fn new_walker(ctx: &mut Context, args: &[Value], class: &str) -> R {
-    node_arg(ctx, args, 0)?;
+    any_node_arg(ctx, args, 0)?;
     let s = shared(ctx);
     let root = args[0].as_object().unwrap().clone();
     let show = if args.at(1).is_undefined() { u32::MAX } else { u32_arg(ctx, args, 1)? };
@@ -1064,8 +1064,11 @@ fn walkers(ctx: &mut Context, s: &Rc<Shared>) {
         ctx,
         &t.1,
         &[("currentNode", current, |ctx, this, args| {
-            node_arg(ctx, args, 0)?;
-            drop(this_walker(ctx, this)?.current.replace(args[0].as_object().unwrap().clone()));
+            let (w, node) = (this_walker(ctx, this)?, any_node_arg(ctx, args, 0)?);
+            if !Rc::ptr_eq(&node.s, &w.ids().0) {
+                return Err(exception(ctx, "NotFoundError", "The node belongs to another window."));
+            }
+            drop(w.current.replace(args[0].as_object().unwrap().clone()));
             Ok(U)
         })],
     );

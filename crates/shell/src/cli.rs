@@ -18,7 +18,8 @@ newww - desktop apps from HTML, CSS and JavaScript
   newww --test [files]        run tests written with node:test, also those that open windows;
                               more with newww --test --help
   newww add [packages]        install npm packages into ./node_modules (no scripts are run);
-                              --prod leaves out devDependencies
+                              -D adds to devDependencies, --prod leaves them out
+  newww check [folder]        check types with the project's own TypeScript
   newww package <app> [dir]   make a folder that runs without newww installed
   newww types [dir]           write the type definitions for the newww module
 
@@ -101,9 +102,10 @@ pub fn main() -> i32 {
                 continue;
             }
             "--ask" => return ask(&args[i + 2..]),
-            "-e" | "-p" | "--eval" | "--print" => return evaluate(&args[i + 1..]),
+            "-e" | "-p" | "--eval" | "--print" => return nw_node::node(args[i + 1..].to_vec(), |_| {}),
             "--test" => return test(&args[i + 2..]),
             "add" => return add(&args[i + 2..]),
+            "check" => return check(&args[i + 2..]),
             "package" => return crate::package::package(&args[i + 2..]),
             "types" => return write_types(args.get(i + 2).map_or(".", String::as_str)),
             _ if a.starts_with('-') => {
@@ -132,48 +134,16 @@ fn interactive(o: &Options) -> i32 {
     run(&std::env::current_dir().unwrap_or_default(), false, &Options { script: Some(script), headless: o.headless, ..Default::default() }, &[])
 }
 
-/// Runs a script without windows, like `node script.js args`.
+/// Runs without windows, like `node`.
 fn as_node(args: &[String]) -> i32 {
-    // Options are for V8 or the debugger.
-    let start = args.iter().skip(1).take_while(|a| a.starts_with('-') && !matches!(a.as_str(), "-e" | "-p" | "--eval" | "--print")).count() + 1;
-    let rest = &args[start..];
-    match rest.first() {
-        None => fail("ELECTRON_RUN_AS_NODE is set, which needs a script to run"),
-        Some(a) if a.starts_with('-') => evaluate(rest),
-        Some(script) => {
-            let script = PathBuf::from(script);
-            let argv = std::iter::once(program()).chain(rest.iter().cloned()).collect();
-            let run = move || {
-                let mut ctx = Context::new();
-                ctx.set_stack_size(56 << 20);
-                nw_node::install(&mut ctx, argv);
-                if std::env::var_os("NEWWW_UTILITY").is_some() {
-                    main_process::install_utility(&mut ctx);
-                }
-                nw_node::run_main(&mut ctx, &script);
-                nw_node::run(&mut ctx)
-            };
-            match std::thread::Builder::new().stack_size(64 << 20).spawn(run).map(std::thread::JoinHandle::join) {
-                Ok(Ok(code)) => code,
-                _ => fail("the script crashed"),
-            }
+    nw_node::node(args[1..].to_vec(), |ctx| {
+        if std::env::var_os("NEWWW_UTILITY").is_some() {
+            main_process::install_utility(ctx);
         }
-    }
+    })
 }
 fn program() -> String {
     std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned()
-}
-
-/// `-e code args` and `-p code args`.
-fn evaluate(args: &[String]) -> i32 {
-    let Some(code) = args.get(1) else { return fail(format!("{} needs code", args[0])) };
-    let mut ctx = Context::new();
-    let mut argv = vec![program()];
-    argv.extend_from_slice(&args[2..]);
-    nw_node::install(&mut ctx, argv);
-    let print = args[0].contains('p');
-    nw_node::eval(&mut ctx, &if print { format!("console.log((0, eval)({code:?}))") } else { code.clone() });
-    nw_node::run(&mut ctx)
 }
 
 /// Test files are apps of their own, without windows on screen.
@@ -356,9 +326,9 @@ fn prelude(e: &Entry, dir: &Path, o: &Options) -> Option<String> {
     (!js.is_empty()).then(|| format!("{{ const require = process.getBuiltinModule; {js} }}"))
 }
 
-fn add(packages: &[String]) -> i32 {
-    let (flags, packages): (Vec<String>, Vec<String>) = packages.iter().cloned().partition(|p| p == "--prod");
-    let work = move || nw_node::npm::add(Path::new("."), &packages, !flags.is_empty());
+fn add(args: &[String]) -> i32 {
+    let args = args.to_vec();
+    let work = move || nw_node::npm::add(Path::new("."), &args);
     match std::thread::Builder::new().stack_size(16 << 20).spawn(work).map(std::thread::JoinHandle::join) {
         Ok(Ok(Ok(()))) => 0,
         Ok(Ok(Err(e))) => fail(e),
@@ -366,9 +336,21 @@ fn add(packages: &[String]) -> i32 {
     }
 }
 
+const TYPES: &str = include_str!("../types/newww.d.ts");
+
+/// Type checking with the TypeScript of the project.
+fn check(args: &[String]) -> i32 {
+    let mut ctx = Context::new();
+    let mut argv = vec![program()];
+    argv.extend_from_slice(args);
+    nw_node::install(&mut ctx, argv);
+    nw_node::eval(&mut ctx, &format!("const types = {TYPES:?};\n{}", include_str!("../js/check.js")));
+    nw_node::run(&mut ctx)
+}
+
 fn write_types(dir: &str) -> i32 {
     let file = Path::new(dir).join("newww.d.ts");
-    match std::fs::write(&file, include_str!("../types/newww.d.ts")) {
+    match std::fs::write(&file, TYPES) {
         Ok(()) => {
             println!("wrote {}", file.display());
             0

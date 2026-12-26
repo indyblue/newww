@@ -47,6 +47,9 @@ pub struct Modules {
     pub node_env: RefCell<String>,
     /// Conditions besides `node`, `import`/`require` and `default`.
     pub conditions: RefCell<Vec<String>>,
+    /// `resolve(name)` and `load(name)` of `mock.module`, once it was used. The first gives the
+    /// name of a stand-in, if there is one, and the second its exports.
+    mocks: RefCell<Option<(Value, Value)>>,
 }
 
 pub fn modules(ctx: &mut Context) -> Rc<Modules> {
@@ -414,12 +417,13 @@ pub fn format(ctx: &mut Context, path: &str, src: &[u8]) -> JsResult<Format> {
     Ok(match pkg.as_ref().and_then(|p| p.ty.as_deref()) {
         Some("module") => Format::Esm,
         Some("commonjs") => Format::CommonJs,
-        _ if looks_like_esm(src) && ctx.parse_only(src, true).is_ok() => match compile(ctx, src, path) {
-            Ok(_) => Format::CommonJs,
-            Err(_) => Format::Esm,
-        },
+        _ if only_esm(ctx, src, path) => Format::Esm,
         _ => Format::CommonJs,
     })
+}
+/// Whether source is an ES module, but not CommonJS.
+pub fn only_esm(ctx: &mut Context, src: &[u8], name: &str) -> bool {
+    looks_like_esm(src) && ctx.parse_only(src, true).is_ok() && compile(ctx, src, name).is_err()
 }
 /// Cheap test that is only wrong in saying yes too often.
 fn looks_like_esm(src: &[u8]) -> bool {
@@ -453,9 +457,23 @@ pub fn without_shebang(src: &[u8]) -> Vec<u8> {
 struct Loader;
 impl ModuleLoader for Loader {
     fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String> {
-        resolve(ctx, &specifier.to_string(), &referrer_path(referrer), Kind::Import)
+        let name = resolve(ctx, &specifier.to_string(), &referrer_path(referrer), Kind::Import)?;
+        let mocks = modules(ctx).mocks.borrow().clone();
+        if let Some((resolve, _)) = mocks {
+            let mock = ctx.call(&resolve, &Value::Undefined, &[name.as_str().into()])?;
+            if !mock.is_nullish() {
+                return string_arg(ctx, &mock);
+            }
+        }
+        Ok(name)
     }
     fn load(&self, ctx: &mut Context, name: &str, attributes: &[(JsStr, JsStr)]) -> JsResult<ModuleSource> {
+        if name.starts_with("mock:") {
+            let mocks = modules(ctx).mocks.borrow().clone();
+            let load = mocks.expect("only its hook gives such names").1;
+            let exports = ctx.call(&load, &Value::Undefined, &[name.into()])?;
+            return Ok(ModuleSource::Synthetic(named_exports(ctx, &exports)?));
+        }
         if let Some(b) = name.strip_prefix("node:") {
             let exports = builtin::require(ctx, b)?;
             return synthetic(ctx, exports);
@@ -515,17 +533,20 @@ fn referrer_path(referrer: &str) -> String {
 
 /// Module whose default export is a CommonJS module's exports, with its properties as names.
 fn synthetic(ctx: &mut Context, exports: Value) -> JsResult<ModuleSource> {
-    let mut list = vec![(JsStr::from("default"), exports.clone())];
-    if let Value::Object(o) = &exports {
-        for k in ctx.enumerable_keys(o)? {
-            let name = k.to_js_str();
-            if !name.eq_str("default") {
-                list.push((name, ctx.get(o, &k)?));
-            }
-        }
-    }
+    let mut list = named_exports(ctx, &exports)?;
+    list.retain(|(name, _)| !name.eq_str("default"));
+    list.push((JsStr::from("default"), exports.clone()));
     list.push((JsStr::from("module.exports"), exports));
     Ok(ModuleSource::Synthetic(list))
+}
+fn named_exports(ctx: &mut Context, exports: &Value) -> JsResult<Vec<(JsStr, Value)>> {
+    let mut list = Vec::new();
+    if let Value::Object(o) = exports {
+        for k in ctx.enumerable_keys(o)? {
+            list.push((k.to_js_str(), ctx.get(o, &k)?));
+        }
+    }
+    Ok(list)
 }
 fn data_module(ctx: &mut Context, url: &str) -> JsResult<ModuleSource> {
     let (head, body) = url[5..].split_once(',').unwrap_or((url, ""));
@@ -614,6 +635,11 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         ("isEsm", 2, |ctx, _, args| {
             let (path, src) = (string_arg(ctx, args.at(0))?, ctx.to_string(args.at(1))?.to_wtf8());
             Ok((format(ctx, &path, &src)? == Format::Esm).into())
+        }),
+        ("setMocks", 2, |ctx, _, args| {
+            let hooks = (args.at(0).clone(), args.at(1).clone());
+            *modules(ctx).mocks.borrow_mut() = Some(hooks);
+            Ok(Value::Undefined)
         }),
         ("importSync", 1, |ctx, _, args| {
             let path = string_arg(ctx, args.at(0))?;

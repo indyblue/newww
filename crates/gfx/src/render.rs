@@ -629,7 +629,8 @@ impl<'l, 'a> Renderer<'l, 'a> {
             self.backdrop(l, &clip, ctm);
         }
         let clip = &self.clips[self.clips.len() - 1];
-        let plain = l.opacity >= 1.0 && l.blend == BlendMode::Normal && l.filters.is_empty() && l.mask.is_empty();
+        // One without any effect is there to keep blending inside.
+        let plain = l.opacity >= 1.0 && l.blend == BlendMode::Normal && l.filters.is_empty() && l.mask.is_empty() && !l.backdrop.is_empty();
         if plain {
             self.clips.push(clip.clone());
             self.layers.push(LayerBuf { px: vec![], rect: IRect::default(), layer: l, passthrough: true });
@@ -651,7 +652,9 @@ impl<'l, 'a> Renderer<'l, 'a> {
             Some(l) => (&mut l.px[..], l.rect),
             None => (&mut self.base_px[..], self.base_rect),
         };
-        let src = c.rect.outset(ext).intersect(&rect);
+        // What is next to the element does not shine in.
+        let behind = snap_rect(&ctm.map_rect(&l.backdrop_shape.rect), true).union(&c.rect);
+        let src = c.rect.outset(ext).intersect(&behind).intersect(&rect);
         if src.is_empty() || c.rect.is_empty() {
             return;
         }
@@ -665,13 +668,21 @@ impl<'l, 'a> Renderer<'l, 'a> {
         }
         let mut shapes: Vec<_> = c.shapes.iter().map(|s| (&**s, i32::MIN, RRow::default())).collect();
         let a = (l.opacity.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        let mut cov = Vec::new();
+        let masks: Vec<_> = l.mask.iter().map(|(r, b)| (snap_rect(&ctm.map_rect(r), true), Shader::new(b, ctm, 1.0))).collect();
+        let (mut cov, mut row) = (Vec::new(), vec![0u32; if masks.is_empty() { 0 } else { c.rect.w() as usize }]);
         for y in c.rect.y0..c.rect.y1 {
             cov.clear();
             cov.resize(c.rect.w() as usize, a);
             shapes.iter_mut().for_each(|s| apply_shape(s, y, c.rect.x0, &mut cov));
             let d = ((y - rect.y0) * rect.w() + c.rect.x0 - rect.x0) as usize;
             let s = ((y - src.y0) * src.w() + c.rect.x0 - src.x0) as usize;
+            for (area, shader) in &masks {
+                shader.row(c.rect.x0, y, &mut row);
+                for (x, (c, m)) in (c.rect.x0..).zip(cov.iter_mut().zip(&row)) {
+                    let inside = x >= area.x0 && x < area.x1 && y >= area.y0 && y < area.y1;
+                    *c = if inside { (*c as u32 * (m >> 24) / 255) as u8 } else { 0 };
+                }
+            }
             for (k, &c) in cov.iter().enumerate() {
                 let (d, s, c) = (&mut px[d + k], buf[s + k], c as u32);
                 *d = if c == 255 { s } else { pixel::scale(*d, 255 - c) + pixel::scale(s, c) };
@@ -827,7 +838,8 @@ impl<'l, 'a> Renderer<'l, 'a> {
             if b.colors[i].a == 0 {
                 continue;
             }
-            let all = (0..4).all(|j| sides[j] || w[j] == 0.0);
+            // The empty sides of a turned box would show a faint line.
+            let all = (0..4).all(|j| sides[j] || w[j] == 0.0 && (straight || !outer.is_rect()));
             self.border_sides(&outer, &inner, &w, sides, all, b.styles[i], b.colors[i], bounds, ctm, straight);
         }
     }

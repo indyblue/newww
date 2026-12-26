@@ -105,10 +105,31 @@ runAll({
     await get('/a');
     assert.strictEqual(last().headers['user-agent'], 'mine/1');
 
-    await win.webContents.executeJavaScript('localStorage.a = 1');
+    // Frames are under the same rules, and scripts see the cookies of the session.
+    const remote = `(async () => {
+      const frame = document.body.appendChild(document.createElement('iframe'));
+      const said = new Promise((resolve) => (onmessage = (e) => resolve(e.data)));
+      frame.srcdoc = '<script>fetch("${url}/framed", { credentials: "include" }).then((r) => r.text(), String).then((t) => parent.postMessage(t, "*"))<\/script>';
+      return said;
+    })()`;
+    webRequest.onBeforeSendHeaders((d, done) => done({ requestHeaders: { ...d.requestHeaders, Extra: '2' } }));
+    assert.strictEqual(await win.webContents.executeJavaScript(remote), 'GET /framed');
+    assert.strictEqual(last().headers.extra, '2');
+    assert.match(last().headers.cookie, /keep=2/);
+    webRequest.onBeforeSendHeaders(null);
+    await net.fetch(`${url}/login`).then((r) => r.text());
+    await win.loadURL(`${url}/a`);
+    assert.strictEqual(await win.webContents.executeJavaScript('document.cookie = "mine=3"; document.cookie = "sid=9"; document.cookie'), 'old=1; keep=2; mine=3');
+    await get('/a');
+    assert.strictEqual(last().headers.cookie, 'old=1; keep=2; sid=1; mine=3');
+    await win.loadFile(path.join(dir, 'page.html'));
+
+    await win.webContents.executeJavaScript(`localStorage.a = 1; new Promise((done) => (indexedDB.open('db').onsuccess = done)).then(() => {})`);
+    assert.ok(fs.existsSync(path.join(dir, 'Local Storage/IndexedDB/file/db.db')));
     await session.defaultSession.clearStorageData();
     assert.deepStrictEqual(await names({}), []);
     assert.strictEqual(await win.webContents.executeJavaScript('localStorage.length'), 0);
+    assert.ok(!fs.existsSync(path.join(dir, 'Local Storage/IndexedDB')));
     await session.defaultSession.clearCache();
   },
   async 'modules that only say so'() {

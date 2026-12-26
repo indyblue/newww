@@ -1,15 +1,17 @@
 //! SVG: a small element tree, built from `.svg` files here or from a DOM elsewhere, and its
 //! translation into display list commands.
 
+use crate::blur::Filter;
 use crate::canvas::path_contains;
 use crate::display::{ClipShape, Cmd, DisplayList, Layer};
 use crate::font::{FontContext, FontDesc, FontStyle};
 use crate::geom::{Affine, Color, RRect, Radii, Rect, pt};
 use crate::paint::{Brush, Extend, Gradient, GradientKind, Stop};
 use crate::raster::FillRule;
+use crate::svgfilter::FilterGraph;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tiny_skia_path::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Stroke, StrokeDash, Transform};
 
 /// A `fill` or `stroke` value.
@@ -53,6 +55,10 @@ pub struct SvgStyle {
     pub transform: Affine,
     pub clip_path: String,
     pub mask: String,
+    /// The id of a `<filter>`
+    pub filter: String,
+    /// Other CSS filters, which come first
+    pub filters: Vec<Filter>,
     pub stop_color: SvgPaint,
     pub stop_opacity: f32,
     pub non_scaling: bool,
@@ -85,6 +91,8 @@ impl Default for SvgStyle {
             transform: Affine::IDENTITY,
             clip_path: String::new(),
             mask: String::new(),
+            filter: String::new(),
+            filters: Vec::new(),
             stop_color: SvgPaint::Color(Color::BLACK),
             stop_opacity: 1.0,
             non_scaling: false,
@@ -102,6 +110,8 @@ impl SvgStyle {
             transform: d.transform,
             clip_path: d.clip_path,
             mask: d.mask,
+            filter: d.filter,
+            filters: d.filters,
             stop_color: d.stop_color,
             stop_opacity: d.stop_opacity,
             non_scaling: d.non_scaling,
@@ -112,6 +122,8 @@ impl SvgStyle {
     /// Apply one presentation attribute or CSS declaration.
     pub fn set(&mut self, name: &str, v: &str) {
         let v = v.trim().trim_end_matches("!important").trim();
+        let plain = fallback(v);
+        let v = plain.as_deref().unwrap_or(v);
         if v == "inherit" {
             return;
         }
@@ -155,6 +167,7 @@ impl SvgStyle {
             "transform" => self.transform = parse_transform(v),
             "clip-path" => self.clip_path = url_id(v).unwrap_or_default(),
             "mask" => self.mask = url_id(v).unwrap_or_default(),
+            "filter" => self.filter = url_id(v).unwrap_or_default(),
             "marker-start" => self.markers[0] = url_id(v).unwrap_or_default(),
             "marker-mid" => self.markers[1] = url_id(v).unwrap_or_default(),
             "marker-end" => self.markers[2] = url_id(v).unwrap_or_default(),
@@ -255,6 +268,24 @@ pub struct Svg {
     pub external: HashMap<String, SvgNode>,
 }
 
+/// `#id` of the same document, or all of a reference to another one.
+fn target_of(href: &str) -> &str {
+    href.strip_prefix('#').unwrap_or(href)
+}
+
+/// Without custom properties only the fallback of `var(--name, fallback)` counts.
+fn fallback(v: &str) -> Option<String> {
+    let (before, rest) = v.split_once("var(")?;
+    let mut depth = 0;
+    let end = rest.find(|c| {
+        depth += (c == '(') as i32 - (c == ')') as i32;
+        depth < 0
+    })?;
+    let value = rest[..end].split_once(',').map_or("", |f| f.1.trim());
+    let all = format!("{before}{value}{}", &rest[end + 1..]);
+    Some(fallback(&all).unwrap_or(all))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Values
 
@@ -298,7 +329,7 @@ pub fn length(s: &str, basis: f32, em: f32) -> Option<f32> {
 fn url_id(v: &str) -> Option<String> {
     let v = v.strip_prefix("url(")?;
     let v = &v[..v.find(')')?];
-    Some(v.trim().trim_matches(['"', '\'']).strip_prefix('#')?.to_string())
+    Some(target_of(v.trim().trim_matches(['"', '\''])).to_string())
 }
 
 fn parse_paint(v: &str) -> Option<SvgPaint> {
@@ -649,12 +680,70 @@ pub fn view_transform(vb: Rect, to: Rect, par: Option<&str>) -> Affine {
 // ---------------------------------------------------------------------------------------------
 // Parsing files
 
-struct CssRule {
-    /// Compound selectors only: tag, id, classes.
+#[derive(Default)]
+struct Compound {
     tag: String,
     id: String,
     classes: Vec<String>,
+    attrs: Vec<(String, Option<String>)>,
+    target: bool,
+    root: bool,
+    /// Has to be the parent of what follows, rather than anywhere above.
+    parent: bool,
+}
+struct CssRule {
+    /// From the outside in.
+    selector: Vec<Compound>,
     decls: Vec<(String, String)>,
+}
+impl Compound {
+    /// `None` for what is not supported.
+    fn parse(s: &str) -> Option<Compound> {
+        let mut c = Compound::default();
+        let mut rest = s;
+        while let Some(kind) = rest.chars().next() {
+            let from = if matches!(kind, '.' | '#' | '[' | ':') { 1 } else { 0 };
+            let end = if kind == '[' { rest.find(']')? } else { rest[from..].find(['.', '#', '[', ':']).map_or(rest.len(), |e| from + e) };
+            let name = &rest[from..end];
+            match kind {
+                '.' => c.classes.push(name.into()),
+                '#' => c.id = name.into(),
+                '[' => {
+                    let (k, v) = name.split_once('=').map_or((name, None), |(k, v)| (k, Some(v.trim_matches(['"', '\'']).to_owned())));
+                    if k.ends_with(['~', '|', '^', '$', '*']) {
+                        return None;
+                    }
+                    c.attrs.push((k.trim().into(), v));
+                }
+                ':' if name == "target" => c.target = true,
+                ':' if name == "root" => c.root = true,
+                ':' | '+' | '~' | '@' => return None,
+                _ if name != "*" => c.tag = name.into(),
+                _ => {}
+            }
+            rest = &rest[if kind == '[' { end + 1 } else { end }..];
+        }
+        Some(c)
+    }
+    fn matches(&self, n: roxmltree::Node, target: Option<&str>) -> bool {
+        let has = |class: &String| n.attribute("class").unwrap_or("").split_whitespace().any(|c| c == class);
+        (self.tag.is_empty() || self.tag == n.tag_name().name())
+            && (self.id.is_empty() || n.attribute("id") == Some(&self.id))
+            && self.classes.iter().all(has)
+            && self.attrs.iter().all(|(k, v)| n.attribute(k.as_str()).is_some_and(|a| v.as_ref().is_none_or(|v| v == a)))
+            && (!self.target || target.is_some() && n.attribute("id") == target)
+            && (!self.root || n.parent_element().is_none())
+    }
+}
+impl CssRule {
+    fn matches(&self, n: roxmltree::Node, target: Option<&str>) -> bool {
+        fn above(l: &[Compound], n: roxmltree::Node, target: Option<&str>) -> bool {
+            let Some((c, more)) = l.split_last() else { return true };
+            let up = n.ancestors().skip(1).filter(|a| a.is_element());
+            up.take(if c.parent { 1 } else { usize::MAX }).any(|a| c.matches(a, target) && above(more, a, target))
+        }
+        self.selector.split_last().is_some_and(|(c, more)| c.matches(n, target) && above(more, n, target))
+    }
 }
 
 fn parse_css(css: &str, out: &mut Vec<CssRule>) {
@@ -665,30 +754,18 @@ fn parse_css(css: &str, out: &mut Vec<CssRule>) {
     }
     for block in css.split('}') {
         let Some((sel, body)) = block.split_once('{') else { continue };
-        let decls = declarations(body);
         for s in sel.split(',') {
-            let s = s.trim();
-            // Only the last compound of a complex selector is looked at.
-            let s = s.rsplit([' ', '>']).next().unwrap_or("");
-            if s.is_empty() || s.contains([':', '[', '@']) {
-                continue;
-            }
-            let mut r = CssRule { tag: String::new(), id: String::new(), classes: vec![], decls: decls.clone() };
-            let mut i = 0;
-            while i < s.len() {
-                let kind = s.as_bytes()[i];
-                let from = if matches!(kind, b'.' | b'#') { i + 1 } else { i };
-                let end = s[from..].find(['.', '#']).map_or(s.len(), |e| from + e);
-                let name = s[from..end].to_string();
-                match kind {
-                    b'.' => r.classes.push(name),
-                    b'#' => r.id = name,
-                    _ if name != "*" => r.tag = name,
-                    _ => {}
+            let mut selector: Vec<Compound> = Vec::new();
+            let known = s.replace('>', " > ").split_whitespace().all(|p| match selector.last_mut() {
+                Some(last) if p == ">" => {
+                    last.parent = true;
+                    true
                 }
-                i = end.max(i + 1);
+                _ => Compound::parse(p).map(|c| selector.push(c)).is_some(),
+            });
+            if known {
+                out.push(CssRule { selector, decls: declarations(body) });
             }
-            out.push(r);
         }
     }
 }
@@ -698,7 +775,18 @@ fn declarations(s: &str) -> Vec<(String, String)> {
 }
 
 impl Svg {
+    /// The element with an id, or the root without one.
+    pub fn find(&self, id: Option<&str>) -> Option<&SvgNode> {
+        fn find<'a>(n: &'a SvgNode, id: &str) -> Option<&'a SvgNode> {
+            if n.attr("id") == Some(id) { Some(n) } else { n.children.iter().find_map(|c| find(c, id)) }
+        }
+        id.map_or(Some(&self.root), |id| find(&self.root, id))
+    }
     pub fn parse(src: &[u8]) -> Result<Svg, String> {
+        Svg::parse_at(src, None)
+    }
+    /// `target` is the fragment of its URL: an id for `:target`, or that of a `<view>`.
+    pub fn parse_at(src: &[u8], target: Option<&str>) -> Result<Svg, String> {
         let text = String::from_utf8_lossy(src);
         let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
         let doc = roxmltree::Document::parse_with_options(&text, opt).map_err(|e| e.to_string())?;
@@ -710,26 +798,31 @@ impl Svg {
         for s in doc.descendants().filter(|n| n.has_tag_name("style") || n.tag_name().name() == "style") {
             parse_css(&s.descendants().filter_map(|t| t.is_text().then(|| t.text()).flatten()).collect::<String>(), &mut rules);
         }
-        fn conv(n: roxmltree::Node, rules: &[CssRule]) -> SvgNode {
+        fn conv(n: roxmltree::Node, rules: &[CssRule], target: Option<&str>) -> SvgNode {
             if n.is_text() {
                 return SvgNode { text: n.text().unwrap_or("").to_string(), ..Default::default() };
             }
             let tag = n.tag_name().name().to_string();
             let mut attrs: Vec<(String, String)> = n.attributes().map(|a| (a.name().to_string(), a.value().to_string())).collect();
-            let classes: Vec<&str> = n.attribute("class").unwrap_or("").split_whitespace().collect();
             // CSS wins over attributes, and later entries are applied later.
-            for r in rules {
-                if (r.tag.is_empty() || r.tag == tag)
-                    && (r.id.is_empty() || Some(r.id.as_str()) == n.attribute("id"))
-                    && r.classes.iter().all(|c| classes.contains(&c.as_str()))
-                {
-                    attrs.extend(r.decls.iter().cloned());
-                }
+            for r in rules.iter().filter(|r| r.matches(n, target)) {
+                attrs.extend(r.decls.iter().cloned());
             }
-            let children = n.children().filter(|c| c.is_element() || c.is_text()).map(|c| conv(c, rules)).collect();
+            let children = n.children().filter(|c| c.is_element() || c.is_text()).map(|c| conv(c, rules, target)).collect();
             SvgNode { tag, attrs, children, ..Default::default() }
         }
-        Ok(Svg { root: conv(root, &rules), external: HashMap::new() })
+        let mut s = Svg { root: conv(root, &rules, target), external: HashMap::new() };
+        let view = doc.descendants().find(|n| n.tag_name().name() == "view" && target.is_some() && n.attribute("id") == target);
+        if let Some(b) = view.and_then(|v| v.attribute("viewBox")) {
+            s.root.attrs.retain(|a| a.0 != "viewBox");
+            s.root.attrs.push(("viewBox".into(), b.into()));
+        }
+        // Images scale also without a `viewBox`, as in Chromium.
+        if let (None, (Some(w), Some(h), Some(_))) = (s.view_box(), s.natural()) {
+            s.root.attrs.push(("viewBox".into(), format!("0 0 {w} {h}")));
+            s.root.attrs.push(("preserveAspectRatio".into(), "none".into()));
+        }
+        Ok(s)
     }
 
     pub fn view_box(&self) -> Option<Rect> {
@@ -763,7 +856,7 @@ impl Svg {
     pub fn clip_path(&self, (w, h): (f32, f32), fonts: &FontContext) -> Option<(Arc<Path>, FillRule)> {
         let mut list = DisplayList::default();
         let d = Drawer::new(self.ids(), &mut list, fonts, (w, h), 0);
-        d.clip(&self.root, || Some(Rect { x: 0.0, y: 0.0, w, h }), false)
+        d.clip(&self.root, Some(Rect { x: 0.0, y: 0.0, w, h }))
     }
 
     fn ids(&self) -> HashMap<&str, &SvgNode> {
@@ -926,16 +1019,30 @@ impl<'a, 'l> Drawer<'a, 'l> {
             self.list.push(Cmd::PushTransform(s.transform));
             pops.push(Cmd::PopTransform);
         }
-        for (id, is_mask) in [(&s.clip_path, false), (&s.mask, true)] {
-            if let Some(c) = self.ids.get(id.as_str()).copied()
-                && let Some((p, rule)) = self.clip(c, || self.shape(n, s.font.size).map(|p| bounds(&p)), is_mask)
-            {
-                self.list.push(Cmd::PushClip(ClipShape::Path(p, rule)));
+        let find = |d: &Self, id: &str| d.ids.get(id).copied();
+        let target = self.shape(n, s.font.size).map(|p| bounds(&p));
+        if let Some(c) = find(self, &s.clip_path)
+            && let Some((p, rule)) = self.clip(c, target)
+        {
+            self.list.push(Cmd::PushClip(ClipShape::Path(p, rule)));
+            pops.push(Cmd::PopClip);
+        }
+        let mask = find(self, &s.mask).filter(|m| m.tag == "mask");
+        if s.opacity < 1.0 || mask.is_some() {
+            self.list.push(Cmd::PushLayer(Box::new(Layer { opacity: s.opacity, ..Layer::default() })));
+            pops.push(Cmd::PopLayer);
+        }
+        let masked = pops.len();
+        let mut filters = s.filters.clone();
+        if let Some(f) = find(self, &s.filter).filter(|f| f.tag == "filter") {
+            filters.push(Filter::Graph(Arc::new(FilterGraph::parse(f))));
+            if target.is_some() || f.attr("filterUnits") == Some("userSpaceOnUse") {
+                self.list.push(Cmd::PushClip(ClipShape::Rect(FilterGraph::region(f, target.unwrap_or_default()))));
                 pops.push(Cmd::PopClip);
             }
         }
-        if s.opacity < 1.0 {
-            self.list.push(Cmd::PushLayer(Box::new(Layer { opacity: s.opacity, ..Layer::default() })));
+        if !filters.is_empty() {
+            self.list.push(Cmd::PushLayer(Box::new(Layer { filters, ..Layer::default() })));
             pops.push(Cmd::PopLayer);
         }
         let body = self.list.cmds.len();
@@ -943,6 +1050,10 @@ impl<'a, 'l> Drawer<'a, 'l> {
         if self.list.cmds.len() == body {
             self.list.cmds.truncate(start);
         } else {
+            if let Some(m) = mask {
+                pops.drain(masked..).rev().for_each(|c| self.list.push(c));
+                self.mask(m, target);
+            }
             pops.into_iter().rev().for_each(|c| self.list.push(c));
         }
         self.depth -= 1;
@@ -952,7 +1063,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
         self.within(s.transform, |d| {
             let clips = d.clips.len();
             if let Some(c) = d.ids.get(s.clip_path.as_str()).copied()
-                && let Some((p, rule)) = d.clip(c, || d.shape(n, s.font.size).map(|p| bounds(&p)), false)
+                && let Some((p, rule)) = d.clip(c, d.shape(n, s.font.size).map(|p| bounds(&p)))
             {
                 d.clips.push((d.ctm, p, rule));
             }
@@ -980,7 +1091,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
                 self.viewport(n, s, Rect { x: n.len("x", vw, em), y: n.len("y", vh, em), w, h }, fresh);
             }
             "use" => {
-                let Some(id) = n.attr("href").or_else(|| n.attr("xlink:href")).and_then(|h| h.strip_prefix('#')) else { return };
+                let Some(id) = n.attr("href").or_else(|| n.attr("xlink:href")).map(target_of) else { return };
                 let Some(t) = self.ids.get(id).copied() else { return };
                 let (x, y) = (n.len("x", vw, em), n.len("y", vh, em));
                 self.within(Affine::translate(x, y), |d| {
@@ -997,8 +1108,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
             "text" => self.text(n, s, fresh),
             "image" => {
                 let href = n.attr("href").or_else(|| n.attr("xlink:href")).unwrap_or("");
-                let Some(img) = data_url(href).and_then(|b| crate::image::decode(&b).ok()) else { return };
-                let img = Arc::new(img);
+                let Some(img) = data_image(href) else { return };
                 let (iw, ih) = (img.w as f32, img.h as f32);
                 let w = n.attr("width").and_then(|v| length(v, vw, em)).unwrap_or(iw);
                 let h = n.attr("height").and_then(|v| length(v, vh, em)).unwrap_or(ih);
@@ -1125,7 +1235,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
         if self.depth > 8 || bbox.w <= 0.0 || bbox.h <= 0.0 {
             return None;
         }
-        let href = g.attr("href").or_else(|| g.attr("xlink:href")).and_then(|h| self.ids.get(h.strip_prefix('#')?).copied());
+        let href = g.attr("href").or_else(|| g.attr("xlink:href")).and_then(|h| self.ids.get(target_of(h)).copied());
         let attr = |a: &str| g.attr(a).or_else(|| href?.attr(a));
         let user = attr("patternUnits") == Some("userSpaceOnUse");
         let (bw, bh) = if user { self.view } else { (1.0, 1.0) };
@@ -1159,11 +1269,9 @@ impl<'a, 'l> Drawer<'a, 'l> {
         d.group(from, &style, true);
         list.push(Cmd::PopLayer);
         list.push(Cmd::PopTransform);
-        let mut canvas = crate::Canvas::new(pw, ph);
-        crate::render(&list, &mut canvas, 1.0, None);
         let own = attr("patternTransform").map_or(Affine::IDENTITY, parse_transform);
         Some(Brush::Pattern(Arc::new(crate::Pattern {
-            source: crate::PatternSource::Image(Arc::new(crate::Image::from_premul(pw, ph, canvas.data))),
+            source: crate::PatternSource::Image(tile(list, pw, ph)),
             transform: own.then(&Affine::translate(x, y)).then(&Affine::scale(1.0 / kx, 1.0 / ky)),
             repeat_x: true,
             repeat_y: true,
@@ -1233,14 +1341,41 @@ impl<'a, 'l> Drawer<'a, 'l> {
     }
 
     /// Outline of a `<clipPath>`. Masks are approximated by the outline of their light shapes.
-    fn clip(&self, c: &SvgNode, target: impl Fn() -> Option<Rect>, mask: bool) -> Option<(Arc<Path>, FillRule)> {
+    /// Keeps of the layer below what a mask lets through.
+    fn mask(&mut self, m: &'a SvgNode, target: Option<Rect>) {
+        let alpha = crate::svgfilter::attr(m, "mask-type") == Some("alpha");
+        let filters = if alpha { vec![] } else { vec![Filter::Luminance] };
+        self.list.push(Cmd::PushLayer(Box::new(Layer { blend: crate::BlendMode::DestinationIn, filters, ..Layer::default() })));
+        let relative = |k: &str, or: &str| m.attr(k).unwrap_or(or) == "objectBoundingBox";
+        let region = m.attr("x").is_some() || m.attr("width").is_some();
+        let clip = region.then(|| if relative("maskUnits", "objectBoundingBox") { target.map(|t| (t, 1.0)) } else { Some((Rect::default(), 0.0)) }).flatten();
+        if let Some((t, k)) = clip {
+            let at = |name: &str, or: f32, origin: f32, size: f32| {
+                let v = m.attr(name).and_then(|v| length(v, if k > 0.0 { 1.0 } else { size }, 16.0)).unwrap_or(or);
+                if k > 0.0 { origin + v * size } else { v }
+            };
+            let r = Rect { x: at("x", -0.1, t.x, t.w), y: at("y", -0.1, t.y, t.h), w: at("width", 1.2, 0.0, t.w), h: at("height", 1.2, 0.0, t.h) };
+            self.list.push(Cmd::PushClip(ClipShape::Rect(r)));
+        }
+        let units = target.filter(|_| relative("maskContentUnits", "")).map(|r| Affine { a: r.w, b: 0.0, c: 0.0, d: r.h, e: r.x, f: r.y });
+        self.within(units.unwrap_or(Affine::IDENTITY), |d| {
+            for k in &m.children {
+                d.node(k, &SvgStyle::default(), true);
+            }
+        });
+        if clip.is_some() {
+            self.list.push(Cmd::PopClip);
+        }
+        self.list.push(Cmd::PopLayer);
+    }
+
+    fn clip(&self, c: &SvgNode, target: Option<Rect>) -> Option<(Arc<Path>, FillRule)> {
         let base = SvgStyle::default();
         let mut b = PathBuilder::new();
         let mut rule = FillRule::NonZero;
         let mut m = Affine::IDENTITY;
-        let units = c.attr(if mask { "maskContentUnits" } else { "clipPathUnits" });
-        if units == Some("objectBoundingBox") {
-            let r = target()?;
+        if c.attr("clipPathUnits") == Some("objectBoundingBox") {
+            let r = target?;
             m = Affine { a: r.w, b: 0.0, c: 0.0, d: r.h, e: r.x, f: r.y };
         }
         m = m.then(&c.attr("transform").map_or(Affine::IDENTITY, parse_transform));
@@ -1251,7 +1386,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
             match n.tag.as_str() {
                 "g" => stack.extend(n.children.iter().rev().map(|k| (k, m, st.clone()))),
                 "use" => {
-                    if let Some(t) = n.attr("href").or_else(|| n.attr("xlink:href")).and_then(|h| self.ids.get(h.strip_prefix('#')?))
+                    if let Some(t) = n.attr("href").or_else(|| n.attr("xlink:href")).and_then(|h| self.ids.get(target_of(h)))
                         && stack.len() < 64
                     {
                         let m = m.then(&Affine::translate(n.len("x", self.view.0, 16.0), n.len("y", self.view.1, 16.0)));
@@ -1259,11 +1394,8 @@ impl<'a, 'l> Drawer<'a, 'l> {
                     }
                 }
                 _ => {
-                    if mask && matches!(st.fill, SvgPaint::None) || mask && matches!(st.fill, SvgPaint::Color(c) if c.luminance() < 0.5) {
-                        continue;
-                    }
                     if let Some(p) = self.shape(n, 16.0) {
-                        if st.clip_rule == FillRule::EvenOdd || mask && st.fill_rule == FillRule::EvenOdd {
+                        if st.clip_rule == FillRule::EvenOdd {
                             rule = FillRule::EvenOdd;
                         }
                         if let Some(p) = (*p).clone().transform(to_transform(&m)) {
@@ -1275,8 +1407,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
         }
         match b.finish() {
             Some(p) => Some((Arc::new(p), rule)),
-            // An empty clip hides everything; an unsupported mask should not.
-            None if mask => None,
+            // An empty clip hides everything.
             None => {
                 let mut b = PathBuilder::new();
                 b.move_to(-1e6, -1e6);
@@ -1467,6 +1598,45 @@ fn stroke_of(s: &SvgStyle) -> Stroke {
     }
 }
 
+/// The image in a data URL. The last ones are kept, since drawings are painted again and again.
+fn data_image(url: &str) -> Option<Arc<crate::Image>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static KEPT: Mutex<Vec<(u64, Arc<crate::Image>)>> = Mutex::new(Vec::new());
+    const MOST_PIXELS: usize = 16 << 20;
+    let mut h = DefaultHasher::new();
+    url.hash(&mut h);
+    let key = h.finish();
+    let lock = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, i)) = lock().iter().find(|k| k.0 == key) {
+        return Some(i.clone());
+    }
+    let image = Arc::new(crate::image::decode(&data_url(url)?).ok()?);
+    let mut kept = lock();
+    kept.push((key, image.clone()));
+    while kept.len() > 1 && kept.iter().map(|k| k.1.data.len()).sum::<usize>() > MOST_PIXELS {
+        kept.remove(0);
+    }
+    Some(image)
+}
+/// A rendered pattern. The last ones are kept as well; equal lists give the same image.
+fn tile(list: DisplayList, w: u32, h: u32) -> Arc<crate::Image> {
+    static KEPT: Mutex<Vec<(DisplayList, Arc<crate::Image>)>> = Mutex::new(Vec::new());
+    const MOST: usize = 32;
+    let lock = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, i)) = lock().iter().find(|(l, i)| (i.w, i.h) == (w, h) && *l == list) {
+        return i.clone();
+    }
+    let mut canvas = crate::Canvas::new(w, h);
+    crate::render(&list, &mut canvas, 1.0, None);
+    let image = Arc::new(crate::Image::from_premul(w, h, canvas.data));
+    let mut kept = lock();
+    if kept.len() >= MOST {
+        kept.remove(0);
+    }
+    kept.push((list, image.clone()));
+    image
+}
+
 /// Bytes of a `data:` URL.
 pub fn data_url(url: &str) -> Option<Vec<u8>> {
     let (head, body) = url.strip_prefix("data:")?.split_once(',')?;
@@ -1541,6 +1711,17 @@ mod tests {
         assert_eq!(data_url("data:,a%20b").unwrap(), b"a b");
     }
 
+    /// Decoding and rendering again for every paint made pages crawl.
+    #[test]
+    fn images_and_patterns_are_kept() {
+        let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        assert!(Arc::ptr_eq(&data_image(gif).unwrap(), &data_image(gif).unwrap()));
+        let list = |c| DisplayList { cmds: vec![Cmd::Rect { rect: Rect::new(0.0, 0.0, 2.0, 2.0), brush: Brush::Solid(c) }] };
+        let red = tile(list(Color::rgb(255, 0, 0)), 4, 4);
+        assert!(Arc::ptr_eq(&red, &tile(list(Color::rgb(255, 0, 0)), 4, 4)));
+        assert!(!Arc::ptr_eq(&red, &tile(list(Color::rgb(0, 255, 0)), 4, 4)));
+    }
+
     #[test]
     fn shapes() {
         let mut s = Svg::parse(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><path id="p" d="M0 0h2v2z"/></defs>
@@ -1559,6 +1740,59 @@ mod tests {
         assert_eq!(of(5).ctm.map_rect(&of(5).bbox), Rect { x: 4.0, y: 4.0, w: 4.0, h: 4.0 });
         let hit = |x, y| all.iter().rev().find(|s| s.hit(x, y, s.filled, s.stroke.is_some())).map(|s| s.key);
         assert_eq!([hit(6.0, 6.0), hit(4.2, 4.2), hit(12.0, 2.5), hit(18.5, 1.0), hit(16.5, 3.0)], [Some(5), None, Some(6), Some(7), None]);
+    }
+
+    #[test]
+    fn images_scale_without_a_view_box() {
+        let s = Svg::parse(br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><path d="M50 0h50v50h-50z" fill="lime"/></svg>"#).unwrap();
+        let mut l = DisplayList::new();
+        s.draw(&mut l, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, &SvgStyle::default(), &FontContext::empty());
+        let mut c = crate::Canvas::new(10, 10);
+        crate::render(&l, &mut c, 1.0, None);
+        assert_eq!((c.pixel(2, 5).a, c.pixel(7, 9)), (0, Color::rgb(0, 255, 0)));
+    }
+
+    fn colors(svg: &str, at: &[(u32, u32)]) -> Vec<[u8; 4]> {
+        let svg = Svg::parse(svg.as_bytes()).unwrap();
+        let mut list = DisplayList::new();
+        svg.draw(&mut list, Rect { x: 0.0, y: 0.0, w: 40.0, h: 40.0 }, &SvgStyle::default(), &FontContext::empty());
+        let mut c = crate::Canvas::new(40, 40);
+        crate::render(&list, &mut c, 1.0, None);
+        at.iter().map(|(x, y)| crate::pixel::unpremul(c.data[(y * 40 + x) as usize])).collect()
+    }
+    #[test]
+    fn masks_and_filters() {
+        let svg = |defs: &str, body: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><defs>{defs}</defs>{body}</svg>");
+        // Half gray lets half through, black nothing; only the opacity counts for the other kind.
+        let mask = "<mask id='m' ATTR maskUnits='userSpaceOnUse' x='0' y='0' width='40' height='30'><rect width='40' height='40' fill='#fff'/><rect width='20' height='20' fill='#000'/></mask>";
+        let body = "<g mask='url(#m)'><rect width='40' height='40' fill='red'/></g>";
+        let at = [(10, 10), (30, 10), (30, 35)];
+        assert_eq!(colors(&svg(&mask.replace("ATTR", ""), body), &at).iter().map(|c| c[3]).collect::<Vec<_>>(), [0, 255, 0]);
+        assert_eq!(colors(&svg(&mask.replace("ATTR", "style='mask-type:alpha'"), body), &at).iter().map(|c| c[3]).collect::<Vec<_>>(), [255, 255, 0]);
+        // A shadow as drawing programs write it
+        let shadow = "<filter id='f' x='0' y='0' width='40' height='40' filterUnits='userSpaceOnUse' color-interpolation-filters='sRGB'><feFlood flood-opacity='0' result='bg'/>
+            <feColorMatrix in='SourceAlpha' values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0' result='hard'/><feOffset dy='20'/><feComposite in2='hard' operator='out'/>
+            <feColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 1 0'/><feBlend in2='bg' result='shadow'/><feBlend in='SourceGraphic' in2='shadow'/></filter>";
+        let c = colors(&svg(shadow, "<g filter='url(#f)'><rect width='40' height='10' fill='red'/></g>"), &[(20, 5), (20, 15), (20, 25)]);
+        assert_eq!(c, [[255, 0, 0, 255], [0, 0, 0, 0], [0, 0, 255, 255]]);
+        let blur = "<filter id='f'><feGaussianBlur stdDeviation='3'/></filter>";
+        let c = colors(&svg(blur, "<rect x='10' y='10' width='20' height='20' filter='url(#f)'/>"), &[(20, 20), (10, 20), (6, 20)]);
+        assert!(c[0][3] > 250 && c[1][3].abs_diff(140) < 20 && c[2][3] == 0, "{c:?}");
+    }
+    #[test]
+    fn sprites() {
+        let src = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><style>svg>[id]{display:none}svg > [id]:target, g .x{display:inline}</style>
+            <rect id="a" width="4" height="4" fill="red"/><g id="b"><rect width="4" height="4" fill="lime"/></g><view id="v" viewBox="0 0 9 9"/></svg>"##;
+        let pixel = |target| {
+            let s = Svg::parse_at(src, target).unwrap();
+            let mut l = DisplayList::new();
+            s.draw(&mut l, Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 }, &SvgStyle::default(), &FontContext::empty());
+            let mut c = crate::Canvas::new(4, 4);
+            crate::render(&l, &mut c, 1.0, None);
+            c.pixel(1, 1)
+        };
+        assert_eq!((pixel(Some("a")), pixel(Some("b")), pixel(None).a), (Color::rgb(255, 0, 0), Color::rgb(0, 255, 0), 0));
+        assert_eq!(Svg::parse_at(src, Some("v")).unwrap().view_box().unwrap().w, 9.0);
     }
 
     #[test]

@@ -103,6 +103,20 @@ describe('mocks', () => {
     assert.equal(Date, real);
   });
 });
+test('mocks of modules', async (t) => {
+  fs.writeFileSync('dep.mjs', 'export const real = 1;');
+  fs.writeFileSync('uses.mjs', 'import { real } from "./dep.mjs"; import os from "os"; export default [real, os.hostname()];');
+  const dep = t.mock.module(path.resolve('dep.mjs'), { namedExports: { real: 'not' } });
+  const os = t.mock.module('node:os', { defaultExport: { hostname: () => 'here' }, cache: true });
+  assert.deepEqual((await import(path.resolve('uses.mjs'))).default, ['not', 'here']);
+  assert.equal(require('os').hostname(), 'here');
+  assert.equal(require('os'), require('node:os'));
+  assert.throws(() => t.mock.module('os'), { code: 'ERR_INVALID_STATE' });
+  dep.restore();
+  os.restore();
+  assert.equal((await import(path.resolve('dep.mjs'))).real, 1);
+  assert.equal(typeof require('os').cpus, 'function');
+});
 test('the source of failed assertions', () => {
   const a = 1;
   assert.throws(() => assert.ok(a === 2 && 'x'), { message: "The expression evaluated to a falsy value:\n\n  assert.ok(a === 2 && 'x')\n" });

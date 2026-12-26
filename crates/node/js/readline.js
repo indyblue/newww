@@ -123,16 +123,20 @@ class Interface extends EventEmitter {
       this.#onLine(line);
       return;
     }
-    const word = /\S*\s*$/.exec(before)[0].length;
-    if (name === 'backspace' || (ctrl && name === 'h')) { if (before) { const n = meta ? word : [...before].at(-1).length; set(before.slice(0, -n) + after, this.cursor - n); } }
+    // The word before the cursor and the one after it.
+    const back = /(?:[^\w\s]+|\w+)?\s*$/.exec(before)[0].length, ahead = /^(?:\s+|[^\w\s]+|\w+)?\s*/.exec(after)[0].length;
+    if (name === 'backspace' || (ctrl && name === 'h')) { if (before) { const n = meta ? back : [...before].at(-1).length; set(before.slice(0, -n) + after, this.cursor - n); } }
+    else if (((ctrl || meta) && name === 'left') || (meta && name === 'b')) set(this.line, this.cursor - back);
+    else if (((ctrl || meta) && name === 'right') || (meta && name === 'f')) set(this.line, this.cursor + ahead);
+    else if (meta && (name === 'd' || name === 'delete')) set(before + after.slice(ahead), this.cursor);
     else if (name === 'delete') set(before + after.slice(1), this.cursor);
     else if (name === 'home' || (ctrl && name === 'a')) set(this.line, 0);
     else if (name === 'end' || (ctrl && name === 'e')) set(this.line, this.line.length);
-    else if (name === 'left' || (ctrl && name === 'b')) set(this.line, Math.max(0, this.cursor - (ctrl && name === 'left' ? word : [...before].at(-1)?.length ?? 0)));
-    else if (name === 'right' || (ctrl && name === 'f')) set(this.line, this.cursor + (ctrl && name === 'right' ? /^\s*\S*/.exec(after)[0].length : [...after][0]?.length ?? 0));
+    else if (name === 'left' || (ctrl && name === 'b')) set(this.line, this.cursor - ([...before].at(-1)?.length ?? 0));
+    else if (name === 'right' || (ctrl && name === 'f')) set(this.line, this.cursor + ([...after][0]?.length ?? 0));
     else if (ctrl && name === 'u') set(after, 0);
     else if (ctrl && name === 'k') set(before, this.cursor);
-    else if (ctrl && name === 'w') set(before.slice(0, before.length - word) + after, this.cursor - word);
+    else if (ctrl && name === 'w') set(before.slice(0, before.length - back) + after, this.cursor - back);
     else if (ctrl && name === 'l') { cursorTo(this.output, 0, 0); clearScreenDown(this.output); this._refreshLine(); }
     else if (name === 'up' || name === 'down') {
       const to = this.#at + (name === 'up' ? 1 : -1);
@@ -207,7 +211,8 @@ function lines(rl) {
   const it = EventEmitter.on(rl, 'line', { close: ['close'], highWaterMark: 1024 });
   return { next: async () => { const { value, done } = await it.next(); return { value: value?.[0], done }; }, return() { rl.close(); return it.return(); }, [Symbol.asyncIterator]() { return this; } };
 }
-Interface.prototype[Symbol.asyncIterator] = function () { return lines(this); };
+const kLines = Symbol('kLines');
+Interface.prototype[Symbol.asyncIterator] = function () { return this[kLines] ??= lines(this); };
 Object.defineProperty(Interface.prototype.question, Symbol.for('nodejs.util.promisify.custom'), {
   value(text, { signal } = {}) {
     return new Promise((resolve, reject) => {

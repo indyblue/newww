@@ -72,8 +72,13 @@ pub struct Navigation {
     pub url: String,
     /// Window name from `target`; empty for this window.
     pub target: String,
-    /// Body of a form submitted with POST.
-    pub post_body: Option<String>,
+    /// What a form sends with POST.
+    pub post: Option<Post>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Post {
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +145,7 @@ pub struct Embedder {
     /// `sessionStorage` by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
     storage: Option<PathBuf>,
+    frame_preload: Option<Preload>,
     /// The page around, if this one is in a frame.
     pub outer: Option<Outer>,
     /// The document of the page.
@@ -174,6 +180,7 @@ impl Embedder {
             session: Session::default(),
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
+            frame_preload: options.frame_preload.clone(),
             outer: outer.map(|o| o.0),
             shown: RefCell::default(),
             reached: Cell::default(),
@@ -224,6 +231,8 @@ pub struct Options {
     pub user_agent: String,
     /// Runs in every new page after the globals exist and before its scripts.
     pub preload: Option<Preload>,
+    /// The same for the pages of frames.
+    pub frame_preload: Option<Preload>,
     /// Answers questions of debuggers about the page.
     pub inspect: bool,
 }
@@ -238,6 +247,7 @@ impl Default for Options {
             storage: None,
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
             preload: None,
+            frame_preload: None,
             inspect: false,
         }
     }
@@ -248,7 +258,6 @@ pub struct Page {
     hooks: Rc<Embedder>,
     ctx: Context,
     s: Rc<Shared>,
-    media: MediaContext,
     focused: bool,
     title: (u64, String),
     cursor: String,
@@ -296,6 +305,15 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
         None => p.clone(),
     });
+    let databases = (!site.starts_with("opaque:")).then(|| {
+        let name = if origin == "null" { "file".to_owned() } else { origin.replace("://", "-").replace(':', "-") };
+        match &options.storage {
+            Some(p) => p.with_file_name("IndexedDB").join(name).to_string_lossy().into_owned(),
+            // Only for this page and its frames.
+            None => format!("{:p} {name}", Rc::as_ptr(&hooks.session_storage)),
+        }
+    });
+    ctx.set_data(Rc::new(crate::indexeddb::Place(databases)));
     let session_storage = hooks.session_storage.borrow_mut().entry(if site.starts_with("opaque:") { site.clone() } else { origin.clone() }).or_default().clone();
     let setup = Setup {
         hooks: hooks.clone(),
@@ -303,7 +321,7 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         url,
         origin,
         site,
-        view: crate::view::State::new(nw_node::events::time_origin(&mut ctx), layout, media),
+        view: crate::view::State::new(layout, media),
         local_storage: Store::open(&mut ctx, storage),
         session_storage,
     };
@@ -346,8 +364,9 @@ impl Page {
             media,
             storage: s.hooks.storage.clone(),
             user_agent: s.hooks.user_agent(),
-            preload: None,
-            inspect: false,
+            preload: s.hooks.frame_preload.clone(),
+            frame_preload: s.hooks.frame_preload.clone(),
+            inspect: s.devtools.get().is_some(),
         };
         let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
         let mut page = Page::with(ctx.sibling(), options, hooks);
@@ -367,7 +386,6 @@ impl Page {
             hooks,
             ctx,
             s,
-            media,
             focused: true,
             title: Default::default(),
             cursor: "default".into(),
@@ -394,7 +412,7 @@ impl Page {
         self.focused
     }
     pub(crate) fn media(&self) -> MediaContext {
-        self.media
+        self.s.view.media.get()
     }
     pub(crate) fn caret(&self) -> Option<Rect> {
         self.caret
@@ -409,6 +427,7 @@ impl Page {
         if self.s.devtools.get().is_none() {
             crate::devtools::install(&mut self.ctx, &self.s);
         }
+        self.inspect_frames();
     }
     /// For requests from now on, and scripts of the next page.
     pub fn set_user_agent(&mut self, s: &str) {
@@ -420,7 +439,11 @@ impl Page {
 
     /// Replaces the page with the one at `url`. The old one stays until a remote one is there.
     pub fn load(&mut self, url: &str) {
-        self.load_entry(url, None);
+        self.load_entry(url, None, None);
+    }
+    /// Loads the answer to a form.
+    pub fn load_post(&mut self, url: &str, post: Post) {
+        self.load_entry(url, None, Some(post));
     }
     /// Moves in the session history, like the back and forward buttons of a browser.
     pub fn go(&mut self, delta: i64) {
@@ -448,7 +471,7 @@ impl Page {
         });
         free || self.hooks.shell.leave_anyway()
     }
-    fn load_entry(&mut self, url: &str, entry: Option<usize>) {
+    fn load_entry(&mut self, url: &str, entry: Option<usize>, post: Option<Post>) {
         if !self.may_leave() {
             return self.hooks.emit(Event::LoadFailed { url: url.to_owned(), reason: ABORTED.into() });
         }
@@ -460,7 +483,7 @@ impl Page {
             let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
-                move || Reply::remote(&u, &agent),
+                move || Reply::remote(&u, &agent, post),
                 move |_, r| {
                     let r = r.map(|(reply, head)| {
                         if request.is_some() {
@@ -513,7 +536,7 @@ impl Page {
         self.hooks.session.loaded(&url, entry);
         // Frames share symbols and the stack with the page around.
         let ctx = if self.hooks.outer.is_some() { self.ctx.sibling() } else { Context::new() };
-        let (ctx, s) = new_window(ctx, &self.options, &self.hooks, url, self.media);
+        let (ctx, s) = new_window(ctx, &self.options, &self.hooks, url, self.media());
         let old = std::mem::replace(&mut self.ctx, ctx);
         self.s = s;
         if self.hooks.reached.get() {
@@ -557,6 +580,7 @@ impl Page {
         s.leave_entry(&mut self.ctx);
         s.local_storage.save(&mut self.ctx);
         drop((s.frames.take(), s.closing.take(), s.retired.take()));
+        crate::indexeddb::leave(&mut self.ctx);
         self.routing = Routing::default();
         s.dispose();
     }
@@ -587,7 +611,7 @@ impl Page {
         if let Some(i) = self.hooks.session.travel.take()
             && let Some(url) = self.hooks.session.url(i)
         {
-            self.load_entry(&url, Some(i));
+            self.load_entry(&url, Some(i), None);
             return Some(Instant::now());
         }
         if let Some(due) = self.s.resources.next_frame.get() {
@@ -643,7 +667,7 @@ impl Page {
             Some(old) => old,
             None => return vec![],
         };
-        let (Some(painted), scale) = (&self.painted, self.media.scale) else { return vec![] };
+        let (Some(painted), scale) = (&self.painted, self.media().scale) else { return vec![] };
         let list = &painted.list;
         let all = canvas.rect();
         let damage = match &old {
@@ -694,16 +718,18 @@ impl Page {
             caret_visible: o.caret_visible,
             scrollbars: true,
             base: o.background,
-            dark: self.media.dark,
+            dark: self.media().dark,
+            only: None,
+            hidden: s.moving.borrow().clone(),
         };
         let mut list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
         if let Some((x, y)) = drag {
             s.paint_drag(&mut list, (x as f32, y as f32));
         }
+        drop(doc);
         if let Some(d) = s.devtools.get() {
             d.draw(&s, &mut list);
         }
-        drop(doc);
         Some(self.painted.replace(Painted { list: Rc::new(list), from }))
     }
     /// Even while the caret is shown, odd while it is not.
@@ -901,13 +927,12 @@ impl Page {
     }
     /// Size in CSS px, and device pixels per CSS px.
     pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
-        self.set_media(MediaContext { width, height, scale, ..self.media });
+        self.set_media(MediaContext { width, height, scale, ..self.media() });
     }
     pub fn set_dark(&mut self, dark: bool) {
-        self.set_media(MediaContext { dark, ..self.media });
+        self.set_media(MediaContext { dark, ..self.media() });
     }
     pub fn set_media(&mut self, media: MediaContext) {
-        self.media = media;
         self.s.set_media(media);
     }
     /// Position of the window and size of the screen, for scripts that ask.

@@ -1,7 +1,7 @@
 'use strict';
 const { inspect } = require('internal/inspect');
 const { equal: deep, partial } = require('internal/deep_equal');
-const { codedError, invalidArgType, checkFunction } = require('internal/errors');
+const { codedError, invalidArgType, checkFunction, describe } = require('internal/errors');
 
 const show = (v) => inspect(v, { depth: 1000, maxArrayLength: Infinity, maxStringLength: Infinity, sorted: true, breakLength: Infinity, compact: false, customInspect: false, getters: true });
 /** Line diff in Node's style: `+` actual, `-` expected. */
@@ -24,14 +24,20 @@ function diff(actual, expected) {
   return `+ actual - expected\n\n${lines.join('\n')}\n`;
 }
 const oneLine = (v) => { const s = inspect(v); return s.length < 80 && !s.includes('\n'); };
+const noText = (v) => (typeof v === 'string' ? undefined : invalidArgType('string', 'string', v).message);
+const isObject = (v) => typeof v === 'object' && v !== null;
+const unequal = (v) => { const s = show(v); return s.includes('\n') || s.length > 50 ? `\n\n${s}${s.includes('\n') ? '\n' : ''}` : ` ${s}`; };
 const MESSAGES = {
-  strictEqual: (a, b) => (Object.is(a, b) || typeof a !== typeof b || !oneLine(a) || !oneLine(b) || typeof a === 'object' ? `Expected values to be strictly equal:\n${typeof a === 'object' || typeof b === 'object' || !oneLine(a) || !oneLine(b) ? diff(a, b) : `\n${inspect(a)} !== ${inspect(b)}\n`}` : `Expected values to be strictly equal:\n\n${inspect(a)} !== ${inspect(b)}\n`),
+  strictEqual(a, b) {
+    if (isObject(a) && isObject(b) && show(a) === show(b)) return `Values have same structure but are not reference-equal:\n\n${show(a)}\n`;
+    return `Expected values to be strictly equal:\n${isObject(a) || isObject(b) || !oneLine(a) || !oneLine(b) ? diff(a, b) : `\n${inspect(a)} !== ${inspect(b)}\n`}`;
+  },
   deepStrictEqual: (a, b) => `Expected values to be strictly deep-equal:\n${diff(a, b)}`,
   partialDeepStrictEqual: (a, b) => `Expected values to be partially and strictly deep-equal:\n${diff(a, b)}`,
   deepEqual: (a, b) => `Expected values to be loosely deep-equal:\n\n${show(a)}\n\nshould loosely deep-equal\n\n${show(b)}`,
-  notStrictEqual: (a) => `Expected "actual" to be strictly unequal to:${oneLine(a) ? ` ${inspect(a)}` : `\n\n${show(a)}`}`,
-  notDeepStrictEqual: (a) => `Expected "actual" not to be strictly deep-equal to:${oneLine(a) ? ` ${inspect(a)}` : `\n\n${show(a)}`}`,
-  notDeepEqual: (a) => `Expected "actual" not to be loosely deep-equal to: ${inspect(a)}`,
+  notStrictEqual: (a) => `Expected "actual" to be ${isObject(a) || typeof a === 'function' ? 'not reference-equal to "expected"' : 'strictly unequal to'}:${unequal(a)}`,
+  notDeepStrictEqual: (a) => `Expected "actual" not to be strictly deep-equal to:${unequal(a)}`,
+  notDeepEqual: (a) => `Expected "actual" not to be loosely deep-equal to:${unequal(a)}`,
 };
 class AssertionError extends Error {
   constructor(options) {
@@ -49,8 +55,21 @@ class AssertionError extends Error {
   }
   toString() { return `${this.name} [${this.code}]: ${this.message}`; }
 }
+const { isNativeError, isRegExp } = require('util/types');
+const isError = (e) => isNativeError(e) || e instanceof Error;
+/** The message that a caller gave: a text with values for `%s` and the like, or a function. */
+function messageOf([message, ...values], actual, expected) {
+  if (typeof message === 'function') {
+    if (values.length) throw codedError(TypeError, 'ERR_AMBIGUOUS_ARGUMENT', 'The "message" argument is ambiguous. Only a text can have further values.');
+    try { message = message(actual, expected); } catch { return undefined; }
+    return typeof message === 'string' ? message : undefined;
+  }
+  if (message !== undefined && typeof message !== 'string' && !isError(message)) throw invalidArgType('message', ['string', 'function', 'Error'], message);
+  if (isError(message) && values.length) throw codedError(TypeError, 'ERR_AMBIGUOUS_ARGUMENT', 'The "message" argument is ambiguous. An error cannot have further values.');
+  return values.length ? require('internal/inspect').format(message, ...values) : message;
+}
 function fail(message, o) {
-  if (message instanceof Error) throw message;
+  if (isError(message)) throw message;
   throw new AssertionError({ ...o, message });
 }
 
@@ -75,23 +94,24 @@ function callText(e) {
 function assert(...args) { innerOk(assert, args); }
 function innerOk(fn, args) {
   if (args[0]) return;
-  let message = args[1];
+  let message = messageOf(args.slice(1), args[0], true);
+  const given = message !== undefined;
   if (args.length === 0) message = 'No value argument passed to `assert.ok()`';
-  if (message instanceof Error) throw message;
+  if (isError(message)) throw message;
   const e = new AssertionError({ message: message ?? '', actual: args[0], expected: true, operator: '==', stackStartFn: fn });
   if (message == null) {
     const old = e.stack;
     e.message = `The expression evaluated to a falsy value:\n\n  ${callText(e) ?? `${fn === assert ? 'assert' : 'assert.ok'}(${inspect(args[0])})`}\n`;
     e.stack = old.replace(/^.*\n?/, (l) => `${l.trimEnd().replace(/:$/, '')}: ${e.message}\n`);
   }
-  e.generatedMessage = args[1] === undefined;
+  e.generatedMessage = !given;
   throw e;
 }
 function compare(name, test, loose) {
   const f = {
-    [name](actual, expected, message) {
+    [name](actual, expected, ...message) {
       if (arguments.length < 2) throw codedError(TypeError, 'ERR_MISSING_ARGS', 'The "actual" and "expected" arguments must be specified');
-      if (!test(actual, expected)) fail(message, { actual, expected, operator: loose ?? name, stackStartFn: f });
+      if (!test(actual, expected)) fail(messageOf(message, actual, expected), { actual, expected, operator: loose ?? name, stackStartFn: f });
     },
   }[name];
   return f;
@@ -110,11 +130,15 @@ function matchesError(e, expected, message, fn) {
     if (r !== true) fail(message ?? `The ${expected.name ? `"${expected.name}" ` : ''}validation function is expected to return "true". Received ${inspect(r)}\n\nCaught error:\n\n${e}`, { actual: e, expected, operator: fn.name, stackStartFn: fn });
     return;
   }
-  if (expected instanceof RegExp) {
+  if (isRegExp(expected)) {
     if (expected.test(String(e))) return;
     fail(message ?? `The input did not match the regular expression ${inspect(expected)}. Input:\n\n${inspect(String(e))}\n`, { actual: e, expected, operator: fn.name, stackStartFn: fn });
   }
-  if (e === null || typeof e !== 'object') fail(message, { actual: e, expected, operator: 'deepStrictEqual', stackStartFn: fn });
+  if (e === null || typeof e !== 'object') {
+    const err = new AssertionError({ message, actual: e, expected, operator: 'deepStrictEqual', stackStartFn: fn });
+    err.operator = fn.name;
+    throw err;
+  }
   const keys = Object.keys(expected);
   if (expected instanceof Error) keys.push('name', 'message');
   else if (!keys.length) throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', "The argument 'error' may not be an empty object. Received {}");
@@ -148,7 +172,7 @@ const caught = (f) => { checkFunction(f, 'fn'); try { f(); } catch (e) { return 
 async function rejected(p) {
   if (typeof p === 'function') {
     p = p();
-    if (!isAsync(p)) throw codedError(TypeError, 'ERR_INVALID_RETURN_VALUE', `Expected instance of Promise to be returned from the "promiseFn" function but got ${inspect(p)}.`);
+    if (!isAsync(p)) throw codedError(TypeError, 'ERR_INVALID_RETURN_VALUE', `Expected instance of Promise to be returned from the "promiseFn" function but got ${describe(p)}.`);
   } else if (!isAsync(p)) throw invalidArgType('promiseFn', ['function', 'Promise'], p);
   try { await p; } catch (e) { return e; }
   return NONE;
@@ -157,7 +181,7 @@ Object.assign(assert, {
   AssertionError,
   ok(...args) { innerOk(assert.ok, args); },
   fail(message = 'Failed') {
-    if (message instanceof Error) throw message;
+    if (isError(message)) throw message;
     const e = new AssertionError({ message, operator: 'fail', stackStartFn: assert.fail });
     e.generatedMessage = arguments.length === 0;
     throw e;
@@ -177,17 +201,17 @@ Object.assign(assert, {
   async doesNotReject(p, expected, message) { const e = await rejected(p); if (e !== NONE) expectNone(assert.doesNotReject, e, expected, message); },
   ifError(e) {
     if (e === null || e === undefined) return;
-    const err = new AssertionError({ actual: e, expected: null, operator: 'ifError', message: `ifError got unwanted exception: ${e?.message ?? inspect(e)}`, stackStartFn: assert.ifError });
+    const err = new AssertionError({ actual: e, expected: null, operator: 'ifError', message: `ifError got unwanted exception: ${typeof e === 'object' && typeof e.message === 'string' ? e.message || e.constructor?.name || '' : inspect(e)}`, stackStartFn: assert.ifError });
     err.generatedMessage = true;
     throw err;
   },
-  match(s, re, message) {
-    if (!(re instanceof RegExp)) throw invalidArgType('regexp', 'RegExp', re);
-    if (typeof s !== 'string' || !re.test(s)) fail(message ?? `The input did not match the regular expression ${inspect(re)}. Input:\n\n${inspect(s)}\n`, { actual: s, expected: re, operator: 'match', stackStartFn: assert.match });
+  match(s, re, ...message) {
+    if (!isRegExp(re)) throw invalidArgType('regexp', 'RegExp', re);
+    if (typeof s !== 'string' || !re.test(s)) fail(messageOf(message, s, re) ?? noText(s) ?? `The input did not match the regular expression ${inspect(re)}. Input:\n\n${inspect(s)}\n`, { actual: s, expected: re, operator: 'match', stackStartFn: assert.match });
   },
-  doesNotMatch(s, re, message) {
-    if (!(re instanceof RegExp)) throw invalidArgType('regexp', 'RegExp', re);
-    if (typeof s !== 'string' || re.test(s)) fail(message ?? `The input was expected to not match the regular expression ${inspect(re)}. Input:\n\n${inspect(s)}\n`, { actual: s, expected: re, operator: 'doesNotMatch', stackStartFn: assert.doesNotMatch });
+  doesNotMatch(s, re, ...message) {
+    if (!isRegExp(re)) throw invalidArgType('regexp', 'RegExp', re);
+    if (typeof s !== 'string' || re.test(s)) fail(messageOf(message, s, re) ?? noText(s) ?? `The input was expected to not match the regular expression ${inspect(re)}. Input:\n\n${inspect(s)}\n`, { actual: s, expected: re, operator: 'doesNotMatch', stackStartFn: assert.doesNotMatch });
   },
 });
 function strict(...args) { innerOk(strict, args); }

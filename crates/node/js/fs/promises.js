@@ -1,11 +1,11 @@
 'use strict';
 const fs = require('fs');
-const { ops, runPromise, cp, toPath, options, kFd } = fs[Symbol.for('newww.fs')];
-const { codedError, AbortError } = require('internal/errors');
+const { ops, runPromise, cp, toPath, options, dirOptions, kFd } = fs[Symbol.for('newww.fs')];
+const { codedError, AbortError, checkInteger, checkObject, checkOneOf } = require('internal/errors');
 const EventEmitter = require('events');
 
 const api = module.exports = { constants: fs.constants, cp };
-for (const name of ['access', 'appendFile', 'chmod', 'chown', 'copyFile', 'lchown', 'link', 'lstat', 'lutimes', 'mkdir', 'mkdtemp', 'readFile', 'readdir', 'readlink', 'realpath', 'rename', 'rm', 'rmdir', 'stat', 'statfs', 'symlink', 'truncate', 'unlink', 'utimes']) {
+for (const name of ['access', 'chmod', 'chown', 'copyFile', 'lchown', 'link', 'lstat', 'lutimes', 'mkdir', 'mkdtemp', 'readFile', 'readdir', 'readlink', 'realpath', 'rename', 'rm', 'rmdir', 'stat', 'statfs', 'symlink', 'truncate', 'unlink', 'utimes']) {
   api[name] = { async [name](...args) { return runPromise(ops[name](...args)); } }[name];
 }
 api.writeFile = async function writeFile(p, data, o) {
@@ -13,18 +13,24 @@ api.writeFile = async function writeFile(p, data, o) {
     o = options(o);
     const own = !(p instanceof FileHandle), h = own ? await api.open(p, o.flag ?? 'w', o.mode) : p;
     try {
+      const check = () => { if (o.signal?.aborted) throw new AbortError(undefined, { cause: o.signal.reason }); };
       for await (const chunk of data) {
-        if (o.signal?.aborted) throw new AbortError(undefined, { cause: o.signal.reason });
+        check();
         await h.write(typeof chunk === 'string' ? Buffer.from(chunk, o.encoding ?? 'utf8') : chunk);
       }
+      check();
     } finally { if (own) await h.close(); }
     return;
   }
   await runPromise(ops.writeFile(p, data, o));
 };
-api.opendir = async (p, o) => new (fs.Dir)(toPath(p), await api.readdir(p, { ...options(o), withFileTypes: true }));
+api.appendFile = async function appendFile(p, data, o) { return api.writeFile(p, data, options(o, { flag: 'a' })); };
+api.opendir = async (p, o) => new (fs.Dir)(toPath(p), await api.readdir(p, dirOptions(o)));
 api.glob = (pattern, o) => require('internal/glob').glob(pattern, o);
 api.watch = async function* (p, o) {
+  if (o !== undefined) checkObject(o, 'options');
+  if (o?.maxQueue !== undefined) checkInteger(o.maxQueue, 'options.maxQueue');
+  if (o?.overflow !== undefined) checkOneOf(o.overflow, 'options.overflow', ['ignore', 'error']);
   const w = fs.watch(p, o);
   try { for await (const [eventType, filename] of EventEmitter.on(w, 'change', { signal: o?.signal, close: ['close'] })) yield { eventType, filename }; } finally { w.close(); }
 };

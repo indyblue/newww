@@ -170,6 +170,10 @@ impl ElemType {
     pub fn is_bigint(self) -> bool {
         matches!(self, ElemType::I64 | ElemType::U64)
     }
+    pub const ALL: [ElemType; 12] = {
+        use ElemType::*;
+        [I8, U8, U8C, I16, U16, I32, U32, F16, F32, F64, I64, U64]
+    };
     /// Constructor name.
     pub fn name(self) -> &'static str {
         match self {

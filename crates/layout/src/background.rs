@@ -18,11 +18,13 @@ pub(crate) struct Frame {
     pub rect: Rect,
     pub border: Edges,
     pub padding: Edges,
+    /// The left edge and width of all parts of an inline box next to each other, which share pictures.
+    pub joined: Option<(f32, f32)>,
 }
 
 impl Frame {
     pub fn of(b: &boxes::LBox, rect: Rect) -> Self {
-        Self { rect, border: b.d.border, padding: b.d.padding }
+        Self { rect, border: b.d.border, padding: b.d.padding, joined: None }
     }
     pub fn area(&self, g: GeometryBox) -> Rect {
         match g {
@@ -341,7 +343,10 @@ impl Painter<'_> {
         let area = if l.attachment == Attachment::Fixed {
             Rect { x: 0.0, y: 0.0, w: self.viewport.0, h: self.viewport.1 }
         } else {
-            f.area(l.origin)
+            match f.joined {
+                Some((x, w)) => Rect { x, w, ..f.area(l.origin) },
+                None => f.area(l.origin),
+            }
         };
         let (mut source, mut w, mut h, auto) = self.source(l.image, style, area, l.size)?;
         let round = |v: f32, a: f32| a / (a / v).round().max(1.0);

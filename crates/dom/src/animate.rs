@@ -68,6 +68,9 @@ enum Animated {
 
 impl Animated {
     fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+        if t == 0.0 {
+            return Some(a.clone());
+        }
         match (a, b) {
             (Self::Longhand(a), Self::Longhand(b)) => Value::lerp(a, b, t).map(Self::Longhand),
             (Self::Custom(n, s, a), Self::Custom(_, _, b)) => crate::vars::interpolate(s, a, b, t).map(|v| Self::Custom(n.clone(), s.clone(), v)),
@@ -92,8 +95,8 @@ impl Animated {
 struct Transition {
     from: Animated,
     to: Animated,
-    /// When the delay began.
-    start: f64,
+    /// When the delay began. The first frame decides that.
+    start: Option<f64>,
     delay: f32,
     duration: f32,
     timing: TimingFunction,
@@ -105,7 +108,7 @@ struct Transition {
 
 impl Transition {
     fn progress(&self, now: f64) -> f32 {
-        let t = (now - self.start) as f32 - self.delay;
+        let t = self.elapsed(now) - self.delay;
         if t < 0.0 {
             0.0
         } else if self.duration <= 0.0 {
@@ -118,26 +121,42 @@ impl Transition {
         self.timing.eval(self.progress(now), false)
     }
     fn current(&self, now: f64) -> Animated {
-        Animated::lerp(&self.from, &self.to, self.output(now)).unwrap_or_else(|| self.to.clone())
+        let t = self.output(now);
+        match (&self.from, &self.to) {
+            _ if let Some(v) = Animated::lerp(&self.from, &self.to, t) => v,
+            (Animated::Longhand(a), Animated::Longhand(b)) => Animated::Longhand(flip(a, b, t).clone()),
+            (a, b) => if t < 0.5 { a.clone() } else { b.clone() },
+        }
+    }
+    fn elapsed(&self, now: f64) -> f32 {
+        self.start.map_or(0.0, |s| now - s) as f32
     }
     fn finished(&self, now: f64) -> bool {
-        (now - self.start) as f32 >= self.delay + self.duration
+        self.elapsed(now) >= self.delay + self.duration
     }
 }
 
 /// A keyframe's custom properties: offset, timing function until the next one, values.
 type CustomFrame = (f32, Option<TimingFunction>, Vec<(Str, Str)>);
 
+struct Frame {
+    offset: f32,
+    /// Until the next one.
+    timing: Option<TimingFunction>,
+    /// `animation-composition`, if the keyframe has its own.
+    composition: Option<AnimationComposition>,
+    values: Vec<Value>,
+}
 struct Timeline {
-    /// Offset, timing function until the next one, values.
-    frames: Vec<(f32, Option<TimingFunction>, Vec<Value>)>,
+    frames: Vec<Frame>,
     /// The style it was computed against.
     base: Rc<ComputedStyle>,
 }
 
 struct Animation {
     keyframes: Rc<Keyframes>,
-    start: f64,
+    /// The first frame decides that.
+    start: Option<f64>,
     /// Local time when paused.
     hold: Option<f64>,
     started: bool,
@@ -163,7 +182,7 @@ fn at<T: Copy>(list: &[T], i: usize) -> T {
 
 impl Animation {
     fn local(&self, now: f64) -> f64 {
-        self.hold.unwrap_or(now - self.start)
+        self.hold.unwrap_or(self.start.map_or(0.0, |s| now - s))
     }
 
     fn phase(&self, s: &AnimationStyle, now: f64) -> Phase {
@@ -241,13 +260,15 @@ pub(crate) struct Update<'a> {
 }
 
 impl AnimationEngine {
-    /// Seconds on the caller's clock, as last given to `tick` or `set_now`.
+    /// Seconds on the caller's clock, as last given to `tick`.
     pub fn now(&self) -> f64 {
         self.now
     }
 
-    pub(crate) fn set_now(&mut self, now: f64) {
-        self.now = now.max(self.now);
+    /// Is a transition keeping the target visible that has `display: none`?
+    pub(crate) fn delays_hiding(&self, target: AnimationTarget) -> bool {
+        let hides = |t: &Transition| matches!(&t.to, Animated::Longhand(Value::Display(_)));
+        self.targets.get(&target).is_some_and(|s| s.transitions.iter().any(hides))
     }
 
     /// Anything that still changes over time.
@@ -262,7 +283,7 @@ impl AnimationEngine {
 
     /// Advance the clock and return the nodes whose animated values changed.
     pub(crate) fn tick(&mut self, now: f64) -> Vec<NodeId> {
-        self.set_now(now);
+        self.now = now.max(self.now);
         let now = self.now;
         let mut dirty = Vec::new();
         let mut events = Vec::new();
@@ -271,7 +292,8 @@ impl AnimationEngine {
             let mut send = |kind, name: Str, elapsed: f32| events.push(AnimationEvent { target, kind, name, elapsed });
             state.transitions.retain_mut(|t| {
                 touched = true;
-                if !t.started && (now - t.start) as f32 >= t.delay {
+                t.start.get_or_insert(now);
+                if !t.started && t.elapsed(now) >= t.delay {
                     t.started = true;
                     send(AnimationEventKind::TransitionStart, t.to.name(), (-t.delay).clamp(0.0, t.duration));
                 }
@@ -284,6 +306,7 @@ impl AnimationEngine {
             let style = state.style.clone();
             for a in state.animations.iter_mut().filter(|a| !a.ended && a.hold.is_none()) {
                 touched = true;
+                a.start.get_or_insert(now);
                 let p = a.phase(&style, now);
                 let name = || a.keyframes.name.clone();
                 let duration = at(&style.durations, a.index);
@@ -370,13 +393,13 @@ impl AnimationEngine {
         }
     }
     /// Running CSS transitions and animations of an element: whether it is a transition, its
-    /// name, and the seconds until it ends.
-    pub fn running_on(&self, node: NodeId) -> Vec<(bool, Str, f64)> {
+    /// name, and the seconds from `now` until it ends.
+    pub fn running_on(&self, node: NodeId, now: f64) -> Vec<(bool, Str, f64)> {
         let Some(s) = self.targets.get(&AnimationTarget { node, pseudo: None }) else { return vec![] };
-        let transitions = s.transitions.iter().map(|t| (true, t.to.name(), t.start + (t.delay + t.duration) as f64 - self.now));
+        let transitions = s.transitions.iter().map(|t| (true, t.to.name(), (t.delay + t.duration - t.elapsed(now)) as f64));
         let animations = s.animations.iter().filter(|a| !a.ended).map(|a| {
             let (duration, count, delay) = (at(&s.style.durations, a.index), at(&s.style.iteration_counts, a.index), at(&s.style.delays, a.index));
-            (false, a.keyframes.name.clone(), (delay + duration * count) as f64 - a.local(self.now))
+            (false, a.keyframes.name.clone(), (delay + duration * count) as f64 - a.local(now))
         });
         transitions.chain(animations).collect()
     }
@@ -440,12 +463,13 @@ impl AnimationEngine {
                     reversing_from = t.to;
                 }
             }
-            if duration + delay <= 0.0 || from == to || Animated::lerp(&from, &to, 0.5).is_none() {
+            let flips = at(&style.transition_behavior, i) == TransitionBehavior::AllowDiscrete;
+            if duration + delay <= 0.0 || from == to || !flips && Animated::lerp(&from, &to, 0.5).is_none() {
                 continue;
             }
             send(AnimationEventKind::TransitionRun, to.name());
             let timing = style.transition_timing[i % style.transition_timing.len()].clone();
-            state.transitions.push(Transition { from, to, start: now, delay, duration, timing, started: false, reversing_from, shortening });
+            state.transitions.push(Transition { from, to, start: None, delay, duration, timing, started: false, reversing_from, shortening });
         }
 
         // Animations are matched up by name.
@@ -457,7 +481,7 @@ impl AnimationEngine {
                 Some(i) => old.remove(i),
                 None => Animation {
                     keyframes: keyframes.clone(),
-                    start: now,
+                    start: None,
                     hold: None,
                     started: false,
                     ended: false,
@@ -472,8 +496,8 @@ impl AnimationEngine {
             }
             a.index = index;
             match (paused, a.hold) {
-                (true, None) => a.hold = Some(now - a.start),
-                (false, Some(t)) => (a.start, a.hold) = (now - t, None),
+                (true, None) => a.hold = Some(a.local(now)),
+                (false, Some(t)) => (a.start, a.hold) = (Some(now - t), None),
                 _ => {}
             }
             state.animations.push(a);
@@ -562,30 +586,38 @@ impl AnimationEngine {
     ) -> Rc<ComputedStyle> {
         let now = self.now;
         let mut style = (**base).clone();
-        let mut animate = |style: &mut ComputedStyle, keyframes: &Keyframes, timeline: &mut Option<Timeline>, timing: &TimingFunction, progress: f32| {
+        let mut animate = |style: &mut ComputedStyle, keyframes: &Keyframes, timeline: &mut Option<Timeline>, timing: &TimingFunction, composition: AnimationComposition, progress: f32| {
             if timeline.as_ref().is_none_or(|t| !Rc::ptr_eq(&t.base, base)) {
                 let mut frames = Vec::new();
                 for f in &keyframes.frames {
                     let values = compute(&f.style);
-                    f.offsets.iter().for_each(|o| frames.push((*o, frame_timing(&f.style), values.clone())));
+                    let own = declared(&f.style, "animation-composition").and_then(|c| AnimationComposition::from_name(&c));
+                    let frame = |o: &f32| Frame { offset: *o, timing: frame_timing(&f.style), composition: own, values: values.clone() };
+                    frames.extend(f.offsets.iter().map(frame));
                 }
-                frames.sort_by(|a, b| a.0.total_cmp(&b.0));
+                frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
                 *timeline = Some(Timeline { frames, base: base.clone() });
             }
             let Some(Timeline { frames, .. }) = timeline else { return };
-            let mut ids: Vec<LonghandId> = frames.iter().flat_map(|f| f.2.iter().map(Value::id)).collect();
+            let mut ids: Vec<LonghandId> = frames.iter().flat_map(|f| f.values.iter().map(Value::id)).collect();
             ids.sort_unstable();
             ids.dedup();
             for id in ids.into_iter().filter(|id| id.animatable() && !important.contains(id)) {
-                let points = frames.iter().filter_map(|f| f.2.iter().find(|v| v.id() == id).map(|v| (f.0, f.1.as_ref(), v.clone()))).collect();
-                let Some((from, to, t)) = segment(points, base.get(id), progress, timing) else { continue };
+                // What the animations before this one made of it.
+                let under = style.get(id);
+                let point = |f: &'_ Frame| {
+                    let v = f.values.iter().find(|v| v.id() == id)?;
+                    Some(if f.composition.unwrap_or(composition) == AnimationComposition::Replace { v.clone() } else { add(&under, v) })
+                };
+                let points = frames.iter().filter_map(|f| Some((f.offset, f.timing.as_ref(), point(f)?))).collect();
+                let Some((from, to, t)) = segment(points, under.clone(), progress, timing) else { continue };
                 style.set(&mix(&from, &to, t, base));
             }
         };
         if let Some(state) = self.targets.get_mut(&target) {
             for a in &mut state.animations {
                 let Some(progress) = a.phase(&state.style, now).progress else { continue };
-                animate(&mut style, &a.keyframes, &mut a.timeline, &state.style.timings[a.index % state.style.timings.len()], progress);
+                animate(&mut style, &a.keyframes, &mut a.timeline, &state.style.timings[a.index % state.style.timings.len()], at(&state.style.compositions, a.index), progress);
             }
             for t in &state.transitions {
                 if let Animated::Longhand(v) = t.current(now) {
@@ -595,7 +627,7 @@ impl AnimationEngine {
         }
         for e in self.effects.get_mut(&target).into_iter().flatten() {
             if let Some(progress) = e.progress {
-                animate(&mut style, &e.keyframes, &mut e.timeline, &e.linear, progress);
+                animate(&mut style, &e.keyframes, &mut e.timeline, &e.linear, AnimationComposition::Replace, progress);
             }
         }
         Rc::new(style)
@@ -621,6 +653,15 @@ fn segment<T: Clone>(mut points: Vec<(f32, Option<&TimingFunction>, T)>, under: 
     Some((a.2.clone(), b.2.clone(), a.1.unwrap_or(timing).eval(t, false)))
 }
 
+/// `animation-composition: add`. Properties that do not add up are replaced.
+fn add(under: &Value, v: &Value) -> Value {
+    match (under, v) {
+        (Value::Transform(a), Value::Transform(b)) => Value::Transform(a.iter().chain(b.iter()).cloned().collect()),
+        (Value::Opacity(a), Value::Opacity(b)) => Value::Opacity((a + b).min(1.0)),
+        _ => v.clone(),
+    }
+}
+
 /// Interpolate, or flip halfway.
 fn mix(from: &Value, to: &Value, t: f32, style: &ComputedStyle) -> Value {
     if from == to || t == 0.0 {
@@ -628,12 +669,22 @@ fn mix(from: &Value, to: &Value, t: f32, style: &ComputedStyle) -> Value {
     }
     let color = style.text.color;
     let (a, b) = (from.clone().resolve_current(color), to.clone().resolve_current(color));
-    Value::lerp(&a, &b, t).unwrap_or(if t < 0.5 { a } else { b })
+    Value::lerp(&a, &b, t).unwrap_or_else(|| flip(&a, &b, t).clone())
+}
+
+/// The value at `t` of two that have nothing in between.
+fn flip<'a>(from: &'a Value, to: &'a Value, t: f32) -> &'a Value {
+    let hidden = |v: &Value| matches!(v, Value::Display(Display::None) | Value::ContentVisibility(ContentVisibility::Hidden));
+    // What is hidden at one end shows all the time in between.
+    let first = if hidden(from) { t <= 0.0 } else if hidden(to) { t < 1.0 } else { t < 0.5 };
+    if first { from } else { to }
 }
 
 fn frame_timing(b: &DeclarationBlock) -> Option<TimingFunction> {
-    let css = b.get("animation-timing-function");
-    if css.is_empty() { None } else { timing_function(&css) }
+    timing_function(&declared(b, "animation-timing-function")?)
+}
+fn declared(b: &DeclarationBlock, name: &str) -> Option<String> {
+    Some(b.get(name)).filter(|css| !css.is_empty())
 }
 fn timing_function(css: &str) -> Option<TimingFunction> {
     crate::css::parse_all(css, |p| <TimingFunction as crate::css::Css>::parse(p, &crate::css::Cx::new(Default::default()))).ok()

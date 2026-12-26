@@ -221,6 +221,10 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             own(ctx)?.tx.send(Event::Output(fd, with_bytes(args.at(1), <[u8]>::to_vec).unwrap_or_default()));
             Ok(Value::Undefined)
         }),
+        ("watch", 1, |ctx, _, args| {
+            crate::ports::watch(ctx, args.at(0));
+            Ok(Value::Undefined)
+        }),
         // (port) -> [message], or undefined when there is none
         ("receive", 1, |ctx, _, args| match crate::ports::poll(args.at(0)) {
             Some(m) => {

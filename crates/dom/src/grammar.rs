@@ -186,6 +186,27 @@ scalar_grammars! {
     SvgOpacity: f32 = |p, cx| number_or_percent(p, cx).map(|v| v.clamp(0.0, 1.0)), |v, out| write_num(out, *v), mix;
     PositiveInt: u32 = |p, cx| u32::try_from(integer(p, cx)?).ok().filter(|v| *v > 0).ok_or_else(ParseError::unexpected_token), |v, out| write_num(out, *v as f32),
         |a, b, t| Some(lerp(*a as f32, *b as f32, t).round().max(1.0) as u32);
+    /// `auto` or `rect()`, with or without commas.
+    Clip: ClipPath = |p, cx| {
+        if ident(p, "auto") {
+            return Ok(ClipPath::None);
+        }
+        p.expect_function_matching("rect")?;
+        let [top, right, bottom, left] = p.parse_nested_block(|p| -> Res<[LengthPercentage; 4]> {
+            let mut v = [0.0, 1.0, 1.0, 0.0].map(LengthPercentage::Percent);
+            for (i, v) in v.iter_mut().enumerate() {
+                if i > 0 {
+                    let _ = p.try_parse(|p| p.expect_comma());
+                }
+                if !ident(p, "auto") {
+                    *v = LengthPercentage::parse(p, cx)?;
+                }
+            }
+            Ok(v)
+        })?;
+        let sides = Sides { top, right: right.measured_from_end(), bottom: bottom.measured_from_end(), left };
+        Ok(ClipPath::Shape(Rc::new(BasicShape::Inset { sides, radius: Default::default() }), GeometryBox::BorderBox))
+    }, |v, out| if *v == ClipPath::None { out.push_str("auto") } else { v.write(out) }, |_, _, _| None;
     /// `none` or space-separated container names.
     Names: Rc<[Str]> = |p, _cx| if ident(p, "none") { Ok(Rc::new([])) } else { space_list(p, custom_ident).map(Into::into) },
         |v, out| if v.is_empty() { out.push_str("none") } else { join(out, v, " ", |s, out| write_ident(out, s)) }, |_, _, _| None;
@@ -244,16 +265,17 @@ pub(crate) fn line_width(p: &mut Parser, cx: &Cx) -> Res<f32> {
     Ok(if v > 0.0 && v < 1.0 { 1.0 } else { v.floor() })
 }
 
-/// Alignment keyword with an optional `safe`/`unsafe` prefix, which is accepted but ignored.
-pub struct Aligned<T>(PhantomData<T>);
-impl<T: Css + 'static> Grammar for Aligned<T> {
-    type T = T;
-    fn parse(p: &mut Parser, cx: &Cx) -> Res<T> {
-        let _ = ident(p, "safe") || ident(p, "unsafe");
-        T::parse(p, cx)
+impl<T: Css> Css for Aligned<T> {
+    fn parse(p: &mut Parser, cx: &Cx) -> Res<Self> {
+        let safety = p.try_parse(|p| Safety::parse(p, cx)).unwrap_or_default();
+        Ok(Aligned { to: T::parse(p, cx)?, safety })
     }
-    fn write(v: &T, out: &mut String) {
-        v.write(out);
+    fn write(&self, out: &mut String) {
+        if self.safety != Safety::Default {
+            out.push_str(self.safety.name());
+            out.push(' ');
+        }
+        self.to.write(out);
     }
 }
 
@@ -544,6 +566,18 @@ impl Css for TextIndent {
     }
 }
 
+impl Css for HyphenateCharacter {
+    fn parse(p: &mut Parser, _: &Cx) -> Res<Self> {
+        if ident(p, "auto") { Ok(Self::Auto) } else { Ok(Self::String((&**p.expect_string()?).into())) }
+    }
+    fn write(&self, out: &mut String) {
+        match self {
+            Self::Auto => out.push_str("auto"),
+            Self::String(s) => write_string(out, s),
+        }
+    }
+}
+
 impl Css for TextOverflow {
     fn parse(p: &mut Parser, _: &Cx) -> Res<Self> {
         if ident(p, "clip") {
@@ -812,6 +846,54 @@ impl Css for ZIndex {
             (Self::Index(a), Self::Index(b)) => i32::lerp(a, b, t).map(Self::Index),
             _ => None,
         }
+    }
+}
+
+impl Css for OverflowClipMargin {
+    fn parse(p: &mut Parser, cx: &Cx) -> Res<Self> {
+        let edge = |p: &mut Parser| {
+            [GeometryBox::ContentBox, GeometryBox::PaddingBox, GeometryBox::BorderBox].into_iter().find(|e| ident(p, e.name()))
+        };
+        let before = edge(p);
+        let margin = p.try_parse(|p| Len::parse(p, cx));
+        let edge = before.or_else(|| edge(p));
+        if edge.is_none() && margin.is_err() {
+            return bad();
+        }
+        Ok(Self { edge: edge.unwrap_or(GeometryBox::PaddingBox), margin: margin.unwrap_or(0.0) })
+    }
+    fn write(&self, out: &mut String) {
+        if self.edge == GeometryBox::PaddingBox {
+            return write_px(out, self.margin);
+        }
+        out.push_str(self.edge.name());
+        if self.margin != 0.0 {
+            out.push(' ');
+            write_px(out, self.margin);
+        }
+    }
+    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+        (a.edge == b.edge).then_some(Self { edge: a.edge, margin: a.margin + (b.margin - a.margin) * t })
+    }
+}
+
+impl Css for ContainIntrinsicSize {
+    fn parse(p: &mut Parser, cx: &Cx) -> Res<Self> {
+        let auto = ident(p, "auto");
+        Ok(Self { auto, length: if ident(p, "none") { None } else { Some(PosLen::parse(p, cx)?) } })
+    }
+    fn write(&self, out: &mut String) {
+        if self.auto {
+            out.push_str("auto ");
+        }
+        match self.length {
+            Some(l) => write_px(out, l),
+            None => out.push_str("none"),
+        }
+    }
+    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+        let (x, y) = (a.length?, b.length?);
+        (a.auto == b.auto).then(|| Self { auto: a.auto, length: Some((x + (y - x) * t).max(0.0)) })
     }
 }
 

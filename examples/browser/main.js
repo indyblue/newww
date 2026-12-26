@@ -54,7 +54,7 @@ function open(url = HOME, background = false) {
   page.on('did-fail-load', (_event, code, reason, address) => {
     // -3 is a download.
     if (code === -3) return;
-    const text = `${address}\n${reason}`.replace(/[&<]/g, (c) => `&#${c.charCodeAt()};`);
+    const text = `${address}\n${reason}`.replace(/[&<]/g, (c) => `&#${c.charCodeAt(0)};`);
     page.loadHTML(`<title>Not loaded</title><body style="font:16px system-ui;padding:3em"><h2>This page could not be loaded</h2><p style="white-space:pre-line">${text}`, address);
   });
   for (const event of ['page-title-updated', 'did-navigate', 'did-navigate-in-page']) page.on(event, report);
@@ -90,6 +90,7 @@ const step = (n) => () => select(tabs[(tabs.indexOf(active) + n + tabs.length) %
 
 function contextMenu(page, { linkURL, srcURL, mediaType, selectionText, isEditable, editFlags }) {
   const item = (label, click) => ({ label, click });
+  /** @type {any[]} */
   const groups = [
     linkURL && [item('Open Link in New Tab', () => open(linkURL, true)), item('Copy Link Address', () => clipboard.writeText(linkURL)), item('Save Link As…', () => page.downloadURL(linkURL))],
     mediaType === 'image' && [item('Open Image in New Tab', () => open(srcURL, true)), item('Save Image As…', () => page.downloadURL(srcURL))],

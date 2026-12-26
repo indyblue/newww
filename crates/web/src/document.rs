@@ -90,18 +90,25 @@ fn create_event(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 }
 
 fn import_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, import_node) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
-    let id = node_arg(ctx, args, 0)?;
-    if matches!(h.s.doc().node(id).kind, nw_dom::NodeKind::Document) {
+    let node = any_node_arg(ctx, args, 0)?;
+    if matches!(node.s.doc().node(node.id).kind, nw_dom::NodeKind::Document) {
         return Err(exception(ctx, "NotSupportedError", "The node provided is a document, which may not be imported."));
     }
+    let id = if Rc::ptr_eq(&h.s, &node.s) { node.id } else { crate::frame::copy_foreign(ctx, &h.s, node) };
     let copy = h.s.doc_mut().clone_node(id, args.at(1).truthy());
     h.s.upgrade_tree(ctx, copy);
     Ok(h.s.wrap(copy).into())
 }
 fn adopt_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, adopt_node) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
-    let id = node_arg(ctx, args, 0)?;
+    let id = new_node_arg(ctx, args, 0)?;
     h.s.remove(ctx, id);
     Ok(args[0].clone())
 }
@@ -138,8 +145,11 @@ fn part(ctx: &mut Context, this: &Value, tags: &[&str]) -> R {
     Ok(node_value(&h.s, found))
 }
 fn set_body(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, set_body) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
-    let new = node_arg(ctx, args, 0)?;
+    let new = new_node_arg(ctx, args, 0)?;
     let old = part(ctx, this, &["body", "frameset"])?;
     let root = root_element(&h.s.doc(), h.id);
     match (node_of(&old), root) {
@@ -413,8 +423,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("embeds", |ctx, this, _| live(ctx, this, |d, n| is("embed")(d, n))),
             ("links", |ctx, this, _| live(ctx, this, |d, n| (is("a")(d, n) || is("area")(d, n)) && d.attr(n, "href").is_some())),
             ("fonts", |ctx, this, _| {
-                let h = this_document(ctx, this)?;
-                Ok(h.s.view.fonts.borrow().clone().map_or(Value::Null, Value::Object))
+                this_document(ctx, this)?;
+                let part = crate::script::part(ctx, "fonts")?;
+                ctx.get(&part, "fonts")
             }),
         ],
     );
@@ -426,11 +437,21 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("body", |ctx, this, _| part(ctx, this, &["body", "frameset"]), set_body),
             (
                 "cookie",
-                |ctx, this, _| Ok(js_str(&this_document(ctx, this)?.s.cookies.borrow().join("; "))),
+                |ctx, this, _| {
+                    let h = this_document(ctx, this)?;
+                    Ok(js_str(&match h.s.cookie_url() {
+                        Some(url) => nw_node::cookies::for_script(&url),
+                        None => h.s.cookies.borrow().join("; "),
+                    }))
+                },
                 |ctx, this, args| {
-                    // Name and value only, for the life of the page.
                     let v = string(ctx, args.at(0))?;
                     let h = this_document(ctx, this)?;
+                    if let Some(url) = h.s.cookie_url() {
+                        nw_node::cookies::set_by_script(&url, &v);
+                        return Ok(U);
+                    }
+                    // Elsewhere name and value only, for the life of the page.
                     let pair = v.split(';').next().unwrap_or("").trim().to_owned();
                     let name = pair.split('=').next().unwrap_or("").to_owned();
                     let gone = v.to_ascii_lowercase().contains("max-age=0") || v.contains("1970");

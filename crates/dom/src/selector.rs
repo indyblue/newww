@@ -279,7 +279,56 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
 /// Parse a selector list for a style rule. `nested` allows a leading combinator.
 pub(crate) fn parse_list(p: &mut Parser, nested: bool) -> Result<SelectorList, ()> {
     let relative = if nested { ParseRelative::ForNesting } else { ParseRelative::No };
-    SelectorList::parse(&SelectorParser, p, relative).map_err(|_| ())
+    let start = p.state();
+    let parsed = SelectorList::parse(&SelectorParser, p, relative);
+    if let Ok(list) = parsed {
+        return Ok(list);
+    }
+    p.reset(&start);
+    while p.next().is_ok() {}
+    let css = p.slice_from(start.position());
+    if !css.contains(TRANSITION) {
+        return Err(());
+    }
+    Parser::new(&transition_parts(css)).parse_entirely(|p| SelectorList::parse(&SelectorParser, p, relative)).map_err(|_| ())
+}
+
+const TRANSITION: &str = "::view-transition";
+
+/// The pseudo-elements of view transitions are elements in the page here: selects those instead.
+fn transition_parts(css: &str) -> String {
+    let mut out = String::new();
+    let mut parts = css.split(TRANSITION);
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        out.push(' ');
+        let named = ["group", "image-pair", "old", "new"].iter().find_map(|kind| {
+            let (arg, rest) = part.strip_prefix('-')?.strip_prefix(kind)?.strip_prefix('(')?.split_once(')')?;
+            Some((kind, arg.trim(), rest))
+        });
+        match named {
+            Some((kind, arg, rest)) => {
+                let (name, classes) = arg.split_at(arg.find('.').unwrap_or(arg.len()));
+                let _ = write!(out, "[nw-part={kind}]");
+                if !matches!(name, "" | "*") {
+                    let _ = write!(out, "[name={name}]");
+                }
+                out += classes;
+                out += rest;
+            }
+            None if part.starts_with('-') => out += TRANSITION,
+            None => {
+                out += "nw-transition";
+                out += part;
+            }
+        }
+    }
+    out
+}
+/// What `::view-transition…` stands for at the moment.
+pub fn transition_part(doc: &Document, pseudo: &str) -> Option<NodeId> {
+    let list = parse_selector(&transition_parts(pseudo)).ok()?;
+    doc.query_selector(doc.root(), &list)
 }
 
 pub(crate) fn list_to_css(list: &SelectorList) -> String {
@@ -478,7 +527,7 @@ impl selectors::Element for El<'_> {
             PseudoClass::Valid => self.is_valid() == Some(true),
             PseudoClass::Invalid => self.is_valid() == Some(false),
             PseudoClass::Open => matches!(&*e.name.local, "details" | "dialog") && e.has_attr("open"),
-            PseudoClass::Defined => true,
+            PseudoClass::Defined => !e.is_html() || !e.name.local.contains('-') || e.state.contains(ElementState::DEFINED),
             PseudoClass::Lang(ranges) => {
                 let lang = self.doc.composed_ancestors(self.id).find_map(|n| self.doc.attr(n, "lang")).unwrap_or("").to_ascii_lowercase();
                 ranges.iter().any(|r| {

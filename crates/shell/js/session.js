@@ -150,21 +150,28 @@ class Session extends EventEmitter {
   getPreloads() {
     return preloads.map((p) => p.filePath);
   }
-  /** There are cookies and `localStorage`, which is one for all pages. */
+  /** There are cookies, databases and `localStorage`, which is one for all pages. */
   async clearStorageData({ origin, storages } = {}) {
     const has = (name) => !storages?.length || storages.includes(name);
     if (has('cookies')) {
       jar.clear(origin);
       jar.flush();
     }
+    const { app, BrowserWindow } = main(), folder = path.join(app.getPath('userData'), 'Local Storage');
+    const run = (code) => Promise.all(BrowserWindow.getAllWindows().map((w) => w.webContents.executeJavaScript(code).catch(ignore)));
     if (has('localstorage') && !origin) {
-      const { app, BrowserWindow } = main();
-      fs.rmSync(path.join(app.getPath('userData'), 'Local Storage', 'localStorage.json'), { force: true });
-      await Promise.all(BrowserWindow.getAllWindows().map((w) => w.webContents.executeJavaScript('localStorage.clear()').catch(ignore)));
+      fs.rmSync(path.join(folder, 'localStorage.json'), { force: true });
+      await run('localStorage.clear()');
+    }
+    if (has('indexdb')) {
+      // Pages know those in use; the rest is on disk only.
+      await run(`(${origin ? JSON.stringify(origin) : 'location.origin'}) === location.origin && indexedDB.databases().then((l) => l.forEach((d) => indexedDB.deleteDatabase(d.name)))`);
+      const databases = path.join(folder, 'IndexedDB');
+      fs.rmSync(origin ? path.join(databases, origin.replace('://', '-').replaceAll(':', '-')) : databases, { recursive: true, force: true });
     }
   }
   clearData({ dataTypes, origins } = {}) {
-    const storages = dataTypes?.map((t) => ({ localStorage: 'localstorage' })[t] ?? t);
+    const storages = dataTypes?.map((t) => ({ localStorage: 'localstorage', indexedDB: 'indexdb' })[t] ?? t);
     return Promise.all((origins ?? [undefined]).map((origin) => this.clearStorageData({ origin, storages }))).then(ignore);
   }
   // Nothing is cached.

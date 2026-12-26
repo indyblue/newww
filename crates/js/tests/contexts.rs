@@ -1,6 +1,7 @@
 //! Contexts of one thread that call each other.
 
-use nw_js::{Context, HIDDEN};
+use nw_js::heap::{collect, live_objects};
+use nw_js::{Context, HIDDEN, Value};
 use std::rc::Rc;
 
 struct Name(&'static str);
@@ -35,6 +36,7 @@ fn siblings() {
     check("other.ran === 'b' && typeof ran === 'undefined'");
     check("[...other.list].join() === '1,2,3' && other.key === Symbol.for('k')");
     check("!(other.list instanceof Array) && Array.isArray(other.list)");
+    check("other.Intl !== Intl && other.Intl instanceof other.Object");
     // Data is shared by the realms made inside one context.
     let realm = a.new_realm();
     assert_eq!(a.with_realm(&realm, |ctx| ctx.data::<Name>().unwrap().0), "a");
@@ -58,4 +60,39 @@ fn lazy_globals_of_other_realms() {
     check("Object.getPrototypeOf(made) === other.Intl.Collator.prototype && other.Intl !== Intl");
     check("Object.getOwnPropertyDescriptor(other, 'Intl').value === other.Intl");
     check("Intl = 1; Intl === 1 && delete globalThis.Intl && typeof Intl === 'undefined'");
+}
+
+#[test]
+fn realms_go_when_unused() {
+    let mut ctx = Context::new();
+    let code = b"var self = this; let x = { self }; class A { m() { return x; } } globalThis.a = new A; /x/.exec('x'); () => x";
+    collect();
+    let before = live_objects();
+    for _ in 0..3 {
+        let realm = ctx.new_realm();
+        ctx.with_realm(&realm, |ctx| ctx.eval(code, "a")).unwrap();
+    }
+    let realm = ctx.new_realm();
+    let f = ctx.with_realm(&realm, |ctx| ctx.eval(code, "a")).unwrap();
+    drop(realm);
+    collect();
+    let with_one = live_objects() - before;
+    // One function keeps its realm.
+    let x = ctx.call(&f, &Value::Undefined, &[]).unwrap();
+    let a = ctx.get(x.as_object().unwrap(), "self").and_then(|g| ctx.get(g.as_object().unwrap(), "a")).unwrap();
+    assert!(a.as_object().is_some());
+    drop((f, x, a));
+    collect();
+    let left = live_objects() - before;
+    assert!(with_one > 500 && left < 10, "{with_one} objects with one realm, {left} without");
+}
+
+#[test]
+fn positions_in_long_lines() {
+    let mut ctx = Context::new();
+    // A pad of 2 units and 4 bytes per character
+    let code = format!("\n/*{}*/ new Error('x').stack", "\u{1F600}".repeat(5000));
+    let v = ctx.eval(code.as_bytes(), "a.js").unwrap();
+    let s = ctx.to_string(&v).unwrap().to_string();
+    assert!(s.contains("a.js:2:10006"), "{s}");
 }

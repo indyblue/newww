@@ -160,6 +160,7 @@ pub struct TextStyle {
     pub overflow_wrap: OverflowWrap,
     pub line_break: LineBreak,
     pub hyphens: Hyphens,
+    pub hyphenate_character: HyphenateCharacter,
     pub tab_size: TabSize,
     pub direction: Direction,
     pub writing_mode: WritingMode,
@@ -191,6 +192,7 @@ impl Default for TextStyle {
             overflow_wrap: OverflowWrap::Normal,
             line_break: LineBreak::Auto,
             hyphens: Hyphens::Manual,
+            hyphenate_character: HyphenateCharacter::Auto,
             tab_size: Default::default(),
             direction: Direction::Ltr,
             writing_mode: WritingMode::HorizontalTb,
@@ -289,6 +291,8 @@ impl Default for SvgStyle {
 pub struct BoxStyle {
     /// Already blockified where CSS requires it.
     pub display: Display,
+    /// Whether it was inline-level before that, which decides where positioned boxes would have been.
+    pub was_inline: bool,
     pub position: PositionKind,
     pub float: Float,
     pub clear: Clear,
@@ -296,6 +300,7 @@ pub struct BoxStyle {
     pub z_index: ZIndex,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
+    pub overflow_clip_margin: OverflowClipMargin,
     pub box_sizing: BoxSizing,
     pub width: Size,
     pub height: Size,
@@ -309,6 +314,9 @@ pub struct BoxStyle {
     pub padding: Sides<LengthPercentage>,
     pub vertical_align: VerticalAlign,
     pub contain: Contain,
+    pub contain_intrinsic_width: ContainIntrinsicSize,
+    pub contain_intrinsic_height: ContainIntrinsicSize,
+    pub content_visibility: ContentVisibility,
     pub container_type: ContainerType,
     pub container_name: Rc<[Str]>,
     pub object_fit: ObjectFit,
@@ -318,10 +326,28 @@ pub struct BoxStyle {
     pub break_inside: BreakValue,
 }
 
+impl BoxStyle {
+    /// `contain` with what other properties add to it.
+    pub fn containment(&self) -> Contain {
+        let container = match self.container_type {
+            ContainerType::Normal => Contain::empty(),
+            ContainerType::InlineSize => Contain::INLINE_SIZE,
+            ContainerType::Size => Contain::SIZE,
+        };
+        let skipped = match self.content_visibility {
+            ContentVisibility::Visible => Contain::empty(),
+            ContentVisibility::Auto => Contain::LAYOUT | Contain::PAINT,
+            ContentVisibility::Hidden => Contain::LAYOUT | Contain::PAINT | Contain::SIZE,
+        };
+        self.contain | container | skipped
+    }
+}
+
 impl Default for BoxStyle {
     fn default() -> Self {
         Self {
             display: Display::Inline,
+            was_inline: true,
             position: PositionKind::Static,
             float: Float::None,
             clear: Clear::None,
@@ -329,6 +355,7 @@ impl Default for BoxStyle {
             z_index: ZIndex::Auto,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
+            overflow_clip_margin: Default::default(),
             box_sizing: BoxSizing::ContentBox,
             width: Size::Auto,
             height: Size::Auto,
@@ -341,6 +368,9 @@ impl Default for BoxStyle {
             padding: Default::default(),
             vertical_align: Default::default(),
             contain: Default::default(),
+            contain_intrinsic_width: Default::default(),
+            contain_intrinsic_height: Default::default(),
+            content_visibility: ContentVisibility::Visible,
             container_type: Default::default(),
             container_name: Rc::new([]),
             object_fit: ObjectFit::Fill,
@@ -360,13 +390,13 @@ pub struct FlexGridStyle {
     pub shrink: f32,
     pub basis: Size,
     pub order: i32,
-    pub align_content: AlignContent,
-    pub justify_content: AlignContent,
-    pub align_items: AlignItems,
-    pub justify_items: AlignItems,
+    pub align_content: Aligned<AlignContent>,
+    pub justify_content: Aligned<AlignContent>,
+    pub align_items: Aligned<AlignItems>,
+    pub justify_items: Aligned<AlignItems>,
     /// `Auto` defers to the container's `align_items`.
-    pub align_self: AlignItems,
-    pub justify_self: AlignItems,
+    pub align_self: Aligned<AlignItems>,
+    pub justify_self: Aligned<AlignItems>,
     pub row_gap: Gap,
     pub column_gap: Gap,
     pub template_rows: Rc<TrackList>,
@@ -394,8 +424,8 @@ impl Default for FlexGridStyle {
             justify_content: Default::default(),
             align_items: Default::default(),
             justify_items: Default::default(),
-            align_self: AlignItems::Auto,
-            justify_self: AlignItems::Auto,
+            align_self: Aligned { to: AlignItems::Auto, safety: Safety::Default },
+            justify_self: Aligned { to: AlignItems::Auto, safety: Safety::Default },
             row_gap: None,
             column_gap: None,
             template_rows: Default::default(),
@@ -546,6 +576,11 @@ pub struct EffectsStyle {
     pub backdrop_filter: Rc<[FilterOp]>,
     pub mix_blend_mode: BlendMode,
     pub isolation: Isolation,
+    /// `view-transition-name`; empty for `none`
+    pub transition_name: Rc<[Str]>,
+    pub transition_class: Rc<[Str]>,
+    /// The old `clip`, which ends up in `clip_path` where it applies
+    pub clip: ClipPath,
     pub clip_path: ClipPath,
     pub mask_images: Rc<[Image]>,
     pub mask_position_x: Rc<[LengthPercentage]>,
@@ -577,6 +612,9 @@ impl Default for EffectsStyle {
             backdrop_filter: Rc::new([]),
             mix_blend_mode: Default::default(),
             isolation: Default::default(),
+            transition_name: Rc::new([]),
+            transition_class: Rc::new([]),
+            clip: Default::default(),
             clip_path: Default::default(),
             mask_images: Rc::new([Image::None]),
             mask_position_x: Rc::new([LengthPercentage::Percent(0.0)]),
@@ -768,6 +806,11 @@ impl ComputedStyle {
     /// A custom property set on or inherited by this element.
     pub fn var(&self, name: &str) -> Option<&Str> {
         self.own_vars.get(name).or_else(|| self.vars.get(name))
+    }
+
+    /// `css` with every `var()` replaced, if all of them have a value.
+    pub fn substitute(&self, css: &str) -> Option<String> {
+        crate::vars::substitute(css, &mut |name| self.var(name).cloned())
     }
 
     /// The element's own `color`.

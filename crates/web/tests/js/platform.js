@@ -1,4 +1,4 @@
-test('view transitions just update', async () => {
+test('view transitions without a layout', async () => {
   let n = 0;
   const t = document.startViewTransition(async () => { n++; });
   eq(n, 0);

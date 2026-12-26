@@ -119,6 +119,15 @@ test('custom elements', () => {
   root.append(document.createElement('x-a'));
   eq(log, ['k2', 'out', 'in']);
 });
+test(':defined', () => {
+  const root = mount('<style>q-a:not(:defined) { color: rgb(1, 2, 3) } q-b { display: none }</style><q-a></q-a><q-b></q-b><b></b>');
+  const [a, b] = root.querySelectorAll('q-a, q-b'), color = () => getComputedStyle(a).color;
+  eq([...root.querySelectorAll(':not(:defined)')], [a, b]);
+  eq(color(), 'rgb(1, 2, 3)');
+  customElements.define('q-a', class extends HTMLElement {});
+  ok(a.matches(':defined') && document.createElement('q-a').matches(':defined') && a.cloneNode().matches(':defined') && !b.matches(':defined'));
+  ok(color() !== 'rgb(1, 2, 3)', 'the style follows');
+});
 test('microtasks', async () => {
   const log = [], b = document.createElement('button');
   for (const n of [1, 2]) b.addEventListener('click', () => { log.push(n); Promise.resolve().then(() => log.push(-n)); });
@@ -151,6 +160,7 @@ test('scripts and modules', async () => {
   eq((await import('lib')).value, 'module value');
   await add({ src: 'js/shared/classic.js' });
   eq(window.classic, true);
+  eq(await add({ src: '' }).catch(e => e.message), 'failed');
 });
 test('images', async () => {
   const load = src => new Promise(r => { const i = new Image(); i.onload = () => r([i.naturalWidth, i.naturalHeight]); i.src = src; });

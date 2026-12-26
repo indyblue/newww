@@ -54,6 +54,9 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Workers, BroadcastChannel, dragging, lazy images and `srcset`
 - [x] Rich text commands (`document.execCommand`)
 - [x] `<iframe>` with `src`, `srcdoc`, `sandbox` and messages
+- [x] `document.cookie` and frames share the session, forms with files are sent with POST
+- [x] IndexedDB, File System Access, canvas in workers, view transitions
+- [x] About 70 public websites look and work much as in browsers
 - [x] 22 groups of npm packages checked in throwaway apps: Vue, Svelte, SolidJS, Lit, Alpine, htmx, Radix UI, Headless UI, CodeMirror, ProseMirror, TipTap, Monaco, Chart.js, D3 and more
 
 ## 5. App shell
@@ -85,7 +88,8 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Debugger: Chrome DevTools and VS Code attach through `--inspect`
 - [x] Elements panel (`DOM` and `CSS` domains), highlighting and picking elements, screenshots and screencast
 - [x] Network panel (requests, bodies, WebSocket messages), event listeners, local and session storage
-- [ ] Type checking (`check` command)
+- [x] Type checking (`newww check`)
+- [x] Node's own tests: a runner, and pass rates per module in the README
 - [ ] macOS and Windows testing
 
 ## Out of scope for the prototype

@@ -7,7 +7,7 @@ use crate::object::*;
 use crate::shape::*;
 use crate::string::JsStr;
 use crate::value::{JsResult, Value};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 /// CanonicalNumericIndexString for typed arrays: Some(None) is numeric but not a valid index.
 fn canonical_numeric(key: &PropKey) -> Option<Option<usize>> {
@@ -142,8 +142,7 @@ impl Context {
     #[cold]
     pub(crate) fn materialize(&mut self, o: &Object, key: &PropKey) {
         let Kind::Function(f) = o.kind() else {
-            let realm = self.realms.iter().filter_map(Weak::upgrade).find(|r| r.global() == *o);
-            let realm = realm.unwrap_or_else(|| self.realm.clone());
+            let realm = Realm::with_global(o).unwrap_or_else(|| self.realm.clone());
             let v = self.with_realm(&realm, |ctx| crate::builtins::lazy_global(ctx, key));
             return o.raw_put(key, Slot::Value(v), HIDDEN);
         };
@@ -567,10 +566,9 @@ impl Context {
                     return Ok(true);
                 }
             }
-            (Kind::Host(h), _) if d.is_data() => {
+            (Kind::Host(h), _) => {
                 if let Some(e) = h.exotic()
-                    && let Some(v) = &d.value
-                    && let Some(r) = e.set(self, o, key, v)?
+                    && let Some(r) = e.define(self, o, key, &d)?
                 {
                     return Ok(r);
                 }

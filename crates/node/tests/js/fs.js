@@ -119,3 +119,18 @@ test('watch', async () => {
   w.close();
   assert.ok(seen.includes('rename new') && seen.includes('change new') && seen.includes('rename sub/deep'), String(seen));
 });
+test('copies', async () => {
+  fs.mkdirSync('from/in', { recursive: true });
+  fs.writeFileSync('from/in/f', 'new');
+  fs.symlinkSync('in/f', 'from/link');
+  fs.cpSync('from', 'to', { recursive: true });
+  assert.strictEqual(fs.readlinkSync('to/link'), path.resolve('from/in/f'));
+  await fsp.cp('from', 'to2', { recursive: true, verbatimSymlinks: true });
+  assert.strictEqual(fs.readlinkSync('to2/link'), 'in/f');
+  fs.writeFileSync('to/in/f', 'old');
+  fs.cpSync('from/in', 'to/in', { recursive: true, force: false });
+  assert.strictEqual(fs.readFileSync('to/in/f', 'utf8'), 'old');
+  assert.throws(() => fs.cpSync('from/in', 'to/in', { recursive: true, force: false, errorOnExist: true }), { code: 'ERR_FS_CP_EEXIST' });
+  assert.throws(() => fs.cpSync('from', 'to'), { code: 'ERR_FS_EISDIR' });
+  await assert.rejects(fsp.cp('from', 'from/in/deeper', { recursive: true }), { code: 'ERR_FS_CP_EINVAL' });
+});

@@ -342,6 +342,14 @@ impl Canvas2d {
         *self = Self::new(w, h, self.fonts.clone());
     }
 
+    /// Removes the pixels and keeps the state.
+    pub fn clear(&mut self) {
+        self.list = DisplayList::new();
+        self.pushed.clear();
+        self.canvas = Canvas::new(self.canvas.w, self.canvas.h);
+        self.shot = None;
+    }
+
     pub fn save(&mut self) {
         self.stack.push(self.state.clone());
     }

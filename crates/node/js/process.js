@@ -1,7 +1,7 @@
 'use strict';
 const p = native('process');
 const EventEmitter = require('events');
-const { codedError, invalidArgType, checkFunction } = require('internal/errors');
+const { checkBoolean, checkFunction, checkNumber, checkObject, checkString, codedError, invalidArgType, invalidArgValue, outOfRange } = require('internal/errors');
 const { platform, arch } = native('os');
 
 // `Object.prototype.toString.call(process)` is how libraries detect Node.
@@ -23,7 +23,17 @@ Object.defineProperty(self, '_become', {
   },
 });
 
-const env = Object.assign(Object.create(null), p.env());
+const env = p.env();
+/** The usage of time since `prev`, which came from an earlier call. */
+function since(now, prev) {
+  if (prev === undefined) return now;
+  checkObject(prev, 'prevValue');
+  for (const k of ['user', 'system']) {
+    if (typeof prev[k] !== 'number') throw invalidArgType(`prevValue.${k}`, 'number', prev[k]);
+    if (!(prev[k] >= 0 && prev[k] <= Number.MAX_SAFE_INTEGER)) throw codedError(RangeError, 'ERR_INVALID_ARG_VALUE', `The property 'prevValue.${k}' is invalid. Received ${prev[k]}`);
+  }
+  return { user: now.user - prev.user, system: now.system - prev.system };
+}
 const versions = { node: '22.12.0', newww: '0.1.0', v8: '12.4.254.21-node.33', uv: '1.49.2', modules: '127', openssl: '3.0.15' };
 let exitCode;
 Object.assign(self, {
@@ -33,7 +43,7 @@ Object.assign(self, {
   release: { name: 'node', lts: 'Jod' },
   platform, arch,
   argv: p.argv(),
-  execArgv: [],
+  execArgv: p.execArgv(),
   execPath: p.execPath(),
   pid: p.pid(),
   ppid: p.ppid(),
@@ -41,17 +51,42 @@ Object.assign(self, {
   config: { target_defaults: {}, variables: {} },
   // Values are strings, whatever is assigned, as in a real environment.
   env: new Proxy(env, {
-    set(t, k, v) { if (typeof k === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string'); t[k] = `${v}`; return true; },
-    defineProperty(t, k, d) { return Reflect.defineProperty(t, k, 'value' in d ? { value: `${d.value}`, writable: true, enumerable: true, configurable: true } : d); },
+    set(t, k, v) {
+      if (typeof k === 'symbol') throw new TypeError('Cannot convert a Symbol value to a string');
+      t[k] = `${v}`;
+      if (k === 'TZ') p.setTimeZone(t[k]);
+      return true;
+    },
+    deleteProperty(t, k) { if (k === 'TZ') p.setTimeZone(); return delete t[k]; },
+    defineProperty(t, k, d) {
+      const fail = (what) => { throw codedError(TypeError, 'ERR_INVALID_OBJECT_DEFINE_PROPERTY', `'process.env' ${what}`); };
+      if (d.get || d.set) fail('does not accept an accessor(getter/setter) descriptor');
+      if (!d.configurable || !d.writable || !d.enumerable) fail('only accepts a configurable, writable, and enumerable data descriptor');
+      t[k] = `${d.value}`;
+      return true;
+    },
   }),
   nextTick(f, ...args) { checkFunction(f); native('timers').nextTick(f, ...args); },
   cwd: () => p.cwd(),
-  chdir(dir) { if (typeof dir !== 'string') throw invalidArgType('directory', 'string', dir); p.chdir(dir); },
-  umask: (mask) => p.umask(typeof mask === 'string' ? parseInt(mask, 8) : mask),
+  chdir(dir) {
+    checkString(dir, 'directory');
+    const path = p.cwd();
+    try { p.chdir(dir); } catch (e) { throw Object.assign(e, { message: `${e.message.split(',')[0]}, chdir '${path}' -> '${dir}'`, path, dest: dir }); }
+  },
+  umask(mask) {
+    if (typeof mask === 'string') {
+      if (!/^[0-7]+$/.test(mask)) throw invalidArgValue('mask', mask, 'must be a 32-bit unsigned integer or an octal string');
+      mask = parseInt(mask, 8);
+    } else if (mask !== undefined) checkNumber(mask, 'mask', 0);
+    return p.umask(mask);
+  },
   uptime: () => p.uptime(),
   hrtime(prev) {
     let [s, n] = p.hrtime();
-    if (prev) { s -= prev[0]; n -= prev[1]; if (n < 0) { s--; n += 1e9; } }
+    if (prev !== undefined) {
+      if (!Array.isArray(prev)) throw invalidArgType('time', 'Array', prev);
+      if (prev.length !== 2) throw outOfRange('time', '2', prev.length);
+      s -= prev[0]; n -= prev[1]; if (n < 0) { s--; n += 1e9; } }
     return [s, n];
   },
   memoryUsage() { const rss = p.rss(); return { rss, heapTotal: rss, heapUsed: rss, external: 0, arrayBuffers: 0 }; },
@@ -61,7 +96,7 @@ Object.assign(self, {
     const [userCPUTime, systemCPUTime, maxRSS] = p.usage();
     return { userCPUTime, systemCPUTime, maxRSS, sharedMemorySize: 0, unsharedDataSize: 0, unsharedStackSize: 0, minorPageFault: 0, majorPageFault: 0, swappedOut: 0, fsRead: 0, fsWrite: 0, ipcSent: 0, ipcReceived: 0, signalsCount: 0, voluntaryContextSwitches: 0, involuntaryContextSwitches: 0 };
   },
-  cpuUsage(prev) { const [user, system] = p.usage(); return prev ? { user: user - prev.user, system: system - prev.system } : { user, system }; },
+  cpuUsage(prev) { const [user, system] = p.usage(); return since({ user, system }, prev); },
   exit(code) {
     if (code !== undefined) self.exitCode = code;
     if (!self._exiting) {
@@ -73,44 +108,63 @@ Object.assign(self, {
   reallyExit: (code) => p.exit(code),
   abort() { p.exit(134); },
   kill(pid, signal = 'SIGTERM') {
-    if (typeof pid !== 'number') throw invalidArgType('pid', 'number', pid);
+    // Texts of numbers are fine.
+    if (pid != (pid | 0)) throw invalidArgType('pid', 'number', pid);
     const n = typeof signal === 'number' ? signal : require('os').constants.signals[signal];
     if (n === undefined) throw codedError(TypeError, 'ERR_UNKNOWN_SIGNAL', `Unknown signal: ${signal}`);
-    p.kill(pid, n);
+    const err = self._kill(pid | 0, n);
+    if (err) throw require('util')._errnoException(err, 'kill');
     return true;
   },
+  _kill: p.kill,
+  ref(o) { (o?.[Symbol.for('nodejs.ref')] ?? o?.ref)?.call(o); },
+  unref(o) { (o?.[Symbol.for('nodejs.unref')] ?? o?.unref)?.call(o); },
   emitWarning(warning, type, code, ctor) {
     let detail;
-    if (type !== null && typeof type === 'object') ({ type, code, detail } = type);
+    if (type !== null && typeof type === 'object' && !Array.isArray(type)) ({ type, code, ctor, detail } = type);
+    else if (typeof type === 'function') { ctor = type; type = code = undefined; }
+    if (type) checkString(type, 'type');
+    if (typeof code === 'function') { ctor = code; code = undefined; } else if (code !== undefined) checkString(code, 'code');
+    if (typeof warning !== 'string' && !(warning instanceof Error)) throw invalidArgType('warning', ['string', 'Error'], warning);
     if (typeof warning === 'string') {
       const e = new Error(warning);
       e.name = String(type || 'Warning');
       if (code !== undefined) e.code = code;
-      if (detail !== undefined) e.detail = detail;
+      if (typeof detail === 'string') e.detail = detail;
       Error.captureStackTrace(e, ctor ?? self.emitWarning);
       warning = e;
     }
-    if (warning.name === 'DeprecationWarning' && self.noDeprecation) return;
+    if (warning.name === 'DeprecationWarning') {
+      if (self.noDeprecation) return;
+      if (self.throwDeprecation) { self.nextTick(() => { throw warning; }); return; }
+    }
     self.nextTick(() => {
       self.emit('warning', warning);
-      if (!self.noWarnings && env.NODE_NO_WARNINGS !== '1') console.error(`(newww:${self.pid}) ${warning.code ? `[${warning.code}] ` : ''}${warning.name}: ${warning.message}${warning.detail ? `\n${warning.detail}` : ''}`);
+      if (self.noWarnings || env.NODE_NO_WARNINGS === '1' || disabled(warning)) return;
+      const trace = self.traceProcessWarnings || (warning.name === 'DeprecationWarning' && self.traceDeprecation);
+      console.error(`(node:${self.pid}) ${warning.code ? `[${warning.code}] ` : ''}${(trace && warning.stack) || `${warning.name}: ${warning.message}`}${warning.detail ? `\n${warning.detail}` : ''}`);
     });
   },
   getBuiltinModule(id) {
+    checkString(id, 'id');
     const { isBuiltin, requireBuiltin } = native('modules');
-    return isBuiltin(String(id)) ? requireBuiltin(String(id)) : undefined;
+    return isBuiltin(id) ? requireBuiltin(id) : undefined;
   },
   binding() { throw codedError(Error, 'ERR_INVALID_MODULE', 'No such module'); },
-  setUncaughtExceptionCaptureCallback(f) { capture = f; },
+  setUncaughtExceptionCaptureCallback(f) {
+    if (f !== null && typeof f !== 'function') throw invalidArgType('fn', ['function', 'null'], f);
+    if (f && capture) throw codedError(Error, 'ERR_UNCAUGHT_EXCEPTION_CAPTURE_ALREADY_SET', '`process.setupUncaughtExceptionCapture()` was called while a capture callback was already active');
+    capture = f;
+  },
   hasUncaughtExceptionCaptureCallback: () => capture !== null,
-  setSourceMapsEnabled() {},
+  setSourceMapsEnabled(v) { checkBoolean(v, 'val'); },
   loadEnvFile(path = '.env') { for (const [k, v] of Object.entries(require('util').parseEnv(require('fs').readFileSync(path, 'utf8')))) env[k] ??= v; },
   report: { getReport: () => ({ header: { nodejsVersion: `v${versions.node}`, glibcVersionRuntime: '2.38' }, sharedObjects: [] }) },
   allowedNodeEnvironmentFlags: new Set(),
   getActiveResourcesInfo: () => [],
 });
 let capture = null;
-self.argv0 = self.argv[0];
+self.argv0 = p.argv0();
 self.hrtime.bigint = () => { const [s, n] = p.hrtime(); return BigInt(s) * 1000000000n + BigInt(n); };
 self.memoryUsage.rss = () => p.rss();
 if (platform !== 'win32') {
@@ -122,7 +176,11 @@ Object.defineProperty(self, 'exitCode', {
   enumerable: true, configurable: true,
   get: () => exitCode,
   set(v) {
-    if (v !== undefined && v !== null && !Number.isInteger(typeof v === 'string' && v !== '' ? Number(v) : v)) throw invalidArgType('code', 'integer', v);
+    if (v !== undefined && v !== null) {
+      const n = typeof v === 'string' && v !== '' ? Number(v) : v;
+      if (typeof n !== 'number' || (typeof v === 'string' && !Number.isInteger(n))) throw invalidArgType('code', 'number', v);
+      if (!Number.isInteger(n)) throw outOfRange('code', 'an integer', v);
+    }
     exitCode = v ?? undefined;
     p.setExitCode(Number(v ?? 0));
   },
@@ -154,12 +212,34 @@ if (env.NEWWW_IPC) {
   require('internal/ipc').child(self, file);
 }
 
+const { isNativeError } = require('util/types');
+class UnhandledPromiseRejection extends Error {}
+Object.defineProperty(UnhandledPromiseRejection.prototype, 'name', { value: 'UnhandledPromiseRejection', writable: true, configurable: true });
+/** The line of code that threw, with its place. */
+function excerpt(error) {
+  const [, file, line, column] = /\n\s+at (?:.* \()?(?:file:\/\/)?(\/.*?):(\d+):(\d+)\)?(?:\n|$)/.exec(error?.stack) ?? [];
+  if (!file) return '';
+  try {
+    const code = require('fs').readFileSync(file, 'utf8').split('\n')[line - 1];
+    return `${file}:${line}\n${code}\n${' '.repeat(column - 1)}^\n\n`;
+  } catch { return ''; }
+}
 /** Called by the event loop. Returns true when the error was dealt with. */
 p.setHooks((error, isRejection, promise) => {
   if (isRejection) {
-    if (self.emit('unhandledRejection', error, promise)) return true;
-    if (!(error instanceof Error)) {
-      error = codedError(Error, 'ERR_UNHANDLED_REJECTION', `This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${require('internal/inspect').inspect(error)}".`);
+    if (rejections !== 'strict' && self.emit('unhandledRejection', error, promise) && rejections !== 'warn') return true;
+    if (rejections === 'none') return true;
+    if (rejections.startsWith('warn')) {
+      const note = `Unhandled promise rejection. This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch().`;
+      const reason = error instanceof Error ? Object.defineProperty(new Error(error.message), 'stack', { value: error.stack }) : new Error(require('internal/inspect').inspect(error));
+      reason.name = 'UnhandledPromiseRejectionWarning';
+      self.emitWarning(reason);
+      self.emitWarning(note, 'UnhandledPromiseRejectionWarning');
+      if (rejections === 'warn-with-error-codes') self.exitCode = 1;
+      return true;
+    }
+    if (!isNativeError(error)) {
+      error = codedError(UnhandledPromiseRejection, 'ERR_UNHANDLED_REJECTION', `This error originated either by throwing inside of an async function without a catch block, or by rejecting a promise which was not handled with .catch(). The promise rejected with the reason "${require('internal/inspect').inspect(error)}".`);
     }
   }
   const origin = isRejection ? 'unhandledRejection' : 'uncaughtException';
@@ -168,7 +248,7 @@ p.setHooks((error, isRejection, promise) => {
   if (self.emit('uncaughtException', error, origin)) return true;
   // Fatal: print it like Node does. A worker tells its parent.
   if (self._fatal) self._fatal(error);
-  else console.error(`Uncaught ${require('internal/inspect').inspect(error)}`);
+  else console.error(`${excerpt(error)}${isNativeError(error) ? '' : 'Uncaught:\n'}${require('internal/inspect').inspect(error)}\n\nNode.js ${self.version}`);
   self.exitCode = 1;
   self.exit();
   return false;
@@ -177,3 +257,8 @@ p.setHooks((error, isRejection, promise) => {
   else if (!self._exiting) { self._exiting = true; self.emit('exit', self.exitCode || 0); }
 });
 if (p.kind()) self._become(p.kind());
+const option = (name) => self.execArgv.filter((a) => a.startsWith(`${name}=`)).map((a) => a.slice(name.length + 1));
+const rejections = option('--unhandled-rejections').at(-1) ?? 'throw';
+const quiet = option('--disable-warning');
+const disabled = (w) => quiet.includes(w.name) || quiet.includes(w.code);
+for (const [flag, name] of [['--trace-warnings', 'traceProcessWarnings'], ['--pending-deprecation', 'pendingDeprecation'], ['--no-deprecation', 'noDeprecation'], ['--throw-deprecation', 'throwDeprecation'], ['--trace-deprecation', 'traceDeprecation'], ['--no-warnings', 'noWarnings']]) if (self.execArgv.includes(flag)) self[name] = true;

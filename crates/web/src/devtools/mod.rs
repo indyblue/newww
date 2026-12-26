@@ -1,6 +1,7 @@
 //! The Elements panel: answers the parts of the Chrome DevTools Protocol that are about the page.
 
 mod css;
+mod frames;
 mod input;
 mod network;
 mod nodes;
@@ -20,10 +21,16 @@ use std::rc::{Rc, Weak};
 /// `Err` is a message for the client.
 type Answer = Result<Json, String>;
 
+/// What a debugger knows about a document. That of the page answers for those in its frames.
 pub struct Devtools {
     page: Weak<Shared>,
     nodes: RefCell<nodes::Known>,
     sheets: RefCell<css::Sheets>,
+    /// Shared by all documents
+    numbers: Rc<RefCell<frames::Numbers>>,
+    /// What the ids of style sheets start with in frames
+    prefix: String,
+    told: RefCell<Vec<frames::Told>>,
     overlay: RefCell<overlay::Overlay>,
     stored: RefCell<Option<storage::Known>>,
     cast: RefCell<Option<Cast>>,
@@ -46,8 +53,15 @@ struct Cast {
 
 /// Lets a debugger look at the page of a context.
 pub fn install(ctx: &mut Context, s: &Rc<Shared>) {
+    let outer = s.hooks.outer.as_ref().and_then(|o| o.s.upgrade());
+    let page = Rc::downgrade(s);
+    let numbers = outer.as_ref().and_then(|o| Some(o.devtools.get()?.numbers.clone())).unwrap_or_default();
+    let prefix = if outer.is_some() { format!("{}:", numbers.borrow_mut().of(&page, s.doc().root())) } else { String::new() };
     let d = Rc::new(Devtools {
-        page: Rc::downgrade(s),
+        numbers,
+        prefix,
+        told: RefCell::default(),
+        page,
         nodes: RefCell::default(),
         sheets: RefCell::default(),
         overlay: RefCell::default(),
@@ -57,7 +71,10 @@ pub fn install(ctx: &mut Context, s: &Rc<Shared>) {
         drawn: Cell::new(0),
     });
     s.styles.borrow_mut().keep_sources();
-    s.hooks.network.get_or_init(Default::default);
+    let network = s.hooks.network.get_or_init(Default::default);
+    if let Some(n) = outer.as_ref().and_then(|o| o.hooks.network.get()) {
+        network.like(n);
+    }
     let _ = s.devtools.set(d.clone());
     Domains::install(ctx, d);
 }
@@ -74,11 +91,24 @@ impl Handler for Devtools {
         let s = self.page.upgrade()?;
         let (domain, name) = method.split_once('.')?;
         // Requests build on what the ones before them did.
-        self.flush_nodes(&s, c);
-        self.flush_network(&s, c);
+        self.flush_frames(&s, c);
+        let all = frames::documents(&s);
+        for (s, d) in &all {
+            d.flush_nodes(s, c);
+            d.flush_network(s, c);
+        }
         match domain {
-            "DOM" => self.dom(ctx, &s, c, name, p),
-            "CSS" => self.css(ctx, &s, c, name, p),
+            "DOM" | "CSS" if matches!(name, "enable" | "disable") => {
+                all.iter().map(|(s, d)| if domain == "DOM" { d.dom(ctx, s, c, name, p) } else { d.css(ctx, s, c, name, p) }).last()?
+            }
+            "DOM" => {
+                let (s, d) = self.concerned(ctx, &s, c, p);
+                d.dom(ctx, &s, c, name, p)
+            }
+            "CSS" => {
+                let (s, d) = self.concerned(ctx, &s, c, p);
+                d.css(ctx, &s, c, name, p)
+            }
             "Overlay" => self.overlay(ctx, &s, c, name, p),
             "Input" => self.input(ctx, &s, name, p),
             "Network" => self.network(&s, name, p),
@@ -86,18 +116,23 @@ impl Handler for Devtools {
             "DOMStorage" => self.storage(ctx, &s, name, p),
             "Storage" if matches!(name, "getStorageKey" | "getStorageKeyForFrame") => Some(Ok(self.storage_key(&s))),
             "DOMDebugger" if name == "getEventListeners" => Some(listeners(ctx, c, p)),
+            "Page" if name == "getResourceTree" => Some(Ok(json!({ "frameTree": self.frame_tree(&s, c) }))),
+            "Page" if name == "getResourceContent" => Some(content(&self.concerned(ctx, &s, c, p).0, p)),
             "Page" => self.cast(&s, c, name, p).or_else(|| page(ctx, &s, c, name, p)),
             _ => None,
         }
     }
     fn detached(&self) {
         let Some(s) = self.page.upgrade() else { return };
-        self.nodes.take();
-        self.sheets.take();
+        for (s, d) in frames::documents(&s) {
+            d.nodes.take();
+            d.sheets.take();
+            d.stop_network(&s);
+        }
+        self.told.take();
         self.overlay.take();
         self.cast.take();
         self.stored.take();
-        self.stop_network(&s);
         self.redraw(&s);
     }
     fn describe_node(&self, o: &Object) -> Option<String> {
@@ -114,13 +149,16 @@ impl Devtools {
     /// Tells the client what changed.
     pub fn flush(&self, ctx: &Context, s: &Rc<Shared>) {
         let Some(c) = Client::of(ctx) else { return };
-        if c.enabled("DOM") {
-            self.flush_nodes(s, &c);
+        self.flush_frames(s, &c);
+        for (s, d) in frames::documents(s) {
+            if c.enabled("DOM") {
+                d.flush_nodes(&s, &c);
+            }
+            if c.enabled("CSS") {
+                d.sync_sheets(&s, &c);
+            }
+            d.flush_network(&s, &c);
         }
-        if c.enabled("CSS") {
-            self.sync_sheets(s, &c);
-        }
-        self.flush_network(s, &c);
         if c.enabled("DOMStorage") {
             self.flush_storage(s, &c);
         }
@@ -129,11 +167,14 @@ impl Devtools {
     /// A new page starts where another one was.
     pub fn started(&self, ctx: &Context, s: &Rc<Shared>, html: &str) {
         self.source.replace(html.into());
+        if let (Some(_), Some(n)) = (&s.hooks.outer, s.hooks.network.get()) {
+            n.document_shown(None);
+        }
         let Some(c) = Client::of(ctx) else { return };
         self.network_started(s, &c);
         if c.enabled("Page") {
             c.event("Page.frameStartedLoading", json!({ "frameId": c.frame() }));
-            c.event("Page.frameNavigated", json!({ "frame": frame(s, &c), "type": "Navigation" }));
+            c.event("Page.frameNavigated", json!({ "frame": self.describe_frame(s, &c), "type": "Navigation" }));
         }
         if c.enabled("DOM") {
             s.doc_mut().record_mutations(true);
@@ -141,6 +182,12 @@ impl Devtools {
     }
     /// `DOMContentLoaded` or `load`
     pub fn reached(&self, ctx: &Context, s: &Rc<Shared>, loaded: bool) {
+        if let Some(o) = &s.hooks.outer {
+            if let (false, Some(outer)) = (loaded, o.s.upgrade()) {
+                outer.devtools.get().inspect(|d| d.frame_changed(o.element));
+            }
+            return;
+        }
         let Some(c) = Client::of(ctx) else { return };
         if !loaded && c.enabled("DOM") {
             self.nodes.take();
@@ -222,49 +269,46 @@ fn listeners(ctx: &mut Context, c: &Client, p: &Json) -> Answer {
 // ---------------------------------------------------------------------------------------------
 // Page
 
-fn frame(s: &Shared, c: &Client) -> Json {
-    let url = s.location.href();
-    let origin = crate::url::Url::parse(&url, None).map(|u| u.origin()).unwrap_or_default();
-    json!({ "id": c.frame(), "loaderId": c.context().to_string(), "url": url, "domainAndRegistry": "", "securityOrigin": origin,
-        "mimeType": "text/html", "secureContextType": "SecureLocalhost", "crossOriginIsolatedContextType": "NotIsolated", "gatedAPIFeatures": [] })
+/// The style sheets, scripts and pictures of a document.
+fn resources(s: &Shared) -> Vec<Json> {
+    let urls = |tag: &str, attr: &str| -> Vec<String> {
+        let doc = s.doc();
+        doc.get_elements_by_tag_name(doc.root(), tag).into_iter().filter_map(|n| Some(s.resolve_url(doc.attr(n, attr)?))).collect()
+    };
+    let sheets = s.styles.borrow().sheets().filter_map(|x| x.2.href.as_ref().map(|h| h.to_string())).collect::<Vec<_>>();
+    let mut seen = Vec::new();
+    for (list, kind, mime) in [(sheets, "Stylesheet", "text/css"), (urls("script", "src"), "Script", "text/javascript"), (urls("img", "src"), "Image", "image/*")] {
+        for url in list.into_iter().filter(|u| !u.starts_with("data:")) {
+            if !seen.iter().any(|r: &Json| r["url"] == *url) {
+                seen.push(json!({ "url": url, "type": kind, "mimeType": mime }));
+            }
+        }
+    }
+    seen
+}
+
+/// `Page.getResourceContent`
+fn content(s: &Shared, p: &Json) -> Answer {
+    let url = text(p, "url")?;
+    let known = s.styles.borrow();
+    let sheet = known.all_sheets().into_iter().map(|x| x.0).find(|r| known.sheet_at(r).is_some_and(|x| x.href.as_deref() == Some(url)));
+    if let Some(css) = sheet.and_then(|r| known.source(&r)) {
+        return Ok(json!({ "content": &*css, "base64Encoded": false }));
+    }
+    drop(known);
+    // Asking a server again could give something else and take long.
+    if crate::loader::is_remote(url) {
+        return Err("No resource with given URL found".into());
+    }
+    let bytes = crate::loader::fetch(&s.hooks, url)?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(t) => json!({ "content": t, "base64Encoded": false }),
+        Err(e) => json!({ "content": nw_node::encoding::base64_encode(e.as_bytes(), false), "base64Encoded": true }),
+    })
 }
 
 fn page(ctx: &mut Context, s: &Rc<Shared>, c: &Client, name: &str, p: &Json) -> Option<Answer> {
     Some(match name {
-        "getResourceTree" => {
-            let urls = |tag: &str, attr: &str| -> Vec<String> {
-                let doc = s.doc();
-                doc.get_elements_by_tag_name(doc.root(), tag).into_iter().filter_map(|n| Some(s.resolve_url(doc.attr(n, attr)?))).collect()
-            };
-            let sheets = s.styles.borrow().sheets().filter_map(|x| x.2.href.as_ref().map(|h| h.to_string())).collect::<Vec<_>>();
-            let mut seen = Vec::new();
-            for (list, kind, mime) in [(sheets, "Stylesheet", "text/css"), (urls("script", "src"), "Script", "text/javascript"), (urls("img", "src"), "Image", "image/*")] {
-                for url in list.into_iter().filter(|u| !u.starts_with("data:")) {
-                    if !seen.iter().any(|r: &Json| r["url"] == *url) {
-                        seen.push(json!({ "url": url, "type": kind, "mimeType": mime }));
-                    }
-                }
-            }
-            Ok(json!({ "frameTree": { "frame": frame(s, c), "resources": seen } }))
-        }
-        "getResourceContent" => (|| {
-            let url = text(p, "url")?;
-            let known = s.styles.borrow();
-            let sheet = known.all_sheets().into_iter().map(|x| x.0).find(|r| known.sheet_at(r).is_some_and(|x| x.href.as_deref() == Some(url)));
-            if let Some(css) = sheet.and_then(|r| known.source(&r)) {
-                return Ok(json!({ "content": &*css, "base64Encoded": false }));
-            }
-            drop(known);
-            // Asking a server again could give something else and take long.
-            if crate::loader::is_remote(url) {
-                return Err("No resource with given URL found".into());
-            }
-            let bytes = crate::loader::fetch(&s.hooks, url)?;
-            Ok(match String::from_utf8(bytes) {
-                Ok(t) => json!({ "content": t, "base64Encoded": false }),
-                Err(e) => json!({ "content": nw_node::encoding::base64_encode(e.as_bytes(), false), "base64Encoded": true }),
-            })
-        })(),
         "getLayoutMetrics" => {
             let media = s.view.media.get();
             let (x, y) = s.page_scroll();

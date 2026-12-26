@@ -1,10 +1,10 @@
 //! The `Overlay` domain: marks an element in the page, and lets the user pick one there.
 
-use super::nodes::{describe, number_of};
+use super::frames::node_at;
+use super::nodes::{Quad, describe, moved};
 use super::{Answer, Devtools, number};
 use crate::input::MouseKind;
 use crate::shared::*;
-use nw_dom::NodeId;
 use nw_gfx::{Affine, Color, DisplayList, FillRule, FontDesc, PathBuilder, RRect, Radii, Rect, shape_line};
 use nw_inspect::{Client, Json, json};
 use nw_js::Context;
@@ -18,7 +18,8 @@ pub struct Overlay {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum What {
-    Node(NodeId),
+    /// By number, in any document
+    Node(u64),
     Rect(Rect),
 }
 #[derive(Clone, Default)]
@@ -36,7 +37,6 @@ fn config(j: &Json) -> Config {
     Config { colors: ["marginColor", "borderColor", "paddingColor", "contentColor"].map(|n| color(&j[n])), label: j["showInfo"] == true }
 }
 
-type Quad = [(f32, f32); 4];
 /// Fills what is in the first quad but not in the second.
 fn ring(list: &mut DisplayList, outer: &Quad, inner: Option<&Quad>, color: Option<Color>) {
     let Some(color) = color.filter(|_| Some(outer) != inner) else { return };
@@ -54,10 +54,13 @@ fn ring(list: &mut DisplayList, outer: &Quad, inner: Option<&Quad>, color: Optio
 impl Devtools {
     pub fn overlay(&self, ctx: &mut Context, s: &Rc<Shared>, c: &Client, method: &str, p: &Json) -> Option<Answer> {
         let shown = match method {
-            "highlightNode" => match self.subject(ctx, s, c, p) {
-                Ok(n) => Some((What::Node(n), config(&p["highlightConfig"]))),
-                Err(e) => return Some(Err(e)),
-            },
+            "highlightNode" => {
+                let (s, d) = self.concerned(ctx, s, c, p);
+                match d.subject(ctx, &s, c, p) {
+                    Ok(n) => Some((What::Node(d.number(n)), config(&p["highlightConfig"]))),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
             "highlightRect" => {
                 let n = |name| number(p, name, 0.0) as f32;
                 let colors = [None, None, None, color(&p["color"])];
@@ -92,11 +95,12 @@ impl Devtools {
     /// Takes the mouse while the user is picking an element. Returns whether it did.
     pub fn mouse(&self, ctx: &Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64) -> bool {
         let Some(config) = self.overlay.borrow().picking.clone() else { return false };
-        let hit = if kind == MouseKind::Leave { None } else { s.hit_test(x, y).map(|h| h.node) };
+        let hit = if kind == MouseKind::Leave { None } else { node_at(s, x, y) };
+        let hit = hit.and_then(|(s, n)| Some(s.devtools.get()?.number(n)));
         if kind == MouseKind::Down {
             if let (Some(n), Some(c)) = (hit, Client::of(ctx)) {
                 self.overlay.borrow_mut().picking = None;
-                c.event("Overlay.inspectNodeRequested", json!({ "backendNodeId": number_of(n) }));
+                c.event("Overlay.inspectNodeRequested", json!({ "backendNodeId": n }));
             }
             self.show(s, None);
             return true;
@@ -116,17 +120,15 @@ impl Devtools {
         let (quads, label) = match what {
             What::Rect(r) => ([[(r.x, r.y), (r.right(), r.y), (r.right(), r.bottom()), (r.x, r.bottom())]; 4], None),
             What::Node(n) => {
-                let doc = s.doc();
-                if doc.get(*n).is_none() {
-                    return;
-                }
-                let layout = s.view.layout.borrow();
+                let Some((s, n)) = &self.node(*n) else { return };
+                let offset = s.offset();
+                let (doc, layout) = (s.doc(), s.view.layout.borrow());
                 let node = if doc.node(*n).is_text() { doc.parent(*n).unwrap_or(*n) } else { *n };
                 let quads = layout.quads(&doc, *n).or_else(|| {
                     let r = layout.svg_box(&doc, &s.styles.borrow(), *n)?.rect;
                     Some([[(r.x, r.y), (r.right(), r.y), (r.right(), r.bottom()), (r.x, r.bottom())]; 4])
                 });
-                let Some(quads) = quads else { return };
+                let Some(quads) = quads.map(|q| q.map(|q| moved(q, offset))) else { return };
                 let r = layout.bounding_rect(&doc, *n);
                 let size = |v: f32| (v * 100.0).round() / 100.0;
                 (quads, config.label.then(|| (describe(&doc, node), format!("{} × {}", size(r.w), size(r.h)))))

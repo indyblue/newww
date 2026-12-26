@@ -40,7 +40,7 @@ pub enum PageEvent {
     Failed(String, String),
     Title(String),
     Console(&'static str, String),
-    Navigate(String),
+    Navigate(String, Option<nw_web::Post>),
     Open(String, String),
     /// URL, suggested file name, and content and type if it is a blob.
     Download(String, String, Data),
@@ -67,6 +67,8 @@ struct Bridge {
     /// Handlers set by `js/renderer.js` in the current context.
     on_message: RefCell<Option<Object>>,
     on_reply: RefCell<Option<Object>>,
+    /// Asks the handlers of `webRequest`, for frames.
+    ask: RefCell<Option<Object>>,
     /// `invoke` calls without an answer yet.
     calls: Cell<usize>,
     zoom: Cell<f32>,
@@ -117,8 +119,8 @@ impl nw_web::Shell for Shell {
     }
     fn choose_files(&self, r: &FileRequest) -> Option<Vec<PathBuf>> {
         let accept: Vec<String> = r.accept.iter().map(|a| format!("{a:?}")).collect();
-        let options = format!(r#"{{"multiple":{},"directory":{},"accept":[{}]}}"#, r.multiple, r.directory, accept.join(","));
-        let picked = self.ask("files", &options, "")?;
+        let options = format!(r#"{{"multiple":{},"directory":{},"save":{},"accept":[{}]}}"#, r.multiple, r.directory, r.save.is_some(), accept.join(","));
+        let picked = self.ask("files", &options, r.save.as_deref().unwrap_or(""))?;
         Some(picked.split('\0').filter(|p| !p.is_empty()).map(PathBuf::from).collect())
     }
     fn notify(&self, n: &nw_web::Notification) {
@@ -157,6 +159,7 @@ impl Drop for Page {
         // They would keep the page's objects alive, open message ports among them.
         self.bridge.on_message.take();
         self.bridge.on_reply.take();
+        self.bridge.ask.take();
     }
 }
 impl Page {
@@ -166,12 +169,14 @@ impl Page {
             events: RefCell::default(),
             on_message: RefCell::default(),
             on_reply: RefCell::default(),
+            ask: RefCell::default(),
             calls: Cell::new(0),
             zoom: Cell::new(1.0),
         });
         let (b, preloads, node, wake, production) = (bridge.clone(), o.preloads, o.node, o.wake, o.production);
         let debug = Rc::new(o.debug.map_or_else(OnceCell::new, OnceCell::from));
         let target = debug.clone();
+        let frame_bridge = bridge.clone();
         let options = nw_web::Options {
             shell: Rc::new(Shell { headless: o.headless, bridge: bridge.clone() }),
             fonts: o.fonts,
@@ -180,6 +185,11 @@ impl Page {
             user_agent: crate::session::user_agent(),
             storage: o.storage.map(|d| d.join("localStorage.json")),
             inspect: debug.get().is_some(),
+            frame_preload: Some(Rc::new(move |ctx: &mut Context| {
+                ctx.set_data(frame_bridge.clone());
+                install_requests(ctx);
+                nw_node::builtin::register_native(ctx, "page", frame_native);
+            })),
             preload: Some(Rc::new(move |ctx: &mut Context| {
                 let wake = wake.clone();
                 EventLoop::of(ctx).set_waker(move || wake());
@@ -197,10 +207,13 @@ impl Page {
                 for name in ["electron", "electron/renderer", "electron/common"] {
                     nw_node::builtin::register_module(ctx, name, crate::main_process::ELECTRON);
                 }
-                nw_node::builtin::register_module(ctx, "newww/request", include_str!("../../js/request.js"));
-                nw_node::builtin::register_module(ctx, "newww/page-request", include_str!("../../js/page_request.js"));
-                ctx.set_data(Rc::new(nw_node::fetch::Policy("newww/page-request")));
+                install_requests(ctx);
                 nw_node::builtin::register_native(ctx, "page", native);
+                let ask = ctx.new_closure("ask", 2, |ctx, _, args| {
+                    let ask = nw_node::builtin::require_member(ctx, "newww/page-request", "ask")?;
+                    ctx.call(&ask, &Value::Undefined, args)
+                });
+                b.ask.replace(Some(ask));
                 if production {
                     nw_node::modules::modules(ctx).node_env.replace("production".into());
                 }
@@ -244,9 +257,12 @@ impl Page {
     pub fn set_user_agent(&mut self, s: &str) {
         self.page.set_user_agent(s);
     }
-    pub fn load(&mut self, url: &str) {
+    pub fn load(&mut self, url: &str, post: Option<nw_web::Post>) {
         self.leave();
-        self.page.load(url);
+        match post {
+            Some(p) => self.page.load_post(url, p),
+            None => self.page.load(url),
+        }
     }
     /// Whether the page does not object to being closed.
     pub fn may_leave(&mut self) -> bool {
@@ -446,7 +462,7 @@ impl Page {
                     if error { eprintln!("{text}") } else { println!("{text}") }
                     PageEvent::Console(name, text)
                 }
-                Event::Navigate(n) => PageEvent::Navigate(n.url),
+                Event::Navigate(n) => PageEvent::Navigate(n.url, n.post),
                 Event::Download { url, filename, content } => {
                     let content = content.map_or(Data::Null, |(bytes, ty)| Data::List(vec![Data::Bytes(bytes.to_vec()), ty.into()]));
                     PageEvent::Download(url, filename, content)
@@ -498,6 +514,24 @@ fn href(ctx: &mut Context) -> String {
     let g = ctx.global();
     let href = ctx.get(&g, "location").and_then(|l| ctx.get_v(&l, "href")).and_then(|h| ctx.to_string(&h));
     href.map(|h| h.to_string()).unwrap_or_default()
+}
+/// What `fetch` follows.
+fn install_requests(ctx: &mut Context) {
+    nw_node::builtin::register_module(ctx, "newww/request", include_str!("../../js/request.js"));
+    nw_node::builtin::register_module(ctx, "newww/page-request", include_str!("../../js/page_request.js"));
+    ctx.set_data(Rc::new(nw_node::fetch::Policy("newww/page-request")));
+}
+/// What pages in frames get of [`native`].
+fn frame_native(ctx: &mut Context) -> JsResult<Object> {
+    let o = ctx.new_object();
+    ctx.methods(&o, &[
+        ("requestHandlers", 0, crate::session::get_handlers),
+        ("ask", 2, |ctx, _, args| {
+            let ask = ctx.data::<Bridge>().and_then(|b| b.ask.borrow().clone());
+            ask.map_or(Ok(Value::Undefined), |f| ctx.call(&f.into(), &Value::Undefined, args))
+        }),
+    ]);
+    Ok(o)
 }
 fn native(ctx: &mut Context) -> JsResult<Object> {
     fn bridge(ctx: &mut Context) -> JsResult<Rc<Bridge>> {

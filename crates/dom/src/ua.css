@@ -5,6 +5,7 @@
 [hidden]:not([hidden="until-found" i]), area, base, basefont, datalist, head, link, meta, noembed,
 noframes, noscript, param, rp, script, style, template, title { display: none; }
 embed[hidden] { display: inline; height: 0; width: 0; }
+noscript { display: none !important; }
 input[type="hidden" i] { display: none !important; }
 html, body { display: block; }
 html { color: CanvasText; }
@@ -63,13 +64,14 @@ hr { color: gray; border: 1px inset #eee; margin: 0.5em auto; overflow: hidden; 
 fieldset { margin-inline: 2px; border: 2px groove ThreeDFace; padding: 0.35em 0.75em 0.625em; min-inline-size: min-content; }
 legend { padding-inline: 2px; }
 iframe { border: 2px inset; }
+iframe:is([frameborder="0"], [frameborder="no" i]) { border-width: 0; }
 img, video, canvas, iframe, object, embed { overflow: clip; }
 video { object-fit: contain; }
 svg:not(:root), symbol, marker, pattern { overflow: hidden; }
 
 [dir="rtl" i] { direction: rtl; unicode-bidi: isolate; }
 [dir="ltr" i] { direction: ltr; unicode-bidi: isolate; }
-[dir="auto" i] { unicode-bidi: isolate; }
+[dir="auto" i] { unicode-bidi: plaintext; }
 bdi { unicode-bidi: isolate; }
 bdo { unicode-bidi: bidi-override; }
 
@@ -107,9 +109,9 @@ input[type="search" i] { box-sizing: border-box; }
 input:is([type="date" i], [type="time" i], [type="month" i], [type="week" i], [type="datetime-local" i]) { font-family: monospace; }
 button, input:is([type="button" i], [type="submit" i], [type="reset" i]), ::file-selector-button {
   appearance: auto; box-sizing: border-box; text-align: center; cursor: default; color: ButtonText; background-color: ButtonFace;
-  border: 2px outset ButtonBorder; padding: 1px 6px; align-items: flex-start; white-space: pre;
+  border: 2px outset ButtonBorder; padding: 1px 6px; align-items: flex-start;
 }
-button { white-space-collapse: collapse; text-wrap-mode: wrap; }
+input:is([type="button" i], [type="submit" i], [type="reset" i]), ::file-selector-button { white-space: pre; }
 ::file-selector-button { margin-inline-end: 4px; font: inherit; }
 select {
   appearance: auto; box-sizing: border-box; background-color: ButtonFace; border: 1px solid light-dark(#767676, #858585); white-space: pre; align-items: center;
@@ -144,3 +146,23 @@ dialog:popover-open { display: block; }
 :popover-open::backdrop { position: fixed; inset: 0; pointer-events: none; }
 ::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; text-transform: none; }
 
+
+:root { view-transition-name: root; }
+nw-transition { display: block; position: fixed; inset: 0; overflow: hidden; pointer-events: none; }
+nw-transition[filled] { background: Canvas; }
+nw-transition-group {
+  display: block; position: absolute; left: 0; top: 0; box-sizing: border-box; transform-origin: 0 0;
+  width: var(--nw-w); height: var(--nw-h); transform: var(--nw-t); animation: 0.25s ease both -nw-transition-move;
+}
+nw-transition-pair { display: block; position: absolute; inset: 0; isolation: isolate; }
+nw-transition canvas { display: block; position: absolute; inset: 0 auto auto 0; width: 100%; height: auto; }
+nw-transition canvas[nw-part="old"] { animation-name: -nw-transition-out; }
+nw-transition canvas[nw-part="new"] { animation-name: -nw-transition-in; }
+nw-transition canvas + canvas { mix-blend-mode: plus-lighter; }
+nw-transition-pair, nw-transition canvas {
+  animation-duration: inherit; animation-delay: inherit; animation-play-state: inherit; animation-fill-mode: inherit; animation-timing-function: inherit;
+}
+nw-transition[still] * { animation: none !important; }
+@keyframes -nw-transition-move { from { width: var(--nw-from-w); height: var(--nw-from-h); transform: var(--nw-from-t); } }
+@keyframes -nw-transition-out { to { opacity: 0; } }
+@keyframes -nw-transition-in { from { opacity: 0; } }

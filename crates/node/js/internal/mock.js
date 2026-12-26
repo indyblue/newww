@@ -1,6 +1,7 @@
 'use strict';
 // `mock` of node:test: functions that record their calls, and timers under the test's control.
-const { codedError, invalidArgType, invalidArgValue, checkFunction } = require('internal/errors');
+const { codedError, invalidArgType, invalidArgValue, checkFunction, checkString, checkObject, checkBoolean } = require('internal/errors');
+const { location } = require('internal/stack');
 
 class MockFunctionContext {
   #calls = []; #implementation; #once = new Map(); #restore; #left;
@@ -38,6 +39,33 @@ function wrap(original, implementation, restore, times) {
 const isObject = (v) => v !== null && (typeof v === 'object' || typeof v === 'function');
 function checkTimes(times) {
   if (times !== undefined && !(Number.isInteger(times) && times > 0)) throw typeof times === 'number' ? invalidArgValue('options.times', times) : invalidArgType('options.times', 'number', times);
+}
+
+/** Stands in for a module. Its exports are made for each use, or once with `cache`. */
+class MockedModule {
+  static #count = 0;
+  id = `mock:${++MockedModule.#count}:`;
+  #options; #esm; #uses = 0; #required;
+  constructor(options, esm) { this.#options = options; this.#esm = esm; }
+  /** A name for the next `import`. */
+  resolve() { return this.id + (this.#options.cache ? '' : ++this.#uses); }
+  import() {
+    if (this.#esm) return this.#exports();
+    const value = this.require();
+    return { ...value, default: value };
+  }
+  require() {
+    if (this.#options.cache && this.#required) return this.#required.value;
+    const { default: value = {}, ...named } = this.#exports();
+    if (Object.keys(named).length && Object(value) !== value) throw codedError(Error, 'ERR_INVALID_STATE', 'Cannot create mock because named exports cannot be applied to the provided default export.');
+    this.#required = { value: Object(value) === value ? Object.assign(value, named) : value };
+    return this.#required.value;
+  }
+  #exports() {
+    const all = { ...this.#options.exports, ...this.#options.namedExports };
+    if ('defaultExport' in this.#options) all.default = this.#options.defaultExport;
+    return all;
+  }
 }
 
 class MockTracker {
@@ -104,7 +132,18 @@ class MockTracker {
     this.#mocks.push(mock);
     return new Proxy(object, { get: (t, key, self) => (key === 'mock' ? mock : Reflect.get(t, key, self)) });
   }
-  module() { throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'mock.module() is not supported; use mock.method() on the exports'); }
+  /** Replaces a module for those who load it from now on. */
+  module(specifier, options = {}) {
+    if (specifier instanceof URL) specifier = specifier.href;
+    checkString(specifier, 'specifier');
+    checkObject(options, 'options');
+    checkBoolean(options.cache ?? false, 'options.cache');
+    for (const k of ['exports', 'namedExports']) if (options[k] !== undefined) checkObject(options[k], `options.${k}`);
+    if (options.exports && ('namedExports' in options || 'defaultExport' in options)) throw invalidArgValue('options.exports', options.exports, 'cannot be used with namedExports or defaultExport');
+    const restore = require('module')._mock(specifier, location().file, (esm) => new MockedModule(options, esm));
+    this.#mocks.push({ restore });
+    return { restore };
+  }
   restoreAll() { for (const m of this.#mocks.toReversed()) m.restore(); }
   reset() { this.restoreAll(); this.#timers?.reset(); this.#mocks = []; }
 }
