@@ -1262,6 +1262,8 @@ fn pages_go_away() {
             page.load_html(html, "file:///page.html");
             settle(&mut page);
         }
+        // What a page held goes with the collection after its own.
+        nw_js::heap::collect();
         nw_js::heap::collect();
         nw_js::heap::live_objects() as i64
     };
