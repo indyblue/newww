@@ -408,10 +408,7 @@ fs.cp = (from, to, o, cb = o) => {
 
 // ---------------------------------------------------------------- watching
 
-const lazyClass = (name, make) => {
-  let C;
-  Object.defineProperty(fs, name, { enumerable: true, configurable: true, get: () => (C ??= make()), set(v) { C = v; } });
-};
+const lazyClass = (name, make) => require('internal/lazy')(fs, name, make);
 lazyClass('FSWatcher', () => {
   const EventEmitter = require('events');
   return class FSWatcher extends EventEmitter {

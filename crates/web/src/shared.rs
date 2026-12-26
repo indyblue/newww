@@ -86,6 +86,7 @@ impl NodeHost {
 pub struct Protos {
     pub text: Object,
     pub comment: Object,
+    pub instruction: Object,
     pub fragment: Object,
     pub shadow: Object,
     pub doctype: Object,
@@ -123,9 +124,9 @@ pub struct Shared {
     /// What scripts read as `origin`, and whose pages may use this one's objects.
     pub origin: String,
     pub site: String,
-    /// The global object, and what pages of other sites get instead.
+    /// The global object, and what this page has instead of those of other sites.
     pub window: RefCell<Option<Object>>,
-    pub remote: RefCell<Option<Object>>,
+    pub remotes: RefCell<Vec<Object>>,
     pub realm: RefCell<Weak<Realm>>,
     pub frames: RefCell<Vec<Rc<crate::frame::Frame>>>,
     /// Frames that left the document, and those whose objects scripts may still use.
@@ -186,7 +187,7 @@ impl Shared {
             origin: setup.origin,
             site: setup.site,
             window: RefCell::default(),
-            remote: RefCell::default(),
+            remotes: RefCell::default(),
             realm: RefCell::default(),
             frames: RefCell::default(),
             closing: RefCell::default(),
@@ -229,6 +230,7 @@ impl Shared {
         let proto = match &doc.node(id).kind {
             NodeKind::Text(_) => &p.text,
             NodeKind::Comment(_) => &p.comment,
+            NodeKind::Instruction(..) => &p.instruction,
             NodeKind::Fragment { .. } => &p.fragment,
             NodeKind::Shadow(_) => &p.shadow,
             NodeKind::Doctype(_) => &p.doctype,
@@ -302,7 +304,7 @@ impl Shared {
             }
         }
         drop(w);
-        drop((self.window.take(), self.remote.take()));
+        drop((self.window.take(), self.remotes.take()));
         self.html_tags.take();
         self.svg_tags.take();
         self.classes.take();
@@ -398,11 +400,6 @@ pub fn elsewhere(ctx: &mut Context, this: &Value, args: &[Value], f: fn(&mut Con
 pub fn adopted(ctx: &mut Context, h: &NodeHost) -> NodeId {
     let s = shared(ctx);
     if Rc::ptr_eq(&h.s, &s) { h.id } else { crate::frame::import_foreign(ctx, &s, h) }
-}
-/// An element argument that has to belong to the window of `ctx`.
-pub fn own_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
-    let h = this_element(ctx, v)?;
-    if Rc::ptr_eq(&h.s, &shared(ctx)) { Ok(h) } else { Err(ctx.type_error("The element belongs to another window; use the class of that window")) }
 }
 /// A required `Node` argument, of any window.
 pub fn any_node_arg<'a>(ctx: &mut Context, args: &'a [Value], i: usize) -> JsResult<&'a NodeHost> {

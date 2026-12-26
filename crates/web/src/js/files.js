@@ -163,7 +163,7 @@ function pick(what, types, multiple, name) {
   if (!l) throw fail('AbortError', 'The user aborted a request.');
   return l.map(e => make(...e));
 }
-/** After a clone. A handle from another run of the program leads nowhere. */
+/** After a clone. */
 const revive = (sent, name, kind) => make(native.receive(sent), name, kind === 'directory');
 class StorageManager {
   constructor(token) { if (token !== secret) throw new TypeError('Illegal constructor'); }

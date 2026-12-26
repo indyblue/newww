@@ -690,12 +690,8 @@ impl Window {
                 PageEvent::Title(t) => self.emit("title", vec![t.into(), self.page.history().url.into()]),
                 PageEvent::Console(level, text) => self.emit("console", vec![level.into(), text.into()]),
                 PageEvent::Download(url, name, content) => self.emit("download", vec![url.into(), name.into(), content]),
-                PageEvent::Navigate(url, post) => {
-                    let mut args = vec![url.into()];
-                    args.extend(post.into_iter().flat_map(|p| [p.content_type.into(), Data::Bytes(p.body)]));
-                    self.emit("navigate", args);
-                }
-                PageEvent::Open(url, name) => self.emit("open", vec![url.into(), name.into()]),
+                PageEvent::Navigate(url, post) => self.emit("navigate", [url.into()].into_iter().chain(posted(post)).collect()),
+                PageEvent::Open(url, name, post) => self.emit("open", [url.into(), name.into()].into_iter().chain(posted(post)).collect()),
                 PageEvent::Message(channel, m, call) => {
                     let call = call.map_or(Data::Null, |c| Data::Num(c as f64));
                     self.emit("ipc", vec![channel.into(), Data::Message(m), call]);
@@ -847,6 +843,10 @@ impl Window {
     }
 }
 
+/// Type and content of what a form sends.
+fn posted(p: Option<nw_web::Post>) -> impl Iterator<Item = Data> {
+    p.into_iter().flat_map(|p| [p.content_type.into(), Data::Bytes(p.body)])
+}
 fn respond(to: Option<Answer>, r: Result<Data, String>) {
     if let Some(a) = to {
         a.send(r);
@@ -921,7 +921,7 @@ impl Windows {
         Windows {
             handle,
             main,
-            fonts: FontContext::new(),
+            fonts: FontContext::scan(),
             all: BTreeMap::new(),
             scale: 1.0,
             dark: false,

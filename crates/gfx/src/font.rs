@@ -800,6 +800,14 @@ impl FontContext {
         Self(Arc::default())
     }
 
+    /// Like `new`, but scans at once, on another thread. Whoever needs fonts before that ends waits for it.
+    pub fn scan() -> Self {
+        let fonts = Self::new();
+        let f = fonts.clone();
+        std::thread::spawn(move || f.0.lock().unwrap().load());
+        fonts
+    }
+
     /// Without system fonts; only registered ones are used. Useful for reproducible tests.
     pub fn empty() -> Self {
         Self(Arc::new(Mutex::new(State { db: Some(Database::new()), ..Default::default() })))

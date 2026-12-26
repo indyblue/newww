@@ -76,6 +76,8 @@ pub struct Event {
     /// Made by the embedder rather than by a script.
     pub trusted: Cell<bool>,
     pub canceled: Cell<bool>,
+    /// A listener ended with an error.
+    pub failed: Cell<bool>,
     pub stopped: Cell<bool>,
     pub stopped_now: Cell<bool>,
     pub phase: Cell<Phase>,
@@ -85,10 +87,15 @@ pub struct Event {
     time_stamp: f64,
     in_passive: Cell<bool>,
     dispatching: Cell<bool>,
+    /// From `createEvent` and not usable before `initEvent`.
+    pub blank: Cell<bool>,
     path: RefCell<Vec<Object>>,
     values: RefCell<Vec<Value>>,
 }
 impl Event {
+    pub fn is_dispatching(&self) -> bool {
+        self.dispatching.get()
+    }
     /// Attribute of an event subclass, such as `clientX`.
     pub fn field(&self, name: &str) -> Option<Value> {
         let i = self.class.fields.iter().position(|f| f.0 == name)?;
@@ -172,6 +179,10 @@ pub trait EventHooks {
     fn adjust(&self, _path: &[Object], _event: &Object) -> Option<Vec<Seen>> {
         None
     }
+    /// Whether listeners for `ty` on `target` cannot prevent the default unless they ask for it.
+    fn is_passive(&self, _target: &Object, _ty: &str) -> bool {
+        false
+    }
     /// Whether listeners on `from` find `item` in `composedPath()`.
     fn is_visible(&self, _item: &Object, _from: &Object) -> bool {
         true
@@ -189,6 +200,8 @@ struct State {
     hooks: RefCell<Option<Rc<dyn EventHooks>>>,
     target_proto: Object,
     start: Instant,
+    /// `window.event`
+    current: RefCell<Option<Object>>,
 }
 
 fn state(ctx: &mut Context) -> Rc<State> {
@@ -353,7 +366,7 @@ pub fn set_parent(target: &Object, parent: Object) {
 /// Defines `onfoo` accessors on `proto` for the given event types.
 pub fn define_handlers(ctx: &mut Context, proto: &Object, types: &[&str]) {
     for ty in types {
-        let name = format!("on{ty}");
+        let name = format!("on{}", ty.to_ascii_lowercase());
         let get = ctx.new_data_function(&name, 0, |ctx, this, _, data| {
             let (o, ty) = (this_target(ctx, this)?, data.at(0).as_str().map(|s| s.to_string()).unwrap_or_default());
             Ok(handler(ctx, &o, &ty))
@@ -377,7 +390,6 @@ pub fn dispatch(ctx: &mut Context, target: &Object, event: &Object) -> bool {
     let Some(ev) = event.host::<Event>() else { return true };
     let hooks = st.hooks.borrow().clone();
     ev.dispatching.set(true);
-    ev.stopped.set(ev.stopped_now.get());
     set(&ev.target, Some(target.clone()));
     let mut path = vec![target.clone()];
     while let Some(p) = path.last().and_then(|last| last.host::<EventTarget>()?.parent.borrow().clone()) {
@@ -414,6 +426,13 @@ pub fn dispatch(ctx: &mut Context, target: &Object, event: &Object) -> bool {
         invoke(ctx, ev, event, target, storage(&st, target), phase, false);
     }
     show(path.len() - 1);
+    // Nobody outside gets to see what is in a shadow tree.
+    let global = ctx.global();
+    let hidden = |o: &Object| hooks.as_ref().is_some_and(|h| !h.is_visible(o, &global));
+    if ev.target.borrow().as_ref().is_some_and(hidden) {
+        set(&ev.target, None);
+        ev.set_field("relatedTarget", Value::Null);
+    }
     ev.phase.set(Phase::None);
     set(&ev.current_target, None);
     let old = ev.path.take();
@@ -437,30 +456,60 @@ fn invoke(ctx: &mut Context, ev: &Event, event: &Object, target: &Object, store:
     if ev.stopped.get() {
         return;
     }
-    let ty = ev.ty.borrow().clone();
-    let list: Vec<_> = with_listeners(&store, |l| {
-        l.iter().filter(|l| l.capture == capture && l.ty == ty).cloned().collect()
-    })
-    .unwrap_or_default();
-    if list.is_empty() {
-        return;
-    }
+    let mut ty = ev.ty.borrow().clone();
+    let find = |ty: &JsStr| -> Vec<_> {
+        with_listeners(&store, |l| l.iter().filter(|l| l.capture == capture && l.ty == *ty).cloned().collect()).unwrap_or_default()
+    };
+    let mut list = find(&ty);
+    let old_name = ev.trusted.get().then(|| prefixed(&ty)).flatten().filter(|_| list.is_empty());
+    let new_name = old_name.map(|name| {
+        let new = std::mem::replace(&mut ty, JsStr::from(name));
+        *ev.ty.borrow_mut() = ty.clone();
+        list = find(&ty);
+        new
+    });
     ev.phase.set(phase);
-    set(&ev.current_target, Some(target.clone()));
+    let st = state(ctx);
+    if !list.is_empty() {
+        set(&ev.current_target, Some(target.clone()));
+    }
+    let global = ctx.global();
+    let hidden = st.hooks.borrow().as_ref().is_some_and(|h| !h.is_visible(target, &global));
+    let around = st.current.replace((!hidden).then(|| event.clone()));
     for l in list {
         if l.removed.get() {
+            continue;
+        }
+        if l.callback.as_object().is_some_and(Object::is_from_closed_realm) {
             continue;
         }
         if l.once {
             remove(ctx, target, &ty, &l.callback, capture);
         }
         ev.in_passive.set(l.passive);
-        event_loop::enter(ctx, |ctx| call_listener(ctx, ev, event, target, &l));
+        event_loop::enter(ctx, |ctx| call_listener(ctx, ev, event, target, &l).inspect_err(|_| ev.failed.set(true)));
         ev.in_passive.set(false);
         if ev.stopped_now.get() {
             break;
         }
     }
+    set(&st.current, around);
+    if let Some(name) = new_name {
+        *ev.ty.borrow_mut() = name;
+    }
+}
+/// What some events were called before they were standard. Listeners with such a name get them if
+/// there is none with the new one.
+fn prefixed(ty: &JsStr) -> Option<&'static str> {
+    [
+        ("animationend", "webkitAnimationEnd"),
+        ("animationiteration", "webkitAnimationIteration"),
+        ("animationstart", "webkitAnimationStart"),
+        ("transitionend", "webkitTransitionEnd"),
+    ]
+    .into_iter()
+    .find(|(new, _)| ty.eq_str(new))
+    .map(|p| p.1)
 }
 fn call_listener(ctx: &mut Context, ev: &Event, event: &Object, target: &Object, l: &Listener) -> JsResult<()> {
     if !l.handler {
@@ -530,6 +579,7 @@ fn make(ctx: &mut Context, class: Rc<EventClass>, proto: Object, ty: JsStr) -> O
         composed: Cell::default(),
         trusted: Cell::default(),
         canceled: Cell::default(),
+        failed: Cell::default(),
         stopped: Cell::default(),
         stopped_now: Cell::default(),
         phase: Cell::new(Phase::None),
@@ -539,6 +589,7 @@ fn make(ctx: &mut Context, class: Rc<EventClass>, proto: Object, ty: JsStr) -> O
         time_stamp: now(ctx),
         in_passive: Cell::default(),
         dispatching: Cell::default(),
+        blank: Cell::default(),
         path: RefCell::default(),
         values: RefCell::new(values),
     };
@@ -636,14 +687,17 @@ fn this_target(ctx: &mut Context, this: &Value) -> JsResult<Object> {
     }
 }
 
-fn js_options(ctx: &mut Context, v: &Value) -> JsResult<(ListenerOptions, Option<Object>)> {
+fn js_options(ctx: &mut Context, v: &Value, passive: bool) -> JsResult<(ListenerOptions, Option<Object>)> {
     let Value::Object(o) = v else {
-        return Ok((ListenerOptions { capture: v.truthy(), ..Default::default() }, None));
+        return Ok((ListenerOptions { capture: v.truthy(), once: false, passive }, None));
     };
     let opts = ListenerOptions {
         capture: ctx.get(o, "capture")?.truthy(),
         once: ctx.get(o, "once")?.truthy(),
-        passive: ctx.get(o, "passive")?.truthy(),
+        passive: match ctx.get(o, "passive")? {
+            Value::Undefined => passive,
+            v => v.truthy(),
+        },
     };
     let signal = match ctx.get(o, "signal")? {
         Value::Undefined => None,
@@ -655,7 +709,8 @@ fn js_options(ctx: &mut Context, v: &Value) -> JsResult<(ListenerOptions, Option
 fn add_event_listener(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let target = this_target(ctx, this)?;
     let ty = ctx.to_string(args.at(0))?;
-    let (opts, signal) = js_options(ctx, args.at(2))?;
+    let passive = state(ctx).hooks.borrow().as_ref().is_some_and(|h| h.is_passive(&target, &ty.to_string()));
+    let (opts, signal) = js_options(ctx, args.at(2), passive)?;
     if !args.at(1).is_object() {
         if args.at(1).is_nullish() {
             return Ok(Value::Undefined);
@@ -690,10 +745,10 @@ fn remove_event_listener(ctx: &mut Context, this: &Value, args: &[Value]) -> JsR
 }
 fn dispatch_event(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let target = this_target(ctx, this)?;
-    let ready = args.at(0).as_object().filter(|o| o.host::<Event>().is_some_and(|e| !e.dispatching.get()));
+    let ready = args.at(0).as_object().filter(|o| o.host::<Event>().is_some_and(|e| !e.dispatching.get() && !e.blank.get()));
     let Some(e) = ready else {
         if args.at(0).as_object().is_some_and(|o| o.host::<Event>().is_some()) {
-            return Err(crate::util::dom_exception(ctx, "InvalidStateError", "The event is already being dispatched."));
+            return Err(crate::util::dom_exception(ctx, "InvalidStateError", "The event is already being dispatched, or not initialized."));
         }
         return Err(ctx.type_error("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'"));
     };
@@ -712,6 +767,11 @@ pub fn install_global(ctx: &mut Context) {
         ("removeEventListener", 2, remove_event_listener),
         ("dispatchEvent", 1, dispatch_event),
     ]);
+    ctx.accessor(&g, "event", Some(|ctx, _, _| Ok(state(ctx).current.borrow().as_ref().map_or(Value::Undefined, Value::from))), Some(|ctx, _, args| {
+        // A script may have a variable of this name.
+        ctx.def(&ctx.global(), "event", args.at(0).clone(), nw_js::ALL);
+        Ok(Value::Undefined)
+    }), CONFIG | ENUMERABLE);
     define_handlers(ctx, &g, &["error", "unhandledrejection", "message", "messageerror"]);
 }
 
@@ -726,6 +786,7 @@ pub(crate) fn install(ctx: &mut Context) {
         hooks: RefCell::default(),
         target_proto: target_proto.clone(),
         start: Instant::now(),
+        current: RefCell::default(),
     });
     ctx.set_data(st.clone());
     let ctor = ctx.new_ctor("EventTarget", 0, |ctx, _, nt| {
@@ -794,10 +855,17 @@ pub(crate) fn install(ctx: &mut Context) {
             Ok(ctx.new_array(path).into())
         }),
         ("initEvent", 1, |ctx, this, args| {
+            if args.is_empty() {
+                return Err(ctx.type_error("Failed to execute 'initEvent' on 'Event': 1 argument required"));
+            }
             let ty = ctx.to_string(args.at(0))?;
             event_do(ctx, this, |ev| {
                 if !ev.dispatching.get() {
                     *ev.ty.borrow_mut() = ty;
+                    set(&ev.target, None);
+                    for flag in [&ev.blank, &ev.trusted, &ev.stopped, &ev.stopped_now] {
+                        flag.set(false);
+                    }
                     ev.bubbles.set(args.at(1).truthy());
                     ev.cancelable.set(args.at(2).truthy());
                     ev.canceled.set(false);
@@ -815,7 +883,9 @@ pub(crate) fn install(ctx: &mut Context) {
     let p = define_event_class(ctx, "CustomEvent", "Event", &[("detail", Null)]);
     ctx.method(&p, "initCustomEvent", 1, |ctx, this, args| {
         ctx.invoke(this, "initEvent", args)?;
-        event_do(ctx, this, |ev| ev.set_field("detail", args.at(3).clone()))
+        event_do(ctx, this, |ev| if !ev.dispatching.get() {
+            ev.set_field("detail", args.get(3).cloned().unwrap_or(Value::Null))
+        })
     });
     define_event_class(ctx, "MessageEvent", "Event", &[
         ("data", Null), ("origin", Str("")), ("lastEventId", Str("")), ("source", Null), ("ports", Null),

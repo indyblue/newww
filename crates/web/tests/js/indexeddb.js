@@ -128,6 +128,26 @@ test('IndexedDB: transactions', async () => {
   db.close();
 });
 
+test('IndexedDB: an exception in a listener aborts', async () => {
+  const seen = [], report = e => { seen.push(e.error.message); e.preventDefault(); };
+  addEventListener('error', report);
+  const db = await open('throws', 1, db => db.createObjectStore('s'));
+  const read = () => result(db.transaction('s').objectStore('s').count());
+  let tx = db.transaction('s', 'readwrite');
+  tx.objectStore('s').put(1, 1).onsuccess = () => { throw new Error('success'); };
+  eq([await over(tx), await read()], ['abort AbortError', 0]);
+  tx = db.transaction('s', 'readwrite');
+  tx.objectStore('s').add(1, 1);
+  tx.objectStore('s').add(1, 1).onerror = e => { e.preventDefault(); throw new Error('error'); };
+  eq([await over(tx), await read()], ['abort AbortError', 0]);
+  db.close();
+  eq(await name(open('throws', 2, db => { db.createObjectStore('t'); throw new Error('upgrade'); })), 'AbortError');
+  const again = await open('throws');
+  eq([again.version, [...again.objectStoreNames]], [1, ['s']]);
+  eq(seen, ['success', 'error', 'upgrade']);
+  removeEventListener('error', report);
+});
+
 test('IndexedDB: upgrades wait for others', async () => {
   const first = await open('up', 1, db => { const s = db.createObjectStore('s'); s.put({ v: 1 }, 1); s.put({ v: 1 }, 2); });
   const log = [];

@@ -14,9 +14,9 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
-pub(crate) fn init(ctx: &mut Context) {
+pub(super) fn create(ctx: &mut Context) -> Object {
     let intl = ctx.new_object();
-    ctx.def(&ctx.global(), "Intl", &intl, HIDDEN);
+    ctx.realm.set_intr(I::Intl, &intl);
     ctx.def(&intl, Sym::ToStringTag, "Intl", CONFIG);
     ctx.method(&intl, "getCanonicalLocales", 1, |ctx, _, a| {
         let l = locale_list(ctx, a.at(0))?;
@@ -287,6 +287,7 @@ pub(crate) fn init(ctx: &mut Context) {
         Ok(ctx.iter_result(s.get(ctx, i), false).into())
     });
     ctx.def(&it, Sym::ToStringTag, "Segmenter String Iterator", CONFIG);
+    intl
 }
 
 // ---------------------------------------------------------------- shared helpers

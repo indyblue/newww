@@ -125,6 +125,10 @@ impl Document {
         self.alloc(NodeKind::Comment(text.to_owned()))
     }
 
+    pub fn create_instruction(&mut self, target: &str, data: &str) -> NodeId {
+        self.alloc(NodeKind::Instruction(target.to_owned(), data.to_owned()))
+    }
+
     pub fn create_fragment(&mut self) -> NodeId {
         self.alloc(NodeKind::Fragment { host: None })
     }
@@ -540,6 +544,10 @@ impl Document {
                 let t = t.clone();
                 self.create_comment(&t)
             }
+            NodeKind::Instruction(target, data) => {
+                let kind = NodeKind::Instruction(target.clone(), data.clone());
+                self.alloc(kind)
+            }
             NodeKind::Element(e) => {
                 let (name, attrs, form, content) = (e.name.clone(), e.attrs.clone(), e.form.clone(), e.template_content);
                 let shadow = e.shadow.and_then(|r| Some((r, self.as_shadow(r)?.options))).filter(|s| s.1.clonable);
@@ -593,6 +601,7 @@ impl Document {
             NodeKind::Fragment { .. } | NodeKind::Shadow(_) => self.create_fragment(),
             NodeKind::Text(t) => self.create_text(t),
             NodeKind::Comment(t) => self.create_comment(t),
+            NodeKind::Instruction(target, data) => self.create_instruction(target, data),
         };
         for c in other.children(id) {
             let c = self.import_from(other, c);
@@ -636,19 +645,19 @@ impl Document {
     // -----------------------------------------------------------------------------------------
     // Text
 
-    /// Data of a text or comment node.
+    /// Data of a text or comment node or a processing instruction.
     pub fn text(&self, id: NodeId) -> Option<&str> {
         match &self.node(id).kind {
-            NodeKind::Text(t) | NodeKind::Comment(t) => Some(t),
+            NodeKind::Text(t) | NodeKind::Comment(t) | NodeKind::Instruction(_, t) => Some(t),
             _ => None,
         }
     }
 
-    /// Set the data of a text or comment node.
+    /// Set what [`Document::text`] gives.
     pub fn set_text(&mut self, id: NodeId, text: &str) {
         let node = self.node_mut(id);
         let is_text = node.is_text();
-        let (NodeKind::Text(t) | NodeKind::Comment(t)) = &mut node.kind else { return };
+        let (NodeKind::Text(t) | NodeKind::Comment(t) | NodeKind::Instruction(_, t)) = &mut node.kind else { return };
         let old_value = std::mem::replace(t, text.to_owned());
         let emptiness_changed = old_value.is_empty() != text.is_empty();
         let changed = old_value != text;
@@ -666,14 +675,14 @@ impl Document {
     /// `textContent`. Empty for documents and doctypes.
     pub fn text_content(&self, id: NodeId) -> String {
         match &self.node(id).kind {
-            NodeKind::Text(t) | NodeKind::Comment(t) => t.clone(),
+            NodeKind::Text(t) | NodeKind::Comment(t) | NodeKind::Instruction(_, t) => t.clone(),
             _ => self.descendants(id).filter_map(|n| self.node(n).as_text()).collect(),
         }
     }
 
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
         match self.node(id).kind {
-            NodeKind::Text(_) | NodeKind::Comment(_) => self.set_text(id, text),
+            NodeKind::Text(_) | NodeKind::Comment(_) | NodeKind::Instruction(..) => self.set_text(id, text),
             NodeKind::Element(_) | NodeKind::Fragment { .. } | NodeKind::Shadow(_) => {
                 let child = (!text.is_empty()).then(|| self.create_text(text));
                 self.replace_children(id, child);

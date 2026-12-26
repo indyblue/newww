@@ -67,6 +67,8 @@ pub enum NodeKind {
     Element(Box<Element>),
     Text(String),
     Comment(String),
+    /// Target and data of a processing instruction. Only in XML, or made by scripts.
+    Instruction(String, String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

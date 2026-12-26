@@ -286,10 +286,9 @@ function allBytes(v) {
   if (!isBytes(v) || (v.buffer && !v.BYTES_PER_ELEMENT)) throw invalidArgType('input', ['ArrayBuffer', 'Buffer', 'TypedArray'], v);
   return v.byteLength ? new Uint8Array(v.buffer ?? v, v.byteOffset, v.byteLength) : new Uint8Array(0);
 }
-const { Blob, File, resolveObjectURL } = require('internal/blob');
 function SlowBuffer(size) { return Buffer.allocUnsafe(size); }
 module.exports = {
-  Buffer, SlowBuffer, Blob, File, resolveObjectURL, atob, btoa,
+  Buffer, SlowBuffer, atob, btoa,
   get INSPECT_MAX_BYTES() { return inspectMax; },
   set INSPECT_MAX_BYTES(v) { checkNumber(v, 'INSPECT_MAX_BYTES', 0); inspectMax = v; },
   kMaxLength: MAX, kStringMaxLength: MAX_STRING, constants: { MAX_LENGTH: MAX, MAX_STRING_LENGTH: MAX_STRING },
@@ -298,3 +297,4 @@ module.exports = {
   isLatin1(s) { if (typeof s !== 'string') throw invalidArgType('input', 'string', s); return !/[^\0-\xff]/.test(s); },
   transcode: (b, from, to) => Buffer.from(b.toString(from), to),
 };
+for (const name of ['Blob', 'File', 'resolveObjectURL']) require('internal/lazy')(module.exports, name, () => require('internal/blob')[name]);

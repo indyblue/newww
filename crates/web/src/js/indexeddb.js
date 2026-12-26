@@ -13,7 +13,8 @@ const usable = native.listen((what, id, a, b) => {
   } else if (what === 'turn' || what === 'closed') requests.get(id)?.[what]?.();
   else {
     const tx = transactions.get(id);
-    if (tx) step(tx);
+    if (tx) tx[S].active = false;
+    if (tx && what !== 'idle') step(tx);
   }
 });
 
@@ -129,21 +130,30 @@ class IDBRequest extends EventTarget {
 }
 class IDBOpenDBRequest extends IDBRequest {}
 
-/** Fires the event for how a request ended. False if its error is to abort the transaction. */
+/** Dispatches an event. Returns why the transaction is to be aborted, if a listener failed. The
+ * transaction stays active until its next step, as promise callbacks run after this. */
+function tell(target, event) {
+  const tx = target[S].tx?.[S];
+  if (tx) tx.active = !tx.over;
+  target.dispatchEvent(event);
+  return native.failed(event) ? fail('AbortError', 'A listener ended with an exception.') : undefined;
+}
+/** Fires the event for how a request ended. Returns why the transaction is to be aborted, if so. */
 function settle(request, result, error) {
   Object.assign(request[S], { done: true, result: error ? undefined : result, error: error ?? null });
-  if (!error) return request.dispatchEvent(new Event('success'));
-  return !request.dispatchEvent(new Event('error', { bubbles: true, cancelable: true }));
+  const event = error ? new Event('error', { bubbles: true, cancelable: true }) : new Event('success');
+  return tell(request, event) ?? (event.defaultPrevented ? undefined : error);
 }
 
 // ---------------------------------------------------------------- transactions
 
+/** New requests are only taken while a transaction is active: in the task that made it, and in listeners of its requests. */
 class IDBTransaction extends EventTarget {
   constructor(token, db, names, mode, durability, begin) {
     super();
     const upgrade = mode === 'versionchange';
     const id = native.begin(db.name, upgrade ? undefined : names, mode !== 'readonly');
-    state(this, token, { id, db, names, mode, durability, begin, queue: [], stores: new Map(), error: null, ending: false, over: false });
+    state(this, token, { id, db, names, mode, durability, begin, queue: [], stores: new Map(), error: null, active: true, over: false });
     native.parent(this, db);
     db[S].live.add(this);
     transactions.set(id, this);
@@ -161,7 +171,8 @@ class IDBTransaction extends EventTarget {
     return t.stores.get(info);
   }
   commit() {
-    if (this[S].over || this[S].ending) throw fail('InvalidStateError', 'The transaction has finished.');
+    if (!this[S].active) throw fail('InvalidStateError', 'The transaction is not active.');
+    this[S].active = false;
     this[S].ending = true;
   }
   abort() {
@@ -177,7 +188,9 @@ function step(tx) {
     native.step(t.id);
     const { begin } = t;
     t.begin = null;
-    return begin();
+    const why = begin();
+    if (why && !t.over) abort(tx, why);
+    return;
   }
   while (t.queue.length) {
     const { request, op } = t.queue.shift();
@@ -192,10 +205,11 @@ function step(tx) {
       continue;
     }
     native.step(t.id);
-    if (!settle(request, result, error) && error && !t.over) abort(tx, error);
+    const why = settle(request, result, error);
+    if (why && !t.over) abort(tx, why);
     return;
   }
-  const why = native.end(t.id, true);
+  const why = native.end(t.id, true, t.durability === 'strict');
   if (why !== undefined) t.error = fail('QuotaExceededError', `The database could not be written: ${why}`);
   t.over = true;
   end(tx);
@@ -203,6 +217,7 @@ function step(tx) {
 function abort(tx, error) {
   const t = tx[S];
   t.over = true;
+  t.active = false;
   t.aborted = true;
   t.error = error;
   native.end(t.id, false);
@@ -222,7 +237,7 @@ function end(tx) {
 }
 /** Puts something into the line of a transaction. */
 function ask(source, tx, op, request = new IDBRequest(secret, source, tx)) {
-  if (tx[S].over || tx[S].ending) throw inactive();
+  if (!tx[S].active) throw inactive();
   tx[S].queue.push({ request, op });
   return request;
 }
@@ -230,12 +245,12 @@ function ask(source, tx, op, request = new IDBRequest(secret, source, tx)) {
 // ---------------------------------------------------------------- stores and indexes
 
 function writable(tx) {
-  if (tx[S].over || tx[S].ending) throw inactive();
+  if (!tx[S].active) throw inactive();
   if (tx[S].mode === 'readonly') throw fail('ReadOnlyError', 'The transaction is read-only.');
 }
 function upgrading(tx) {
   if (tx[S].mode !== 'versionchange') throw fail('InvalidStateError', 'The database is not running a version change transaction.');
-  if (tx[S].over) throw inactive();
+  if (!tx[S].active) throw inactive();
 }
 /** What stores and indexes have in common. */
 class Source {
@@ -259,7 +274,7 @@ Object.defineProperty(Source.prototype, '_scan', { enumerable: false });
 function known(source) {
   const s = source[S];
   if (s.gone()) throw fail('InvalidStateError', 'It has been deleted.');
-  if (s.tx[S].over) throw inactive();
+  if (!s.tx[S].active) throw inactive();
   return s;
 }
 /** The names of a store and its index as they are now. They may change before a request is up. */
@@ -440,7 +455,7 @@ class IDBCursorWithValue extends IDBCursor {
 }
 function ready(cursor) {
   const c = cursor[S];
-  if (known(c.source).tx[S].ending) throw inactive();
+  known(c.source);
   if (!c.got) throw fail('InvalidStateError', 'The cursor is being iterated or has iterated past its end.');
   return c;
 }
@@ -575,7 +590,7 @@ class IDBFactory {
           native.setVersion(tx[S].id, to);
           d.version = to;
           Object.assign(r, { done: true, result: db });
-          request.dispatchEvent(new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old, newVersion: to }));
+          return tell(request, new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old, newVersion: to }));
         });
         tx[S].after = failed => {
           r.tx = d.upgrade = null;

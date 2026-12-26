@@ -70,6 +70,9 @@ pub(crate) fn render_over(list: &DisplayList, canvas: &mut Canvas) {
     render_in(list, canvas, 1.0, None, false);
 }
 
+/// Asking the system reads a dozen files.
+static THREADS: LazyLock<usize> = LazyLock::new(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(12));
+
 fn render_in(list: &DisplayList, canvas: &mut Canvas, scale: f32, damage: Option<IRect>, clear: bool) {
     let area = damage.unwrap_or(canvas.rect()).intersect(&canvas.rect());
     if area.is_empty() {
@@ -93,7 +96,7 @@ fn render_in(list: &DisplayList, canvas: &mut Canvas, scale: f32, damage: Option
         }
     }
     let w = canvas.w as usize;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(12);
+    let threads = *THREADS;
     let bands = if area.area() < 200_000 { 1 } else { (area.h() / 32).clamp(1, threads as i32 * 3) };
     let band_h = (area.h() as usize).div_ceil(bands as usize);
     let rows = &mut canvas.data[area.y0 as usize * w..area.y1 as usize * w];

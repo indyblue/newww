@@ -136,14 +136,7 @@ pub fn of_rule(s: &Rc<Shared>, sheet: SheetId, path: Vec<usize>) -> Object {
 fn get_computed_style(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, args.at(0))?;
     let pseudo = if args.at(1).is_nullish() { None } else { Some(string(ctx, &args[1])?) };
-    let pseudo = match pseudo.as_deref().map(|p| p.trim_start_matches(':')) {
-        Some("before") => Some(PseudoElement::Before),
-        Some("after") => Some(PseudoElement::After),
-        Some("placeholder") => Some(PseudoElement::Placeholder),
-        Some("marker") => Some(PseudoElement::Marker),
-        Some("selection") => Some(PseudoElement::Selection),
-        _ => None,
-    };
+    let pseudo = pseudo.and_then(|p| PseudoElement::from_name(&p));
     Ok(new(&h.s, Source::Computed(args[0].as_object().unwrap().clone(), pseudo)).into())
 }
 

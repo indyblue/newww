@@ -2,7 +2,7 @@
 
 use crate::bind::*;
 use crate::loader::{Modules, Reader};
-use crate::page::ConsoleLevel;
+use crate::page::{ConsoleLevel, WorkerPreload};
 use crate::shared::Shared;
 use nw_js::{Args, Context, Host, I, Value};
 use nw_node::event_loop::{EventLoop, LoopHandle, Uncaught, enter};
@@ -29,9 +29,9 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         enter(ctx, |ctx| ctx.call(&on_error, &U, &[js_str(&text), js_str(&file), line.into(), col.into()]).map(drop));
     });
     let page = l.handle();
-    let agent = match ctx.data::<Shared>() {
-        Some(s) => s.hooks.user_agent(),
-        None => ctx.data::<Agent>().map(|a| a.0.clone()).unwrap_or_default(),
+    let (agent, preload) = match ctx.data::<Shared>() {
+        Some(s) => (s.hooks.user_agent(), s.hooks.worker_preload),
+        None => ctx.data::<Inherited>().map(|i| (i.0.clone(), i.1)).unwrap_or_default(),
     };
     let databases = ctx.data::<crate::indexeddb::Place>().and_then(|p| p.0.clone());
     let fonts = crate::canvas::fonts_to_share(ctx);
@@ -45,7 +45,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         web_api::install(ctx);
         nw_node::events::install_global(ctx);
         crate::canvas::setup_worker(ctx, fonts.clone());
-        ctx.set_data(Rc::new(Agent(agent.clone())));
+        ctx.set_data(Rc::new(Inherited(agent.clone(), preload)));
         ctx.set_data(Rc::new(crate::indexeddb::Place(databases.clone())));
         let to = page.clone();
         web_api::set_console_hook(ctx, move |_, level, text| console(&to, level, text.to_owned()));
@@ -84,6 +84,9 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         if let Some(fallback) = ctx.loader.take() {
             ctx.loader = Some(Rc::new(Modules { page: None, base: url.clone(), fallback }));
         }
+        if let Some(f) = preload {
+            f(ctx, page.clone());
+        }
         crate::script::globals(ctx, &["animate", "fonts", "platform", "shadow", "socket", "svg", "xpath"]);
         enter(ctx, |ctx| {
             let port = message.deserialize(ctx)?.0;
@@ -102,5 +105,5 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     }
 }
 
-/// `navigator.userAgent` in workers, for the ones they start.
-struct Agent(String);
+/// `navigator.userAgent` and [`crate::Options::worker_preload`], for the workers a worker starts.
+struct Inherited(String, Option<WorkerPreload>);

@@ -1,11 +1,12 @@
 // The `newww` module of the main process (also available as `electron`).
 'use strict';
 
+// First, because it starts the UI thread, which connects to the display while the rest here loads.
+const ui = native('ui');
 const EventEmitter = require('events');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const ui = native('ui');
 const { protocol, net, load, preloads } = require('newww/net');
 process._become('browser');
 
@@ -154,6 +155,8 @@ class App extends EventEmitter {
   setAppUserModelId() {}
 }
 
+/** Options for `loadURL` from what a form sends, if there is something. */
+const posted = (type, bytes) => type && { extraHeaders: `Content-Type: ${type}`, postData: [{ type: 'rawData', bytes }] };
 function emitCancelable(target, name, ...args) {
   const event = {
     defaultPrevented: false,
@@ -454,8 +457,8 @@ class WebContents extends EventEmitter {
       case 'loaded': {
         this.#url = args[0];
         const loads = this.#loads.splice(0);
-        this.emit('did-frame-navigate', {}, args[0], args[1], require('http').STATUS_CODES[args[1]] ?? '', true, this.id, 1);
-        this.emit('did-navigate', {}, args[0], args[1], require('http').STATUS_CODES[args[1]] ?? '');
+        this.emit('did-frame-navigate', {}, args[0], args[1], require('internal/status_codes')[args[1]] ?? '', true, this.id, 1);
+        this.emit('did-navigate', {}, args[0], args[1], require('internal/status_codes')[args[1]] ?? '');
         this.emit('dom-ready', {});
         this.emit('did-frame-finish-load', {}, true, this.id, 1);
         this.emit('did-finish-load', {});
@@ -553,19 +556,23 @@ class WebContents extends EventEmitter {
         break;
       case 'navigate':
         if (emitCancelable(this, 'will-navigate', args[0])) {
-          const [url, type, bytes] = args;
-          this.loadURL(url, type && { extraHeaders: `Content-Type: ${type}`, postData: [{ type: 'rawData', bytes }] }).catch(() => {});
+          const [url, ...post] = args;
+          this.loadURL(url, posted(...post)).catch(() => {});
         }
         break;
       case 'open': {
-        const answer = this.#openHandler?.({ url: args[0], frameName: args[1] }) ?? { action: 'allow' };
+        const [url, frameName, ...post] = args;
+        const load = posted(...post);
+        const postBody = load && { contentType: post[0], data: load.postData };
+        const answer = this.#openHandler?.({ url, frameName, postBody }) ?? { action: 'allow' };
         if (answer.action !== 'allow') break;
-        if (/^(https?|mailto):/.test(args[0])) shell.openExternal(args[0]);
+        // The browser of the system cannot take what a form sends.
+        if (/^(https?|mailto):/.test(url) && !load) shell.openExternal(url);
         else {
           const options = answer.overrideBrowserWindowOptions ?? {};
           const win = new BrowserWindow(options);
-          this.emit('did-create-window', win, { url: args[0], frameName: args[1], options, disposition: 'new-window' });
-          win.loadURL(args[0]).catch(() => {});
+          this.emit('did-create-window', win, { url, frameName, options, postBody, disposition: 'new-window' });
+          win.loadURL(url, load).catch(() => {});
         }
         break;
       }
@@ -1469,4 +1476,7 @@ for (const [file, names] of Object.entries({
   views: ['View', 'WebContentsView', 'BrowserView'],
   stubs: ['crashReporter', 'autoUpdater', 'systemPreferences', 'desktopCapturer', 'netLog', 'contentTracing'],
 })) for (const name of names) Object.defineProperty(module.exports, name, { get: () => require('newww/' + file)[name], enumerable: true });
-require('newww/remote').serve(ipcMain, module.exports);
+ipcMain.once('newww:remote', (...message) => {
+  require('newww/remote').serve(ipcMain, module.exports);
+  ipcMain.emit('newww:remote', ...message);
+});

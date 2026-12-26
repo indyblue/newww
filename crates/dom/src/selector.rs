@@ -203,6 +203,9 @@ const PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[
 impl PseudoElement {
     pub fn from_name(name: &str) -> Option<Self> {
         let name = name.trim_start_matches(':');
+        if let Some(name) = name.strip_prefix("highlight(").and_then(|n| n.strip_suffix(')')) {
+            return Some(Self::highlight(name));
+        }
         PSEUDO_ELEMENTS.iter().find(|(n, _)| name.eq_ignore_ascii_case(n)).map(|(_, p)| *p)
     }
 }
@@ -218,6 +221,11 @@ impl selectors::parser::PseudoElement for PseudoElement {
 
 impl ToCss for PseudoElement {
     fn to_css<W: Write>(&self, dest: &mut W) -> fmt::Result {
+        if let Self::Highlight(i) = self {
+            dest.write_str("::highlight(")?;
+            cssparser::serialize_identifier(&Self::highlight_name(*i), dest)?;
+            return dest.write_char(')');
+        }
         let name = PSEUDO_ELEMENTS.iter().find(|(_, p)| p == self).map_or("-webkit-unknown", |(n, _)| n);
         write!(dest, "::{name}")
     }
@@ -266,6 +274,12 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
         }
         if name.eq_ignore_ascii_case("dir") {
             return Ok(PseudoClass::Dir(p.expect_ident()?.eq_ignore_ascii_case("rtl")));
+        }
+        Err(ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))
+    }
+    fn parse_functional_pseudo_element(&self, name: &str, p: &mut Parser<'i>) -> Result<PseudoElement, ParseError<Self::Error>> {
+        if name.eq_ignore_ascii_case("highlight") {
+            return Ok(PseudoElement::highlight(p.expect_ident()?));
         }
         Err(ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))
     }
