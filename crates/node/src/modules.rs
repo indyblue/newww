@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -42,6 +43,8 @@ struct Package {
 #[derive(Default)]
 pub struct Modules {
     packages: RefCell<HashMap<PathBuf, Option<Rc<Package>>>>,
+    /// `process.env.NODE_ENV` for packages in pages without `process`; empty for development.
+    pub node_env: RefCell<String>,
     /// Conditions besides `node`, `import`/`require` and `default`.
     pub conditions: RefCell<Vec<String>>,
 }
@@ -53,6 +56,32 @@ pub fn modules(ctx: &mut Context) -> Rc<Modules> {
     let m = Rc::new(Modules::default());
     ctx.set_data(m.clone());
     m
+}
+
+/// Turns TypeScript or JSX, told apart by the file name, into JavaScript.
+pub type Transpiler = fn(path: &str, source: &str) -> Result<String, String>;
+static TRANSPILER: OnceLock<Transpiler> = OnceLock::new();
+/// Makes `.ts`, `.tsx`, `.jsx`, `.mts` and `.cts` files loadable, in the whole process.
+pub fn set_transpiler(f: Transpiler) {
+    let _ = TRANSPILER.set(f);
+}
+
+/// Reads a script, translated to JavaScript if it is written in something else.
+pub fn read_source(ctx: &mut Context, path: &str) -> JsResult<Vec<u8>> {
+    let src = std::fs::read(path).map_err(|e| crate::util::io_error(ctx, &e, "open", Some(path)))?;
+    if !Path::new(path).extension().is_some_and(|e| TYPED.iter().any(|t| e == *t)) {
+        return Ok(src);
+    }
+    let Some(f) = TRANSPILER.get() else {
+        let msg = format!("Cannot load {path}: built without TypeScript and JSX (cargo feature `typescript`)");
+        return Err(coded_error(ctx, "ERR_UNKNOWN_FILE_EXTENSION", &msg));
+    };
+    f(path, &String::from_utf8_lossy(&src)).map(String::into_bytes).map_err(|e| ctx.new_error(nw_js::I::SyntaxErrorP, &e).into())
+}
+
+pub fn node_env(ctx: &mut Context) -> String {
+    let e = modules(ctx).node_env.borrow().clone();
+    if e.is_empty() { "development".into() } else { e }
 }
 
 /// Resolves `.` and `..` without touching the file system.
@@ -121,18 +150,33 @@ fn scope(ctx: &mut Context, dir: &Path) -> JsResult<Option<Rc<Package>>> {
 }
 
 const EXTENSIONS: [&str; 4] = ["js", "json", "cjs", "mjs"];
+const TYPED: [&str; 5] = ["ts", "tsx", "jsx", "mts", "cts"];
 
 fn as_file(p: &Path) -> Option<PathBuf> {
     if p.is_file() {
         return Some(p.into());
     }
-    EXTENSIONS.iter().find_map(|e| {
-        let mut s = p.as_os_str().to_owned();
-        s.push(".");
-        s.push(e);
-        let f = PathBuf::from(s);
-        f.is_file().then_some(f)
-    })
+    let with = |list: &[&str]| {
+        list.iter().find_map(|e| {
+            let mut s = p.as_os_str().to_owned();
+            s.push(".");
+            s.push(e);
+            let f = PathBuf::from(s);
+            f.is_file().then_some(f)
+        })
+    };
+    let found = with(&EXTENSIONS);
+    if found.is_some() || TRANSPILER.get().is_none() {
+        return found;
+    }
+    // TypeScript files import `./x.js` and mean `./x.ts`.
+    let twin = || p.extension().filter(|e| *e == "js").and_then(|_| ["ts", "tsx"].iter().map(|e| p.with_extension(e)).find(|f| f.is_file()));
+    with(&TYPED).or_else(twin)
+}
+/// The file meant by a path without extension, or its folder's index file, as bundlers do it.
+pub fn find_file(path: &str) -> Option<String> {
+    let p = Path::new(path);
+    as_file(p).or_else(|| as_file(&p.join("index"))).map(|f| text(&f))
 }
 fn as_directory(ctx: &mut Context, p: &Path) -> JsResult<Option<PathBuf>> {
     if !p.is_dir() {
@@ -360,8 +404,8 @@ pub fn resolve(ctx: &mut Context, spec: &str, parent: &str, kind: Kind) -> JsRes
 pub fn format(ctx: &mut Context, path: &str, src: &[u8]) -> JsResult<Format> {
     let p = Path::new(path);
     match p.extension().and_then(|e| e.to_str()) {
-        Some("mjs") => return Ok(Format::Esm),
-        Some("cjs") => return Ok(Format::CommonJs),
+        Some("mjs" | "mts") => return Ok(Format::Esm),
+        Some("cjs" | "cts") => return Ok(Format::CommonJs),
         Some("json") => return Ok(Format::Json),
         Some("node") => return Ok(Format::Addon),
         _ => {}
@@ -385,8 +429,11 @@ fn looks_like_esm(src: &[u8]) -> bool {
 
 /// Compiles CommonJS source to its wrapper function.
 fn compile(ctx: &mut Context, src: &[u8], name: &str) -> JsResult<Object> {
-    let params = ["exports", "require", "module", "__filename", "__dirname"];
-    ctx.compile_function(&params, &without_shebang(src), name)
+    let params = ["exports", "require", "module", "__filename", "__dirname", "process"];
+    // Packages in pages expect a bundler to have dealt with `process`: they get a small one.
+    let g = ctx.global();
+    let params = if ctx.has_own(&g, "process")? { &params[..5] } else { &params[..] };
+    ctx.compile_function(params, &without_shebang(src), name)
 }
 /// Turns a `#!` line into a comment.
 pub fn without_shebang(src: &[u8]) -> Vec<u8> {
@@ -412,7 +459,7 @@ impl ModuleLoader for Loader {
             return data_module(ctx, name);
         }
         let path = name.split(['?', '#']).next().unwrap_or(name);
-        let src = std::fs::read(path).map_err(|e| crate::util::io_error(ctx, &e, "open", Some(path)))?;
+        let src = read_source(ctx, path)?;
         let ty = attributes.first().map(|a| a.1.to_string());
         if ty.as_deref() == Some("json") {
             return Ok(ModuleSource::Json(src));
@@ -488,6 +535,10 @@ fn data_module(ctx: &mut Context, url: &str) -> JsResult<ModuleSource> {
     }
 }
 
+/// The module loader, for use inside another one.
+pub fn loader() -> Rc<dyn ModuleLoader> {
+    Rc::new(Loader)
+}
 /// Makes `import` work in this context. Also used by `require`.
 pub fn install(ctx: &mut Context) {
     ctx.loader = Some(Rc::new(Loader));
@@ -521,7 +572,7 @@ pub fn run_main(ctx: &mut Context, file: &str) -> JsResult<()> {
     let path = resolve(ctx, &spec, &text(&cwd.join("[main]")), Kind::Require).map_err(|_| {
         coded_error(ctx, "MODULE_NOT_FOUND", &format!("Cannot find module '{}'", text(&normalize(&cwd.join(file)))))
     })?;
-    let src = std::fs::read(&path).map_err(|e| crate::util::io_error(ctx, &e, "open", Some(&path)))?;
+    let src = read_source(ctx, &path)?;
     if format(ctx, &path, &src)? == Format::Esm {
         let p = ctx.import_module(&path, &path)?;
         // Without a reaction, a failure would count as an unhandled rejection of `p`, which
@@ -570,11 +621,10 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         }),
         ("readFile", 1, |ctx, _, args| {
             let path = string_arg(ctx, args.at(0))?;
-            match std::fs::read(&path) {
-                Ok(b) => Ok(crate::encoding::utf8_to_js(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).into()),
-                Err(e) => Err(crate::util::io_error(ctx, &e, "open", Some(&path))),
-            }
+            let b = read_source(ctx, &path)?;
+            Ok(crate::encoding::utf8_to_js(b.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&b)).into())
         }),
+        ("nodeEnv", 0, |ctx, _, _| Ok(node_env(ctx).into())),
         ("cwd", 0, |_, _, _| Ok(text(&std::env::current_dir().unwrap_or_default()).into())),
     ]))
 }

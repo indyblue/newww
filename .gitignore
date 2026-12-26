@@ -2,3 +2,4 @@
 /target-*
 /refs
 *.log
+node_modules

@@ -93,9 +93,14 @@ Module.prototype.require = function (id) {
   if (id === '') throw invalidArgValue('id', id, 'must be a non-empty string');
   return Module._load(id, this, false);
 };
+// What packages in pages see as `process` when the page has none.
+const pageProcess = {
+  env: { NODE_ENV: m.nodeEnv() }, browser: true, platform: 'browser', argv: [], version: '', versions: {},
+  cwd: () => '/', nextTick: (f, ...args) => queueMicrotask(() => f(...args)),
+};
 Module.prototype._compile = function (content, filename) {
   const f = m.compile(content, filename);
-  return Reflect.apply(f, this.exports, [this.exports, makeRequire(this), this, filename, path.dirname(filename)]);
+  return Reflect.apply(f, this.exports, [this.exports, makeRequire(this), this, filename, path.dirname(filename), pageProcess]);
 };
 Module._extensions = {
   __proto__: null,
