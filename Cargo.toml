@@ -9,6 +9,7 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+nw-audio = { path = "crates/audio" }
 nw-regexp = { path = "crates/regexp" }
 nw-syntax = { path = "crates/syntax" }
 nw-js = { path = "crates/js" }
