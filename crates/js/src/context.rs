@@ -574,6 +574,11 @@ impl Context {
     pub fn is_terminated(&self) -> bool {
         self.terminated
     }
+    /// Stops all running code, as when `interrupt` asks to. Native functions return the error.
+    pub fn terminate(&mut self) -> Value {
+        self.terminated = true;
+        self.new_error(I::ErrorP, "terminated").into()
+    }
     /// Clears the terminated state so the context can be used again.
     pub fn reset_termination(&mut self) {
         self.terminated = false;
