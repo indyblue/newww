@@ -680,3 +680,13 @@ fn wrapping_flex_boxes_with_max_width_shrink() {
     let p = Page::new(&format!("<div style='display:flex;width:300px'><i style='flex:none;width:100px'></i><div id=a style='width:100%;max-width:350px;display:flex;flex-wrap:wrap'>{items}</div></div>"));
     assert_eq!(p.rect("a").2, 200.0);
 }
+
+#[test]
+fn wrapped_inline_boxes_share_their_pictures() {
+    let p = Page::new("<body style='background:#fff'><div style='width:60px'><span id=s style='color:transparent;background:linear-gradient(#000,#000) left/4px 4px no-repeat,linear-gradient(#000,#000) right/4px 4px no-repeat'>aaaa bbbb cccc</span></div>");
+    let c = p.draw(&PaintOptions::default());
+    let dark = |y: u32| (0..100).filter(|x| (y * 20..y * 20 + 20).any(|y| c.data[(y * c.w + x) as usize] & 0xffffff == 0)).collect::<Vec<_>>();
+    assert_eq!(dark(0), [0, 1, 2, 3]);
+    assert!(dark(1).is_empty());
+    assert!(dark(2).len() == 4 && dark(2)[0] > 20);
+}
