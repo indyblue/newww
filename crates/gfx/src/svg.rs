@@ -9,7 +9,7 @@ use crate::paint::{Brush, Extend, Gradient, GradientKind, Stop};
 use crate::raster::FillRule;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tiny_skia_path::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Stroke, StrokeDash, Transform};
 
 /// A `fill` or `stroke` value.
@@ -1003,8 +1003,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
             "text" => self.text(n, s, fresh),
             "image" => {
                 let href = n.attr("href").or_else(|| n.attr("xlink:href")).unwrap_or("");
-                let Some(img) = data_url(href).and_then(|b| crate::image::decode(&b).ok()) else { return };
-                let img = Arc::new(img);
+                let Some(img) = data_image(href) else { return };
                 let (iw, ih) = (img.w as f32, img.h as f32);
                 let w = n.attr("width").and_then(|v| length(v, vw, em)).unwrap_or(iw);
                 let h = n.attr("height").and_then(|v| length(v, vh, em)).unwrap_or(ih);
@@ -1165,11 +1164,9 @@ impl<'a, 'l> Drawer<'a, 'l> {
         d.group(from, &style, true);
         list.push(Cmd::PopLayer);
         list.push(Cmd::PopTransform);
-        let mut canvas = crate::Canvas::new(pw, ph);
-        crate::render(&list, &mut canvas, 1.0, None);
         let own = attr("patternTransform").map_or(Affine::IDENTITY, parse_transform);
         Some(Brush::Pattern(Arc::new(crate::Pattern {
-            source: crate::PatternSource::Image(Arc::new(crate::Image::from_premul(pw, ph, canvas.data))),
+            source: crate::PatternSource::Image(tile(list, pw, ph)),
             transform: own.then(&Affine::translate(x, y)).then(&Affine::scale(1.0 / kx, 1.0 / ky)),
             repeat_x: true,
             repeat_y: true,
@@ -1473,6 +1470,45 @@ fn stroke_of(s: &SvgStyle) -> Stroke {
     }
 }
 
+/// The image in a data URL. The last ones are kept, since drawings are painted again and again.
+fn data_image(url: &str) -> Option<Arc<crate::Image>> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    static KEPT: Mutex<Vec<(u64, Arc<crate::Image>)>> = Mutex::new(Vec::new());
+    const MOST_PIXELS: usize = 16 << 20;
+    let mut h = DefaultHasher::new();
+    url.hash(&mut h);
+    let key = h.finish();
+    let lock = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, i)) = lock().iter().find(|k| k.0 == key) {
+        return Some(i.clone());
+    }
+    let image = Arc::new(crate::image::decode(&data_url(url)?).ok()?);
+    let mut kept = lock();
+    kept.push((key, image.clone()));
+    while kept.len() > 1 && kept.iter().map(|k| k.1.data.len()).sum::<usize>() > MOST_PIXELS {
+        kept.remove(0);
+    }
+    Some(image)
+}
+/// A rendered pattern. The last ones are kept as well; equal lists give the same image.
+fn tile(list: DisplayList, w: u32, h: u32) -> Arc<crate::Image> {
+    static KEPT: Mutex<Vec<(DisplayList, Arc<crate::Image>)>> = Mutex::new(Vec::new());
+    const MOST: usize = 32;
+    let lock = || KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, i)) = lock().iter().find(|(l, i)| (i.w, i.h) == (w, h) && *l == list) {
+        return i.clone();
+    }
+    let mut canvas = crate::Canvas::new(w, h);
+    crate::render(&list, &mut canvas, 1.0, None);
+    let image = Arc::new(crate::Image::from_premul(w, h, canvas.data));
+    let mut kept = lock();
+    if kept.len() >= MOST {
+        kept.remove(0);
+    }
+    kept.push((list, image.clone()));
+    image
+}
+
 /// Bytes of a `data:` URL.
 pub fn data_url(url: &str) -> Option<Vec<u8>> {
     let (head, body) = url.strip_prefix("data:")?.split_once(',')?;
@@ -1545,6 +1581,17 @@ mod tests {
         assert_eq!(parse_color("rgb(1 2 3 / 50%)"), Some(Color::rgba(1, 2, 3, 128)));
         assert_eq!(data_url("data:text/plain;base64,SGk=").unwrap(), b"Hi");
         assert_eq!(data_url("data:,a%20b").unwrap(), b"a b");
+    }
+
+    /// Decoding and rendering again for every paint made pages crawl.
+    #[test]
+    fn images_and_patterns_are_kept() {
+        let gif = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+        assert!(Arc::ptr_eq(&data_image(gif).unwrap(), &data_image(gif).unwrap()));
+        let list = |c| DisplayList { cmds: vec![Cmd::Rect { rect: Rect::new(0.0, 0.0, 2.0, 2.0), brush: Brush::Solid(c) }] };
+        let red = tile(list(Color::rgb(255, 0, 0)), 4, 4);
+        assert!(Arc::ptr_eq(&red, &tile(list(Color::rgb(255, 0, 0)), 4, 4)));
+        assert!(!Arc::ptr_eq(&red, &tile(list(Color::rgb(0, 255, 0)), 4, 4)));
     }
 
     #[test]
