@@ -243,6 +243,21 @@ input[type='search'] {
   background: var(--bg);
   outline: none;
 }
+.due {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 99px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+}
+.due.late {
+  background: color-mix(in srgb, var(--danger) 15%, transparent);
+  color: var(--danger);
+}
+.done .due {
+  opacity: 0.5;
+}
 .priority {
   display: flex;
   align-items: flex-end;
@@ -327,6 +342,19 @@ footer button {
 footer button:hover:enabled {
   background: var(--line);
   color: var(--text);
+}
+.dropzone {
+  position: fixed;
+  inset: 10px;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 600;
+  pointer-events: none;
 }
 .toast {
   position: fixed;

@@ -1,13 +1,15 @@
 //! From window-system input to DOM events, focus and default actions.
 
 use crate::bind::*;
+use crate::desktop::DragKind;
 use crate::forms::{BUBBLE, CANCELABLE, control_type, is_text_control};
 use crate::shared::*;
 use crate::view::Hit;
 use nw_dom::{Document, NodeId, SelectionDirection};
-use nw_js::{Context, Object, Value};
+use nw_js::{Context, JsResult, Object, Value};
 use nw_node::events::{EventInit, fire};
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -67,6 +69,8 @@ pub struct State {
     pressed: Cell<Option<NodeId>>,
     /// Position, time, count and button of the last press, for double clicks.
     last_press: Cell<(f64, f64, f64, u32, u32)>,
+    /// Element of the last press; a double click needs the same one.
+    last_target: Cell<Option<NodeId>>,
     /// Text control being selected with the mouse, and the fixed end.
     selecting: Cell<Option<(NodeId, u32)>>,
     /// `setPointerCapture`
@@ -78,6 +82,8 @@ pub struct State {
     /// The last focus change came from the keyboard.
     keyboard: Cell<bool>,
     pub composing: Cell<bool>,
+    /// Length of the unfinished text before the caret.
+    pub composed: Cell<u32>,
     /// Elements whose `click()` is running.
     clicking: RefCell<Vec<NodeId>>,
     /// Pressed with the space key.
@@ -149,6 +155,7 @@ impl Shared {
         };
         if let Some(o) = old {
             self.input.composing.set(false);
+            self.input.composed.set(0);
             send(ctx, o, "blur", false, target);
             send(ctx, o, "focusout", true, target);
         }
@@ -197,8 +204,8 @@ impl Shared {
             .collect();
         // Positive indexes first, the rest in document order; the sort is stable.
         list.sort_by_key(|(i, _)| if *i == 0 { i64::MAX } else { *i });
-        let hidden = |n: &NodeId| self.styles.borrow().style_of(*n).is_none() && self.view.laid_out.get();
-        list.into_iter().map(|x| x.1).filter(|n| !hidden(n)).collect()
+        drop(doc);
+        list.into_iter().map(|x| x.1).filter(|&n| self.can_focus(n)).collect()
     }
 
     /// Tab or Shift+Tab.
@@ -230,6 +237,13 @@ impl Shared {
 
 // ---------------------------------------------------------------------------------------------
 // Mouse
+
+/// Files from outside held over or dropped at a point.
+pub fn drag_files(ctx: &mut Context, s: &Rc<Shared>, kind: DragKind, x: f64, y: f64, hit: Option<NodeId>, paths: &[PathBuf]) -> JsResult<bool> {
+    s.input.pos.set((x, y));
+    let fields = mouse_fields(ctx, s, 0, 0);
+    crate::desktop::drag(ctx, s, kind, mouse_target(s, hit), &fields, paths)
+}
 
 fn mouse_fields(ctx: &mut Context, s: &Shared, button: i32, detail: u32) -> Vec<(&'static str, Value)> {
     let (x, y) = s.input.pos.get();
@@ -354,7 +368,8 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
             s.input.keyboard.set(false);
             let now = nw_node::events::now(ctx);
             let (lx, ly, lt, count, last_button) = s.input.last_press.get();
-            let again = now - lt < 500.0 && (lx - x).abs() < 5.0 && (ly - y).abs() < 5.0 && last_button == bit;
+            let same = s.input.last_target.replace(Some(id)) == Some(id);
+            let again = now - lt < 500.0 && (lx - x).abs() < 5.0 && (ly - y).abs() < 5.0 && last_button == bit && same;
             let count = if again { count + 1 } else { 1 };
             s.input.last_press.set((x, y, now, count, bit));
             s.input.pressed.set(Some(id));
@@ -363,6 +378,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
             }
             let f = mouse_fields(ctx, s, number, count);
             let compat = fire(ctx, &target, "PointerEvent", "pointerdown", COMPOSED, &pointer_fields(&f, true));
+            s.hide_popovers(ctx, Some(id));
             s.input.compat.set(compat);
             let go = disabled || !compat || fire(ctx, &target, "MouseEvent", "mousedown", COMPOSED, &f);
             if go && !disabled && s.doc().get(id).is_some() {
@@ -698,11 +714,11 @@ fn key_default(ctx: &mut Context, s: &Rc<Shared>, k: &Key) -> bool {
         return true;
     }
     if k.key == "Escape" {
-        let Some(d) = s.modal() else { return false };
-        let init = EventInit { cancelable: true, ..Default::default() };
-        if fire(ctx, &s.wrap(d), "Event", "cancel", init, &[]) {
-            s.close_dialog(ctx, d, None);
+        if s.close_top_popover(ctx) {
+            return true;
         }
+        let Some(d) = s.modal() else { return false };
+        s.request_close(ctx, d, None);
         return true;
     }
     let focused = s.doc().focused();
@@ -870,11 +886,21 @@ pub fn composition(ctx: &mut Context, s: &Rc<Shared>, kind: Composition, data: &
         Composition::Update => "compositionupdate",
         Composition::End => "compositionend",
     };
-    s.input.composing.set(kind != Composition::End);
-    if kind == Composition::End && !data.is_empty() {
-        crate::editing::insert(ctx, s, id, data, "insertCompositionText");
+    let event = |ctx: &mut Context| fire(ctx, &target, "CompositionEvent", ty, CANCELABLE, &[("data", js_str(data))]);
+    if kind != Composition::End {
+        s.input.composing.set(true);
+        event(ctx);
     }
-    fire(ctx, &target, "CompositionEvent", ty, CANCELABLE, &[("data", js_str(data))]);
+    if kind == Composition::Start {
+        s.input.composed.set(0);
+    } else {
+        s.input.composed.set(crate::editing::compose(ctx, s, id, data, s.input.composed.get()));
+    }
+    if kind == Composition::End {
+        s.input.composing.set(false);
+        s.input.composed.set(0);
+        event(ctx);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

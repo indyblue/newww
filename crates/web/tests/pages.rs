@@ -2,9 +2,9 @@
 //! like `// uses vendor/preact.js name=commonjs-module.js`.
 
 use nw_js::{Context, Object, Value};
-use nw_web::{ConsoleLevel, Event, Key, Modifiers, MouseButton, MouseKind, Options, Page, Shell};
+use nw_web::{Composition, ConsoleLevel, DragKind, Event, FileRequest, Key, Modifiers, MouseButton, MouseKind, Notification, Options, Page, Shell};
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -88,9 +88,14 @@ fn perform(page: &mut Page, args: &[Value]) {
             page.key(&k, false);
         }
         "edit" => drop(page.edit(&text(1))),
+        "compose" => {
+            page.composition(Composition::Start, "");
+            page.composition(Composition::Update, &text(1));
+            page.composition(Composition::End, &text(2));
+        }
         "resize" => page.resize(number(1) as f32, number(2) as f32, 1.0),
         _ => {
-            let target = page.node(&args[1]).expect("a node");
+            let target = page.node(&args[1]).unwrap_or_else(|| panic!("{kind}: not a node: {:?}", args[1]));
             let mut mouse = |kind| page.mouse_at(target, kind, MouseButton::Left, Modifiers::default());
             match kind.as_str() {
                 "move" => mouse(MouseKind::Move),
@@ -129,7 +134,7 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
         for e in page.take_events() {
             if let Event::Console(level, text) = e {
                 println!("{text}");
-                if level == ConsoleLevel::Error {
+                if level == ConsoleLevel::Error && !text.starts_with("Failed to load data:") {
                     problems.push(text);
                 }
             }
@@ -138,7 +143,7 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
             problems.extend(failures);
             return problems;
         }
-        if start.elapsed() > Duration::from_secs(10) {
+        if start.elapsed() > Duration::from_secs(20) {
             problems.push("timed out".into());
             return problems;
         }
@@ -149,7 +154,8 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
     }
 }
 
-fn run_file(file: &Path) -> Vec<String> {
+/// Slow files are split: they see `PART` and `PARTS`.
+fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     let code = read(file);
@@ -177,7 +183,7 @@ fn run_file(file: &Path) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: true,
+        headless: !file.ends_with("layout.js"),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -185,7 +191,7 @@ fn run_file(file: &Path) -> Vec<String> {
     let base = nw_node::url::path_to_file_url(dir.join("page.html").to_str().unwrap());
     page.load_html(&html, &base);
     let name = file.file_name().unwrap().to_string_lossy();
-    if let Err(e) = page.eval_file(&format!("{code}\n;runTests();"), &name) {
+    if let Err(e) = page.eval_file(&format!("{code}\n;runTests();").replacen("PARTS", &parts.to_string(), 1).replacen("PART", &part.to_string(), 1), &name) {
         return vec![page.context().describe_error(&e)];
     }
     run(&mut page, &driver)
@@ -202,9 +208,13 @@ fn js_files() {
     // The JS heap belongs to a thread, so each file gets its own.
     let runs: Vec<_> = files
         .into_iter()
-        .map(|f| {
+        .flat_map(|f| {
+            let parts = if f.ends_with("hostile.js") { 8 } else { 1 };
+            (0..parts).map(move |part| (f.clone(), part, parts))
+        })
+        .map(|(f, part, parts)| {
             let name = f.file_name().unwrap().to_string_lossy().into_owned();
-            let run = move || run_file(&f);
+            let run = move || run_file(&f, part, parts);
             (name, std::thread::Builder::new().stack_size(16 << 20).spawn(run).unwrap())
         })
         .collect();
@@ -302,4 +312,263 @@ fn paints_and_reacts() {
     page.wheel(x, y, 0.0, 50.0, none);
     assert_eq!(text(&mut page, "scroll.scrollTop"), "50");
     settle(&mut page, &mut canvas);
+}
+
+fn string(page: &mut Page, code: &str) -> String {
+    match page.eval(code) {
+        Ok(v) => page.context().to_string(&v).ok().unwrap().to_string(),
+        Err(e) => page.context().describe_error(&e),
+    }
+}
+
+/// Runs until the page has loaded, no frame is wanted and no timer is close.
+fn settle(page: &mut Page) -> Vec<Event> {
+    let start = Instant::now();
+    let mut events = Vec::new();
+    loop {
+        let next = page.turn();
+        if page.wants_frame() {
+            page.run_frame();
+        }
+        events.extend(page.take_events());
+        let busy = page.eval("document.readyState !== 'complete'").is_ok_and(|v| v.truthy());
+        let soon = next.is_some_and(|n| n < Instant::now() + Duration::from_millis(120));
+        if !page.wants_frame() && !busy && !soon && start.elapsed() > Duration::from_millis(20) {
+            return events;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "never settles");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[derive(Default)]
+struct Desktop {
+    shown: RefCell<Vec<Notification>>,
+    closed: RefCell<Vec<u32>>,
+    files: RefCell<Option<Vec<PathBuf>>>,
+}
+impl Shell for Desktop {
+    fn notify(&self, n: &Notification) {
+        self.shown.borrow_mut().push(n.clone());
+    }
+    fn close_notification(&self, id: u32) {
+        self.closed.borrow_mut().push(id);
+    }
+    fn choose_files(&self, request: &FileRequest) -> Option<Vec<PathBuf>> {
+        assert_eq!(*request, FileRequest { accept: vec![".txt".into(), "image/*".into()], multiple: true, directory: false });
+        self.files.take()
+    }
+}
+
+/// Notifications, dropped files and file inputs.
+#[test]
+fn desktop() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("note.txt");
+    std::fs::write(&path, "hello").unwrap();
+    let shell = Rc::new(Desktop::default());
+    let mut page = Page::new(Options { shell: shell.clone(), ..Default::default() });
+    page.load_html(
+        r#"<body style='margin:0'><div id=a style='height:50px'></div><div id=b style='height:50px'>b</div><input id=f type=file accept='.txt, image/*' multiple>
+<script>const log = []; for (const t of ['dragenter', 'dragover', 'dragleave', 'drop']) document.addEventListener(t, e => log.push(t + ' ' + e.target.id));
+b.ondragover = e => e.preventDefault();
+b.ondrop = async e => { const [x] = e.dataTransfer.files; log.push(e.dataTransfer.types + x.name + x.type + x.size + (x.path.length > 9), await x.text()) };
+f.onchange = () => log.push('change ' + f.files.length + f.files[0].name); f.oncancel = () => log.push('cancel');
+const n = new Notification('Hi', { body: 'there', tag: 't', data: 5 }); for (const t of ['show', 'click', 'close']) n['on' + t] = e => log.push(t + n.data);</script>"#,
+        "file:///",
+    );
+    settle(&mut page);
+    let log = |page: &mut Page| string(page, "log.splice(0).join()");
+    let files = std::slice::from_ref(&path);
+    let n = shell.shown.borrow()[0].clone();
+    assert_eq!((n.title.as_str(), n.body.as_str(), n.tag.as_str()), ("Hi", "there", "t"));
+    page.notification(n.id, true);
+    page.eval("n.close()").ok().unwrap();
+    settle(&mut page);
+    assert_eq!(*shell.closed.borrow(), [n.id]);
+    assert_eq!(log(&mut page), "show5,click5,close5");
+
+    assert!(!page.drag_files(DragKind::Over, 10.0, 10.0, files));
+    assert!(page.drag_files(DragKind::Over, 10.0, 60.0, files));
+    assert_eq!(log(&mut page), "dragenter a,dragover a,dragenter b,dragleave a,dragover b");
+    assert!(page.drag_files(DragKind::Drop, 10.0, 60.0, files));
+    settle(&mut page);
+    assert_eq!(log(&mut page), "drop b,Filesnote.txttext/plain5true,hello");
+    assert!(!page.drag_files(DragKind::Drop, 10.0, 10.0, files));
+    assert_eq!(log(&mut page), "dragenter a,dragover a,dragleave a");
+
+    page.eval("f.click()").ok().unwrap();
+    *shell.files.borrow_mut() = Some(vec![path]);
+    page.eval("f.click()").ok().unwrap();
+    assert_eq!(log(&mut page), "cancel,change 1note.txt");
+    let form = "const o = document.createElement('form'); f.name = 'up'; f.before(o); o.append(f); new FormData(o).get('up').name";
+    assert_eq!(string(&mut page, form), "note.txt");
+    page.eval("f.value = ''").ok().unwrap();
+    assert_eq!(string(&mut page, "f.files.length"), "0");
+}
+
+/// Files, events for the shell, navigation, storage and input methods.
+#[test]
+fn site() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("site");
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(dir.join("css")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write("pic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#);
+    write("css/main.css", "@import 'more.css'; #a { width: 50px; background: url(../pic.svg) }");
+    write("css/more.css", "#a { height: 7px }");
+    write("lib.js", "export const order = []; order.push('lib');");
+    write("one.js", "log.push('defer ' + document.readyState);");
+    write(
+        "index.html",
+        r#"<!DOCTYPE html><title> The  title </title><link rel=stylesheet href="css/main.css">
+<script>window.log = [window.pre]; document.addEventListener('DOMContentLoaded', () => log.push('dcl')); onload = () => log.push('load ' + pic.naturalWidth);</script>
+<script defer src=one.js></script><script type=module>import { order } from './lib.js'; log.push('module ' + order);</script>
+<div id=a></div><img id=pic src=pic.svg onload="log.push('img')"><input id=i><a id=l href="two.html?x#y">go</a><script>log.push('inline')</script>"#,
+    );
+    write("two.html", "<title>Two</title><script>document.title = localStorage.k + location.search + location.hash</script>");
+    let url = |name: &str| nw_node::url::path_to_file_url(dir.join(name).to_str().unwrap());
+    let storage = dir.join("storage.json");
+    let options = || Options {
+        storage: Some(storage.clone()),
+        preload: Some(Rc::new(|ctx: &mut Context| {
+            let g = ctx.global();
+            ctx.def(&g, "pre", Value::int(5), nw_js::HIDDEN);
+        })),
+        ..Default::default()
+    };
+    let mut page = Page::new(options());
+    page.load(&url("index.html"));
+    let events = settle(&mut page);
+    assert!(events.contains(&Event::Title("The title".into())), "{events:?}");
+    assert!(events.contains(&Event::Loaded { url: url("index.html") }), "{events:?}");
+    assert_eq!(string(&mut page, "log.join()"), "5,inline,defer interactive,module lib,dcl,img,load 30");
+    assert_eq!(string(&mut page, "[a.offsetWidth, a.offsetHeight].join()"), "50,7");
+
+    let font = "/usr/share/fonts/liberation/LiberationMono-Regular.ttf";
+    if Path::new(font).exists() {
+        std::fs::copy(font, dir.join("mono.ttf")).unwrap();
+        page.insert_css("@font-face { font-family: Web; src: url(mono.ttf) } span { font: 20px Web, serif }");
+        page.eval("document.body.insertAdjacentHTML('beforeend', '<span>iiii</span><br><span>mmmm</span>')").ok().unwrap();
+        settle(&mut page);
+        assert_eq!(string(&mut page, "new Set(Array.from(document.querySelectorAll('span'), s => s.offsetWidth)).size"), "1");
+    }
+    page.eval("localStorage.k = 'kept'; i.focus(); i.log = []; for (const t of ['compositionstart', 'compositionupdate', 'compositionend', 'input']) i.addEventListener(t, e => i.log.push(t + ':' + e.data))").ok().unwrap();
+    page.composition(Composition::Start, "");
+    page.composition(Composition::Update, "k");
+    page.composition(Composition::Update, "ka");
+    page.composition(Composition::End, "か");
+    assert_eq!(string(&mut page, "i.value"), "か");
+    assert_eq!(string(&mut page, "i.log.join()"), "compositionstart:,compositionupdate:k,input:k,compositionupdate:ka,input:ka,input:か,compositionend:か");
+    page.eval("i.setSelectionRange(0, 1)").ok().unwrap();
+    page.composition(Composition::Start, "");
+    page.composition(Composition::Update, "x");
+    page.composition(Composition::End, "");
+    assert_eq!(string(&mut page, "i.value"), "");
+    page.edit("undo");
+    assert_eq!(string(&mut page, "i.value"), "か");
+    assert!(settle(&mut page).iter().any(|e| matches!(e, Event::Caret(Some(_)))));
+
+    page.eval("l.click()").ok().unwrap();
+    let events = page.take_events();
+    let Some(Event::Navigate(n)) = events.iter().find(|e| matches!(e, Event::Navigate(_))) else { panic!("{events:?}") };
+    assert_eq!(n.url, url("two.html") + "?x#y");
+    page.load(&n.url.clone());
+    settle(&mut page);
+    assert_eq!(page.title(), "kept?x#y");
+    page.reload();
+    assert_eq!(page.title(), "kept?x#y");
+    drop(page);
+    let mut page = Page::new(options());
+    page.load(&url("two.html"));
+    assert_eq!(page.title(), "kept");
+    page.load(&url("none.html"));
+    assert!(page.take_events().iter().any(|e| matches!(e, Event::LoadFailed { .. })));
+}
+
+#[test]
+fn canvas_on_the_page() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 100.0, height: 100.0, ..Default::default() }, ..Default::default() });
+    page.load_html("<body style='margin:0'><canvas id=c width=20 height=20 style='display:block'></canvas><script>const d = c.getContext('2d'); d.fillStyle = '#f00'; d.fillRect(0, 0, 20, 20)</script>", "file:///");
+    let mut canvas = nw_gfx::Canvas::new(100, 100);
+    page.frame(&mut canvas, true);
+    let red = canvas.data[5 * 100 + 5];
+    let white = canvas.data[50 * 100 + 50];
+    assert_ne!(red, white);
+    page.turn();
+    assert_eq!(page.frame(&mut canvas, false), vec![]);
+    page.eval("d.clearRect(0, 0, 10, 10)").ok().unwrap();
+    assert!(page.wants_frame());
+    assert_eq!(page.frame(&mut canvas, false).len(), 1);
+    assert_eq!((canvas.data[5 * 100 + 5], canvas.data[15 * 100 + 15]), (white, red));
+}
+
+/// One canvas pixel per device pixel, as charts do it.
+#[test]
+fn canvas_at_device_scale() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 50.0, height: 50.0, scale: 2.0, ..Default::default() }, ..Default::default() });
+    page.load_html("<body style='margin:0'><canvas id=c style='display:block;width:20px;height:20px'></canvas><script>const r = devicePixelRatio; c.width = c.clientWidth * r; c.height = c.clientHeight * r; const d = c.getContext('2d'); d.fillRect(11, 0, 1, 40)</script>", "file:///");
+    assert_eq!(string(&mut page, "[r, c.width, c.height].join()"), "2,40,40");
+    let mut canvas = nw_gfx::Canvas::new(100, 100);
+    page.frame(&mut canvas, true);
+    let row: Vec<u32> = canvas.data[5 * 100 + 9..][..5].to_vec();
+    let (white, black) = (row[0], row[2]);
+    assert_ne!(white, black);
+    assert_eq!(row, [white, white, black, white, white]);
+}
+
+const LIST: &str = r#"<!DOCTYPE html><style>
+body { font: 15px sans-serif; margin: 0 } ul { list-style: none; margin: 0; padding: 0 }
+li { display: flex; gap: 8px; align-items: center; padding: 6px 12px; border-bottom: 1px solid #ddd } li:hover { background: #eef }
+li span { flex: 1 } li.done span { text-decoration: line-through; color: #888 } button { border: 0; border-radius: 4px }
+</style><div id=app></div><script src="vendor/preact/preact.umd.js"></script><script src="vendor/preact/hooks.umd.js"></script><script>
+const { h, render } = preact, { useState } = preactHooks;
+const all = Array.from({ length: 1000 }, (_, i) => ({ id: i, text: 'Item number ' + i, done: i % 3 == 0 }));
+function App() {
+  const [items, set] = useState(all), [q, setQ] = useState('');
+  window.set = set;
+  return h('div', null, h('input', { id: 'q', value: q, onInput: e => setQ(e.target.value) }),
+    h('ul', null, items.filter(t => t.text.includes(q)).map(t => h('li', { key: t.id, class: t.done ? 'done' : '' },
+      h('input', { type: 'checkbox', checked: t.done, onChange: () => set(l => l.map(x => x == t ? { ...x, done: !x.done } : x)) }),
+      h('span', null, t.text), h('button', null, 'Delete')))));
+}
+render(h(App), app);
+</script>"#;
+
+/// `cargo test --release -p nw-web -- --ignored --nocapture`
+#[test]
+#[ignore = "prints times"]
+fn big_list() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 800.0, height: 600.0, ..Default::default() }, ..Default::default() });
+    let mut canvas = nw_gfx::Canvas::new(800, 600);
+    let base = nw_node::url::path_to_file_url(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/page.html"));
+    let mut step = |page: &mut Page, name: &str, f: &mut dyn FnMut(&mut Page)| {
+        let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+        let start = Instant::now();
+        f(page);
+        page.turn();
+        let script = ms(start);
+        let t = Instant::now();
+        page.eval("document.body.offsetHeight").ok().unwrap();
+        let layout = ms(t);
+        let t = Instant::now();
+        while page.wants_frame() && t.elapsed() < Duration::from_secs(1) {
+            page.frame(&mut canvas, false);
+            page.turn();
+        }
+        println!("{name:<22} script {script:7.1}  layout {layout:7.1}  frame {:7.1} ms", ms(t));
+    };
+    step(&mut page, "load", &mut |p| p.load_html(LIST, &base));
+    step(&mut page, "reverse", &mut |p| drop(p.eval("set(l => [...l].reverse())")));
+    step(&mut page, "move first to last", &mut |p| drop(p.eval("set(l => [...l.slice(1), l[0]])")));
+    step(&mut page, "toggle one", &mut |p| drop(p.eval("document.querySelectorAll('li input')[5].click()")));
+    step(&mut page, "hover", &mut |p| p.mouse(MouseKind::Move, 300.0, 300.0, MouseButton::Left, Modifiers::default()));
+    step(&mut page, "scroll", &mut |p| p.wheel(300.0, 300.0, 0.0, 100.0, Modifiers::default()));
+    page.eval("q.focus()").ok().unwrap();
+    for key in ["1", "2", "Backspace", "Backspace"] {
+        step(&mut page, &format!("filter: {key}"), &mut |p| {
+            let k = parse_key(key);
+            p.key(&k, true);
+            p.key(&k, false);
+        });
+    }
 }

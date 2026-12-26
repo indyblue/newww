@@ -22,53 +22,54 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] 90% or more of core test262 (excluding `Intl`)
 
 ## 2. Node-style runtime
-- [ ] Event loop, timers, microtasks
-- [ ] ES modules, CommonJS, `node_modules` resolution
-- [ ] fs, path, os, process, child_process
-- [ ] events, stream, buffer, util, url, assert
-- [ ] net, dns, http, https, fetch, WebSocket
-- [ ] crypto, zlib
-- [ ] Built-in JS loads from disk in dev mode, embedded in release
-- [ ] `add` command: download npm packages, never run install scripts
+- [x] Event loop, timers, microtasks
+- [x] ES modules, CommonJS, `node_modules` resolution
+- [x] fs, path, os, process, child_process
+- [x] events, stream, buffer, util, url, assert
+- [x] net, dns, http, https, fetch, WebSocket
+- [x] crypto, zlib
+- [x] Built-in JS loads from disk in dev mode, embedded in release
+- [x] `add` command: download npm packages, never run install scripts
 
 ## 3. Renderer
 - [x] HTML parsing (`html5ever`) and our DOM tree
 - [x] CSS parsing (`cssparser`, `selectors`), our cascade, variables, media queries
-- [ ] Layout: `taffy` for boxes, our inline text flow, positioned, scrolling
-- [ ] Text: font lookup, shaping, wrapping, fallback
-- [ ] Painting (`tiny-skia`): backgrounds, borders, radius, shadows, gradients, images, transforms, opacity
-- [ ] Headless render to PNG
+- [x] Layout: `taffy` for boxes, our inline text flow, positioned, scrolling
+- [x] Text: font lookup, shaping, wrapping, fallback
+- [x] Painting (`tiny-skia`): backgrounds, borders, radius, shadows, gradients, images, transforms, opacity
+- [x] Headless render to PNG
 - [x] CSS transitions and animations
-- [ ] SVG basics, canvas 2D
+- [x] SVG basics, multi-column text
+- [x] Canvas 2D: `Canvas2d` in `crates/gfx`, `getContext` in `crates/web`
 
 ## 4. DOM bindings
-- [ ] Node, Element, Document, classList, style, attributes
-- [ ] Events: capture, bubble, mouse, keyboard, input, focus
-- [ ] Form controls and text editing, clipboard
-- [ ] requestAnimationFrame, localStorage, observers, history
-- [ ] Preact works
-- [ ] React works
+- [x] Node, Element, Document, classList, style, attributes
+- [x] Events: capture, bubble, mouse, keyboard, input, focus
+- [x] Form controls and text editing, clipboard
+- [x] requestAnimationFrame, localStorage, observers, history
+- [x] Preact works
+- [x] React works
 
 ## 5. App shell
-- [ ] Windows, input, resize, HiDPI
-- [ ] `app`, `BrowserWindow`, `ipcMain`, `ipcRenderer`, preload, `contextBridge`
-- [ ] Menus and dialogs
-- [ ] Type definitions (`.d.ts`) for our own APIs
-- [ ] Package an app into one distributable
+- [x] Windows, input, resize, HiDPI
+- [x] `app`, `BrowserWindow`, `ipcMain`, `ipcRenderer`, preload, `contextBridge`
+- [x] Menus and dialogs
+- [x] Type definitions (`.d.ts`) for our own APIs
+- [x] Package an app into one distributable
 
 ## 6. Demo
-- [ ] Preact todo app: add, edit, complete, filter, delete, saved to disk
-- [ ] Automated run with synthetic input and screenshots
-- [ ] Running in a real window on the virtual desktop
+- [x] Preact todo app: add, edit, complete, filter, delete, saved to disk
+- [x] Automated run with synthetic input and screenshots
+- [x] Running in a real window on the virtual desktop
 
 ## 7. Checkpoint
 - [ ] Clean dev build in 60s or less
 - [ ] Default crate downloads 25 MB or less
 - [ ] Offline build works after `cargo fetch`
-- [ ] README: how to run, limits, test262 results, `unsafe` list, crate list
+- [x] README: how to run, limits, test262 results, `unsafe` list, crate list
 
 ## Later
-- [ ] TypeScript/JSX via `oxc`, behind an off-by-default feature
+- [x] TypeScript/JSX via `oxc`, behind an off-by-default feature
 - [ ] SQLite, behind an off-by-default feature
 - [ ] Type checking (`check` command)
 - [ ] macOS and Windows testing

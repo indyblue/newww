@@ -2,7 +2,7 @@
 
 Small things the renderer worked around or that make pages look different from Chrome.
 
-- `hr` borders are `#eee` in Chrome's result (`border: 1px inset #eee`); `gray` looks too heavy.
-- The monospace size quirk (13/16) should apply only while the size still comes from `medium`. With `body { font: 14px Arial }`, Chrome shows `pre` and `code` at 14px; we compute 11.4px.
-- Disabled text fields: Chrome's text color is `rgb(84, 84, 84)`, not 30% of the text color. Buttons and selects are right.
 - `<table border>`: the presentational hint resets the border color to `currentcolor`; Chrome keeps `gray`.
+- `input[type=range]`: drop `height: 16px` from ua.css; layout supplies it. With `appearance: none` Chrome uses the height of the track.
+- `select`: the background should be `ButtonFace`. Untouched selects are drawn natively in white anyway, styled ones are gray in Chrome.
+- Border and outline widths should be snapped at computed-value time with `MediaContext::scale`: `max(1, floor(w * scale)) / scale` for nonzero widths. Chrome does this, so a 1px border is one device pixel at 150%.

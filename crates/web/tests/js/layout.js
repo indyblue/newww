@@ -1,0 +1,125 @@
+// Runs with real layout.
+const box = (h, more = '') => `<div style="height:${h}px;${more}"></div>`;
+
+test('geometry', async () => {
+  const root = mount(`<div id=o style="position:absolute;left:10px;top:20px;width:100px;height:50px;border:5px solid;padding:3px"><i id=n style="position:absolute;left:4px;top:6px;width:9px;height:9px"></i></div>`);
+  const r = o.getBoundingClientRect();
+  eq([r.x, r.y, r.width, r.height, r.right], [10, 20, 116, 66, 126]);
+  eq([o.offsetLeft, o.offsetTop, o.offsetWidth, o.clientWidth, o.clientLeft], [10, 20, 116, 106, 5]);
+  eq([n.offsetParent, n.offsetLeft, n.offsetTop], [o, 4, 6]);
+  eq(document.elementFromPoint(20, 32), n);
+  o.style.width = '200px';
+  eq(o.offsetWidth, 216, 'layout is up to date after a change');
+  eq(getComputedStyle(o).width, '200px');
+  o.style.display = 'none';
+  eq([o.offsetWidth, o.offsetParent, o.getClientRects().length], [0, null, 0]);
+});
+test('ResizeObserver', async () => {
+  mount(box(10, 'width:50px'));
+  const el = root.firstChild, seen = [];
+  const ro = new ResizeObserver(list => seen.push(...list.map(e => [e.target === el, e.contentRect.width, e.contentRect.height, e.contentBoxSize[0].blockSize].join())));
+  ro.observe(el);
+  await frame();
+  await frame();
+  eq(seen.splice(0), ['true,50,10,10']);
+  await frame();
+  await frame();
+  eq(seen.length, 0);
+  el.style.width = '70px';
+  await frame();
+  await frame();
+  eq(seen.splice(0), ['true,70,10,10']);
+  ro.disconnect();
+  el.style.width = '80px';
+  await frame();
+  await frame();
+  eq(seen.length, 0);
+});
+test('IntersectionObserver and scrolling', async () => {
+  mount(`<div id=s style="height:100px;overflow:auto">${box(500)}<p id=t style="height:20px;margin:0"></p>${box(500)}</div>`);
+  const seen = [];
+  const io = new IntersectionObserver(list => seen.push(...list.map(e => e.isIntersecting)), { root: s });
+  io.observe(t);
+  await frame();
+  await frame();
+  eq(seen.splice(0), [false]);
+  let scrolls = 0;
+  s.addEventListener('scroll', () => scrolls++);
+  t.scrollIntoView();
+  eq(s.scrollTop, 500);
+  await frame();
+  await frame();
+  eq([scrolls, ...seen], [1, true]);
+  s.scrollTo({ top: 1e6 });
+  eq([s.scrollTop, s.scrollHeight, s.clientHeight], [920, 1020, 100]);
+  t.scrollIntoView({ block: 'nearest' });
+  eq(s.scrollTop, 500);
+  s.scrollTop = 0;
+  t.scrollIntoView({ block: 'end' });
+  eq(s.scrollTop, 420);
+  io.disconnect();
+});
+test('page scrolling', async () => {
+  mount(box(5000) + '<button id=b>x</button>');
+  scrollTo(0, 300);
+  eq([scrollY, pageYOffset, document.documentElement.scrollTop], [300, 300, 300]);
+  eq(Math.round(root.getBoundingClientRect().top), -300 + root.offsetTop);
+  scrollBy(0, -100);
+  eq(scrollY, 200);
+  b.focus();
+  ok(scrollY > 4000, 'focus scrolls into view');
+  scrollTo(0, 0);
+});
+test('text ranges', () => {
+  mount('<p id=t style="font:20px monospace;margin:0">abcd<br>efgh</p>');
+  const r = document.createRange();
+  r.setStart(t.firstChild, 1);
+  r.setEnd(t.firstChild, 3);
+  const all = document.createRange();
+  all.selectNodeContents(t);
+  const one = r.getBoundingClientRect();
+  ok(one.width > 10 && one.left > t.getBoundingClientRect().left, 'width of two letters');
+  eq(all.getClientRects().length >= 2, true);
+  getSelection().selectAllChildren(t);
+  eq(getSelection().toString(), 'abcd\nefgh');
+});
+test('transitions and animations', async () => {
+  mount('<style>#a{width:10px;height:10px;transition:width 30ms}@keyframes k{from{opacity:0}}#c{animation:k 30ms}</style><div id=a></div><div id=c></div>');
+  const log = [];
+  for (const e of ['transitionrun', 'transitionstart', 'transitionend', 'animationstart', 'animationend']) root.addEventListener(e, x => log.push(e + (x.propertyName ?? x.animationName)));
+  a.offsetWidth;
+  a.style.width = '50px';
+  ok(a.offsetWidth < 50, 'starts from the old value');
+  for (let i = 0; i < 100 && log.length < 5; i++) await frame();
+  eq(log.sort(), ['animationendk', 'animationstartk', 'transitionendwidth', 'transitionrunwidth', 'transitionstartwidth']);
+  eq(a.offsetWidth, 50);
+});
+test('mouse position', async () => {
+  mount('<div style="height:30px"></div><button id=b style="width:100px;height:40px;padding:0;border:0">x</button>');
+  let e;
+  b.onclick = x => (e = x);
+  await input.click(b);
+  ok(e, 'clicked');
+});
+test('images change layout', async () => {
+  mount('<img id=i>');
+  i.src = 'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="70" height="50"/>';
+  await i.decode();
+  eq([i.offsetWidth, i.offsetHeight, i.complete], [70, 50, true]);
+  i.src = 'data:image/png,broken';
+  await new Promise(r => (i.onerror = r));
+  eq(i.naturalWidth, 0);
+});
+test('up and down in contenteditable', async () => {
+  mount('<div id=e contenteditable style="font:20px monospace"><p>abcd</p><p>ef</p><p>ghij</p></div>');
+  e.focus();
+  const at = () => getSelection().focusNode.data + getSelection().focusOffset;
+  getSelection().collapse(e.firstChild.firstChild, 3);
+  await input.key('ArrowDown');
+  eq(at(), 'ef2');
+  await input.key('ArrowDown');
+  eq(at(), 'ghij3', 'keeps the column');
+  await input.key('ArrowUp');
+  await input.key('ArrowUp');
+  eq(at(), 'abcd3');
+});

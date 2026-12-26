@@ -1,0 +1,142 @@
+// The shell's own features, each as one test. Run by tests/js.rs.
+const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme } = require('electron');
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'newww-shell-'));
+app.setPath('userData', path.join(dir, 'data'));
+app.on('window-all-closed', () => {});
+const write = (name, text) => (fs.writeFileSync(path.join(dir, name), text), path.join(dir, name));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function open(html, options = {}, preload) {
+  const webPreferences = { ...options.webPreferences };
+  if (preload) webPreferences.preload = write('preload.js', preload);
+  const win = new BrowserWindow({ width: 400, height: 300, ...options, webPreferences });
+  await win.loadFile(write('index.html', `<!doctype html><title>t</title><body>${html}`));
+  win.js = (code) => win.webContents.executeJavaScript(code);
+  return win;
+}
+
+const tests = {
+  async 'preload keeps Node to itself'() {
+    const win = await open(
+      '<p id=v></p><script>const seen = [typeof process, typeof require, typeof Buffer]</script>',
+      {},
+      `const path = require('path');
+       addEventListener('DOMContentLoaded', () => { document.getElementById('v').innerText = process.versions.node + Buffer.from('a').toString('hex') + path.sep; });`,
+    );
+    assert.strictEqual(await win.js('v.textContent'), process.versions.node + '61/');
+    assert.deepStrictEqual(await win.js('seen'), ['undefined', 'undefined', 'undefined']);
+    await assert.rejects(win.js(`import('fs')`), /nodeIntegration/);
+  },
+  async 'nodeIntegration'() {
+    const win = await open(`<script>const v = require('fs').existsSync(process.cwd())</script>`, { webPreferences: { nodeIntegration: true } });
+    assert.strictEqual(await win.js('v'), true);
+    assert.strictEqual(await win.js(`import('path').then((p) => p.basename('/a/b'))`), 'b');
+  },
+  async 'messages'() {
+    ipcMain.handle('add', (_e, a, b) => a + b);
+    ipcMain.handle('fail', () => { throw new RangeError('no'); });
+    ipcMain.on('sync', (e, x) => { e.returnValue = { twice: x * 2 }; });
+    ipcMain.on('ping', (e, data) => e.reply('pong', data));
+    const win = await open('', {}, `
+      const { contextBridge, ipcRenderer } = require('electron');
+      contextBridge.exposeInMainWorld('api', {
+        add: (a, b) => ipcRenderer.invoke('add', a, b), fail: () => ipcRenderer.invoke('fail'), none: () => ipcRenderer.invoke('none'),
+        sync: (x) => ipcRenderer.sendSync('sync', x), silent: () => ipcRenderer.sendSync('nobody'),
+        ping: (data) => new Promise((resolve) => { ipcRenderer.once('pong', (_e, d) => resolve(d)); ipcRenderer.send('ping', data); }),
+      });`);
+    assert.strictEqual(await win.js('api.add(2, 3)'), 5);
+    await assert.rejects(win.js('api.fail()'), /Error invoking remote method 'fail': RangeError: no/);
+    await assert.rejects(win.js('api.none()'), /No handler registered for 'none'/);
+    assert.deepStrictEqual(await win.js('api.sync(21)'), { twice: 42 });
+    assert.strictEqual(await win.js('api.silent()'), null);
+    const got = await win.js(`api.ping({ map: new Map([[1, new Date(5)]]), bytes: new Uint8Array([1, 2]) })`);
+    assert.deepStrictEqual(got, { map: new Map([[1, new Date(5)]]), bytes: new Uint8Array([1, 2]) });
+  },
+  async 'dropped files'() {
+    const win = await open(`<div id=zone style="height:200px"></div><script>
+      var names = [];
+      zone.ondragover = (e) => e.preventDefault();
+      zone.ondrop = async (e) => { e.preventDefault(); for (const f of e.dataTransfer.files) names.push(f.name, await f.text()); };
+    </script>`);
+    win.webContents.sendInputEvent({ type: 'dropFiles', x: 50, y: 50, files: [write('note.txt', 'hello')] });
+    await sleep(50);
+    assert.deepStrictEqual(await win.js('names'), ['note.txt', 'hello']);
+  },
+  async 'page events reach the window'() {
+    const win = await open('');
+    const titles = [];
+    win.on('page-title-updated', (_e, t) => titles.push(t));
+    await win.js(`document.title = 'new'`);
+    await sleep(20);
+    assert.deepStrictEqual([titles, win.getTitle()], [['new'], 'new']);
+    const stop = new Promise((resolve) => win.webContents.on('will-navigate', (e, url) => (e.preventDefault(), resolve(url))));
+    await win.js(`location.href = 'https://example.com/'`);
+    assert.strictEqual(await stop, 'https://example.com/');
+    win.webContents.setWindowOpenHandler(({ url }) => (titles.push(url), { action: 'deny' }));
+    await win.js(`void window.open('https://example.com/a')`);
+    await sleep(20);
+    assert.strictEqual(titles[1], 'https://example.com/a');
+  },
+  async 'closing can be prevented'() {
+    const win = await open('');
+    win.once('close', (e) => e.preventDefault());
+    win.close();
+    assert.strictEqual(win.isDestroyed(), false);
+    const closed = new Promise((resolve) => win.once('closed', resolve));
+    win.close();
+    await closed;
+    assert.strictEqual(win.isDestroyed(), true);
+  },
+  async 'message box'() {
+    app.once('dialog-created', (_e, box) => box.webContents.once('did-finish-load', async () => {
+      await box.webContents.settle();
+      box.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    }));
+    const { response } = await dialog.showMessageBox({ message: 'Sure?', buttons: ['Yes', 'No'], cancelId: 1 });
+    assert.strictEqual(response, 1);
+  },
+  async 'menu shortcuts'() {
+    let hits = 0;
+    const win = await open('');
+    win.setMenu(Menu.buildFromTemplate([{ label: 'A', submenu: [{ label: 'Hit', accelerator: 'CmdOrCtrl+Shift+K', click: () => hits++ }] }]));
+    win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'k', modifiers: ['control', 'shift'] });
+    await sleep(50);
+    assert.strictEqual(hits, 1);
+  },
+  async 'theme'() {
+    const win = await open('');
+    const dark = `matchMedia('(prefers-color-scheme: dark)').matches`;
+    assert.strictEqual(await win.js(dark), false);
+    nativeTheme.themeSource = 'dark';
+    await sleep(20);
+    assert.strictEqual(await win.js(dark), true);
+    nativeTheme.themeSource = 'system';
+  },
+  async 'storage survives windows'() {
+    await (await open('')).js(`localStorage.setItem('a', '1')`);
+    await sleep(50);
+    for (const w of BrowserWindow.getAllWindows()) w.destroy();
+    assert.strictEqual(await (await open('')).js(`localStorage.getItem('a')`), '1');
+  },
+};
+
+app.whenReady().then(async () => {
+  let failed = 0;
+  for (const [name, test] of Object.entries(tests)) {
+    try {
+      await Promise.race([test(), sleep(5000).then(() => assert.fail('took too long'))]);
+      console.log(`ok ${name}`);
+    } catch (e) {
+      failed++;
+      console.error(`FAILED ${name}:`, e);
+    }
+    for (const w of BrowserWindow.getAllWindows()) w.destroy();
+  }
+  fs.rmSync(dir, { recursive: true });
+  app.exit(failed ? 1 : 0);
+});

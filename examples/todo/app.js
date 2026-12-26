@@ -6,14 +6,18 @@ const html = htm.bind(h);
 
 // ---------------------------------------------------------------- state
 
+/** Remembers when something was completed, for the statistics. */
+const update = (todo, values) => ({ ...todo, ...values, ...('done' in values && { completed: values.done ? Date.now() : undefined }) });
+const create = (text) => ({ id: crypto.randomUUID(), text, done: false, priority: 0, created: Date.now() });
+
 function reduce(todos, action) {
   switch (action.type) {
     case 'load':
       return action.todos;
     case 'add':
-      return [{ id: crypto.randomUUID(), text: action.text, done: false, priority: 0, created: Date.now() }, ...todos];
+      return [...action.texts.map(create), ...todos];
     case 'change':
-      return todos.map((t) => (t.id === action.id ? { ...t, ...action.with } : t));
+      return todos.map((t) => (t.id === action.id ? update(t, action.with) : t));
     case 'remove':
       return todos.filter((t) => t.id !== action.id);
     case 'insert':
@@ -22,7 +26,7 @@ function reduce(todos, action) {
       return todos.filter((t) => !t.done);
     case 'toggle-all': {
       const done = todos.some((t) => !t.done);
-      return todos.map((t) => ({ ...t, done }));
+      return todos.map((t) => (t.done === done ? t : update(t, { done })));
     }
     case 'move': {
       const from = todos.findIndex((t) => t.id === action.id);
@@ -41,6 +45,16 @@ const FILTERS = {
   done: { label: 'Done', test: (t) => t.done, empty: 'Nothing finished yet.' },
 };
 const PRIORITIES = ['No priority', 'Low', 'Medium', 'High'];
+
+const DAY = 864e5;
+/** Local date as YYYY-MM-DD, some days from now. */
+const day = (offset = 0) => new Date(Date.now() + offset * DAY).toLocaleDateString('sv');
+function dueLabel(due) {
+  if (due === day()) return 'Today';
+  if (due === day(1)) return 'Tomorrow';
+  if (due === day(-1)) return 'Yesterday';
+  return new Date(due + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+}
 
 // ---------------------------------------------------------------- parts
 
@@ -87,10 +101,19 @@ function Todo({ todo, dispatch, onRemove, dragging, setDragging }) {
     if (e.key === 'Enter') commit();
     else if (e.key === 'Escape') setDraft(null);
   };
+  const onContextMenu = async (e) => {
+    e.preventDefault();
+    const picked = await store.menu(todo);
+    if (picked === 'edit') setDraft(todo.text);
+    else if (picked === 'remove') onRemove(todo);
+    else if (picked?.due !== undefined) change({ due: picked.due === null ? undefined : day(picked.due) });
+    else if (picked) change(picked);
+  };
   const classes = ['todo', todo.done && 'done', dragging === todo.id && 'dragging'].filter(Boolean).join(' ');
 
   return html`<li
     class=${classes}
+    onContextMenu=${onContextMenu}
     onPointerEnter=${() => dragging && dragging !== todo.id && dispatch({ type: 'move', id: dragging, before: todo.id })}
   >
     <span class="grip" title="Drag to reorder" onPointerDown=${(e) => (e.preventDefault(), setDragging(todo.id))}>⠿</span>
@@ -98,6 +121,7 @@ function Todo({ todo, dispatch, onRemove, dragging, setDragging }) {
     ${editing
       ? html`<input class="edit" ref=${input} value=${draft} onInput=${(e) => setDraft(e.target.value)} onBlur=${commit} onKeyDown=${onKeyDown} />`
       : html`<span class="text" onDblClick=${() => setDraft(todo.text)}>${todo.text}</span>`}
+    ${todo.due && html`<span class=${!todo.done && todo.due < day() ? 'due late' : 'due'}>${dueLabel(todo.due)}</span>`}
     <button
       class="priority p${todo.priority}"
       title=${PRIORITIES[todo.priority]}
@@ -120,6 +144,29 @@ function Toast({ children, onAction, onClose }) {
     return () => clearTimeout(timer);
   }, [onClose]);
   return html`<div class="toast" role="status"><span>${children}</span><button onClick=${onAction}>Undo</button></div>`;
+}
+
+/** Takes text files dropped anywhere: every line becomes a todo. */
+function DropZone({ onLines }) {
+  const [over, setOver] = useState(false);
+  useEffect(() => {
+    const listeners = {
+      dragover: (e) => (e.preventDefault(), setOver(true)),
+      dragleave: (e) => e.relatedTarget || setOver(false),
+      drop: async (e) => {
+        e.preventDefault();
+        setOver(false);
+        const texts = await Promise.all([...e.dataTransfer.files].map((f) => f.text()));
+        const lines = texts.join('\n').split('\n').map((l) => l.replace(/^\s*[-*]\s+(\[.\]\s*)?/, '').trim());
+        onLines(lines.filter(Boolean));
+      },
+    };
+    for (const type in listeners) addEventListener(type, listeners[type]);
+    return () => {
+      for (const type in listeners) removeEventListener(type, listeners[type]);
+    };
+  }, []);
+  return over && html`<div class="dropzone">Drop a text file to add its lines</div>`;
 }
 
 // ---------------------------------------------------------------- app
@@ -146,6 +193,7 @@ function App({ initial }) {
       store.onCommand((command, data) => {
         if (command === 'new') input.current.focus();
         else if (command === 'theme') setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+        else if (command === 'remote') dispatch(data.add ? { type: 'add', texts: [data.add] } : { type: 'change', id: data.id, with: { done: data.done } });
         else if (command === 'import') dispatch({ type: 'load', todos: data });
         else setFilter(command);
       }),
@@ -182,7 +230,7 @@ function App({ initial }) {
       </div>
       <${Progress} done=${done} total=${todos.length} />
     </header>
-    <${Composer} inputRef=${input} onAdd=${(text) => dispatch({ type: 'add', text })} />
+    <${Composer} inputRef=${input} onAdd=${(text) => dispatch({ type: 'add', texts: [text] })} />
     <div class="tools">
       <nav>
         ${Object.entries(FILTERS).map(
@@ -199,6 +247,7 @@ function App({ initial }) {
       )}
       ${!visible.length && html`<li class="empty">${query ? `No todos match “${query}”.` : FILTERS[filter].empty}</li>`}
     </ul>
+    <${DropZone} onLines=${(texts) => dispatch({ type: 'add', texts })} />
     <footer>
       <span><b>${left}</b> ${left === 1 ? 'item' : 'items'} left</span>
       <button onClick=${() => dispatch({ type: 'toggle-all' })} disabled=${!todos.length}>${left ? 'Complete all' : 'Reopen all'}</button>

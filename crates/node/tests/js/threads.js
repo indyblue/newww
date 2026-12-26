@@ -1,0 +1,114 @@
+const assert = require('node:assert/strict');
+const wt = require('node:worker_threads'), vm = require('node:vm'), fs = require('node:fs');
+const { fork, spawn } = require('node:child_process');
+const { once } = require('node:events');
+const { text } = require('node:stream/consumers');
+const test = require('./fixtures/harness');
+const { Worker, MessageChannel } = wt;
+const run = (code, options) => new Worker(code, { eval: true, ...options });
+
+test('messages, data and exit', async () => {
+  assert.equal(wt.isMainThread, true);
+  assert.equal(wt.threadId, 0);
+  wt.setEnvironmentData('k', 'v');
+  const w = run(`
+    const { parentPort, workerData, isMainThread, threadId, getEnvironmentData } = require('worker_threads');
+    parentPort.postMessage({ workerData, isMainThread, threadId, env: process.env.IN, k: getEnvironmentData('k'), argv: process.argv.slice(2) });
+    parentPort.once('message', (m) => { parentPort.postMessage(m.map((x) => x * 2)); });
+  `, { workerData: { m: new Map([[1, 2n]]) }, env: { IN: 'side' }, argv: ['a'] });
+  const [first] = await once(w, 'message');
+  assert.deepEqual(first, { workerData: { m: new Map([[1, 2n]]) }, isMainThread: false, threadId: w.threadId, env: 'side', k: 'v', argv: ['a'] });
+  w.postMessage([1, 2, 3]);
+  assert.deepEqual((await once(w, 'message'))[0], [2, 4, 6]);
+  assert.deepEqual(await once(w, 'exit'), [0]);
+  assert.equal(w.threadId, -1);
+});
+test('files, modules and shared memory', async () => {
+  fs.writeFileSync('w.mjs', `
+    import { parentPort, workerData } from 'node:worker_threads';
+    const a = new Int32Array(workerData);
+    await new Promise((r) => setTimeout(r, 5));
+    Atomics.store(a, 0, 42);
+    Atomics.notify(a, 0);
+    parentPort.postMessage('last words');
+  `);
+  const shared = new SharedArrayBuffer(4), w = new Worker('./w.mjs', { workerData: shared }), said = [];
+  w.on('message', (m) => said.push(m));
+  await once(w, 'exit');
+  assert.equal(new Int32Array(shared)[0], 42);
+  assert.deepEqual(said, ['last words']);
+  assert.throws(() => new Worker('w.mjs'), { code: 'ERR_WORKER_PATH' });
+});
+test('errors, process.exit and terminate', async () => {
+  const bad = run('throw new RangeError("inside")');
+  const [[e], [code]] = await Promise.all([once(bad, 'error'), new Promise((r) => bad.once('exit', (c) => r([c])))]);
+  assert.ok(e instanceof RangeError);
+  assert.equal(e.message, 'inside');
+  assert.equal(code, 1);
+  const left = run(`const { parentPort } = require('worker_threads'); process.on('exit', (c) => parentPort.postMessage(c)); try { process.exit(3); } finally { parentPort.postMessage('not this'); }`), said = [];
+  left.on('message', (m) => said.push(m));
+  assert.deepEqual(await once(left, 'exit'), [3]);
+  assert.deepEqual(said, [3]);
+  const busy = run('for (;;);');
+  await once(busy, 'online');
+  assert.equal(await busy.terminate(), 1);
+  const idle = run('setInterval(() => {}, 1000)');
+  await once(idle, 'online');
+  assert.equal(await idle.terminate(), 1);
+});
+test('output and ports', async () => {
+  const w = run('console.log("caught"); require("worker_threads").workerData.postMessage("direct")', { stdout: true, ...(() => { const c = new MessageChannel(); globalThis.port = c.port1; return { workerData: c.port2, transferList: [c.port2] }; })() });
+  const [message] = await once(port, 'message');
+  assert.equal(message, 'direct');
+  port.close();
+  assert.equal(await text(w.stdout), 'caught\n');
+  const { port1, port2 } = new MessageChannel();
+  port1.postMessage({ a: 1 });
+  assert.deepEqual(wt.receiveMessageOnPort(port2), { message: { a: 1 } });
+  assert.equal(wt.receiveMessageOnPort(port2), undefined);
+  port1.close();
+});
+test('vm', () => {
+  const box = vm.createContext({ x: 2, console });
+  assert.equal(vm.runInContext('var y = x * 21; x = 5; y', box), 42);
+  assert.deepEqual([box.x, box.y, vm.isContext(box), vm.isContext({})], [5, 42, true, false]);
+  assert.equal(vm.runInContext('typeof process + typeof y', box), 'undefinednumber');
+  assert.notEqual(vm.runInNewContext('Array'), Array);
+  globalThis.here = 1;
+  assert.equal(new vm.Script('here + 1').runInThisContext(), 2);
+  assert.throws(() => new vm.Script('a b'), SyntaxError);
+  assert.throws(() => vm.runInNewContext('for (;;);', {}, { timeout: 20 }), { code: 'ERR_SCRIPT_EXECUTION_TIMEOUT' });
+  assert.equal(vm.compileFunction('return a + b', ['a', 'b'])(1, 2), 3);
+});
+test('fork', async () => {
+  fs.writeFileSync('child.js', `
+    process.on('message', (m) => {
+      if (m === 'end') { process.send({ bye: 'x'.repeat(100000) }); process.exit(4); }
+      process.send({ got: m, connected: process.connected, inherited: 'NEWWW_IPC' in process.env });
+    });
+  `);
+  const c = fork('./child.js');
+  assert.equal(c.connected, true);
+  c.send({ n: 1 });
+  assert.deepEqual((await once(c, 'message'))[0], { got: { n: 1 }, connected: true, inherited: false });
+  c.send('end');
+  const seen = [];
+  c.on('message', (m) => seen.push(m.bye.length));
+  c.on('disconnect', () => seen.push('disconnect'));
+  assert.deepEqual(await once(c, 'exit'), [4, null]);
+  assert.deepEqual(seen, [100000, 'disconnect']);
+  assert.equal(c.connected, false);
+
+  const d = fork('./child.js');
+  d.disconnect();
+  assert.deepEqual(await once(d, 'exit'), [0, null]);
+  // Children that hang up themselves, with and without having listened.
+  for (const code of ["process.once('message', () => { process.on('disconnect', () => { process.exitCode = 5; }); process.disconnect(); });", 'process.send(1, () => process.disconnect()); process.exitCode = 5;']) {
+    fs.writeFileSync('leaves.js', code);
+    const e = fork('./leaves.js');
+    e.send('go');
+    assert.deepEqual(await once(e, 'exit'), [5, null]);
+  }
+  // One that never opens the channel.
+  assert.deepEqual(await once(spawn('true', { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }), 'exit'), [0, null]);
+});

@@ -1,0 +1,418 @@
+//! The page in a window: connects `nw-web` with the window and the main process.
+
+use crate::data::{Data, install_packing};
+use nw_gfx::{Canvas, Color, FontContext, IRect, Rect};
+use nw_js::{Args, Context, JsResult, JsStr, Object, Value};
+use nw_node::clone::{self, Message};
+use nw_node::event_loop::EventLoop;
+use nw_web::{Composition, ConsoleLevel, DragKind, Event, FileRequest, Key, Modifiers, MouseButton, MouseKind};
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub struct PageOptions {
+    pub preload: Option<PathBuf>,
+    /// `nodeIntegration`
+    pub node: bool,
+    /// Folder for `localStorage`.
+    pub storage: Option<PathBuf>,
+    pub background: Color,
+    pub dark: bool,
+    /// Packages get `production` as `NODE_ENV`.
+    pub production: bool,
+    pub headless: bool,
+    pub fonts: FontContext,
+    /// Sends a message to the main process and waits for the answer.
+    pub ask_main: Box<dyn Fn(String, Message) -> Option<Message>>,
+    /// Wakes the UI thread for this page.
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// What the page wants from its window.
+pub enum PageEvent {
+    Loaded(String),
+    Failed(String, String),
+    Title(String),
+    Console(&'static str, String),
+    Navigate(String),
+    Open(String, String),
+    /// Channel, arguments, and the id of the call when an answer is expected.
+    Message(String, Message, Option<u64>),
+    Close,
+    Cursor(String),
+    Zoom(f32),
+    Caret(Rect),
+    Select { rect: Rect, options: Vec<(String, bool)>, selected: Option<usize> },
+    EditMenu { can_copy: bool, can_edit: bool },
+    Notify(nw_web::Notification),
+    CloseNotification(u32),
+}
+
+pub type Reply = Box<dyn FnOnce(Result<Data, String>)>;
+
+/// Shared by the page's contexts and the window.
+struct Bridge {
+    ask_main: Box<dyn Fn(String, Message) -> Option<Message>>,
+    events: RefCell<Vec<PageEvent>>,
+    /// Handlers set by `js/renderer.js` in the current context.
+    on_message: RefCell<Option<Object>>,
+    on_reply: RefCell<Option<Object>>,
+    /// `invoke` calls without an answer yet.
+    calls: Cell<usize>,
+    zoom: Cell<f32>,
+}
+
+/// Immediate answers for the page.
+struct Shell {
+    headless: bool,
+    bridge: Rc<Bridge>,
+}
+
+impl Shell {
+    /// Asks in a separate process, so that the page blocks but the question can be drawn.
+    fn ask(&self, kind: &str, text: &str, default: &str) -> Option<String> {
+        if self.headless {
+            println!("[{kind}] {text}");
+            return matches!(kind, "alert" | "confirm").then(String::new);
+        }
+        let out = std::process::Command::new(std::env::current_exe().ok()?).args(["--ask", kind, text, default]).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
+    }
+}
+impl nw_web::Shell for Shell {
+    fn alert(&self, text: &str) {
+        self.ask("alert", text, "");
+    }
+    fn confirm(&self, text: &str) -> bool {
+        self.ask("confirm", text, "").is_some()
+    }
+    fn prompt(&self, text: &str, default: &str) -> Option<String> {
+        self.ask("prompt", text, default)
+    }
+    fn choose_files(&self, r: &FileRequest) -> Option<Vec<PathBuf>> {
+        let accept: Vec<String> = r.accept.iter().map(|a| format!("{a:?}")).collect();
+        let options = format!(r#"{{"multiple":{},"directory":{},"accept":[{}]}}"#, r.multiple, r.directory, accept.join(","));
+        let picked = self.ask("files", &options, "")?;
+        Some(picked.split('\0').filter(|p| !p.is_empty()).map(PathBuf::from).collect())
+    }
+    fn notify(&self, n: &nw_web::Notification) {
+        self.bridge.events.borrow_mut().push(PageEvent::Notify(n.clone()));
+    }
+    fn close_notification(&self, id: u32) {
+        self.bridge.events.borrow_mut().push(PageEvent::CloseNotification(id));
+    }
+    fn clipboard_read(&self) -> String {
+        crate::clipboard::read()
+    }
+    fn clipboard_write(&self, text: &str) {
+        crate::clipboard::write(text);
+    }
+}
+
+pub struct Page {
+    page: nw_web::Page,
+    bridge: Rc<Bridge>,
+    pub headless: bool,
+    size: (f32, f32, f32),
+    loaded: bool,
+    deadline: Option<Instant>,
+    /// The open `<select>`.
+    select: Option<nw_dom::NodeId>,
+}
+
+impl Page {
+    pub fn new(o: PageOptions) -> Page {
+        let bridge = Rc::new(Bridge {
+            ask_main: o.ask_main,
+            events: RefCell::default(),
+            on_message: RefCell::default(),
+            on_reply: RefCell::default(),
+            calls: Cell::new(0),
+            zoom: Cell::new(1.0),
+        });
+        let (b, preload, node, wake, production) = (bridge.clone(), o.preload, o.node, o.wake, o.production);
+        let options = nw_web::Options {
+            shell: Rc::new(Shell { headless: o.headless, bridge: bridge.clone() }),
+            fonts: o.fonts,
+            media: nw_dom::MediaContext { dark: o.dark, ..Default::default() },
+            background: o.background,
+            storage: o.storage.map(|d| d.join("localStorage.json")),
+            preload: Some(Rc::new(move |ctx: &mut Context| {
+                let wake = wake.clone();
+                EventLoop::of(ctx).set_waker(move || wake());
+                ctx.set_data(b.clone());
+                b.on_message.take();
+                b.on_reply.take();
+                b.calls.set(0);
+                nw_node::builtin::register_module(ctx, "newww", include_str!("../../js/renderer.js"));
+                nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
+                nw_node::builtin::register_native(ctx, "page", native);
+                if production {
+                    nw_node::modules::modules(ctx).node_env.replace("production".into());
+                }
+                let argv = || std::env::args().collect();
+                if node {
+                    nw_node::install_node(ctx, argv());
+                }
+                match &preload {
+                    Some(p) if node => {
+                        if let Err(e) = nw_node::require_from(ctx, p) {
+                            nw_node::event_loop::report_uncaught(ctx, &e);
+                        }
+                    }
+                    Some(p) => nw_node::run_preload(ctx, argv(), p),
+                    None => {}
+                }
+            })),
+            ..Default::default()
+        };
+        Page {
+            page: nw_web::Page::new(options),
+            bridge,
+            headless: o.headless,
+            size: (0.0, 0.0, 1.0),
+            loaded: false,
+            deadline: None,
+            select: None,
+        }
+    }
+
+    // ------------------------------------------------------------ documents
+
+    pub fn load(&mut self, url: &str) {
+        self.loaded = false;
+        self.page.load(url);
+    }
+    pub fn load_html(&mut self, html: &str, base: &str) {
+        self.loaded = false;
+        self.page.load_html(html, base);
+    }
+    pub fn reload(&mut self) {
+        self.loaded = false;
+        self.page.reload();
+    }
+    pub fn insert_css(&mut self, css: &str) {
+        self.page.insert_css(css);
+    }
+    /// Runs a script; `done` gets the result, awaited if it is a promise, as a [`Message`].
+    pub fn eval(&mut self, code: &str, done: Reply) {
+        let done = Rc::new(RefCell::new(Some(done)));
+        let finish = move |ctx: &mut Context, r: JsResult<Value>| {
+            let r = r.and_then(|v| clone::serialize(ctx, &v, &[]));
+            if let Some(f) = done.take() {
+                f(r.map(Data::Message).map_err(|e| ctx.describe_error(&e)));
+            }
+        };
+        // In one go, so that a rejection has its handler before it is reported.
+        self.page.enter(|ctx| {
+            let v = match ctx.eval(code.as_bytes(), "eval") {
+                Ok(v) => v,
+                Err(e) => {
+                    finish(ctx, Err(e));
+                    return Ok(());
+                }
+            };
+            let p = ctx.promise_resolve_intrinsic(&v)?;
+            let (a, b) = (finish.clone(), finish);
+            let ok = ctx.new_closure("", 1, move |ctx, _, args| {
+                a(ctx, Ok(args.at(0).clone()));
+                Ok(Value::Undefined)
+            });
+            let err = ctx.new_closure("", 1, move |ctx, _, args| {
+                b(ctx, Err(args.at(0).clone()));
+                Ok(Value::Undefined)
+            });
+            ctx.promise_then(&p, Some(ok), Some(err));
+            Ok(())
+        });
+    }
+
+    // ------------------------------------------------------------ messages
+
+    pub fn message(&mut self, channel: &str, m: Message) {
+        let f = self.bridge.on_message.borrow().clone();
+        self.deliver(f, |_| vec![JsStr::from(channel).into()], m);
+    }
+    pub fn reply(&mut self, id: u64, ok: bool, m: Message) {
+        self.bridge.calls.set(self.bridge.calls.get().saturating_sub(1));
+        let f = self.bridge.on_reply.borrow().clone();
+        self.deliver(f, |_| vec![Value::num(id as f64), ok.into()], m);
+    }
+    fn deliver(&mut self, f: Option<Object>, args: impl FnOnce(&mut Context) -> Vec<Value>, m: Message) {
+        let Some(f) = f else { return };
+        self.page.enter(|ctx| {
+            let mut args = args(ctx);
+            args.push(Data::Message(m).into_js(ctx)?);
+            ctx.call(&f.into(), &Value::Undefined, &args)
+        });
+    }
+
+    // ------------------------------------------------------------ input
+
+    pub fn mouse(&mut self, k: MouseKind, x: f32, y: f32, b: MouseButton, m: Modifiers) {
+        self.page.mouse(k, x as f64, y as f64, b, m);
+    }
+    pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, m: Modifiers) {
+        self.page.wheel(x as f64, y as f64, dx as f64, dy as f64, m);
+    }
+    /// Returns whether the page used the key.
+    pub fn key(&mut self, down: bool, k: &Key) -> bool {
+        self.page.key(k, down)
+    }
+    pub fn text(&mut self, s: &str) {
+        self.page.text(s);
+    }
+    pub fn composition(&mut self, k: Composition, s: &str) {
+        self.page.composition(k, s);
+    }
+    pub fn edit(&mut self, command: &str) {
+        self.page.edit(command);
+    }
+    /// Files dragged from other programs. Returns whether the page takes them.
+    pub fn drag_files(&mut self, k: DragKind, x: f32, y: f32, files: &[PathBuf]) -> bool {
+        self.page.drag_files(k, x as f64, y as f64, files)
+    }
+    pub fn notification(&mut self, id: u32, clicked: bool) {
+        self.page.notification(id, clicked);
+    }
+    /// The drop-down closed, with the picked option if any.
+    pub fn select_closed(&mut self, i: Option<usize>) {
+        if let Some(s) = self.select.take() {
+            self.page.select(s, i);
+        }
+    }
+    pub fn focus(&mut self, on: bool) {
+        self.page.focus(on);
+    }
+    pub fn set_visible(&mut self, on: bool) {
+        self.page.set_visible(on);
+    }
+    pub fn set_dark(&mut self, on: bool) {
+        self.page.set_dark(on);
+    }
+    pub fn set_background(&mut self, c: Color) {
+        self.page.set_background(c);
+    }
+    pub fn resize(&mut self, w: f32, h: f32, scale: f32, zoom: f32) {
+        self.bridge.zoom.set(zoom);
+        if self.size != (w, h, scale) {
+            self.size = (w, h, scale);
+            self.page.resize(w, h, scale);
+        }
+    }
+
+    // ------------------------------------------------------------ the loop
+
+    pub fn take_events(&mut self) -> Vec<PageEvent> {
+        let mut out = self.bridge.events.take();
+        for e in self.page.take_events() {
+            out.push(match e {
+                Event::Loaded { url } => {
+                    self.loaded = true;
+                    PageEvent::Loaded(url)
+                }
+                Event::LoadFailed { url, reason } => PageEvent::Failed(url, reason),
+                Event::Title(t) => PageEvent::Title(t),
+                Event::Console(level, text) => {
+                    let (name, error) = match level {
+                        ConsoleLevel::Debug => ("debug", false),
+                        ConsoleLevel::Warn => ("warning", true),
+                        ConsoleLevel::Error => ("error", true),
+                        _ => ("info", false),
+                    };
+                    if error { eprintln!("{text}") } else { println!("{text}") }
+                    PageEvent::Console(name, text)
+                }
+                Event::Navigate(n) => PageEvent::Navigate(n.url),
+                Event::Open { url, target, .. } => PageEvent::Open(url, target),
+                Event::Close => PageEvent::Close,
+                Event::Cursor(c) => PageEvent::Cursor(c),
+                Event::Caret(Some(r)) => PageEvent::Caret(r),
+                Event::Caret(None) | Event::Invalid { .. } => continue,
+                Event::Select { select, rect, options, selected } => {
+                    self.select = Some(select);
+                    let options = options.into_iter().map(|o| (o.label, o.enabled)).collect();
+                    PageEvent::Select { rect, options, selected }
+                }
+                Event::EditMenu { can_copy, can_edit, .. } => PageEvent::EditMenu { can_copy, can_edit },
+            });
+        }
+        out
+    }
+    pub fn turn(&mut self) -> Option<Instant> {
+        self.deadline = self.page.turn();
+        self.deadline
+    }
+    pub fn wants_frame(&self) -> bool {
+        self.page.wants_frame()
+    }
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+    /// Nothing is going on: loaded, painted, no answer or timer expected soon.
+    pub fn is_settled(&self) -> bool {
+        let soon = Instant::now() + Duration::from_millis(40);
+        self.loaded && self.bridge.calls.get() == 0 && !self.wants_frame() && self.deadline.is_none_or(|d| d > soon)
+    }
+    pub fn frame(&mut self, c: &mut Canvas, all: bool) -> Vec<IRect> {
+        self.page.frame(c, all)
+    }
+}
+
+/// The native half of `js/renderer.js`.
+fn native(ctx: &mut Context) -> JsResult<Object> {
+    fn bridge(ctx: &mut Context) -> JsResult<Rc<Bridge>> {
+        ctx.data::<Bridge>().ok_or_else(|| ctx.type_error("not a window"))
+    }
+    let o = ctx.new_object();
+    install_packing(ctx, &o);
+    ctx.methods(
+        &o,
+        &[
+            ("send", 3, |ctx, _, args| {
+                let b = bridge(ctx)?;
+                let channel = ctx.to_string(args.at(0))?.to_string();
+                let Data::Message(m) = Data::from_js(ctx, args.at(1))? else {
+                    return Err(ctx.type_error("expected a packed message"));
+                };
+                let call = args.at(2).as_f64().map(|n| n as u64);
+                b.calls.set(b.calls.get() + call.is_some() as usize);
+                b.events.borrow_mut().push(PageEvent::Message(channel, m, call));
+                Ok(Value::Undefined)
+            }),
+            ("sendSync", 2, |ctx, _, args| {
+                let b = bridge(ctx)?;
+                let channel = ctx.to_string(args.at(0))?.to_string();
+                let Data::Message(m) = Data::from_js(ctx, args.at(1))? else {
+                    return Err(ctx.type_error("expected a packed message"));
+                };
+                match (b.ask_main)(channel, m) {
+                    Some(m) => Data::Message(m).into_js(ctx),
+                    None => Err(ctx.error("the main process is gone")),
+                }
+            }),
+            ("onMessage", 1, |ctx, _, args| {
+                *bridge(ctx)?.on_message.borrow_mut() = args.at(0).as_object().cloned();
+                Ok(Value::Undefined)
+            }),
+            ("onReply", 1, |ctx, _, args| {
+                *bridge(ctx)?.on_reply.borrow_mut() = args.at(0).as_object().cloned();
+                Ok(Value::Undefined)
+            }),
+            ("zoom", 0, |ctx, _, _| Ok(Value::num(bridge(ctx)?.zoom.get() as f64))),
+            ("setZoom", 1, |ctx, _, args| {
+                let z = ctx.to_number(args.at(0))? as f32;
+                bridge(ctx)?.events.borrow_mut().push(PageEvent::Zoom(z));
+                Ok(Value::Undefined)
+            }),
+            ("clipboardRead", 0, |_, _, _| Ok(JsStr::from(crate::clipboard::read().as_str()).into())),
+            ("clipboardWrite", 1, |ctx, _, args| {
+                crate::clipboard::write(&ctx.to_string(args.at(0))?.to_string());
+                Ok(Value::Undefined)
+            }),
+        ],
+    );
+    Ok(o)
+}

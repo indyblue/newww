@@ -10,9 +10,12 @@ use nw_js::module::{ModuleLoader, ModuleSource};
 use nw_js::{Args, Context, JsResult, JsStr, Object, Value};
 use nw_node::event_loop::{EventLoop, enter, report_uncaught};
 use nw_node::events::{EventInit, fire};
+use nw_node::modules::find_file;
+use nw_node::url::{file_url_to_path, path_to_file_url};
 use rustc_hash::FxHashSet;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Reads a resource: `data:` here, everything else through the embedder.
@@ -348,6 +351,25 @@ impl Shared {
     fn image_url(&self, id: NodeId) -> Option<String> {
         self.attr(id, "src").filter(|u| !u.trim().is_empty()).map(|u| self.resolve_url(u.trim()))
     }
+    /// Pixels of a loaded `<img>` and its size in CSS px. SVG is drawn at twice its size.
+    pub fn image_pixels(&self, id: NodeId) -> Option<(Arc<nw_gfx::Image>, f32, f32)> {
+        let Picture::Ready(p) = self.resources.picture(&self.image_url(id)?) else { return None };
+        let (w, h) = Picture::Ready(p.clone()).size();
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let image = match p {
+            nw_layout::Picture::Bitmap { image, .. } => image,
+            nw_layout::Picture::Svg(svg) => {
+                let mut list = nw_gfx::DisplayList::new();
+                svg.draw(&mut list, nw_gfx::Rect::new(0.0, 0.0, w, h), &Default::default(), &self.resources.fonts);
+                let mut c = nw_gfx::Canvas::new((w * 2.0).ceil().min(8192.0) as u32, (h * 2.0).ceil().min(8192.0) as u32);
+                nw_gfx::render(&list, &mut c, 2.0, None);
+                Arc::new(nw_gfx::Image::from_premul(c.w, c.h, c.data))
+            }
+        };
+        Some((image, w, h))
+    }
     fn image_changed(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
         self.loading.waiting.borrow_mut().retain(|w| w.0 != id);
         let Some(url) = self.image_url(id) else { return };
@@ -384,11 +406,14 @@ impl Shared {
     }
 }
 
-/// Finds modules by import map and URL. What neither can resolve goes to the loader that was
-/// installed before, if any.
+/// Finds modules by import map and URL. What neither can resolve goes to Node's loader.
 pub struct Modules {
     pub s: std::rc::Weak<Shared>,
-    pub fallback: Option<Rc<dyn ModuleLoader>>,
+    pub fallback: Rc<dyn ModuleLoader>,
+}
+/// Whether a file belongs to an installed package.
+fn in_package(url: &str) -> bool {
+    url.starts_with("file:") && url.contains("/node_modules/")
 }
 impl ModuleLoader for Modules {
     fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String> {
@@ -415,32 +440,76 @@ impl ModuleLoader for Modules {
         if let Some(m) = mapped {
             return Ok(m);
         }
-        match (url, &self.fallback) {
-            (Some(u), _) if !u.starts_with("node:") => Ok(u),
-            (_, Some(f)) => f.resolve(ctx, specifier, referrer),
-            _ => Err(ctx.type_error(&format!(
-                "Failed to resolve module specifier \"{spec}\". Relative references must start with either \"/\", \"./\", or \"../\"."
-            ))),
+        if let Some(u) = url.filter(|u| !u.starts_with("node:") && !in_package(referrer)) {
+            return Ok(match file_url_to_path(&u).filter(|p| !std::path::Path::new(p).is_file()).and_then(|p| find_file(&p)) {
+                Some(p) => path_to_file_url(&p),
+                None => u,
+            });
         }
+        // npm packages work without a bundler: they are looked up in `node_modules`, as in Node.
+        let from = if file_url_to_path(referrer).is_some() { referrer.to_owned() } else { s.location.href() };
+        let found = self.fallback.resolve(ctx, specifier, &from)?;
+        let g = ctx.global();
+        if found.starts_with("node:") && !ctx.has_own(&g, "require")? {
+            return Err(ctx.type_error(&format!("Cannot import \"{spec}\": the page has no nodeIntegration")));
+        }
+        Ok(if found.starts_with('/') { path_to_file_url(&found) } else { found })
     }
     fn load(&self, ctx: &mut Context, name: &str, attributes: &[(JsStr, JsStr)]) -> JsResult<ModuleSource> {
         let Some(s) = self.s.upgrade() else { return Err(ctx.type_error("The page is gone")) };
-        if let Some(f) = self.fallback.as_ref().filter(|_| Url::parse(name, None).is_none_or(|u| u.scheme == "node")) {
-            return f.load(ctx, name, attributes);
+        if name.starts_with("node:") {
+            return self.fallback.load(ctx, name, attributes);
+        }
+        let path = file_url_to_path(name);
+        if let Some(path) = path.as_ref().filter(|_| in_package(name)) {
+            let m = self.fallback.load(ctx, path, attributes)?;
+            let g = ctx.global();
+            return Ok(match m {
+                // As bundlers do.
+                ModuleSource::Js(src) if !ctx.has_own(&g, "process")? => {
+                    let env = format!("{:?}", nw_node::modules::node_env(ctx));
+                    ModuleSource::Js(String::from_utf8_lossy(&src).replace("process.env.NODE_ENV", &env).into_bytes())
+                }
+                m => m,
+            });
+        }
+        let ty = attributes.iter().find(|(k, _)| k.eq_str("type")).map(|a| a.1.to_string());
+        if let Some(path) = path.filter(|_| ty.is_none()) {
+            let ext = path.rsplit_once('.').map_or("", |p| p.1);
+            match ext {
+                "ts" | "tsx" | "jsx" | "mts" => return nw_node::modules::read_source(ctx, &path).map(ModuleSource::Js),
+                // Also from the habits of bundlers: importing a style sheet applies it, importing
+                // a picture gives its URL.
+                "css" => {
+                    let link = s.doc_mut().create_element("link");
+                    s.set_attr(ctx, link, "rel", Some("stylesheet"));
+                    s.set_attr(ctx, link, "href", Some(name));
+                    let head = s.doc().head();
+                    if let Some(head) = head {
+                        s.insert(ctx, head, link, None)?;
+                    }
+                    return Ok(ModuleSource::Synthetic(vec![]));
+                }
+                "json" => return fetch(&s.hooks, name).map(ModuleSource::Json).map_err(|e| ctx.type_error(&e)),
+                "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" => {
+                    return Ok(ModuleSource::Synthetic(vec![("default".into(), js_str(name))]));
+                }
+                _ => {}
+            }
         }
         let bytes = match fetch(&s.hooks, name) {
             Ok(b) => b,
             Err(e) => return Err(ctx.type_error(&format!("Failed to fetch module {name}: {e}"))),
         };
-        let json = attributes.iter().any(|(k, v)| k.eq_str("type") && v.eq_str("json"));
-        Ok(if json { ModuleSource::Json(bytes) } else { ModuleSource::Js(bytes) })
+        Ok(if ty.as_deref() == Some("json") { ModuleSource::Json(bytes) } else { ModuleSource::Js(bytes) })
     }
 }
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let hooks = s.hooks.clone();
     s.styles.borrow_mut().set_loader(Box::new(move |url| fetch(&hooks, url).ok().map(|b| decode(&b))));
-    let fallback = ctx.loader.take();
+    let fallback = ctx.loader.take().unwrap_or_else(nw_node::modules::loader);
+    nw_node::modules::modules(ctx).conditions.borrow_mut().push("browser".into());
     ctx.loader = Some(Rc::new(Modules { s: Rc::downgrade(s), fallback }));
 
     fn picture(ctx: &mut Context, this: &Value) -> JsResult<Option<Picture>> {

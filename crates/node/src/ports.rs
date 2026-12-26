@@ -84,6 +84,12 @@ pub(crate) fn take(o: &Object) -> Option<PortCore> {
     lock(&core.mine).wake = None;
     Some(core)
 }
+/// Takes a waiting message, for `receiveMessageOnPort`.
+pub(crate) fn poll(v: &Value) -> Option<Message> {
+    let p = v.as_object()?.host::<Port>()?;
+    let core = p.core.borrow();
+    lock(&core.as_ref()?.mine).queue.pop_front()
+}
 /// JS object for a port.
 pub fn wrap(ctx: &mut Context, core: PortCore) -> Object {
     let proto = proto(ctx);

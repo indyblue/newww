@@ -2,6 +2,7 @@
 
 use crate::bind::*;
 use crate::collection::{self, Query};
+use crate::range::Point;
 use crate::shared::*;
 use nw_dom::{Document, NodeId, NodeKind};
 use nw_js::{Args, Context, Object, Value};
@@ -18,7 +19,7 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("Base", "base", "u:href s:target"),
     ("Body", "body", "s:bgColor s:text s:link s:vLink s:aLink s:background"),
     ("BR", "br", "s:clear"),
-    ("Button", "button", "b:disabled s:name s:value s:formAction s:formEnctype s:formMethod b:formNoValidate s:formTarget o:popoverTargetAction"),
+    ("Button", "button", "b:disabled s:name s:value s:formAction s:formEnctype s:formMethod b:formNoValidate s:formTarget"),
     ("Canvas", "canvas", "n:width~300 n:height~150"),
     ("Data", "data", "s:value"),
     ("DataList", "datalist", ""),
@@ -130,7 +131,7 @@ fn click(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 fn focus(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     let prevent_scroll = opt_bool(ctx, args.at(0), "preventScroll")?;
-    let can = crate::input::is_focusable(&h.s.doc(), h.id);
+    let can = h.s.can_focus(h.id);
     if can {
         let visible = h.s.focus_is_visible(h.id);
         h.s.set_focus(ctx, Some(h.id), visible);
@@ -148,7 +149,7 @@ fn blur(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(U)
 }
 
-fn is_block(doc: &Document, id: NodeId) -> bool {
+pub fn is_block(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| {
         matches!(
             &**e.local_name(),
@@ -158,8 +159,8 @@ fn is_block(doc: &Document, id: NodeId) -> bool {
         )
     })
 }
-/// `innerText`, going by tag names rather than by layout.
-pub fn inner_text(s: &Shared, id: NodeId) -> String {
+/// `innerText`, going by tag names rather than by layout. Only the part between two points if given.
+pub fn inner_text(doc: &Document, id: NodeId, part: Option<(Point, Point)>) -> String {
     /// Appends text with collapsed white space.
     fn push(out: &mut String, t: &str, pre: bool) {
         if pre {
@@ -183,10 +184,14 @@ pub fn inner_text(s: &Shared, id: NodeId) -> String {
             (have..n).for_each(|_| out.push('\n'));
         }
     }
-    fn walk(doc: &Document, id: NodeId, pre: bool, out: &mut String) {
+    fn walk(doc: &Document, id: NodeId, pre: bool, part: Option<(Point, Point)>, out: &mut String) {
         for c in doc.children(id) {
+            let clipped = part.map(|(a, b)| crate::range::clip(doc, c, a, b));
+            if clipped == Some(None) {
+                continue;
+            }
             match &doc.node(c).kind {
-                NodeKind::Text(t) => push(out, t, pre),
+                NodeKind::Text(t) => push(out, clipped.flatten().map_or(&**t, |r| &t[r]), pre),
                 NodeKind::Element(e) => {
                     let name = &**e.local_name();
                     if matches!(name, "script" | "style" | "template" | "head" | "title" | "noscript") || e.has_attr("hidden") {
@@ -204,7 +209,7 @@ pub fn inner_text(s: &Shared, id: NodeId) -> String {
                     }
                     let gap = if name == "p" { 2 } else { is_block(doc, c) as usize };
                     newlines(out, gap.min(1) * gap);
-                    walk(doc, c, pre || matches!(name, "pre" | "textarea"), out);
+                    walk(doc, c, pre || matches!(name, "pre" | "textarea"), part, out);
                     newlines(out, gap);
                     if matches!(name, "td" | "th") && doc.next_element(c).is_some() {
                         out.push('\t');
@@ -214,14 +219,13 @@ pub fn inner_text(s: &Shared, id: NodeId) -> String {
             }
         }
     }
-    let doc = s.doc();
     let mut out = String::new();
-    walk(&doc, id, doc.element(id).is_some_and(|e| e.is("pre")), &mut out);
+    walk(doc, id, doc.element(id).is_some_and(|e| e.is("pre")), part, &mut out);
     out.trim_end_matches(['\n', ' ']).to_owned()
 }
 fn get_inner_text(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    Ok(js_str(&inner_text(&h.s, h.id)))
+    Ok(js_str(&inner_text(&h.s.doc(), h.id, None)))
 }
 fn text_with_breaks(h: &NodeHost, text: &str) -> NodeId {
     let mut doc = h.s.doc_mut();
@@ -632,6 +636,7 @@ fn tables(ctx: &mut Context, s: &Shared) {
 fn dialog_show(ctx: &mut Context, this: &Value, modal: bool) -> R {
     let h = this_element(ctx, this)?;
     let open = h.s.attr(h.id, "open").is_some();
+    h.s.hide_popovers(ctx, Some(h.id));
     let is_modal = h.s.doc().element(h.id).unwrap().state().contains(nw_dom::ElementState::MODAL);
     if open {
         if modal != is_modal {
@@ -651,6 +656,14 @@ fn dialog_close(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     let value = if args.at(0).is_undefined() { None } else { Some(string(ctx, &args[0])?) };
     h.s.close_dialog(ctx, h.id, value);
+    Ok(U)
+}
+fn dialog_request_close(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_element(ctx, this)?;
+    let value = if args.at(0).is_undefined() { None } else { Some(string(ctx, &args[0])?) };
+    if h.s.attr(h.id, "open").is_some() {
+        h.s.request_close(ctx, h.id, value);
+    }
     Ok(U)
 }
 
@@ -761,7 +774,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     crate::reflect::define(
         ctx,
         p,
-        "s:title s:lang s:dir b:hidden b:inert s:accessKey s:autocapitalize s:enterKeyHint s:inputMode o:popover s:itemId s:itemProp",
+        "s:title s:lang s:dir b:hidden b:inert s:accessKey s:autocapitalize s:enterKeyHint s:inputMode s:itemId s:itemProp",
     );
     keyword_bool(ctx, p, "draggable", "true", "false", false);
     keyword_bool(ctx, p, "spellcheck", "true", "false", true);
@@ -785,6 +798,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
         })],
     );
     methods(ctx, p, &[("click", 0, click)]);
+    crate::popover::define(ctx, p);
 
     let parent = (&html.0, &html.1);
     // Interned for use as `&'static str` keys; a few dozen names per process.
@@ -875,7 +889,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
             ("contentDocument", |_, _, _| Ok(Value::Null)),
         ],
     );
-    methods(ctx, &s.proto("HTMLCanvasElement"), &[("getContext", 1, |_, _, _| Ok(Value::Null))]);
     let dialog = s.proto("HTMLDialogElement");
     methods(
         ctx,
@@ -883,7 +896,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
         &[
             ("show", 0, |ctx, this, _| dialog_show(ctx, this, false)),
             ("showModal", 0, |ctx, this, _| dialog_show(ctx, this, true)),
-            ("close", 0, dialog_close),
+            ("close", 0, dialog_close), ("requestClose", 0, dialog_request_close),
         ],
     );
     accessors(

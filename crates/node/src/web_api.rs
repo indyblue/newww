@@ -121,7 +121,13 @@ fn callback(ctx: &mut Context, args: &[Value], skip: usize) -> JsResult<impl Fn(
         return Err(e);
     }
     let rest: Vec<Value> = args.iter().skip(skip).cloned().collect();
-    Ok(move |ctx: &mut Context| ctx.call(&f, &Value::Undefined, &rest).map(drop))
+    let context = ctx.async_context.clone();
+    Ok(move |ctx: &mut Context| {
+        let outer = std::mem::replace(&mut ctx.async_context, context.clone());
+        let r = ctx.call(&f, &Value::Undefined, &rest);
+        ctx.async_context = outer;
+        r.map(drop)
+    })
 }
 fn set_timer(ctx: &mut Context, args: &[Value], repeat: bool) -> JsResult<Value> {
     let f = callback(ctx, args, 2)?;
@@ -210,6 +216,11 @@ pub(crate) fn inspect_native(ctx: &mut Context) -> JsResult<Object> {
             };
             Ok(ctx.new_array(vec![(state as i32).into(), v]).into())
         }),
+        ("asyncContext", 0, |ctx, _, _| Ok(ctx.async_context.clone())),
+        ("setAsyncContext", 1, |ctx, _, args| {
+            ctx.async_context = args.at(0).clone();
+            Ok(Value::Undefined)
+        }),
         // [target, handler] of a proxy, or null once revoked.
         ("proxy", 1, |ctx, _, args| {
             let Some(Kind::Proxy(p)) = args.at(0).as_object().map(|o| o.kind()) else { return Ok(Value::Undefined) };
@@ -282,6 +293,7 @@ const LAZY: &[(&str, &[&str])] = &[
     ("internal/blob", &["Blob", "File", "FormData"]),
     ("internal/dom_exception", &["DOMException"]),
     ("internal/fetch", &["fetch", "Headers", "Request", "Response"]),
+    ("internal/performance", &["PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserver"]),
     ("internal/url", &["URL", "URLSearchParams"]),
     ("internal/webcrypto", &["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]),
     ("internal/websocket", &["WebSocket"]),
@@ -331,6 +343,13 @@ pub fn install(ctx: &mut Context) {
     ctx.def(&p, "timeOrigin", origin, nw_js::ENUMERABLE);
     ctx.method(&p, "now", 0, |ctx, _, _| Ok(events::now(ctx).into()));
     ctx.def(&p, Sym::ToStringTag, "Performance", CONFIG);
+    const TIMING: &[&str] = &[
+        "mark", "measure", "clearMarks", "clearMeasures", "getEntries", "getEntriesByName", "getEntriesByType", "timerify",
+        "eventLoopUtilization", "toJSON",
+    ];
+    for name in TIMING {
+        lazy_property(ctx, &p, name, "internal/performance", false);
+    }
     ctx.def(&g, "performance", &p, HIDDEN);
 }
 

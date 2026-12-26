@@ -77,15 +77,6 @@ fn copy_plain(target: &Object, src: &Object, excluded: &[PropKey]) -> bool {
     true
 }
 
-/// Whether neither `o` nor its prototypes have anything for `for-in`.
-fn nothing_enumerable(o: &Object) -> bool {
-    let d = o.0.d.borrow();
-    !o.has_flag(NAMED_EXOTIC | INDEX_EXOTIC)
-        && matches!(&d.elems, Elems::Dense(v) if v.is_empty())
-        && d.shape.props.iter().flatten().all(|p| p.1 & ENUMERABLE == 0 || !p.0.is_string())
-        && d.proto.as_ref().is_none_or(nothing_enumerable)
-}
-
 fn private_key(name: &Value) -> PropKey {
     match name {
         Value::Symbol(a) => PropKey::Atom(a.clone()),
@@ -571,7 +562,7 @@ impl Context {
             let key = s.keys.borrow().get(i).cloned();
             let Some(key) = key else {
                 let next = self.get_proto(&cur)?;
-                if next.as_ref().is_none_or(nothing_enumerable) {
+                if next.as_ref().is_none_or(Object::nothing_enumerable) {
                     *s.cur.borrow_mut() = None;
                     return Ok(None);
                 }

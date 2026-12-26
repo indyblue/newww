@@ -6,12 +6,12 @@ use crate::shared::Shared;
 use crate::url::Url;
 use crate::view::{Hit, Layout, Scrollbar, Used};
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};
-use nw_gfx::{DisplayList, FontContext, Rect};
+use nw_gfx::{DisplayList, FontContext, Image, Rect};
 use nw_layout::{LayoutEngine, PaintOptions, TextRange};
 use nw_node::event_loop::EventLoop;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{OnceCell, RefCell};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -39,17 +39,23 @@ impl Picture {
 /// Images by absolute URL, decoded on the thread pool, and fonts.
 pub struct Resources {
     hooks: Rc<Embedder>,
+    pub fonts: FontContext,
+    /// Owner of the canvases.
+    pub page: OnceCell<Weak<Shared>>,
     event_loop: Rc<EventLoop>,
     base: RefCell<Option<Url>>,
     images: RefCell<FxHashMap<String, Picture>>,
     bad_fonts: RefCell<FxHashSet<String>>,
 }
 impl Resources {
-    pub fn new(hooks: Rc<Embedder>, event_loop: Rc<EventLoop>) -> Resources {
-        Resources { hooks, event_loop, base: RefCell::default(), images: RefCell::default(), bad_fonts: RefCell::default() }
+    pub fn new(hooks: Rc<Embedder>, fonts: FontContext, event_loop: Rc<EventLoop>) -> Resources {
+        Resources { hooks, fonts, page: OnceCell::new(), event_loop, base: RefCell::default(), images: RefCell::default(), bad_fonts: RefCell::default() }
     }
     pub fn set_base(&self, url: &str) {
         *self.base.borrow_mut() = Url::parse(url, None);
+    }
+    fn absolute(&self, url: &str) -> Option<String> {
+        Url::parse(url, self.base.borrow().as_ref()).map(|u| u.href())
     }
     /// The image behind an absolute URL. Starts loading it if needed; `Shared::image_done` hears
     /// about the end.
@@ -85,15 +91,19 @@ impl nw_layout::Resources for Resources {
         let known = self.images.borrow().get(url).cloned();
         let picture = match known {
             Some(p) => p,
-            None => self.picture(&Url::parse(url, self.base.borrow().as_ref())?.href()),
+            None => self.picture(&self.absolute(url)?),
         };
         if let Picture::Ready(p) = picture { Some(p) } else { None }
+    }
+    fn node_image(&self, id: NodeId) -> Option<Arc<Image>> {
+        let context = self.page.get()?.upgrade()?.context_2d(id)?;
+        context.host::<crate::canvas::Context2d>().map(|c| c.image())
     }
     fn font(&self, url: &str) -> Option<Vec<u8>> {
         if self.bad_fonts.borrow().contains(url) {
             return None;
         }
-        let bytes = fetch(&self.hooks, url).ok();
+        let bytes = self.absolute(url).and_then(|u| fetch(&self.hooks, &u).ok());
         // The engine asks again until it gets a font.
         self.bad_fonts.borrow_mut().insert(url.to_owned());
         bytes

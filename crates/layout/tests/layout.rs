@@ -69,6 +69,22 @@ fn block_flow_and_margins() {
 }
 
 #[test]
+fn blocks_inside_padded_inlines() {
+    let p = Page::new("<div style='font-size:16px;line-height:20px'><a style='padding:4px 10px'><div id=a style='height:30px'></div></a><div id=b style='height:5px'></div></div>");
+    // The edges of the link make a line above and below.
+    assert_eq!(p.rect("a"), (0.0, 20.0, 400.0, 30.0));
+    assert_eq!(p.rect("b"), (0.0, 70.0, 400.0, 5.0));
+}
+
+#[test]
+fn pictures_fill_grid_tracks() {
+    for (style, h, below) in [("width:100%;height:100%;min-height:0", 150.0, 185.0), ("width:100%;min-height:0", 210.0, 185.0), ("width:100%;height:100%", 210.0, 245.0)] {
+        let p = Page::new(&format!("<div style='width:140px;height:220px;display:grid;grid-template-rows:auto 1fr auto;gap:5px'><i style='height:30px'></i><canvas id=c width=160 height=240 style='{style}'></canvas><i id=p style='height:30px'></i></div>"));
+        assert_eq!((p.rect("c").3, p.rect("p").1), (h, below + 5.0), "{style}");
+    }
+}
+
+#[test]
 fn floats_and_positioning() {
     let p = Page::new(
         "<div id=f style='float:left;width:100px;height:50px'></div><div id=g style='float:right;width:350px;height:10px'></div>
@@ -203,6 +219,59 @@ fn offsets() {
     assert_eq!(e.scroll_size(&p.doc, o), (374.0, 102.0));
 }
 
+const PROPS: &[(&str, &[&str])] = &[
+    ("display", &["block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-row", "table-cell", "table-caption", "list-item", "contents", "none", "flow-root"]),
+    ("position", &["static", "relative", "absolute", "fixed", "sticky"]),
+    ("float", &["left", "right", "none"]),
+    ("clear", &["both", "left"]),
+    ("width", &["0", "10px", "50%", "auto", "max-content", "min-content", "fit-content", "1e9px", "calc(100% - 500px)"]),
+    ("height", &["0", "20px", "50%", "100%", "auto", "min-content"]),
+    ("min-width", &["0", "80%", "min-content"]),
+    ("max-width", &["0", "30px", "none"]),
+    ("margin", &["-20px", "auto", "10%", "5px"]),
+    ("padding", &["10%", "3px", "0"]),
+    ("border", &["3px double red", "1px solid", "thick groove", "0"]),
+    ("border-radius", &["50%", "9999px", "4px 0 8px"]),
+    ("overflow", &["hidden", "auto", "scroll", "clip"]),
+    ("white-space", &["pre", "nowrap", "pre-wrap", "break-spaces"]),
+    ("word-break", &["break-all", "keep-all"]),
+    ("text-align", &["justify", "center", "end"]),
+    ("direction", &["rtl", "ltr"]),
+    ("flex", &["1", "none", "0 0 50%"]),
+    ("flex-wrap", &["wrap", "wrap-reverse"]),
+    ("align-items", &["baseline", "center", "stretch"]),
+    ("grid-template-columns", &["1fr 2fr", "repeat(auto-fill, minmax(0, 1fr))", "repeat(auto-fit, 10px)", "auto min-content"]),
+    ("grid-column", &["span 3", "2 / -1", "-5"]),
+    ("columns", &["3", "20px", "2 50px"]),
+    ("line-height", &["0", "3", "1px"]),
+    ("font-size", &["0", "1px", "40px"]),
+    ("letter-spacing", &["-5px", "2px"]),
+    ("transform", &["rotate(30deg)", "scale(0)", "translate(50%, 1e6px)", "matrix(1,1,1,1,0,0)"]),
+    ("opacity", &["0", "0.5"]),
+    ("filter", &["blur(3px)", "drop-shadow(0 0 2px red)"]),
+    ("clip-path", &["circle(10px)", "inset(60%)"]),
+    ("background", &["linear-gradient(red, blue)", "radial-gradient(red 0, blue 0) 0 0/0 0", "conic-gradient(red, blue)", "red"]),
+    ("box-shadow", &["0 0 10px red", "inset 0 0 1e4px blue"]),
+    ("aspect-ratio", &["1", "16/9", "0/1"]),
+    ("vertical-align", &["middle", "top", "-10px", "super"]),
+    ("text-overflow", &["ellipsis"]),
+    ("-webkit-line-clamp", &["1", "2"]),
+    ("border-collapse", &["collapse"]),
+    ("table-layout", &["fixed"]),
+    ("z-index", &["-1", "5"]),
+    ("inset", &["0", "auto 0 0 auto", "50%"]),
+    ("text-indent", &["50px", "-20%"]),
+    ("tab-size", &["0", "4"]),
+];
+
+fn seeded(default: u64) -> impl FnMut(usize) -> usize {
+    let mut seed = std::env::var("SEED").map_or(default, |s| s.parse::<u64>().expect("a number"));
+    move |n| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize % n
+    }
+}
+
 /// Everything a script or the painter can see.
 fn snapshot(p: &Page) -> (Vec<String>, Vec<u32>) {
     let e = p.engine.borrow();
@@ -218,21 +287,23 @@ fn incremental_updates_match_a_fresh_layout() {
         html += &format!("<div class='{}'><p>para {i} with <b>some</b> text</p><span>one <i>two</i></span><div>nested<div>deeper</div></div></div>", ["", "x", "g", "t"][i % 4]);
     }
     let mut p = Page::new(&(html + "</div>"));
-    let mut seed = 7u64;
-    let mut rnd = |n: usize| {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        (seed >> 33) as usize % n
-    };
+    let mut rnd = seeded(7);
     let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", ""];
     for step in 0..150 {
         let root = p.id("root");
         let all: Vec<NodeId> = p.doc.descendants(root).collect();
         let n = all[rnd(all.len())];
-        let what = match rnd(5) {
+        let what = match rnd(6) {
             0 | 1 if p.doc.element(n).is_some() => {
                 let c = format!("{} {}", classes[rnd(12)], classes[rnd(12)]);
                 p.doc.set_attribute(n, "class", &c);
                 format!("class {c}")
+            }
+            5 if p.doc.element(n).is_some() => {
+                let (k, v) = PROPS[rnd(PROPS.len())];
+                let s = format!("{k}:{};{}", v[rnd(v.len())], p.doc.attr(n, "style").unwrap_or(""));
+                p.doc.set_attribute(n, "style", &s);
+                format!("style {s}")
             }
             2 => {
                 let t: Vec<NodeId> = all.iter().copied().filter(|n| p.doc.text(*n).is_some()).collect();
@@ -282,4 +353,51 @@ fn partial_repaint_matches() {
     }
     let far = full.data.iter().zip(&parts.data).filter(|(a, b)| a.to_le_bytes().iter().zip(b.to_le_bytes()).any(|(a, b)| a.abs_diff(b) > 1)).count();
     assert_eq!(far, 0);
+}
+
+/// Odd combinations of styles and contents must not panic or hang, only look odd.
+#[test]
+fn random_styles_do_not_panic() {
+    let props = PROPS;
+    let tags = ["div", "span", "p", "b", "table", "tr", "td", "ul", "li", "input", "textarea", "select", "button", "img", "svg", "fieldset", "legend", "br", "progress", "details", "summary", "ol", "caption", "col"];
+    let texts = ["", " ", "word", "two words", "\n", "a\tb\n c", "שלום abc", "日本語テキスト", "👨‍👩‍👧 e\u{301}", "soft\u{ad}hyphen", "averyveryverylongword"];
+    let mut rnd = seeded(7);
+    for _ in 0..120 {
+        let mut doc = Document::parse_html("<!doctype html><body>");
+        let mut all = vec![doc.body().unwrap()];
+        for _ in 0..25 {
+            let e = doc.create_element(tags[rnd(tags.len())]);
+            let style: String = (0..rnd(6))
+                .map(|_| {
+                    let (p, v) = props[rnd(props.len())];
+                    format!("{p}:{};", v[rnd(v.len())])
+                })
+                .collect();
+            doc.set_attribute(e, "style", &style);
+            for a in ["alt", "value", "placeholder", "src"] {
+                doc.set_attribute(e, a, texts[rnd(texts.len())]);
+            }
+            let t = doc.create_text(texts[rnd(texts.len())]);
+            doc.append(e, t);
+            let parent = all[rnd(all.len())];
+            doc.append(parent, e);
+            all.push(e);
+        }
+        let mut p = Page::of(doc);
+        for _ in 0..3 {
+            p.draw(&PaintOptions::default());
+            let (x, y) = (rnd(400) as f32, rnd(300) as f32);
+            let e = p.engine.borrow();
+            e.hit_test(&p.doc, &p.styles, x, y);
+            e.position_at(&p.doc, &p.styles, x, y, None);
+            for &n in &all {
+                e.bounding_rect(&p.doc, n);
+                e.offset_box(&p.doc, n);
+            }
+            drop(e);
+            let n = all[rnd(all.len())];
+            p.doc.set_attribute(n, "style", &format!("{}:{}", props[rnd(props.len())].0, props[rnd(9)].1[0]));
+            p.update();
+        }
+    }
 }

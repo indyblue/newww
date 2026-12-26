@@ -2,6 +2,7 @@
 //! flex and grid.
 
 use crate::boxes::*;
+use crate::columns::columns_of;
 use crate::convert::{self, Calcs};
 use nw_dom::style::{ComputedStyle, FontStyleGroup};
 use nw_dom::values::*;
@@ -23,6 +24,8 @@ pub(crate) struct Layouter<'a> {
     pub viewport: (f32, f32),
     /// Offset of the content box being laid out inside its border box.
     pub content_offset: (f32, f32),
+    /// Set when positions inside the box being laid out were written, even while only measuring.
+    pub touched: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -385,7 +388,15 @@ impl Layouter<'_> {
             }
             return o;
         }
+        let before = std::mem::replace(&mut self.touched, false);
         let out = self.compute_uncached(id, i, None);
+        if i.run_mode == RunMode::PerformLayout {
+            self.touched = true;
+        } else if self.touched {
+            // Measuring moved descendants, so an earlier full layout no longer describes them.
+            self.t[id].d.cache.drop_full();
+        }
+        self.touched |= before;
         self.t[id].d.cache.store(&i, &out);
         out
     }
@@ -536,6 +547,7 @@ impl Layouter<'_> {
                 return self.table_layout(id, w, known, perform);
             }
             Kind::Control(c) => self.control_layout(id, &c.clone(), inner_w, content_h, perform),
+            _ if let Some(cols) = columns_of(&self.t[id], inner_w) => self.multicol(id, cols, content_h, (left, top)),
             _ => {
                 let bottom = !self.t[id].bfc_root() && border.bottom + padding.bottom == 0.0 && fixed.is_none() && l.min_height.length().is_none_or(|m| m.is_zero());
                 self.flow(id, inner_w, content_h, perform, bfc, bx, by, bottom)
@@ -601,7 +613,7 @@ impl Layouter<'_> {
     // Block flow
 
     #[allow(clippy::too_many_arguments)]
-    fn flow(&mut self, id: BoxId, w: f32, h: Option<f32>, perform: bool, bfc: &mut Bfc, bx: f32, by: f32, collapse_bottom: bool) -> Flow {
+    pub(crate) fn flow(&mut self, id: BoxId, w: f32, h: Option<f32>, perform: bool, bfc: &mut Bfc, bx: f32, by: f32, collapse_bottom: bool) -> Flow {
         if perform {
             self.t[id].d.shift = 0.0;
         }
@@ -1081,7 +1093,17 @@ type TStyle = taffy::Style<Rc<str>>;
 impl Layouter<'_> {
     fn style(&self, n: taffy::NodeId) -> &TStyle {
         let b = &self.t[BoxId(u64::from(n) as u32)];
-        b.taffy.get_or_init(|| convert::taffy_style(b, &self.calcs))
+        b.taffy.get_or_init(|| {
+            let mut s = convert::taffy_style(b, &self.calcs);
+            // The height that follows from the width of a picture must not count as its minimum
+            // contribution to a row if `min-height` says otherwise. We derive it ourselves when asked for the size.
+            let l = &b.style.layout;
+            let grid = matches!(b.kind, Kind::Replaced(_)) && self.t[b.parent].kind == Kind::Grid;
+            if grid && !l.min_height.is_auto() && !l.width.is_auto() && !matches!(l.height, Size::Length(LengthPercentage::Px(_))) {
+                s.aspect_ratio = None;
+            }
+            s
+        })
     }
 }
 

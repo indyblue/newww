@@ -142,7 +142,7 @@ pub struct State {
     scrolled: RefCell<Vec<NodeId>>,
     resized: Cell<bool>,
     /// Column to keep while moving the caret up and down: control, caret, x.
-    goal: Cell<Option<(NodeId, u32, f32)>>,
+    pub goal: Cell<Option<(NodeId, u32, f32)>>,
 }
 impl State {
     pub fn new(layout: Box<dyn Layout>, media: MediaContext) -> State {
@@ -186,6 +186,15 @@ impl Shared {
         if styles.needs_update(&doc) {
             styles.update(&mut doc, &self.view.media.get());
         }
+    }
+    /// Whether the user or a script can focus the element now.
+    pub fn can_focus(&self, id: NodeId) -> bool {
+        if !crate::input::is_focusable(&self.doc(), id) || self.modal().is_some_and(|m| !self.doc().contains(m, id)) {
+            return false;
+        }
+        self.update_styles();
+        let styles = self.styles.borrow();
+        styles.style_of(id).is_some_and(|s| s.layout.display != nw_dom::values::Display::None && s.inherited.visibility == nw_dom::values::Visibility::Visible)
     }
     /// Brings layout up to date if anything changed.
     pub fn update_layout(&self) {

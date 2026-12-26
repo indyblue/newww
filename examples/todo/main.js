@@ -1,7 +1,8 @@
 // Main process: the window, the menu, and the list on disk.
-const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme } = require('newww');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, clipboard, Notification } = require('newww');
 const fs = require('fs');
 const path = require('path');
+const { share } = require('./share');
 
 const file = () => path.join(app.getPath('userData'), 'todos.json');
 
@@ -33,6 +34,47 @@ function createWindow() {
     webPreferences: { preload: path.join(__dirname, 'preload.js') },
   });
   win.loadFile('index.html');
+}
+
+/** Lets phones and other computers in the network see and edit the list. */
+let shared;
+async function toggleSharing() {
+  if (shared) {
+    shared.stop();
+    shared = null;
+    return dialog.showMessageBox(win, { message: 'Sharing is off.' });
+  }
+  shared = await share({
+    list: () => load().todos,
+    change: (what) => win?.webContents.send('command', 'remote', what),
+    host: process.env.TODO_HOST,
+  });
+  const { response } = await dialog.showMessageBox(win, {
+    message: 'Your list is shared in this network',
+    detail: `Anyone with this address can read and change it:\n${shared.url}`,
+    buttons: ['OK', 'Copy Address', 'Stop Sharing'],
+  });
+  if (response === 1) clipboard.writeText(shared.url);
+  if (response === 2) toggleSharing();
+}
+
+/** A second window with the same preload script. */
+let stats;
+function showStats() {
+  if (stats) return stats.focus();
+  stats = new BrowserWindow({
+    parent: win,
+    width: 620,
+    height: 420,
+    minWidth: 360,
+    minHeight: 300,
+    title: 'Statistics',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#16181d' : '#f4f5f7',
+    webPreferences: { preload: path.join(__dirname, 'preload.js') },
+  });
+  stats.setMenu(null);
+  stats.loadFile('stats.html');
+  stats.on('closed', () => (stats = null));
 }
 
 const send = (command) => () => win?.webContents.send('command', command);
@@ -69,6 +111,7 @@ Menu.setApplicationMenu(
         { type: 'separator' },
         { label: 'Import…', accelerator: 'CmdOrCtrl+O', click: importTodos },
         { label: 'Export…', accelerator: 'CmdOrCtrl+S', click: exportTodos },
+        { label: 'Share on Network…', click: toggleSharing },
         { type: 'separator' },
         { role: 'quit' },
       ],
@@ -81,6 +124,7 @@ Menu.setApplicationMenu(
         { label: 'Active', accelerator: 'CmdOrCtrl+2', click: send('active') },
         { label: 'Done', accelerator: 'CmdOrCtrl+3', click: send('done') },
         { type: 'separator' },
+        { label: 'Statistics', accelerator: 'CmdOrCtrl+I', click: showStats },
         { label: 'Switch Theme', accelerator: 'CmdOrCtrl+T', click: send('theme') },
         { type: 'separator' },
         { role: 'zoomIn' },
@@ -93,6 +137,39 @@ Menu.setApplicationMenu(
   ]),
 );
 
+ipcMain.handle('menu', (_event, todo) => {
+  return new Promise((resolve) => {
+    const item = (label, value, more) => ({ label, click: () => resolve(value), ...more });
+    const due = [['Today', 0], ['Tomorrow', 1], ['In a Week', 7]].map(([label, days]) => item(label, { due: days }));
+    Menu.buildFromTemplate([
+      item('Edit', 'edit'),
+      { label: 'Due', submenu: [...due, { type: 'separator' }, item('No Date', { due: null }, { enabled: !!todo.due })] },
+      {
+        label: 'Priority',
+        submenu: ['None', 'Low', 'Medium', 'High'].map((label, priority) =>
+          item(label, { priority }, { type: 'radio', checked: todo.priority === priority }),
+        ),
+      },
+      { type: 'separator' },
+      { label: 'Copy Text', click: () => clipboard.writeText(todo.text) },
+      item('Delete', 'remove'),
+    ]).popup({ window: win, callback: () => resolve(null) });
+  });
+});
+
+/** One reminder per day for what is due. */
+let reminded;
+function remind() {
+  const today = new Date().toLocaleDateString('sv');
+  if (reminded === today) return;
+  const due = load().todos.filter((t) => !t.done && t.due && t.due <= today);
+  if (!due.length) return;
+  reminded = today;
+  const n = new Notification({ title: due.length === 1 ? 'Due today' : `${due.length} todos are due`, body: due.map((t) => t.text).join('\n') });
+  n.on('click', () => win?.focus());
+  n.show();
+}
+
 // Menus and dialogs follow the theme of the page.
 const followTheme = ({ theme }) => (nativeTheme.themeSource = theme ?? 'system');
 ipcMain.handle('load', () => {
@@ -103,7 +180,14 @@ ipcMain.handle('load', () => {
 ipcMain.handle('save', (_event, state) => {
   followTheme(state);
   save(state);
+  stats?.webContents.send('change', state);
+  shared?.update();
 });
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  createWindow();
+  if (process.env.TODO_QUIET) return;
+  remind();
+  setInterval(remind, 60_000).unref();
+});
 app.on('window-all-closed', () => app.quit());

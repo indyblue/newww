@@ -178,6 +178,7 @@ impl Shared {
 
     /// Runs after nodes were removed.
     pub fn removed(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
+        self.forget_popovers();
         if self.custom.is_empty() {
             return;
         }

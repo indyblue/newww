@@ -59,7 +59,7 @@ impl State {
 // ---------------------------------------------------------------------------------------------
 // Positions
 
-fn length(doc: &Document, id: NodeId) -> u32 {
+pub fn length(doc: &Document, id: NodeId) -> u32 {
     match doc.text(id) {
         Some(t) => utf16_len(t) as u32,
         None => doc.children(id).count() as u32,
@@ -69,7 +69,7 @@ fn length(doc: &Document, id: NodeId) -> u32 {
 fn child_towards(doc: &Document, ancestor: NodeId, id: NodeId) -> Option<NodeId> {
     doc.ancestors_or_self(id).find(|&n| doc.parent(n) == Some(ancestor))
 }
-fn compare(doc: &Document, a: Point, b: Point) -> Option<Ordering> {
+pub fn compare(doc: &Document, a: Point, b: Point) -> Option<Ordering> {
     if a.0 == b.0 {
         return Some(a.1.cmp(&b.1));
     }
@@ -161,8 +161,19 @@ fn text_between(doc: &Document, start: Point, end: Point) -> String {
     out
 }
 
+/// The part of a node between two points, in bytes for text. None if it is outside.
+pub fn clip(doc: &Document, id: NodeId, start: Point, end: Point) -> Option<std::ops::Range<usize>> {
+    if compare(doc, (id, length(doc, id)), start) == Some(Ordering::Less) || compare(doc, (id, 0), end) == Some(Ordering::Greater) {
+        return None;
+    }
+    let text = doc.text(id).unwrap_or("");
+    let from = if id == start.0 { byte_at(text, start.1 as usize) } else { 0 };
+    let to = if id == end.0 { byte_at(text, end.1 as usize) } else { text.len() };
+    Some(from..to.max(from))
+}
+
 /// Copies or moves everything between two points into a fragment.
-fn take(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point, remove: bool) -> JsResult<NodeId> {
+pub fn take(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point, remove: bool) -> JsResult<NodeId> {
     let fragment = s.doc_mut().create_fragment();
     if start == end {
         return Ok(fragment);
@@ -221,7 +232,7 @@ fn take(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point, remove: boo
 }
 
 /// Removes everything between two points. Returns where they collapse to.
-fn cut_out(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point) -> JsResult<(NodeId, Point)> {
+pub fn cut_out(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point) -> JsResult<(NodeId, Point)> {
     let after = {
         let doc = s.doc();
         if doc.contains(start.0, end.0) {
@@ -236,7 +247,7 @@ fn cut_out(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point) -> JsRes
 }
 
 /// Inserts a node at a point, splitting text.
-fn insert_at(ctx: &mut Context, s: &Rc<Shared>, at: Point, node: NodeId) -> JsResult<()> {
+pub fn insert_at(ctx: &mut Context, s: &Rc<Shared>, at: Point, node: NodeId) -> JsResult<()> {
     let text = s.doc().text(at.0).map(str::to_owned);
     let (parent, before) = match text {
         Some(t) => {
@@ -273,7 +284,7 @@ impl Shared {
         Some(self.selection.selected.borrow().as_ref()?.host::<RangeHost>()?.0.points())
     }
     /// Anchor and focus.
-    fn anchor_focus(&self) -> Option<(Point, Point)> {
+    pub fn anchor_focus(&self) -> Option<(Point, Point)> {
         let (a, b) = self.selected_range()?;
         Some(if self.selection.backward.get() { (b, a) } else { (a, b) })
     }
@@ -319,7 +330,11 @@ impl Shared {
 }
 
 pub fn selected_text(s: &Rc<Shared>) -> String {
-    s.selected_range().map(|(a, b)| text_between(&s.doc(), a, b)).unwrap_or_default()
+    let Some((a, b)) = s.selected_range() else { return String::new() };
+    let doc = s.doc();
+    let Some(scope) = common(&doc, a.0, b.0) else { return String::new() };
+    let scope = if doc.text(scope).is_some() { doc.parent(scope).unwrap_or(scope) } else { scope };
+    crate::html::inner_text(&doc, scope, Some((a, b)))
 }
 pub fn select_all(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
     let scope = {
@@ -389,70 +404,51 @@ pub fn move_caret(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, extend: bool,
 }
 
 /// Replaces the selection inside an editing host with text; line feeds become `<br>`.
-pub fn replace_selection(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, text: &str) -> bool {
-    let inside = |p: Point| s.doc().contains(host, p.0);
-    let (start, end) = match s.selected_range() {
-        Some((a, b)) if inside(a) && inside(b) => (a, b),
-        _ => {
-            let len = length(&s.doc(), host);
-            ((host, len), (host, len))
-        }
-    };
-    if start == end && text.is_empty() {
-        return false;
-    }
-    let mut run = || -> JsResult<Point> {
-        let mut at = start;
-        if start != end {
-            let after = cut_out(ctx, s, start, end)?.1;
-            // Keep typing in the text the selection started in.
-            if s.doc().text(start.0).is_none() {
-                at = after;
-            }
-        }
-        for (i, line) in text.split('\n').enumerate() {
-            if i > 0 {
-                let br = s.doc_mut().create_element("br");
-                insert_at(ctx, s, at, br)?;
-                let next = s.doc().node(br).next_sibling();
-                if next.is_none() {
-                    // The last break in a block needs another one to make an empty line.
-                    let filler = s.doc_mut().create_element("br");
-                    let parent = s.doc().parent(br).unwrap();
-                    s.insert(ctx, parent, filler, None)?;
-                }
+/// Inserts text, with `<br>` for line breaks. Returns where it ends.
+pub fn insert_text(ctx: &mut Context, s: &Rc<Shared>, mut at: Point, text: &str) -> JsResult<Point> {
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            let br = s.doc_mut().create_element("br");
+            insert_at(ctx, s, at, br)?;
+            let (parent, next) = {
                 let doc = s.doc();
-                at = (doc.parent(br).unwrap(), doc.child_index(br) as u32 + 1);
-            }
-            if line.is_empty() {
-                continue;
-            }
-            let old = s.doc().text(at.0).map(str::to_owned);
-            at = match old {
-                Some(mut t) => {
-                    t.insert_str(byte_at(&t, at.1 as usize), line);
-                    s.set_text(ctx, at.0, &t);
-                    (at.0, at.1 + utf16_len(line) as u32)
-                }
-                None => {
-                    let n = s.doc_mut().create_text(line);
-                    insert_at(ctx, s, at, n)?;
-                    (n, utf16_len(line) as u32)
-                }
+                (doc.parent(br), doc.node(br).next_sibling())
             };
+            let Some(parent) = parent else { return Ok(at) };
+            if next.is_none() {
+                // The last break in a block needs another one to make an empty line.
+                let filler = s.doc_mut().create_element("br");
+                s.insert(ctx, parent, filler, None)?;
+            }
+            at = (parent, s.doc().child_index(br) as u32 + 1);
         }
-        Ok(at)
-    };
-    match run() {
-        Ok(at) => {
-            s.select(ctx, at, at);
-            true
+        if line.is_empty() {
+            continue;
         }
-        Err(e) => {
-            nw_node::event_loop::report_uncaught(ctx, &e);
-            false
-        }
+        let old = s.doc().text(at.0).map(str::to_owned);
+        at = match old {
+            Some(mut t) => {
+                t.insert_str(byte_at(&t, at.1 as usize), line);
+                s.set_text(ctx, at.0, &t);
+                (at.0, at.1 + utf16_len(line) as u32)
+            }
+            None => {
+                // Text replaces the break that kept the block open.
+                let filler = {
+                    let doc = s.doc();
+                    let next = doc.children(at.0).nth(at.1 as usize);
+                    next.filter(|&n| doc.element(n).is_some_and(|e| e.is("br")) && doc.node(n).next_sibling().is_none())
+                };
+                let n = s.doc_mut().create_text(line);
+                insert_at(ctx, s, at, n)?;
+                if let Some(br) = filler {
+                    s.remove(ctx, br);
+                }
+                (n, utf16_len(line) as u32)
+            }
+        };
     }
+    Ok(at)
 }
 
 // ---------------------------------------------------------------------------------------------

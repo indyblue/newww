@@ -103,12 +103,19 @@ pub fn errno_name(e: &std::io::Error) -> (&'static str, &'static str) {
 }
 /// Error like Node's `ENOENT: no such file or directory, open 'x'`.
 pub fn io_error(ctx: &mut Context, e: &std::io::Error, syscall: &str, path: Option<&str>) -> Value {
+    io_failure(ctx, e, syscall, path, None)
+}
+/// [`io_error`] with a second path, for `rename` and the like.
+pub fn io_failure(ctx: &mut Context, e: &std::io::Error, syscall: &str, path: Option<&str>, dest: Option<&str>) -> Value {
     let (code, text) = errno_name(e);
     // Our own errors carry a message; OS errors get libuv's wording.
     let text = if e.raw_os_error().is_none() && e.get_ref().is_some() { e.to_string() } else { text.to_string() };
     let mut msg = format!("{code}: {text}, {syscall}");
     if let Some(p) = path {
         msg.push_str(&format!(" '{p}'"));
+    }
+    if let Some(d) = dest {
+        msg.push_str(&format!(" -> '{d}'"));
     }
     let err = ctx.error(&msg);
     if let Value::Object(o) = &err {
@@ -119,6 +126,9 @@ pub fn io_error(ctx: &mut Context, e: &std::io::Error, syscall: &str, path: Opti
         ctx.def(o, "syscall", syscall, nw_js::ALL);
         if let Some(p) = path {
             ctx.def(o, "path", p, nw_js::ALL);
+        }
+        if let Some(d) = dest {
+            ctx.def(o, "dest", d, nw_js::ALL);
         }
     }
     err
@@ -131,4 +141,11 @@ pub fn functions(ctx: &Context, list: &[(&str, u32, nw_js::function::NativeFn)])
         ctx.def(&o, *name, ctx.new_function(name, *len, *f), HIDDEN);
     }
     o
+}
+
+pub fn parse_json(ctx: &mut Context, src: &[u8]) -> JsResult<Value> {
+    let g = ctx.global();
+    let json = ctx.get(&g, "JSON")?;
+    let text = JsStr::from_wtf8(src.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(src));
+    ctx.invoke(&json, "parse", &[text.into()])
 }

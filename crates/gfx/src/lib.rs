@@ -9,10 +9,12 @@ pub mod paint;
 pub mod pixel;
 pub mod raster;
 pub mod render;
+pub mod canvas;
 pub mod svg;
 pub mod text;
 
 pub use blur::Filter;
+pub use canvas::{Canvas2d, CanvasState, PathData, TextAlign, TextBaseline, TextMetrics, path_contains};
 pub use display::{Border, BorderStyle, ClipShape, Cmd, DisplayList, Layer, Shadow};
 pub use font::{Font, FontContext, FontDesc, FontSet, FontStyle, Metrics, WebFont};
 pub use geom::{Affine, Color, IRect, Point, RRect, Radii, Rect, pt};

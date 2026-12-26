@@ -1,1 +1,12 @@
-fn main() {}
+//! `newww`: runs desktop apps and scripts.
+
+mod cli;
+mod clipboard;
+mod data;
+mod main_process;
+mod package;
+mod ui;
+
+fn main() {
+    std::process::exit(cli::main());
+}

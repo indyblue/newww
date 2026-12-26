@@ -48,6 +48,9 @@ impl Store {
         let text = json(ctx, "stringify", &o.into()).and_then(|t| string(ctx, &t)).unwrap_or_default();
         // Replaced in one step, so that a crash cannot leave half a file.
         let temporary = path.with_extension("tmp");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let written = std::fs::write(&temporary, text).and_then(|_| std::fs::rename(&temporary, path));
         if let Err(e) = written {
             nw_node::web_api::console_write(ctx, nw_node::web_api::ConsoleLevel::Error, &format!("localStorage was not saved: {e}"));

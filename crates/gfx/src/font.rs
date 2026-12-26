@@ -115,6 +115,7 @@ pub struct Font {
     upem: f32,
     glyphs: RwLock<GlyphCache>,
     hinting: Mutex<HashMap<u32, Option<Arc<HintingInstance>>>>,
+    pub(crate) plans: Mutex<Vec<Arc<harfrust::ShapePlan>>>,
 }
 
 #[derive(Default)]
@@ -176,6 +177,8 @@ pub(crate) const SUBPIXEL: f32 = 4.0;
 pub(crate) const MAX_CACHED_PPEM: f32 = 200.0;
 /// Hinting blurs less at low resolution and is pointless above this size.
 const MAX_HINT_PPEM: f32 = 40.0;
+/// Tiny text is mush either way, and the autohinter overflows on it.
+const MIN_HINT_PPEM: f32 = 6.0;
 
 impl Font {
     fn font_ref(&self) -> FontRef<'_> {
@@ -231,7 +234,7 @@ impl Font {
     }
 
     fn hint(&self, ppem: f32) -> Option<Arc<HintingInstance>> {
-        if ppem > MAX_HINT_PPEM || self.skew != 0.0 {
+        if !(MIN_HINT_PPEM..=MAX_HINT_PPEM).contains(&ppem) || self.skew != 0.0 {
             return None;
         }
         let mut cache = self.hinting.lock().unwrap();
@@ -758,6 +761,19 @@ impl FontContext {
         Self(Arc::new(Mutex::new(State { db: Some(Database::new()), ..Default::default() })))
     }
 
+    /// Another context with the same installed fonts, without scanning them again, and no
+    /// registered ones.
+    pub fn separate(&self) -> Self {
+        let mut s = self.0.lock().unwrap();
+        s.load();
+        Self(Arc::new(Mutex::new(State {
+            db: s.db.clone(),
+            families: s.families.clone(),
+            aliases: s.aliases.clone(),
+            ..Default::default()
+        })))
+    }
+
     /// Registers a font file (ttf, otf, ttc, woff, woff2). Returns an error if it cannot be read.
     pub fn register(&self, desc: WebFont, bytes: Vec<u8>) -> Result<(), String> {
         let data = unpack(bytes)?;
@@ -1107,6 +1123,7 @@ impl State {
             upem,
             glyphs: RwLock::default(),
             hinting: Mutex::default(),
+            plans: Mutex::default(),
         });
         self.fonts.insert(key, font.clone());
         Some(font)
