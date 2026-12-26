@@ -418,10 +418,10 @@ fn call_listener(ctx: &mut Context, ev: &Event, event: &Object, target: &Object,
     if ev.class.name == "ErrorEvent" && *target == ctx.global() {
         let args = ["message", "filename", "lineno", "colno", "error"].map(|f| ev.field(f).unwrap_or_default());
         let r = ctx.call(&l.callback, &target.into(), &args)?;
-        if matches!(r, Value::Bool(true)) {
+        if r.strict_eq(&Value::TRUE) {
             ev.prevent_default();
         }
-    } else if matches!(ctx.call(&l.callback, &target.into(), &[event.into()])?, Value::Bool(false)) {
+    } else if ctx.call(&l.callback, &target.into(), &[event.into()])?.strict_eq(&Value::FALSE) {
         ev.prevent_default();
     }
     Ok(())

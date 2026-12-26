@@ -350,7 +350,7 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
                     }
                 }
             });
-            Ok(at.flatten().map_or(Value::Int(-1), Value::from))
+            Ok(at.flatten().map_or(Value::int(-1), Value::from))
         }),
         // (target, value bytes, start, end)
         ("fill", 4, |ctx, _, args| {

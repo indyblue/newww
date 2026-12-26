@@ -62,9 +62,9 @@ impl Writer {
         Ok(match v {
             Value::Undefined | Value::Uninit => Val::Undefined,
             Value::Null => Val::Null,
-            Value::Bool(b) => Val::Bool(*b),
+            Value::Bool(b) => Val::Bool(b.get()),
             Value::Int(i) => Val::Num(*i as f64),
-            Value::Float(f) => Val::Num(*f),
+            Value::Float(f) => Val::Num(f.get()),
             Value::String(s) => Val::Str(units(s)),
             Value::BigInt(b) => Val::BigInt(b.to_string()),
             Value::Symbol(s) => return Err(clone_error(ctx, &format!("{s:?}"))),
@@ -303,7 +303,7 @@ fn plain(v: &Val) -> Value {
     match v {
         Val::Undefined | Val::Obj(_) => Value::Undefined,
         Val::Null => Value::Null,
-        Val::Bool(b) => Value::Bool(*b),
+        Val::Bool(b) => Value::bool(*b),
         Val::Num(n) => Value::num(*n),
         Val::Str(s) => JsStr::from_utf16(s).into(),
         Val::BigInt(s) => nw_js::convert::string_to_bigint(&JsStr::from(s.as_str())).map_or(Value::Undefined, Value::bigint),
