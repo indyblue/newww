@@ -741,7 +741,7 @@ fn layers(p: &mut Parser, ids: &[PropertyId], background: bool) -> Res<Expanded>
     let mut out = Expanded::new();
     for (i, id) in ids.iter().enumerate() {
         let text = if Some(i) == color_index {
-            color.clone().unwrap_or("transparent".into())
+            color.clone().unwrap_or(initial_text(*id).into())
         } else {
             let items: Vec<&str> = list.iter().map(|v| v[i].as_deref().unwrap_or(initial_text(*id))).collect();
             // A single value stands for all layers.

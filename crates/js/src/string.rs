@@ -355,13 +355,20 @@ impl JsStr {
         if m > n {
             return None;
         }
-        let h = self.units();
-        let nd = needle.units();
-        (0..=from.min(n - m)).rev().find(|&i| h[i..i + m] == *nd)
+        (0..=from.min(n - m)).rev().find(|&i| self.starts_with_at(needle, i))
     }
 
     pub fn starts_with_at(&self, needle: &JsStr, at: usize) -> bool {
-        at + needle.len() <= self.len() && self.substring(at, at + needle.len()) == *needle
+        let end = at + needle.len();
+        if end > self.len() {
+            return false;
+        }
+        match (self.flat(), needle.flat()) {
+            (Flat::Latin1(h), Flat::Latin1(n)) => h[at..end] == **n,
+            (Flat::Utf16(h), Flat::Utf16(n)) => h[at..end] == **n,
+            (Flat::Utf16(h), Flat::Latin1(n)) => h[at..end].iter().zip(n).all(|(&a, &b)| a == b as u16),
+            (Flat::Latin1(_), Flat::Utf16(_)) => false,
+        }
     }
 
     pub(crate) fn hash(&self) -> u32 {
@@ -579,6 +586,13 @@ impl StrBuilder {
             Flat::Latin1(b) if !self.is_wide => self.latin.extend_from_slice(&b[start..end]),
             Flat::Latin1(b) => self.wide.extend(b[start..end].iter().map(|&c| c as u16)),
             Flat::Utf16(u) => u[start..end].iter().for_each(|&c| self.push_unit(c)),
+        }
+    }
+    pub fn push_latin1(&mut self, b: &[u8]) {
+        if self.is_wide {
+            self.wide.extend(b.iter().map(|&c| c as u16));
+        } else {
+            self.latin.extend_from_slice(b);
         }
     }
     pub fn push_str(&mut self, s: &str) {

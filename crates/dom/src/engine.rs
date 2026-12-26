@@ -33,6 +33,8 @@ pub enum PseudoElement {
     ScrollbarThumb,
     ScrollbarButton,
     ScrollbarCorner,
+    /// A `::-webkit-` pseudo-element we do not know: valid in selectors, matches nothing.
+    Unknown,
 }
 
 /// Everything media queries and viewport units can ask about.

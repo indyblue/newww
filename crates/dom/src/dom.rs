@@ -87,6 +87,7 @@ impl Document {
             form: None,
             scroll: (0.0, 0.0),
             inline_style: None,
+            selector_flags: Default::default(),
         })));
         if is_template {
             let content = self.alloc(NodeKind::Fragment { host: Some(id) });

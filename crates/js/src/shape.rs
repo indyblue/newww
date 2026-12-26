@@ -80,6 +80,11 @@ impl Shape {
         }
     }
 
+    /// Whether this layout belongs to one object, which edits it in place.
+    pub fn is_dict(&self) -> bool {
+        self.dict
+    }
+
     #[inline]
     pub fn flags(&self, i: usize) -> u8 {
         self.props[i].as_ref().map_or(0, |p| p.1)

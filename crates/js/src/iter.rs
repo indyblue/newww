@@ -105,20 +105,7 @@ impl Context {
     }
     /// IteratorStepValue; None when done.
     pub fn iter_step(&mut self, it: &IterRecord) -> JsResult<Option<Value>> {
-        // Built-in array iteration without allocating result objects.
-        if let Some(a) = it.iter.host::<ArrayIter>()
-            && Context::is_native_fn(&it.next, crate::builtins::array_iterator_next)
-        {
-            return self.array_iter_step(a);
-        }
-        let r = self.call(&it.next, &Value::Object(it.iter.clone()), &[])?;
-        let Value::Object(r) = r else {
-            return Err(self.type_error(&format!("Iterator result {r:?} is not an object")));
-        };
-        if self.get(&r, K::done)?.truthy() {
-            return Ok(None);
-        }
-        Ok(Some(self.get(&r, K::value)?))
+        self.iter_step_raw(&it.iter, &it.next)
     }
     /// IteratorClose with a normal completion.
     pub fn iter_close(&mut self, iter: &Object) -> JsResult<()> {

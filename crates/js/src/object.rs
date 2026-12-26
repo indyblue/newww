@@ -75,6 +75,8 @@ pub struct RegExpData {
     pub source: RefCell<JsStr>,
     pub flags: RefCell<JsStr>,
     pub program: RefCell<Rc<nw_regexp::Regex>>,
+    /// Realm whose `RegExp` made this directly; None for subclass instances.
+    pub(crate) legacy: Option<Rc<crate::context::Realm>>,
 }
 
 pub struct ProxyData {

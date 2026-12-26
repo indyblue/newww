@@ -34,6 +34,10 @@ pub struct NativeFunc {
 }
 
 impl NativeFunc {
+    /// Whether this is a plain wrapper of `f`.
+    pub(crate) fn is(&self, f: NativeFn) -> bool {
+        matches!(self.f, NativeKind::Fn(g) if std::ptr::fn_addr_eq(g, f))
+    }
     pub(crate) fn trace(&self, t: &mut Tracer) {
         t.values(&self.data);
     }
