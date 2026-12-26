@@ -242,6 +242,8 @@ class WebContents extends EventEmitter {
   #win;
   #url = '';
   #title = '';
+  /** Titles of the pages that were here, by address. */
+  #titles = new Map();
   #openHandler = null;
   #notifications = new Map();
   #loads = [];
@@ -308,8 +310,8 @@ class WebContents extends EventEmitter {
   get navigationHistory() {
     const go = (n) => this.#op('go', n);
     const entry = (i) => {
-      const { index, urls } = this.#history;
-      return i in urls ? { url: urls[i], title: i === index ? this.#title : '' } : null;
+      const { urls } = this.#history;
+      return i in urls ? { url: urls[i], title: this.#titles.get(urls[i]) ?? '' } : null;
     };
     const canGo = (n) => this.#history.index + n in this.#history.urls;
     return {
@@ -404,7 +406,7 @@ class WebContents extends EventEmitter {
     return this.#win;
   }
   static getAllWebContents() {
-    return BrowserWindow.getAllWindows().map((w) => w.webContents);
+    return [...windows.values()].filter((w) => w._view || !w._internal).map((w) => w.webContents);
   }
   static getFocusedWebContents() {
     return focused?.webContents ?? null;
@@ -511,7 +513,10 @@ class WebContents extends EventEmitter {
         const inPage = this.#url && document === this.#history.document && urls[index] !== this.#url;
         this.#history = { index, urls, document };
         this.#url = urls[index];
-        if (inPage) this.emit('did-navigate-in-page', {}, this.#url, true);
+        if (inPage) {
+          this.#titles.set(this.#url, this.#title);
+          this.emit('did-navigate-in-page', {}, this.#url, true);
+        }
         break;
       }
       case 'context-menu': {
@@ -523,6 +528,7 @@ class WebContents extends EventEmitter {
       }
       case 'title':
         this.#title = args[0];
+        this.#titles.set(args[1], args[0]);
         if (emitCancelable(this.#win, 'page-title-updated', args[0])) this.#win.setTitle(args[0]);
         this.emit('page-title-updated', {}, args[0]);
         break;
@@ -595,6 +601,7 @@ class BrowserWindow extends EventEmitter {
     super();
     if (!ready) throw new Error('Cannot create BrowserWindow before app is ready');
     const web = options.webPreferences ?? {};
+    if (web.offscreen) process.emitWarning('Off-screen rendering is not supported by newww: the window is an ordinary one', 'NotSupportedWarning');
     // Title bars belong to the window manager here: all or nothing.
     const frame = options.frame !== false && !String(options.titleBarStyle ?? 'default').startsWith('hidden');
     this.#parent = options.parent ?? null;
@@ -1343,8 +1350,7 @@ function open(target) {
 }
 const shell = {
   async openExternal(url) {
-    if (!/^(https?|mailto):/i.test(url)) throw new Error(`Refusing to open '${url}'`);
-    await open(url);
+    await open(new URL(url).href);
   },
   openPath: (p) => open(path.resolve(p)).then(() => '', (e) => e.message),
   showItemInFolder: (p) => void open(path.dirname(path.resolve(p))).catch(() => {}),

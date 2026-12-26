@@ -687,7 +687,7 @@ impl Window {
             match e {
                 PageEvent::Loaded(url, status) => self.emit("loaded", vec![url.into(), (status as f64).into()]),
                 PageEvent::Failed(url, why) => self.emit("load-failed", vec![url.into(), why.into()]),
-                PageEvent::Title(t) => self.emit("title", vec![t.into()]),
+                PageEvent::Title(t) => self.emit("title", vec![t.into(), self.page.history().url.into()]),
                 PageEvent::Console(level, text) => self.emit("console", vec![level.into(), text.into()]),
                 PageEvent::Download(url, name, content) => self.emit("download", vec![url.into(), name.into(), content]),
                 PageEvent::Navigate(url, post) => {

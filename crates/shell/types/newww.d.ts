@@ -688,7 +688,7 @@ declare module 'newww' {
   };
 
   export const shell: {
-    /** http, https and mailto only. */
+    /** Any address the desktop has a program for, also `file:`. Check addresses that come from a page. */
     openExternal(url: string): Promise<void>;
     /** Resolves to an error message, or an empty string. */
     openPath(path: string): Promise<string>;
