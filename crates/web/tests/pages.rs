@@ -435,6 +435,32 @@ const n = new Notification('Hi', { body: 'there', tag: 't', data: 5 }); for (con
 
 /// Files, events for the shell, navigation, storage and input methods.
 /// Serves files over HTTP on this machine, each a little late.
+/// A font whose only character, `a`, is as wide as two of its size.
+fn tiny_font() -> Vec<u8> {
+    let be = |v: &[i32]| v.iter().flat_map(|v| (*v as i16).to_be_bytes()).collect::<Vec<u8>>();
+    let tables: [(&[u8; 4], Vec<u8>); 7] = [
+        (b"cmap", be(&[0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 97, -1, 0, 97, -1, -96, 1, 0, 0])),
+        (b"glyf", be(&[1, 0, 0, 1000, 1000, 2, 0, 0x0101, 0x0100, 0, 1000, 0, 0, 0, 1000])),
+        (b"head", be(&[1, 0, 1, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 0, 0])),
+        (b"hhea", be(&[1, 0, 800, -200, 0, 2000, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, 2])),
+        (b"hmtx", be(&[500, 0, 2000, 0])),
+        (b"loca", be(&[0, 0, 15])),
+        (b"maxp", be(&[1, 0, 2, 3, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])),
+    ];
+    let mut head = be(&[1, 0, tables.len() as i32, 64, 2, 48]);
+    let mut body = Vec::new();
+    for (tag, t) in &tables {
+        head.extend_from_slice(*tag);
+        for v in [0, 12 + 16 * tables.len() + body.len(), t.len()] {
+            head.extend((v as u32).to_be_bytes());
+        }
+        body.extend(t);
+        body.resize(body.len().next_multiple_of(4), 0);
+    }
+    head.extend(body);
+    head
+}
+
 fn serve(files: &'static [(&'static str, &'static str)]) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -460,6 +486,12 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
                     r.read_exact(&mut body).unwrap();
                     std::thread::sleep(Duration::from_millis(if lines[0].contains(".svg") { 1200 } else { 30 }));
                     let path = lines[0].split(' ').nth(1).unwrap().to_owned();
+                    if path.ends_with(".ttf") {
+                        let font = tiny_font();
+                        r.get_mut().write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", font.len()).as_bytes()).unwrap();
+                        r.get_mut().write_all(&font).unwrap();
+                        continue;
+                    }
                     let (status, text) = match files.iter().find(|f| f.0 == path) {
                         _ if path == "/echo" => ("200 OK", format!("{} {}", lines[0], String::from_utf8_lossy(&body))),
                         Some(f) => ("200 OK", f.1.to_owned()),
@@ -472,6 +504,53 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
         }
     });
     base
+}
+
+/// Turns until a script says yes.
+fn wait_for(page: &mut Page, what: &str) {
+    let start = Instant::now();
+    while string(page, what) != "true" {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}: {}", string(page, "log.join()"));
+        page.turn();
+        if page.wants_frame() {
+            page.run_frame();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn web_fonts() {
+    let base = serve(&[(
+        "/",
+        r#"<!DOCTYPE html><style>
+@font-face { font-family: Used; src: url(old.eot) format("embedded-opentype"), url(used.ttf) format("truetype"), url(second.ttf); }
+@font-face { font-family: Unused; src: url(unused.ttf); }
+@font-face { font-family: Parts; src: url(no.ttf); unicode-range: U+400-4FF; }
+@font-face { font-family: Parts; src: url(yes.ttf); unicode-range: U+0-FF; }
+@font-face { font-family: Broken; src: url(broken); }
+span { font: 50px Used, monospace } </style><span id=a>aa</span><span id=b style="font-family: Parts, monospace">a</span>
+<script>window.log = []; const width = id => document.getElementById(id).getBoundingClientRect().width;
+document.fonts.addEventListener('loadingdone', e => log.push('done ' + e.fontfaces.length));
+document.fonts.ready.then(f => log.push('ready ' + width('a') + ' ' + width('b') + ' ' + (f === document.fonts)));</script>"#,
+    )]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    wait_for(&mut page, "globalThis.log && log.some(l => l.startsWith('ready'))");
+    assert_eq!(string(&mut page, "log.join()"), "done 2,ready 200 100 true");
+    assert_eq!(
+        string(&mut page, "[...document.fonts].map(f => f.family + ' ' + f.status + ' ' + f.unicodeRange).join()"),
+        "Used loaded U+0-10FFFF,Unused unloaded U+0-10FFFF,Parts unloaded U+400-4FF,Parts loaded U+0-FF,Broken unloaded U+0-10FFFF"
+    );
+    string(&mut page, "log.length = 0; document.fonts.load('12px Unused').then(l => log.push(l.length, l[0].status)); document.fonts.load('12px Broken').catch(e => log.push(e.name)); 0");
+    wait_for(&mut page, "log.length > 2 && log.includes('NetworkError')");
+    assert_eq!(string(&mut page, "[document.fonts.check('12px Unused'), document.fonts.check('12px Broken'), document.fonts.check('12px Other')].join()"), "true,false,true");
+    string(&mut page, "log.length = 0; const f = new FontFace('Mine', 'url(mine.ttf)', { weight: 'bold' }); log.push(f.status, f.weight); document.fonts.add(f); f.load().then(f => { b.style.fontFamily = 'Mine'; log.push(f.status, width('b')); document.fonts.delete(f); log.push(width('b') !== 100, document.fonts.has(f)) }); 0");
+    wait_for(&mut page, "log.length > 5");
+    assert_eq!(string(&mut page, "log.join()"), "unloaded,bold,loaded,100,true,false");
+    string(&mut page, "log.length = 0; fetch('x.ttf').then(r => r.arrayBuffer()).then(b => { const f = new FontFace('Bytes', b); log.push(f.status, new FontFace('Bad', new ArrayBuffer(8)).status) }); 0");
+    wait_for(&mut page, "log.length > 1");
+    assert_eq!(string(&mut page, "log.join()"), "loaded,error");
 }
 
 #[test]

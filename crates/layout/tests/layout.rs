@@ -57,6 +57,24 @@ impl Page {
 }
 
 #[test]
+fn around_a_block_in_an_inline_box() {
+    // The inline box is as wide as its line, also as a containing block.
+    let p = Page::new("<div style='margin-left:10px'><code id=a style='position:relative'><span id=b style='display:block;margin-left:30px'>x<i id=c style='position:absolute;left:0;width:20px'>1</i></span></code></div>");
+    assert_eq!(p.rect("a").0, 10.0);
+    assert_eq!(p.rect("a").2, 390.0);
+    assert_eq!(p.rect("b").0, 40.0);
+    assert_eq!(p.rect("c").0, 10.0);
+}
+
+#[test]
+fn fixed_tables_ignore_their_content() {
+    let p = Page::new("<div style='width:200px'><table id=t style='table-layout:fixed;width:100%;border-spacing:0;white-space:nowrap'><tr><td id=a style='width:40%;padding:0'>a<td id=b style='padding:0'>content that is far too long for this column<td style='width:50px;padding:0'>c</table></div>");
+    assert_eq!(p.rect("t").2, 200.0);
+    assert_eq!(p.rect("a").2, 80.0);
+    assert_eq!(p.rect("b").2, 70.0);
+}
+
+#[test]
 fn block_flow_and_margins() {
     let p = Page::new(
         "<div id=a style='height:10px;margin:20px 0'></div><div id=b style='margin:30px 0;padding:5px'><p id=c style='margin:7px;height:3px'></p></div>
@@ -516,4 +534,11 @@ fn random_styles_do_not_panic() {
             p.update();
         }
     }
+}
+
+#[test]
+fn grid_items_with_auto_margins_fit_their_area() {
+    let text = "some words ".repeat(20);
+    let p = Page::new(&format!("<div style='display:grid;grid-template-columns:repeat(2,1fr)'><i>x</i><div id=a style='margin:0 auto;display:grid;grid-template-columns:repeat(2,1fr)'><p>{text}<p>{text}</div><i>x</i><div id=b style='margin:0 auto'>{text}</div><i>x</i><div id=c style='margin:0 auto;display:flex'><p>{text}<p>{text}</div></div>"));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2], [200.0; 3]);
 }

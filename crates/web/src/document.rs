@@ -413,8 +413,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("embeds", |ctx, this, _| live(ctx, this, |d, n| is("embed")(d, n))),
             ("links", |ctx, this, _| live(ctx, this, |d, n| (is("a")(d, n) || is("area")(d, n)) && d.attr(n, "href").is_some())),
             ("fonts", |ctx, this, _| {
-                let h = this_document(ctx, this)?;
-                Ok(h.s.view.fonts.borrow().clone().map_or(Value::Null, Value::Object))
+                this_document(ctx, this)?;
+                let part = crate::script::part(ctx, "fonts")?;
+                ctx.get(&part, "fonts")
             }),
         ],
     );

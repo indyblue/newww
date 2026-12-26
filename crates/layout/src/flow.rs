@@ -400,9 +400,15 @@ impl Layouter<'_> {
         out
     }
 
-    fn compute_uncached(&mut self, id: BoxId, i: LayoutInput, bfc: Option<(&mut Bfc, f32, f32)>) -> LayoutOutput {
+    fn compute_uncached(&mut self, id: BoxId, mut i: LayoutInput, bfc: Option<(&mut Bfc, f32, f32)>) -> LayoutOutput {
         let perform = i.run_mode == RunMode::PerformLayout;
         let saved = self.content_offset;
+        if let (Kind::Flex | Kind::Grid, None, AvailableSpace::Definite(a), SizingMode::InherentSize) =
+            (&self.t[id].kind, i.known_dimensions.width, i.available_space.width, i.sizing_mode)
+        {
+            // Taffy would take the width of the content even if there is less room.
+            i.known_dimensions.width = Some(self.used_width(id, i.parent_size.width.unwrap_or(a), i.parent_size.height, a, false));
+        }
         let mut out = match self.t[id].kind {
             Kind::Flex => taffy::compute_flexbox_layout(self, taffy::NodeId::from(id.ix()), i),
             Kind::Grid => taffy::compute_grid_layout(self, taffy::NodeId::from(id.ix()), i),
@@ -1199,5 +1205,8 @@ impl taffy::LayoutGridContainer for Layouter<'_> {
     }
     fn get_grid_child_style(&self, n: taffy::NodeId) -> &TStyle {
         self.style(n)
+    }
+    fn set_detailed_grid_info(&mut self, n: taffy::NodeId, info: taffy::DetailedGridInfo<Self::CustomIdent>) {
+        self.t[bid(n)].d.tracks = Some(Rc::new([&info.columns, &info.rows].map(|a| a.positions.iter().map(|l| (l.end - l.start).abs()).collect())));
     }
 }

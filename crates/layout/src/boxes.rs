@@ -126,6 +126,9 @@ impl Edges {
     }
 }
 
+/// Sizes of the columns and rows of a grid.
+pub type Tracks = Rc<[Vec<f32>; 2]>;
+
 /// Everything layout computes for a box. Moved between trees when a subtree is unchanged.
 #[derive(Default)]
 pub(crate) struct Data {
@@ -155,6 +158,7 @@ pub(crate) struct Data {
     pub first: Option<Rc<FirstLine>>,
     pub lines: Option<Rc<Lines>>,
     pub table: Option<Rc<TableInfo>>,
+    pub tracks: Option<Tracks>,
     pub cache: crate::cache::Cache,
 }
 

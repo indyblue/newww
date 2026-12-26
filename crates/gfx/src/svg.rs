@@ -729,7 +729,13 @@ impl Svg {
             let children = n.children().filter(|c| c.is_element() || c.is_text()).map(|c| conv(c, rules)).collect();
             SvgNode { tag, attrs, children, ..Default::default() }
         }
-        Ok(Svg { root: conv(root, &rules), external: HashMap::new() })
+        let mut s = Svg { root: conv(root, &rules), external: HashMap::new() };
+        // Images scale also without a `viewBox`, as in Chromium.
+        if let (None, (Some(w), Some(h), Some(_))) = (s.view_box(), s.natural()) {
+            s.root.attrs.push(("viewBox".into(), format!("0 0 {w} {h}")));
+            s.root.attrs.push(("preserveAspectRatio".into(), "none".into()));
+        }
+        Ok(s)
     }
 
     pub fn view_box(&self) -> Option<Rect> {
@@ -1559,6 +1565,16 @@ mod tests {
         assert_eq!(of(5).ctm.map_rect(&of(5).bbox), Rect { x: 4.0, y: 4.0, w: 4.0, h: 4.0 });
         let hit = |x, y| all.iter().rev().find(|s| s.hit(x, y, s.filled, s.stroke.is_some())).map(|s| s.key);
         assert_eq!([hit(6.0, 6.0), hit(4.2, 4.2), hit(12.0, 2.5), hit(18.5, 1.0), hit(16.5, 3.0)], [Some(5), None, Some(6), Some(7), None]);
+    }
+
+    #[test]
+    fn images_scale_without_a_view_box() {
+        let s = Svg::parse(br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><path d="M50 0h50v50h-50z" fill="lime"/></svg>"#).unwrap();
+        let mut l = DisplayList::new();
+        s.draw(&mut l, Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, &SvgStyle::default(), &FontContext::empty());
+        let mut c = crate::Canvas::new(10, 10);
+        crate::render(&l, &mut c, 1.0, None);
+        assert_eq!((c.pixel(2, 5).a, c.pixel(7, 9)), (0, Color::rgb(0, 255, 0)));
     }
 
     #[test]

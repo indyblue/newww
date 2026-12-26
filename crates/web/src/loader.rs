@@ -22,12 +22,12 @@ pub fn is_remote(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 /// Sends a GET request, following redirects. Blocks, so this is for pool threads.
-pub fn request(url: &str, user_agent: &str) -> Result<nw_node::http_client::Response, String> {
+pub fn request(url: &str, user_agent: &str, accept: &str) -> Result<nw_node::http_client::Response, String> {
     use nw_node::http_client::{Cancel, Redirect, Request, send};
     let request = Request {
         method: "GET".into(),
         url: nw_node::url::Url::parse(url, None).ok_or("invalid URL")?,
-        headers: vec![("user-agent".into(), user_agent.into())],
+        headers: vec![("user-agent".into(), user_agent.into()), ("accept".into(), accept.into())],
         body: None,
         cookies: true,
     };
@@ -35,7 +35,7 @@ pub fn request(url: &str, user_agent: &str) -> Result<nw_node::http_client::Resp
 }
 /// Reads over HTTP. Returns the final URL too. Blocks as well.
 pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), String> {
-    let mut r = request(url, user_agent)?;
+    let mut r = request(url, user_agent, "*/*")?;
     if !(200..300).contains(&r.head.status) {
         return Err(format!("{} {}", r.head.status, r.head.reason));
     }

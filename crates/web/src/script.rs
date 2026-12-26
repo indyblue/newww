@@ -16,6 +16,7 @@ const PARTS: &[(&str, &str, &str)] = &[
         "Animation AnimationEffect KeyframeEffect DocumentTimeline AnimationPlaybackEvent CSSTransition CSSAnimation",
     ),
     ("bitmap", include_str!("js/bitmap.js"), "OffscreenCanvas createImageBitmap"),
+    ("fonts", include_str!("js/fonts.js"), "FontFace FontFaceSet FontFaceSetLoadEvent"),
     ("format", include_str!("js/format.js"), ""),
     (
         "geometry",
@@ -35,6 +36,10 @@ const PARTS: &[(&str, &str, &str)] = &[
 #[derive(Default)]
 struct Parts(RefCell<FxHashMap<&'static str, Object>>);
 
+/// A part, if the page has touched it.
+pub fn used_part(ctx: &Context, name: &str) -> Option<Object> {
+    ctx.data::<Parts>()?.0.borrow().get(name).cloned()
+}
 /// What a part exports.
 pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     let Some(parts) = ctx.data::<Parts>() else { return Err(ctx.type_error("The page is gone")) };
@@ -50,6 +55,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     match *name {
         "animate" => methods(ctx, &native, crate::animate::NATIVE),
         "bitmap" => methods(ctx, &native, crate::canvas::BITMAP),
+        "fonts" => methods(ctx, &native, crate::fonts::NATIVE),
         "format" => methods(ctx, &native, crate::rich::NATIVE),
         "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
         _ => {}

@@ -221,33 +221,6 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
     ctx.def(&ctx.global(), "navigator", o, ALL);
 }
 
-/// `document.fonts`: everything counts as loaded.
-fn font_set(ctx: &mut Context, s: &Shared) {
-    let target = events::event_target_proto(ctx);
-    let o = ctx.new_object_with_proto(Some(target));
-    let ready = ctx.new_promise();
-    ctx.resolve_promise(&ready, (&o).into());
-    ctx.def(&o, "ready", ready, ALL);
-    ctx.def(&o, "status", "loaded", ALL);
-    methods(
-        ctx,
-        &o,
-        &[
-            ("check", 1, |_, _, _| Ok(true.into())),
-            ("load", 1, |ctx, _, _| {
-                let p = ctx.new_promise();
-                let list = ctx.new_array(vec![]);
-                ctx.resolve_promise(&p, list.into());
-                Ok(p.into())
-            }),
-            ("add", 1, |_, this, _| Ok(this.clone())),
-            ("delete", 1, |_, _, _| Ok(false.into())),
-            ("forEach", 1, |_, _, _| Ok(U)),
-        ],
-    );
-    *s.view.fonts.borrow_mut() = Some(o);
-}
-
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
     let target = event_target(ctx);
     let w = class(ctx, "Window", Some((&target.0, &target.1)), 0, illegal);
@@ -313,5 +286,4 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
         ],
     );
     navigator(ctx, user_agent);
-    font_set(ctx, s);
 }

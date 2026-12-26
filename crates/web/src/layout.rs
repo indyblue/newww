@@ -1,16 +1,17 @@
 //! The real layout engine, and the images and fonts it draws.
 
 use crate::loader::{fetch, is_remote, read_remote};
-use crate::page::Embedder;
+use crate::page::{ConsoleLevel, Embedder, Event};
 use crate::shared::Shared;
 use crate::url::Url;
-use crate::view::{Hit, Layout, Scrollbar, Used};
+use crate::view::{Hit, Layout, Scrollbar};
+use nw_dom::stylesheet::FontFace;
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};
 use nw_gfx::image::Frames;
 use nw_gfx::{DisplayList, FontContext, Image, PageBreaks, Rect};
-use nw_layout::{LayoutEngine, PaintOptions, TextRange};
+use nw_layout::{FaceState, FontFile, LayoutEngine, PaintOptions, TextRange, Used};
 use nw_node::event_loop::EventLoop;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
@@ -74,9 +75,8 @@ pub struct Resources {
     animations: RefCell<FxHashMap<String, Animation>>,
     /// When something in the last painted picture changes by itself.
     pub next_frame: Cell<Option<Instant>>,
-    bad_fonts: RefCell<FxHashSet<String>>,
-    /// Remote fonts that arrived and wait to be picked up.
-    remote_fonts: RefCell<FxHashMap<String, Vec<u8>>>,
+    /// Remote fonts by absolute URL; `None` while they are on their way.
+    font_files: RefCell<FxHashMap<String, Option<Result<Vec<u8>, String>>>>,
 }
 impl Resources {
     pub fn new(hooks: Rc<Embedder>, fonts: FontContext, event_loop: Rc<EventLoop>) -> Resources {
@@ -89,8 +89,7 @@ impl Resources {
             images: RefCell::default(),
             animations: RefCell::default(),
             next_frame: Cell::default(),
-            bad_fonts: RefCell::default(),
-            remote_fonts: RefCell::default(),
+            font_files: RefCell::default(),
         }
     }
     pub fn set_base(&self, url: &str) {
@@ -176,31 +175,36 @@ impl nw_layout::Resources for Resources {
         let context = self.page.get()?.upgrade()?.context_2d(id)?;
         context.host::<crate::canvas::Context2d>().map(|c| c.image())
     }
-    fn font(&self, url: &str) -> Option<Vec<u8>> {
-        if self.bad_fonts.borrow().contains(url) {
-            return None;
-        }
-        if let Some(b) = self.remote_fonts.borrow_mut().remove(url) {
-            return Some(b);
-        }
-        // The engine asks again until it gets a font.
-        self.bad_fonts.borrow_mut().insert(url.to_owned());
-        let absolute = self.absolute(url)?;
+    fn font(&self, url: &str) -> FontFile {
+        let Some(absolute) = self.absolute(url) else { return FontFile::Missing };
         if !is_remote(&absolute) {
-            return fetch(&self.hooks, &absolute).ok();
+            return fetch(&self.hooks, &absolute).map_or(FontFile::Missing, FontFile::Ready);
         }
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        // Several rules may share a file.
+        match self.font_files.borrow().get(&absolute) {
+            Some(Some(Ok(b))) => return FontFile::Ready(b.clone()),
+            Some(Some(Err(_))) => return FontFile::Missing,
+            Some(None) => return FontFile::Later,
+            None => {}
+        }
+        self.font_files.borrow_mut().insert(absolute.clone(), None);
+        let (url, agent) = (absolute.clone(), self.hooks.user_agent.clone());
         self.event_loop.spawn_blocking(
-            move || read_remote(&absolute, &agent),
+            move || read_remote(&absolute, &agent).map(|r| r.0),
             move |ctx, r| {
-                if let (Some(s), Ok((bytes, _))) = (ctx.data::<Shared>(), r) {
-                    s.resources.remote_fonts.borrow_mut().insert(url.clone(), bytes);
-                    s.resources.bad_fonts.borrow_mut().remove(&url);
-                    s.restyle_soon();
+                let Some(s) = ctx.data::<Shared>() else { return };
+                if let Err(e) = &r {
+                    s.hooks.emit(Event::Console(ConsoleLevel::Error, format!("Failed to load {url}: {e}")));
                 }
+                s.resources.font_files.borrow_mut().insert(url, Some(r));
+                s.restyle_soon();
+                crate::fonts::changed(ctx);
             },
         );
-        None
+        FontFile::Later
+    }
+    fn is_at_hand(&self, url: &str) -> bool {
+        self.absolute(url).is_some_and(|u| !is_remote(&u))
     }
 }
 
@@ -221,6 +225,15 @@ impl Layout for PageLayout {
             styles.set_font_metrics(self.engine.metrics());
         }
         self.engine.update(doc, styles, &*self.resources, media);
+    }
+    fn font_faces(&self) -> Vec<(Rc<FontFace>, FaceState)> {
+        self.engine.font_faces().map(|(f, s)| (f.clone(), s)).collect()
+    }
+    fn want_font(&self, index: usize) {
+        self.engine.want_font(index);
+    }
+    fn fonts_changed(&mut self) {
+        self.engine.invalidate();
     }
     fn works(&self) -> bool {
         true
@@ -272,8 +285,7 @@ impl Layout for PageLayout {
         false
     }
     fn used(&self, node: NodeId) -> Option<Used> {
-        let u = self.engine.used(node)?;
-        Some(Used { width: u.width, height: u.height, margin: u.margin, border: u.border, padding: u.padding })
+        self.engine.used(node)
     }
     fn reveal(&self, doc: &Document, node: NodeId, rect: Rect, align: Option<f32>) -> Vec<(NodeId, f32, f32)> {
         self.engine.reveal(doc, node, rect, align)

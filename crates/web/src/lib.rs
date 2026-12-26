@@ -14,6 +14,7 @@ mod editing;
 mod element;
 mod events;
 mod find;
+mod fonts;
 mod forms;
 mod frame;
 mod html;

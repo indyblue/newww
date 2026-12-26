@@ -73,9 +73,48 @@ pub trait Resources {
         None
     }
     /// A font file for `@font-face`, by absolute URL.
-    fn font(&self, _url: &str) -> Option<Vec<u8>> {
-        None
+    fn font(&self, _url: &str) -> FontFile {
+        FontFile::Missing
     }
+    /// Whether that takes no time.
+    fn is_at_hand(&self, _url: &str) -> bool {
+        true
+    }
+}
+
+pub enum FontFile {
+    Ready(Vec<u8>),
+    /// On its way. The host asks for a new layout when it is there.
+    Later,
+    Missing,
+}
+
+/// How far the file of a `@font-face` rule is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FaceState {
+    /// Nothing needs it yet.
+    Unloaded,
+    Loading,
+    Loaded,
+    Failed,
+}
+
+/// What a `@font-face` rule says about its font.
+pub fn web_font(r: &nw_dom::stylesheet::FontFace) -> nw_gfx::WebFont {
+    nw_gfx::WebFont {
+        family: r.family.to_string(),
+        weight: r.weight,
+        stretch: (r.stretch.0 * 100.0, r.stretch.1 * 100.0),
+        style: convert::font_style(r.style),
+        unicode_range: r.unicode_range.clone(),
+    }
+}
+
+struct Face {
+    rule: Rc<nw_dom::stylesheet::FontFace>,
+    /// In the [`FontContext`].
+    id: u32,
+    state: FaceState,
 }
 
 /// No images at all.
@@ -88,9 +127,8 @@ pub struct LayoutEngine {
     viewport: (f32, f32),
     scale: f32,
     lang: String,
-    /// `@font-face` rules seen, and the urls still to load.
-    faces: Vec<Rc<nw_dom::stylesheet::FontFace>>,
-    waiting: Vec<usize>,
+    /// The `@font-face` rules in effect.
+    faces: Vec<Face>,
     /// Positions on screen, valid until the next layout or for one `Document::scroll_version`.
     scene: RefCell<Option<(u64, Rc<scene::Scene>)>>,
     ink: paint::InkCache,
@@ -100,7 +138,7 @@ pub struct LayoutEngine {
 
 impl LayoutEngine {
     pub fn new(fonts: FontContext) -> Self {
-        Self { fonts, font_cache: Default::default(), tree: Default::default(), viewport: (0.0, 0.0), scale: 1.0, lang: String::new(), faces: vec![], waiting: vec![], scene: Default::default(), ink: Default::default(), caret: None }
+        Self { fonts, font_cache: Default::default(), tree: Default::default(), viewport: (0.0, 0.0), scale: 1.0, lang: String::new(), faces: vec![], scene: Default::default(), ink: Default::default(), caret: None }
     }
 
     pub fn fonts(&self) -> &FontContext {
@@ -124,13 +162,28 @@ impl LayoutEngine {
         })
     }
 
+    /// The `@font-face` rules in effect and how far their files are.
+    pub fn font_faces(&self) -> impl Iterator<Item = (&Rc<nw_dom::stylesheet::FontFace>, FaceState)> {
+        self.faces.iter().map(|f| (&f.rule, f.state))
+    }
+    /// Asks for the file of such a rule with the next layout, whether text needs it or not.
+    pub fn want_font(&self, index: usize) {
+        if let Some(f) = self.faces.get(index) {
+            self.fonts.want(f.id);
+        }
+    }
+
     /// Style and layout in one go: cascades, loads web fonts, lays out, and repeats while
     /// container queries change their minds. This is all a host needs before painting.
     pub fn update(&mut self, doc: &mut Document, styles: &mut StyleEngine, res: &dyn Resources, media: &MediaContext) {
-        for _ in 0..3 {
+        for round in 0..4 {
             styles.update(doc, media);
-            self.load_fonts(styles, res);
+            self.sync_faces(styles, res);
             self.layout(doc, styles, res, (media.width, media.height), media.scale);
+            // Text has told by now which fonts it needs.
+            if round < 3 && self.load_fonts(res) {
+                continue;
+            }
             for b in &self.tree.boxes {
                 if b.part == boxes::Part::Main && b.style.layout.container_type != ContainerType::Normal {
                     let e = b.d.border.plus(&b.d.padding);
@@ -175,40 +228,63 @@ impl LayoutEngine {
         }
     }
 
-    /// Register `@font-face` fonts as they become available.
-    fn load_fonts(&mut self, styles: &StyleEngine, res: &dyn Resources) {
+    /// Announces the `@font-face` rules of the page to the text system.
+    fn sync_faces(&mut self, styles: &StyleEngine, res: &dyn Resources) {
         use nw_dom::stylesheet::FontSource;
-        let faces = styles.font_faces();
-        if faces.len() != self.faces.len() || faces.iter().zip(&self.faces).any(|(a, b)| !Rc::ptr_eq(a, b) && a != b) {
-            self.faces = faces.to_vec();
-            self.waiting = (0..faces.len()).collect();
-            self.fonts.clear_registered();
-            self.invalidate();
+        let rules = styles.font_faces();
+        if rules.len() == self.faces.len() && rules.iter().zip(&self.faces).all(|(a, b)| Rc::ptr_eq(a, &b.rule) || *a == b.rule) {
+            return;
         }
+        let mut old = std::mem::take(&mut self.faces);
+        for r in rules {
+            if let Some(i) = old.iter().position(|f| f.rule == *r) {
+                self.faces.push(old.swap_remove(i));
+                continue;
+            }
+            let id = self.fonts.announce(web_font(r));
+            // Saves the second layout for most pages with fonts of their own.
+            if r.unicode_range.is_empty() && r.sources.iter().all(|s| matches!(s, FontSource::Url { url, .. } if res.is_at_hand(url))) {
+                self.fonts.want(id);
+            }
+            self.faces.push(Face { rule: r.clone(), id, state: FaceState::Unloaded });
+        }
+        old.iter().for_each(|f| self.fonts.remove(f.id));
+        self.fonts.arrange(&self.faces.iter().map(|f| f.id).collect::<Vec<_>>());
+        self.invalidate();
+        self.load_fonts(res);
+    }
+
+    /// Gets the fonts that text needs. Returns whether there are new ones, which takes another layout.
+    fn load_fonts(&mut self, res: &dyn Resources) -> bool {
+        use nw_dom::stylesheet::FontSource;
+        let wanted = self.fonts.wanted();
         let mut loaded = false;
-        let (fonts, all) = (&self.fonts, &self.faces);
-        self.waiting.retain(|&i| {
-            let f = &all[i];
-            for s in &f.sources {
-                let FontSource::Url { url, .. } = s else { continue };
-                let Some(bytes) = res.font(url) else { continue };
-                let desc = nw_gfx::WebFont {
-                    family: f.family.to_string(),
-                    weight: f.weight,
-                    stretch: (f.stretch.0 * 100.0, f.stretch.1 * 100.0),
-                    style: convert::font_style(f.style),
-                    unicode_range: f.unicode_range.clone(),
-                };
-                if fonts.register(desc, bytes).is_ok() {
-                    loaded = true;
-                    return false;
+        for f in self.faces.iter_mut().filter(|f| f.state != FaceState::Failed && wanted.contains(&f.id)) {
+            f.state = FaceState::Failed;
+            for s in &f.rule.sources {
+                let FontSource::Url { url, format } = s else { continue };
+                if format.as_ref().is_some_and(|f| matches!(&**f, "embedded-opentype" | "svg")) {
+                    continue;
+                }
+                match res.font(url) {
+                    FontFile::Ready(b) => {
+                        if self.fonts.provide(f.id, b).is_ok() {
+                            (f.state, loaded) = (FaceState::Loaded, true);
+                            break;
+                        }
+                    }
+                    FontFile::Later => {
+                        f.state = FaceState::Loading;
+                        break;
+                    }
+                    FontFile::Missing => {}
                 }
             }
-            true
-        });
+        }
         if loaded {
             self.invalidate();
         }
+        loaded
     }
 
     /// Bring geometry up to date. Styles must be current (`StyleEngine::update`). Unchanged parts
