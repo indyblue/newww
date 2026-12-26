@@ -802,7 +802,7 @@ impl Context {
             }
             let realm = self.function_realm(nt)?;
             if realm.try_intr(default).is_none() {
-                self.with_realm(&realm, crate::builtins::lazy_intl);
+                self.with_realm(&realm, |ctx| crate::builtins::lazy(ctx, default));
             }
             return Ok(realm.intr(default));
         }

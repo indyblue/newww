@@ -22,6 +22,7 @@ mod proxy;
 mod regexp;
 mod string;
 mod symbol;
+mod temporal;
 mod typedarray;
 mod tz;
 pub use tz::set_time_zone;
@@ -71,10 +72,13 @@ pub(crate) fn init(ctx: &mut Context) {
 }
 
 /// Globals that few programs use. They are made when first read.
-const LAZY: [&str; 1] = ["Intl"];
-pub(crate) fn lazy_global(ctx: &mut Context, _name: &PropKey) -> Value {
-    lazy_intl(ctx).into()
+const LAZY: [&str; 2] = ["Intl", "Temporal"];
+pub(crate) fn lazy_global(ctx: &mut Context, name: &PropKey) -> Value {
+    lazy(ctx, if *name == PropKey::from("Intl") { I::Intl } else { I::Temporal }).into()
 }
-pub(crate) fn lazy_intl(ctx: &mut Context) -> Object {
-    ctx.realm.try_intr(I::Intl).unwrap_or_else(|| intl::create(ctx))
+/// Makes the lazy global that `i` is or belongs to, if it is not there yet.
+pub(crate) fn lazy(ctx: &mut Context, i: I) -> Object {
+    let (global, create) =
+        if i as usize >= I::Temporal as usize { (I::Temporal, temporal::create as fn(&mut Context) -> Object) } else { (I::Intl, intl::create as _) };
+    ctx.realm.try_intr(global).unwrap_or_else(|| create(ctx))
 }

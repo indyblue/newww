@@ -575,8 +575,13 @@ fn compose_pair(c0: u32, c1: u32) -> Option<u32> {
     Some(decode(&t::COMP_TABLE[i]).1)
 }
 
+/// Whether a dot above disappears when an accent is added, as with `i`.
+pub fn is_soft_dotted(c: u32) -> bool {
+    binary_property("Soft_Dotted").is_some_and(|s| s.contains(c))
+}
+
 /// Canonical combining class.
-fn combining_class(c: u32) -> u8 {
+pub fn combining_class(c: u32) -> u8 {
     if c < 0x300 {
         return 0;
     }
