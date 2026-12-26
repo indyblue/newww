@@ -57,6 +57,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/stack",
     "internal/stdio",
     "internal/url",
+    "internal/wasm",
     "internal/web_streams",
     "internal/webcrypto",
     "internal/websocket",

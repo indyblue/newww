@@ -28,3 +28,5 @@ x11rb = { version = "0.13", default-features = false }
 typescript = ["dep:nw-transpile"]
 # Adds node:sqlite. Needs a C compiler.
 sqlite = ["nw-node/sqlite"]
+# Adds WebAssembly, interpreted.
+wasm = ["nw-node/wasm"]
