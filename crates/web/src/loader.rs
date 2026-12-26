@@ -1,6 +1,7 @@
 //! Loading pages: scripts, modules, stylesheets and images.
 
 use crate::bind::*;
+use crate::layout::Picture;
 use crate::page::{Embedder, Event};
 use crate::shared::*;
 use crate::url::{Url, decode_data_url};
@@ -9,10 +10,9 @@ use nw_js::module::{ModuleLoader, ModuleSource};
 use nw_js::{Args, Context, JsResult, JsStr, Object, Value};
 use nw_node::event_loop::{EventLoop, enter, report_uncaught};
 use nw_node::events::{EventInit, fire};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Reads a resource: `data:` here, everything else through the embedder.
@@ -25,13 +25,6 @@ pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
 /// UTF-8 text without its byte order mark.
 pub fn decode(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).into_owned()
-}
-
-#[derive(Clone)]
-pub enum Picture {
-    Loading,
-    Failed,
-    Ready(Arc<nw_gfx::Image>),
 }
 
 /// Specifiers and their URLs, longest first.
@@ -49,7 +42,6 @@ pub struct State {
     started: RefCell<FxHashSet<NodeId>>,
     import_map: RefCell<ImportMap>,
     modules: Cell<u32>,
-    images: RefCell<FxHashMap<String, Picture>>,
     /// `<img>` elements whose `load` or `error` is still to come, and their URLs.
     waiting: RefCell<Vec<(NodeId, String)>>,
     loaded: Cell<bool>,
@@ -62,7 +54,6 @@ impl Default for State {
             started: RefCell::default(),
             import_map: RefCell::default(),
             modules: Cell::new(0),
-            images: RefCell::default(),
             waiting: RefCell::default(),
             loaded: Cell::new(false),
         }
@@ -194,6 +185,7 @@ impl Shared {
     fn set_location_base(&self) {
         let base = self.base_url();
         self.styles.borrow_mut().set_base_url(&base);
+        self.resources.set_base(&base);
     }
 
     // ------------------------------------------------------------------------------- scripts
@@ -359,55 +351,36 @@ impl Shared {
     fn image_changed(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
         self.loading.waiting.borrow_mut().retain(|w| w.0 != id);
         let Some(url) = self.image_url(id) else { return };
-        match self.image(ctx, &url) {
+        match self.resources.picture(&url) {
             Picture::Loading => {
                 // Keeps the element alive until its event was fired.
                 self.wrap(id);
                 self.loading.waiting.borrow_mut().push((id, url));
             }
-            Picture::Failed => fire_later(ctx, self, id, "error"),
+            Picture::Failed(_) => fire_later(ctx, self, id, "error"),
             Picture::Ready(_) => fire_later(ctx, self, id, "load"),
         }
     }
-    /// The image behind a URL; starts loading it if needed.
-    pub fn image(self: &Rc<Self>, ctx: &mut Context, url: &str) -> Picture {
-        if let Some(p) = self.loading.images.borrow().get(url) {
-            return p.clone();
+    /// An image was decoded, or turned out to be broken.
+    pub fn image_done(self: &Rc<Self>, ctx: &mut Context, url: &str, picture: &Picture) {
+        let ty = match picture {
+            Picture::Failed(why) => {
+                self.failed(ctx, url, why);
+                "error"
+            }
+            _ => "load",
+        };
+        self.restyle_soon();
+        let mut waiting = self.loading.waiting.borrow_mut();
+        let done: Vec<_> = waiting.extract_if(.., |w| w.1 == url).map(|w| w.0).collect();
+        drop(waiting);
+        for id in done {
+            if self.doc().get(id).is_some() {
+                let o = self.wrap(id);
+                fire(ctx, &o, "Event", ty, EventInit::default(), &[]);
+            }
         }
-        self.loading.images.borrow_mut().insert(url.to_owned(), Picture::Loading);
-        let bytes = fetch(&self.hooks, url);
-        let (s, url) = (self.clone(), url.to_owned());
-        EventLoop::of(ctx).spawn_blocking(
-            move || bytes.and_then(|b| nw_gfx::image::decode(&b)),
-            move |ctx, r| {
-                let ty = if r.is_ok() { "load" } else { "error" };
-                let picture = match r {
-                    Ok(i) => Picture::Ready(Arc::new(i)),
-                    Err(e) => {
-                        s.failed(ctx, &url, &e);
-                        Picture::Failed
-                    }
-                };
-                s.loading.images.borrow_mut().insert(url.clone(), picture);
-                s.restyle_soon();
-                let mut done = Vec::new();
-                s.loading.waiting.borrow_mut().retain(|w| {
-                    let hit = w.1 == url;
-                    if hit {
-                        done.push(w.0);
-                    }
-                    !hit
-                });
-                for id in done {
-                    if s.doc().get(id).is_some() {
-                        let o = s.wrap(id);
-                        fire(ctx, &o, "Event", ty, EventInit::default(), &[]);
-                    }
-                }
-                s.finish_load(ctx);
-            },
-        );
-        Picture::Loading
+        self.finish_load(ctx);
     }
 }
 
@@ -472,13 +445,11 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
 
     fn picture(ctx: &mut Context, this: &Value) -> JsResult<Option<Picture>> {
         let h = this_element(ctx, this)?;
-        Ok(h.s.image_url(h.id).map(|u| h.s.image(ctx, &u)))
+        Ok(h.s.image_url(h.id).map(|u| h.s.resources.picture(&u)))
     }
-    fn natural(ctx: &mut Context, this: &Value) -> JsResult<(u32, u32)> {
-        Ok(match picture(ctx, this)? {
-            Some(Picture::Ready(i)) => (i.w, i.h),
-            _ => (0, 0),
-        })
+    fn natural(ctx: &mut Context, this: &Value) -> JsResult<(i32, i32)> {
+        let (w, h) = picture(ctx, this)?.map_or((0.0, 0.0), |p| p.size());
+        Ok((w.round() as i32, h.round() as i32))
     }
     /// Rendered size, else the attribute, else the natural size.
     fn size(ctx: &mut Context, this: &Value, name: &str) -> R {

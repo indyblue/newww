@@ -232,8 +232,7 @@ fn cut_out(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point) -> JsRes
         }
     };
     let f = take(ctx, s, start, end, true)?;
-    // Inside the text it started in, if it did.
-    Ok((f, if s.doc().text(start.0).is_some() { start } else { after }))
+    Ok((f, after))
 }
 
 /// Inserts a node at a point, splitting text.
@@ -403,7 +402,14 @@ pub fn replace_selection(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, text: 
         return false;
     }
     let mut run = || -> JsResult<Point> {
-        let mut at = if start == end { start } else { cut_out(ctx, s, start, end)?.1 };
+        let mut at = start;
+        if start != end {
+            let after = cut_out(ctx, s, start, end)?.1;
+            // Keep typing in the text the selection started in.
+            if s.doc().text(start.0).is_none() {
+                at = after;
+            }
+        }
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
                 let br = s.doc_mut().create_element("br");

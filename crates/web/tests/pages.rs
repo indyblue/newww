@@ -164,6 +164,7 @@ fn run_file(file: &Path) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
+        headless: true,
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -203,4 +204,89 @@ fn js_files() {
         failed |= !problems.is_empty();
     }
     assert!(!failed);
+}
+
+const SAMPLE: &str = r#"<!DOCTYPE html><title>Sample</title>
+<style>
+body { font: 16px sans-serif; margin: 20px; background: #f4f6fb }
+button { background: #36c; color: white; border: 0; border-radius: 6px; padding: 8px 16px }
+button:hover { background: #248 }
+#box { width: 100px; height: 40px; background: red; transition: width 60ms linear }
+#box.wide { width: 200px }
+input { display: block; margin: 10px 0; width: 200px }
+</style>
+<button id=b>Count: <span>0</span></button><input id=i value="hello world"><div id=box></div>
+<select id=s><option>One<option selected>Two<option disabled>Three</select>
+<div id=scroll style="height:60px;overflow:auto"><div style="height:500px">tall</div></div>
+<script>
+const span = document.querySelector('span');
+b.onclick = () => { span.textContent = +span.textContent + 1; box.classList.add('wide') };
+box.ontransitionend = e => { document.title = 'done ' + e.propertyName + ' ' + box.offsetWidth };
+</script>"#;
+
+/// Layout, hit testing, painting and frames together.
+#[test]
+fn paints_and_reacts() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 400.0, height: 400.0, ..Default::default() }, ..Default::default() });
+    page.load_html(&SAMPLE.replace("<script>", "<script>for (const id of ['b','i','box','s','scroll']) window[id] = document.getElementById(id);"), "file:///sample.html");
+    let mut canvas = nw_gfx::Canvas::new(400, 400);
+    let settle = |page: &mut Page, canvas: &mut nw_gfx::Canvas| {
+        let start = Instant::now();
+        let mut damage = 0;
+        while start.elapsed() < Duration::from_millis(1500) {
+            page.turn();
+            if !page.wants_frame() {
+                break;
+            }
+            damage += page.frame(canvas, false).len();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!page.wants_frame(), "frames never stop");
+        damage
+    };
+    assert_eq!(page.frame(&mut canvas, true).len(), 1);
+    settle(&mut page, &mut canvas);
+    let center = |page: &mut Page, id: &str| {
+        let v = page.eval(&format!("(r => [r.x + r.width / 2, r.y + r.height / 2])({id}.getBoundingClientRect())")).ok().unwrap();
+        let v = page.context().iterate_to_vec(&v).ok().unwrap();
+        (v[0].as_f64().unwrap(), v[1].as_f64().unwrap())
+    };
+    let text = |page: &mut Page, code: &str| match page.eval(code) {
+        Ok(v) => page.context().to_string(&v).ok().unwrap().to_string(),
+        Err(e) => page.context().describe_error(&e),
+    };
+    let (x, y) = center(&mut page, "b");
+    let none = Modifiers::default();
+    for kind in [MouseKind::Move, MouseKind::Down, MouseKind::Up] {
+        page.mouse(kind, x, y, MouseButton::Left, none);
+    }
+    assert_eq!(text(&mut page, "span.textContent"), "1");
+    assert!(settle(&mut page, &mut canvas) > 0);
+    assert_eq!(page.title(), "done width 200");
+    if let Ok(path) = std::env::var("NW_PNG") {
+        std::fs::write(path, canvas.to_png()).unwrap();
+    }
+    assert_eq!(page.frame(&mut canvas, false), vec![]);
+
+    let (x, y) = center(&mut page, "i");
+    page.mouse(MouseKind::Down, x - 99.0, y, MouseButton::Left, none);
+    page.mouse(MouseKind::Up, x - 99.0, y, MouseButton::Left, none);
+    page.key(&parse_key("X"), true);
+    assert_eq!(text(&mut page, "i.value + i.selectionStart"), "Xhello world1");
+    let (x, y) = center(&mut page, "s");
+    page.take_events();
+    page.mouse(MouseKind::Down, x, y, MouseButton::Left, none);
+    let events = page.take_events();
+    let select = events.iter().find_map(|e| match e {
+        Event::Select { select, options, selected, .. } => Some((*select, options.len(), *selected)),
+        _ => None,
+    });
+    let (id, n, selected) = select.expect("a drop-down");
+    assert_eq!((n, selected), (3, Some(1)));
+    page.select(id, Some(0));
+    assert_eq!(text(&mut page, "s.value"), "One");
+    let (x, y) = center(&mut page, "scroll");
+    page.wheel(x, y, 0.0, 50.0, none);
+    assert_eq!(text(&mut page, "scroll.scrollTop"), "50");
+    settle(&mut page, &mut canvas);
 }

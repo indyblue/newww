@@ -5,9 +5,11 @@ use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 use crate::shared::*;
 use crate::storage::Store;
 use crate::url::Url;
+use crate::layout::{PageLayout, Resources};
 use crate::view::{Layout, NoLayout};
 use nw_dom::{Document, MediaContext, NodeId};
-use nw_gfx::{Canvas, IRect, Rect};
+use nw_gfx::{Canvas, Color, DisplayList, FontContext, IRect, Rect};
+use nw_layout::{PaintOptions, TextRange};
 use nw_js::{Context, JsResult, Value};
 use nw_node::event_loop::{self, enter};
 use nw_node::events::{EventInit, fire};
@@ -15,7 +17,7 @@ pub use nw_node::web_api::ConsoleLevel;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Services pages need an immediate answer from.
 pub trait Shell {
@@ -104,8 +106,11 @@ impl Embedder {
 type Preload = Rc<dyn Fn(&mut Context)>;
 pub struct Options {
     pub shell: Rc<dyn Shell>,
-    /// Makes the layout engine for a page.
-    pub layout: Rc<dyn Fn() -> Box<dyn Layout>>,
+    pub fonts: FontContext,
+    /// Shown where the page has no background of its own.
+    pub background: Color,
+    /// Without layout: nothing has a size and nothing is painted.
+    pub headless: bool,
     /// Size, scale and color scheme of the window.
     pub media: MediaContext,
     /// File for `localStorage`.
@@ -118,7 +123,9 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             shell: Rc::new(()),
-            layout: Rc::new(|| Box::new(NoLayout)),
+            fonts: FontContext::new(),
+            background: Color::WHITE,
+            headless: false,
             media: MediaContext::default(),
             storage: None,
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
@@ -137,7 +144,24 @@ pub struct Page {
     title: (u64, String),
     cursor: String,
     caret: Option<Rect>,
+    /// When the caret last moved; it blinks from then on.
+    caret_moved: Instant,
+    painted: Option<Painted>,
 }
+/// The last paint, to find out what changed since.
+struct Painted {
+    list: DisplayList,
+    /// DOM version, layout count and options it was made from.
+    from: (u64, u64, Paint),
+}
+#[derive(Clone, PartialEq)]
+struct Paint {
+    selection: Option<TextRange>,
+    caret: Option<(NodeId, u32)>,
+    caret_visible: bool,
+    background: Color,
+}
+const BLINK: Duration = Duration::from_millis(500);
 
 /// Creates a context whose global object is a window with an empty document.
 fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaContext) -> (Context, Rc<Shared>) {
@@ -145,10 +169,14 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
     nw_node::web_api::install(&mut ctx);
     let console = hooks.clone();
     nw_node::web_api::set_console_hook(&mut ctx, move |_, level, text| console.emit(Event::Console(level, text.to_owned())));
+    let resources = Rc::new(Resources::new(hooks.clone(), event_loop::EventLoop::of(&mut ctx)));
+    let layout: Box<dyn Layout> =
+        if options.headless { Box::new(NoLayout) } else { Box::new(PageLayout::new(options.fonts.clone(), resources.clone())) };
     let setup = Setup {
         hooks: hooks.clone(),
+        resources,
         url,
-        view: crate::view::State::new((options.layout)(), media),
+        view: crate::view::State::new(layout, media),
         local_storage: Store::open(&mut ctx, options.storage.clone()),
     };
     let s = Shared::new(Document::new(), setup);
@@ -169,7 +197,7 @@ impl Page {
         let blank = Url::parse("about:blank", None).expect("valid URL");
         let media = options.media;
         let (ctx, s) = new_window(&options, &hooks, blank, media);
-        Page { options, hooks, ctx, s, media, focused: true, title: Default::default(), cursor: "default".into(), caret: None }
+        Page { options, hooks, ctx, s, media, focused: true, title: Default::default(), cursor: "default".into(), caret: None, caret_moved: Instant::now(), painted: None }
     }
 
     // ------------------------------------------------------------------------------ loading
@@ -192,6 +220,7 @@ impl Page {
         (self.ctx, self.s) = new_window(&self.options, &self.hooks, url, self.media);
         self.s.view.focused.set(self.focused);
         self.title = Default::default();
+        self.painted = None;
         self.s.load_html(&mut self.ctx, html);
         self.after();
     }
@@ -223,7 +252,15 @@ impl Page {
     pub fn turn(&mut self) -> Option<Instant> {
         let next = event_loop::turn(&mut self.ctx);
         self.after();
-        next
+        if self.caret.is_none() || !self.focused {
+            return next;
+        }
+        let phase = self.caret_phase();
+        if self.painted.as_ref().is_some_and(|p| p.from.2.caret_visible != phase.is_multiple_of(2)) {
+            self.hooks.request_frame();
+        }
+        let flip = self.caret_moved + BLINK * (phase + 1);
+        Some(next.map_or(flip, |n| n.min(flip)))
     }
     /// Events since the last call.
     pub fn take_events(&mut self) -> Vec<Event> {
@@ -237,8 +274,54 @@ impl Page {
     /// parts of the canvas. With `full`, everything is painted.
     pub fn frame(&mut self, canvas: &mut Canvas, full: bool) -> Vec<IRect> {
         self.run_frame();
-        let _ = (canvas, full);
-        vec![]
+        let s = self.s.clone();
+        s.update_layout();
+        let doc = s.doc();
+        let selection = s.selected_range();
+        let caret = selection.filter(|(a, b)| a == b && doc.focused().is_some_and(|f| crate::editing::is_editable(&doc, f))).map(|p| p.0);
+        let options = Paint {
+            selection: selection.filter(|(a, b)| a != b).map(|(start, end)| TextRange { start, end }),
+            caret,
+            caret_visible: self.focused && self.caret_phase().is_multiple_of(2),
+            background: self.options.background,
+        };
+        let from = (doc.version(), s.view.epoch.get(), options);
+        let scale = self.media.scale;
+        let old = self.painted.take();
+        if let Some(p) = old.as_ref().filter(|p| !full && p.from == from) {
+            let _ = p;
+            self.painted = old;
+            return vec![];
+        }
+        let o = &from.2;
+        let paint = PaintOptions {
+            selection: o.selection,
+            caret: o.caret,
+            caret_visible: o.caret_visible,
+            scrollbars: true,
+            base: o.background,
+            dark: self.media.dark,
+        };
+        let list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
+        let all = canvas.rect();
+        let damage = match &old {
+            Some(old) if !full => list.damage(&old.list, scale).into_iter().map(|r| r.intersect(&all)).filter(|r| !r.is_empty()).collect(),
+            _ => vec![all],
+        };
+        for r in &damage {
+            nw_gfx::render(&list, canvas, scale, Some(*r));
+        }
+        drop(doc);
+        self.painted = Some(Painted { list, from });
+        damage
+    }
+    /// Even while the caret is shown, odd while it is not.
+    fn caret_phase(&self) -> u32 {
+        (self.caret_moved.elapsed().as_millis() / BLINK.as_millis()) as u32
+    }
+    pub fn set_background(&mut self, color: Color) {
+        self.options.background = color;
+        self.hooks.request_frame();
     }
     /// The part of [`Page::frame`] before painting.
     pub fn run_frame(&mut self) {
@@ -265,6 +348,7 @@ impl Page {
         let caret = self.s.caret();
         if caret != self.caret {
             self.caret = caret;
+            self.caret_moved = Instant::now();
             self.hooks.emit(Event::Caret(caret));
         }
         let cursor = self.s.cursor();

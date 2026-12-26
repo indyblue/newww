@@ -103,6 +103,7 @@ pub struct Shared {
     /// Sheets from `adoptedStyleSheets`.
     pub adopted: RefCell<Vec<SheetId>>,
     pub hooks: Rc<Embedder>,
+    pub resources: Rc<crate::layout::Resources>,
     pub location: crate::location::Location,
     pub loading: crate::loader::State,
     pub view: crate::view::State,
@@ -121,6 +122,7 @@ pub struct Shared {
 /// What a window needs from outside.
 pub struct Setup {
     pub hooks: Rc<Embedder>,
+    pub resources: Rc<crate::layout::Resources>,
     pub url: crate::url::Url,
     pub view: crate::view::State,
     pub local_storage: Rc<crate::storage::Store>,
@@ -140,6 +142,7 @@ impl Shared {
             styles: RefCell::new(StyleEngine::new()),
             adopted: RefCell::default(),
             hooks: setup.hooks,
+            resources: setup.resources,
             location: crate::location::Location::new(setup.url),
             loading: Default::default(),
             view: setup.view,

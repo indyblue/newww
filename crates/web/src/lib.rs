@@ -12,6 +12,7 @@ mod events;
 mod forms;
 mod html;
 mod input;
+mod layout;
 mod loader;
 mod location;
 mod node;
@@ -28,7 +29,6 @@ mod window;
 
 pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 pub use page::{ConsoleLevel, Event, Navigation, Options, Page, SelectOption, Shell};
-pub use view::{Hit, Layout, NoLayout, Scrollbar, Used};
 
 use shared::Shared;
 use std::rc::Rc;

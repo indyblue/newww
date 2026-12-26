@@ -244,10 +244,11 @@ fn observe_mutations(ctx: &mut Context, v: &Value, args: &[Value]) -> R {
 // ---------------------------------------------------------------------------------------------
 // ResizeObserver and IntersectionObserver
 
+/// Target, whether to watch the border box, and the last size reported.
+type SizeTarget = (Object, bool, Option<(f32, f32)>);
 struct Sizes {
     callback: Value,
-    /// Target, whether to watch the border box, and the last size reported.
-    targets: RefCell<Vec<(Object, bool, Option<(f32, f32)>)>>,
+    targets: RefCell<Vec<SizeTarget>>,
 }
 impl Host for Sizes {
     fn trace(&self, t: &mut Tracer) {
@@ -262,13 +263,14 @@ impl Host for Sizes {
 /// A margin in px or percent of the root.
 #[derive(Clone, Copy, Default)]
 struct Margin(f32, bool);
+/// Target and the last threshold index and state reported.
+type VisibleTarget = (Object, Option<(usize, bool)>);
 struct Intersections {
     callback: Value,
     root: Option<Object>,
     margin: [Margin; 4],
     thresholds: Vec<f64>,
-    /// Target and the last threshold index and state reported.
-    targets: RefCell<Vec<(Object, Option<(usize, bool)>)>>,
+    targets: RefCell<Vec<VisibleTarget>>,
     queue: RefCell<Vec<Value>>,
 }
 impl Host for Intersections {

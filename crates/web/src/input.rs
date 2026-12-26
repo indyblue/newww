@@ -302,6 +302,7 @@ fn mouse_target(s: &Shared, hit: Option<NodeId>) -> Option<NodeId> {
 }
 
 /// Mouse input with the target already known. See `Window::dispatch_mouse`.
+#[allow(clippy::too_many_arguments)]
 pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers, hit: Option<Hit>) {
     let old_pos = s.input.pos.replace((x, y));
     s.input.modifiers.set(modifiers);
@@ -320,8 +321,8 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
     // Disabled controls swallow mouse events, but not pointer events.
     let disabled = {
         let doc = s.doc();
-        let found = doc.ancestors_or_self(id).any(|n| doc.element(n).is_some_and(|e| matches!(&**e.local_name(), "button" | "input" | "select" | "textarea")) && doc.is_disabled(n));
-        found
+        let mut all = doc.ancestors_or_self(id);
+        all.any(|n| doc.element(n).is_some_and(|e| matches!(&**e.local_name(), "button" | "input" | "select" | "textarea")) && doc.is_disabled(n));
     };
     match kind {
         MouseKind::Leave => {}
@@ -543,6 +544,7 @@ fn scrollbar(s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButto
 }
 
 /// Scroll wheel input; positive deltas scroll down and right.
+#[allow(clippy::too_many_arguments)]
 pub fn wheel(ctx: &mut Context, s: &Rc<Shared>, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers, hit: Option<NodeId>) {
     s.input.pos.set((x, y));
     s.input.modifiers.set(modifiers);

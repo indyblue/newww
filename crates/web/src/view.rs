@@ -6,7 +6,8 @@ use crate::input::Key;
 use crate::shared::*;
 use nw_dom::media::MediaQueryList;
 use nw_dom::{Document, MediaContext, NodeId, PseudoElement, StyleEngine};
-use nw_gfx::Rect;
+use nw_gfx::{DisplayList, Rect};
+use nw_layout::PaintOptions;
 use nw_js::{Args, Context, Host, Object, Value};
 use nw_node::event_loop::{EventLoop, report_uncaught};
 use nw_node::events::{EventInit, fire, has_listeners};
@@ -54,6 +55,10 @@ pub trait Layout {
     /// Whether geometry is real.
     fn works(&self) -> bool {
         false
+    }
+    /// The visible part of the page.
+    fn paint(&self, _doc: &Document, _styles: &StyleEngine, _options: &PaintOptions) -> DisplayList {
+        DisplayList::default()
     }
     fn hit_test(&self, _doc: &Document, _styles: &StyleEngine, _x: f32, _y: f32) -> Option<Hit> {
         None
@@ -121,6 +126,8 @@ pub struct State {
     pub media: Cell<MediaContext>,
     /// Geometry must be redone although the document did not change.
     pub stale: Cell<bool>,
+    /// Counts layouts, to notice that something needs painting.
+    pub epoch: Cell<u64>,
     /// Layout ran, so nodes without style are not rendered.
     pub laid_out: Cell<bool>,
     pub visible: Cell<bool>,
@@ -143,6 +150,7 @@ impl State {
             layout: RefCell::new(layout),
             media: Cell::new(media),
             stale: Cell::new(true),
+            epoch: Cell::new(0),
             laid_out: Cell::new(false),
             visible: Cell::new(true),
             focused: Cell::new(true),
@@ -184,6 +192,7 @@ impl Shared {
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
         if self.view.stale.replace(false) || styles.needs_update(&doc) || doc.needs_relayout() {
             let mut layout = self.view.layout.borrow_mut();
+            self.view.epoch.set(self.view.epoch.get() + 1);
             layout.update(&mut doc, &mut styles, &self.view.media.get());
             self.view.laid_out.set(layout.works());
         }
@@ -271,7 +280,7 @@ impl Shared {
             doc.ancestors_or_self(id).filter(|&n| doc.node(n).is_element()).find_map(|n| {
                 let (range, at) = (l.scroll_range(doc, n), l.scroll_offset(doc, n));
                 let (x, y) = (room(at.0, range.0, dx), room(at.1, range.1, dy));
-                (x || y).then(|| (n, at.0 + if x { dx } else { 0.0 }, at.1 + if y { dy } else { 0.0 }))
+                (x || y).then_some((n, at.0 + if x { dx } else { 0.0 }, at.1 + if y { dy } else { 0.0 }))
             })
         });
         found.is_some_and(|(n, x, y)| self.scroll_node(n, x, y))
@@ -827,7 +836,6 @@ impl Shared {
                 return None;
             }
         };
-        // Only as of the last layout; the next frame will tell the rest.
         self.view.layout.borrow().caret_rect(&self.doc(), at)
     }
     /// CSS cursor under the pointer.
