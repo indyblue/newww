@@ -975,14 +975,30 @@ impl<'a> Painter<'a> {
         let (Some(content), Some(lines)) = (&b.d.content, &b.d.lines) else { return };
         let g = self.s.geo[id.ix()];
         let (ox, oy) = (g.x + b.d.border.left + b.d.padding.left - g.scroll.0, g.y + b.d.border.top + b.d.padding.top + b.d.shift - g.scroll.1);
-        let outer = self.block_decorations(id);
+        let mut outer = self.block_decorations(id);
         let caret = self.caret_in(id, content);
+        let all = content;
         // Lines are in order, so skip straight to the visible ones.
-        for l in &lines.lines {
+        for (li, l) in lines.lines.iter().enumerate() {
+            let content = lines.content(li, all);
+            let first = b.first_line.as_ref().filter(|_| li == 0 && lines.first.is_some());
             let area = Rect { x: ox - 1e4, y: oy + l.y - l.h, w: 2e4 + b.d.w, h: l.h * 3.0 };
             let frags = lines.frags(l);
             if self.probe.is_none() && !self.s.sees(g.inner, &area.inflate(0.0, 40.0)) {
                 continue;
+            }
+            if li == 1 && lines.first.is_some() {
+                outer = self.block_decorations(id);
+            }
+            if let Some(s) = first.filter(|_| self.probe.is_none() && self.shown(b)) {
+                self.decoration(s, &mut outer);
+                let texts = frags.iter().filter(|f| matches!(f.kind, FragKind::Text { .. }));
+                let (y0, y1) = texts.fold((f32::MAX, f32::MIN), |(a, z), f| (a.min(f.y), z.max(f.y + f.h)));
+                if y1 > y0 {
+                    self.state(g.inner);
+                    let rect = Rect { x: ox + l.x0, y: oy + y0, w: l.x1 - l.x0, h: y1 - y0 };
+                    self.background(s, &Frame { rect, border: Edges::default(), padding: Edges::default() });
+                }
             }
             let mut group: Option<BoxId> = None;
             for f in frags {
@@ -1032,7 +1048,8 @@ impl<'a> Painter<'a> {
                         let _ = (start, end);
                         let line = Rect { x, y: oy + l.y + off.1, w: f.w, h: l.h };
                         self.state(g.inner);
-                        self.text(id, bx, fb, content, f, run.as_ref(), (x, oy + f.base + off.1), line, &outer);
+                        let own = first.map(|s| crate::inline::rebase(&fb.style, &b.style, s));
+                        self.text(id, bx, own.as_ref().unwrap_or(&fb.style), content, f, run.as_ref(), (x, oy + f.base + off.1), line, &outer);
                     }
                 }
             }
@@ -1084,7 +1101,7 @@ impl<'a> Painter<'a> {
             Some((n, a, z, caret)) if b.part == Part::Anon && b.node == n && a == z => (n, caret),
             _ => {
                 let c = self.opts.caret?;
-                let tb = *self.t.by_node.get(&c.0)?;
+                let tb = self.t.text_box(c.0, c.1)?;
                 if self.t[tb].container != id {
                     return None;
                 }
@@ -1144,12 +1161,12 @@ impl<'a> Painter<'a> {
         self.border(style, &f, 0b0101 | (right as u8) << 1 | (left as u8) << 3);
     }
 
-    fn decoration(&self, b: &LBox, out: &mut Vec<Decoration>) {
-        let m = &b.style.misc;
+    fn decoration(&self, style: &ComputedStyle, out: &mut Vec<Decoration>) {
+        let m = &style.misc;
         if m.decoration_line.is_empty() {
             return;
         }
-        let size = b.style.font.size;
+        let size = style.font.size;
         let thickness = match &m.decoration_thickness {
             TextDecorationThickness::Length(l) => l.resolve(size),
             _ => size / 10.0,
@@ -1157,12 +1174,12 @@ impl<'a> Painter<'a> {
         out.push(Decoration {
             line: m.decoration_line,
             style: m.decoration_style,
-            color: convert::color(&b.style, if m.decoration_color == nw_dom::color::Color::CurrentColor { b.style.text.fill_color } else { m.decoration_color }),
+            color: convert::color(style, if m.decoration_color == nw_dom::color::Color::CurrentColor { style.text.fill_color } else { m.decoration_color }),
             thickness: thickness.max(1.0),
-            offset: b.style.text.underline_offset.as_ref().map(|o| o.resolve(size)),
-            under: b.style.text.underline_position == UnderlinePosition::Under,
+            offset: style.text.underline_offset.as_ref().map(|o| o.resolve(size)),
+            under: style.text.underline_position == UnderlinePosition::Under,
             size,
-            skip: b.style.text.skip_ink != SkipInk::None,
+            skip: style.text.skip_ink != SkipInk::None,
         });
     }
 
@@ -1171,7 +1188,7 @@ impl<'a> Painter<'a> {
         let mut out = Vec::new();
         loop {
             let b = &self.t[id];
-            self.decoration(b, &mut out);
+            self.decoration(&b.style, &mut out);
             if id == BoxId::ROOT || b.inline_level && b.kind != Kind::Inline || !b.in_flow() {
                 return out;
             }
@@ -1180,14 +1197,14 @@ impl<'a> Painter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn text(&mut self, id: BoxId, bx: BoxId, b: &LBox, content: &InlineContent, f: &Frag, run: Option<&Arc<GlyphRun>>, at: (f32, f32), line: Rect, outer: &[Decoration]) {
-        let style = &b.style;
+    fn text(&mut self, id: BoxId, bx: BoxId, style: &ComputedStyle, content: &InlineContent, f: &Frag, run: Option<&Arc<GlyphRun>>, at: (f32, f32), line: Rect, outer: &[Decoration]) {
+        let b = &self.t[bx];
         let (x, y) = at;
         let mut decos = Vec::new();
         let mut p = b.parent;
         if bx != id {
             while p != id && p != BoxId::ROOT && self.t[p].kind == Kind::Inline {
-                self.decoration(&self.t[p], &mut decos);
+                self.decoration(&self.t[p].style, &mut decos);
                 p = self.t[p].parent;
             }
         }
@@ -1439,11 +1456,14 @@ pub(crate) fn border_style(s: BorderStyle) -> gfx::BorderStyle {
 pub(crate) fn caret_rect(t: &Tree, id: BoxId, content: &InlineContent, node: NodeId, at: u32) -> Option<Rect> {
     let b = &t[id];
     let lines = b.d.lines.as_ref()?;
-    let bx = b.inline_boxes.iter().position(|&k| t[k].node == node && matches!(t[k].kind, Kind::Text(_) | Kind::Br))? as u32;
+    let tb = t.text_box(node, at)?;
+    let bx = b.inline_boxes.iter().position(|&k| k == tb)? as u32;
     let empty = t[b.inline_boxes[bx as usize]].part == Part::Placeholder;
-    let byte = if empty { content.byte_of_dom(bx, 0)? } else { content.byte_of_dom(bx, at)? };
+    let all = content;
     let mut best: Option<Rect> = None;
-    for l in &lines.lines {
+    for (li, l) in lines.lines.iter().enumerate() {
+        let content = lines.content(li, all);
+        let byte = if empty { content.byte_of_dom(bx, 0)? } else { content.byte_of_dom(bx, at)? };
         for f in lines.frags(l) {
             let FragKind::Text { start, end, .. } = &f.kind else { continue };
             if f.bx != bx || byte < *start || byte > *end {
