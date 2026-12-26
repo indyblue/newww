@@ -6,6 +6,12 @@ use std::cell::RefCell;
 
 /// Limit for all headers together, as in Node.
 const MAX_HEAD: usize = 16 * 1024;
+/// The methods a server knows. Anything else is no HTTP.
+const METHODS: &[&str] = &[
+    "ACL", "BIND", "CHECKOUT", "CONNECT", "COPY", "DELETE", "GET", "HEAD", "LINK", "LOCK", "M-SEARCH", "MERGE", "MKACTIVITY", "MKCALENDAR", "MKCOL", "MOVE", "NOTIFY",
+    "OPTIONS", "PATCH", "POST", "PROPFIND", "PROPPATCH", "PURGE", "PUT", "QUERY", "REBIND", "REPORT", "SEARCH", "SOURCE", "SUBSCRIBE", "TRACE", "UNBIND", "UNLINK",
+    "UNLOCK", "UNSUBSCRIBE",
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -52,6 +58,8 @@ enum Answers {
 struct Parser {
     requests: bool,
     max_head: usize,
+    /// Accepts what other servers get wrong: `insecureHTTPParser`.
+    lenient: bool,
     state: State,
     /// Input that is not a complete head or line yet.
     buf: Vec<u8>,
@@ -63,12 +71,32 @@ fn take<'a>(b: &mut &'a [u8], n: usize) -> &'a [u8] {
     *b = rest;
     a
 }
+/// Whether the input begins with a known method, or with a part of one if there is no more yet.
+fn starts_with_method(b: &[u8]) -> bool {
+    let line = &b[b.iter().take_while(|b| matches!(b, b'\r' | b'\n')).count()..];
+    match line.iter().position(|b| *b == b' ') {
+        Some(n) => METHODS.iter().any(|m| m.as_bytes() == &line[..n]),
+        None => METHODS.iter().any(|m| m.as_bytes().starts_with(line)),
+    }
+}
+/// Every line has to end in CR LF: servers that see different lines are how requests get smuggled.
+fn check_lines(b: &[u8]) -> Result<(), Failure> {
+    for (i, c) in b.iter().enumerate() {
+        match c {
+            b'\n' if i == 0 || b[i - 1] != b'\r' => return Err(("HPE_CR_EXPECTED", "Missing expected CR after header value")),
+            b'\r' if b.get(i + 1).is_some_and(|c| *c != b'\n') => return Err(("HPE_LF_EXPECTED", "Missing expected LF after header value")),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 fn has_token(v: &[u8], token: &str) -> bool {
     v.split(|b| *b == b',').any(|t| t.trim_ascii().eq_ignore_ascii_case(token.as_bytes()))
 }
 
 impl Parser {
-    fn feed(&mut self, input: &[u8], to: Answers, out: &mut Vec<Event>) -> Result<(), Failure> {
+    /// A failure comes with the number of bytes before it.
+    fn feed(&mut self, input: &[u8], to: Answers, out: &mut Vec<Event>) -> Result<(), (Failure, usize)> {
         self.buf.extend_from_slice(input);
         let data = std::mem::take(&mut self.buf);
         let mut b = &data[..];
@@ -79,7 +107,14 @@ impl Parser {
             match self.step(&mut b, to, out) {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
-                Err(e) => break Err(e),
+                Err(e) => {
+                    let at = match e.0 {
+                        "HPE_HEADER_OVERFLOW" => data.len(),
+                        "HPE_INVALID_METHOD" => 1,
+                        _ => data.len() - b.len(),
+                    };
+                    break Err((e, at));
+                }
             }
         };
         self.buf = b.to_vec();
@@ -126,8 +161,9 @@ impl Parser {
                     return Err(("HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow"));
                 }
                 Ok(httparse::Status::Partial) => return Ok(false),
+                Ok(httparse::Status::Complete((n, _))) if n > MAX_HEAD => return Err(("HPE_CHUNK_EXTENSIONS_OVERFLOW", "Chunk extensions overflow")),
                 Ok(httparse::Status::Complete((n, size))) => {
-                    take(b, n);
+                    check_lines(take(b, n))?;
                     self.state = if size == 0 { State::Trailers } else { State::Chunk(size) };
                 }
                 Err(_) => return Err(("HPE_INVALID_CHUNK_SIZE", "Invalid character in chunk size")),
@@ -141,7 +177,7 @@ impl Parser {
                     Ok(httparse::Status::Partial) => return Ok(false),
                     Ok(httparse::Status::Complete((n, h))) => {
                         let list = h.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect();
-                        take(b, n);
+                        check_lines(take(b, n))?;
                         out.push(Event::End(list));
                         self.state = State::Head;
                     }
@@ -152,28 +188,38 @@ impl Parser {
         Ok(true)
     }
     fn head(&mut self, b: &mut &[u8], to: Answers, out: &mut Vec<Event>) -> Result<bool, Failure> {
+        if self.requests && !starts_with_method(b) {
+            return Err(("HPE_INVALID_METHOD", "Invalid method encountered"));
+        }
         let mut headers = vec![httparse::EMPTY_HEADER; 1024];
+        let mut config = httparse::ParserConfig::default();
+        config.allow_obsolete_multiline_headers_in_responses(self.lenient).allow_spaces_after_header_name_in_responses(self.lenient);
         let (parsed, method, url, status, minor, list) = if self.requests {
             let mut r = httparse::Request::new(&mut headers);
             let p = r.parse(b);
             (p, r.method.unwrap_or("").to_string(), r.path.unwrap_or("").to_string(), 0, r.version.unwrap_or(1), &*r.headers)
         } else {
             let mut r = httparse::Response::new(&mut headers);
-            let p = r.parse(b);
+            let p = config.parse_response(&mut r, b);
             (p, String::new(), r.reason.unwrap_or("").to_string(), r.code.unwrap_or(0), r.version.unwrap_or(1), &*r.headers)
         };
         let n = match parsed {
             Ok(httparse::Status::Complete(n)) if n <= self.max_head => n,
             Ok(httparse::Status::Partial) if b.len() <= self.max_head => return Ok(false),
             Ok(_) | Err(httparse::Error::TooManyHeaders) => return Err(("HPE_HEADER_OVERFLOW", "Header overflow")),
+            Err(httparse::Error::HeaderValue | httparse::Error::NewLine) if check_lines(b).is_err() => return check_lines(b).map(|()| false),
             Err(httparse::Error::HeaderName) => return Err(("HPE_INVALID_HEADER_TOKEN", "Invalid header token")),
             Err(httparse::Error::HeaderValue) => return Err(("HPE_INVALID_HEADER_TOKEN", "Invalid header value char")),
             Err(httparse::Error::Status) => return Err(("HPE_INVALID_STATUS", "Invalid status code")),
             Err(_) if self.requests => return Err(("HPE_INVALID_METHOD", "Invalid method encountered")),
             Err(_) => return Err(("HPE_INVALID_CONSTANT", "Expected HTTP/, RTSP/ or ICE/")),
         };
-        let headers: HeaderList = list.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.to_vec())).collect();
-        *b = &b[n..];
+        // A value that goes on in the next line keeps the space it is indented with.
+        let headers: HeaderList = list.iter().map(|h| (h.name.as_bytes().to_vec(), h.value.iter().filter(|c| !matches!(c, b'\r' | b'\n')).copied().collect())).collect();
+        let head = take(b, n);
+        if !self.lenient {
+            check_lines(head)?;
+        }
 
         let all = |name: &'static str| headers.iter().filter(move |h| h.0.eq_ignore_ascii_case(name.as_bytes())).map(|h| &h.1[..]);
         let mut length = None;
@@ -191,7 +237,10 @@ impl Parser {
         }
         let codings: Vec<&[u8]> = all("transfer-encoding").flat_map(|v| v.split(|b| *b == b',')).map(<[u8]>::trim_ascii).collect();
         let chunked = codings.last().is_some_and(|c| c.eq_ignore_ascii_case(b"chunked"));
-        if !codings.is_empty() && (length.is_some() || (self.requests && !chunked)) {
+        if !codings.is_empty() && length.is_some() {
+            return Err(("HPE_INVALID_TRANSFER_ENCODING", "Transfer-Encoding can't be present with Content-Length"));
+        }
+        if !codings.is_empty() && self.requests && !chunked {
             return Err(("HPE_INVALID_TRANSFER_ENCODING", "Request has invalid `Transfer-Encoding`"));
         }
         let connection = |t: &str| all("connection").any(|v| has_token(v, t));
@@ -224,7 +273,7 @@ impl Parser {
         Ok(!upgrade)
     }
     /// The connection has ended.
-    fn finish(&mut self, out: &mut Vec<Event>) -> Result<(), Failure> {
+    fn finish(&mut self, out: &mut Vec<Event>) -> Result<(), (Failure, usize)> {
         match self.state {
             State::UntilClose => {
                 self.state = State::Head;
@@ -233,7 +282,7 @@ impl Parser {
             }
             State::Head if self.buf.is_empty() => Ok(()),
             State::Raw => Ok(()),
-            _ => Err(("HPE_INVALID_EOF_STATE", "Invalid EOF state")),
+            _ => Err((("HPE_INVALID_EOF_STATE", "Invalid EOF state"), 0)),
         }
     }
 }
@@ -248,8 +297,8 @@ fn header_array(ctx: &Context, l: &HeaderList) -> Value {
     ctx.new_array(l.iter().flat_map(|(k, v)| [latin1(k), latin1(v)]).collect()).into()
 }
 /// Flat list: 0, [method or "", url or text, status, minor version, headers, keep alive, upgrade];
-/// 1, bytes; 2, trailers; 3, raw bytes; 4, [code, message].
-fn to_js(ctx: &mut Context, events: Vec<Event>, r: Result<(), Failure>) -> Value {
+/// 1, bytes; 2, trailers; 3, raw bytes; 4, [code, message, bytes before it].
+fn to_js(ctx: &mut Context, events: Vec<Event>, r: Result<(), (Failure, usize)>) -> Value {
     let mut out: Vec<Value> = Vec::with_capacity(events.len() * 2);
     for e in events {
         let (n, v): (i32, Value) = match e {
@@ -264,12 +313,12 @@ fn to_js(ctx: &mut Context, events: Vec<Event>, r: Result<(), Failure>) -> Value
         };
         out.extend([n.into(), v]);
     }
-    if let Err((code, text)) = r {
-        out.extend([4.into(), ctx.new_array(vec![code.into(), text.into()]).into()]);
+    if let Err(((code, text), at)) = r {
+        out.extend([4.into(), ctx.new_array(vec![code.into(), text.into(), (at as f64).into()]).into()]);
     }
     ctx.new_array(out).into()
 }
-fn parser(ctx: &mut Context, v: &Value, f: impl FnOnce(&mut Parser, &mut Vec<Event>) -> Result<(), Failure>) -> JsResult<Value> {
+fn parser(ctx: &mut Context, v: &Value, f: impl FnOnce(&mut Parser, &mut Vec<Event>) -> Result<(), (Failure, usize)>) -> JsResult<Value> {
     let Some(h) = v.as_object().and_then(|o| o.host::<Handle>()) else { return Err(ctx.type_error("not a parser")) };
     let mut events = Vec::new();
     let r = f(&mut h.0.borrow_mut(), &mut events);
@@ -278,10 +327,11 @@ fn parser(ctx: &mut Context, v: &Value, f: impl FnOnce(&mut Parser, &mut Vec<Eve
 
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
     Ok(functions(ctx, &[
-        // (whether to parse requests rather than responses, limit for the head or 0)
-        ("parser", 2, |ctx, _, args| {
+        ("methods", 0, |ctx, _, _| Ok(ctx.new_array(METHODS.iter().map(|m| (*m).into()).collect()).into())),
+        // (whether to parse requests rather than responses, limit for the head or 0, whether to be lenient)
+        ("parser", 3, |ctx, _, args| {
             let max_head = Some(ctx.to_u32(args.at(1))? as usize).filter(|n| *n > 0).unwrap_or(MAX_HEAD);
-            let p = Parser { requests: args.at(0).truthy(), max_head, state: State::Head, buf: Vec::new() };
+            let p = Parser { requests: args.at(0).truthy(), max_head, lenient: args.at(2).truthy(), state: State::Head, buf: Vec::new() };
             Ok(ctx.new_host(Handle(RefCell::new(p)), ctx.intr(I::ObjectP)).into())
         }),
         // (parser, bytes, method the responses are to)

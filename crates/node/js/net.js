@@ -45,7 +45,7 @@ const open = (start, socket) => {
 function Socket(options) {
   if (!(this instanceof Socket)) return new Socket(options);
   if (options?.fd !== undefined) throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'Sockets on existing descriptors are not supported');
-  Duplex.call(this, { allowHalfOpen: !!options?.allowHalfOpen, highWaterMark: options?.highWaterMark, emitClose: false, readable: true, writable: true, decodeStrings: true });
+  Duplex.call(this, { allowHalfOpen: !!options?.allowHalfOpen, highWaterMark: options?.highWaterMark, readableHighWaterMark: options?.readableHighWaterMark, writableHighWaterMark: options?.writableHighWaterMark, emitClose: false, readable: true, writable: true, decodeStrings: true });
   this.connecting = false;
   this.server = null;
   this.bytesRead = 0;
@@ -81,6 +81,8 @@ Object.assign(Socket.prototype, {
     switch (kind) {
       case 'connect': this._connected(v); break;
       case 'data': {
+        // Unasked bytes on an idle connection of an agent would become the answer to its next request.
+        if (this._pooled) { this.destroy(); break; }
         this.bytesRead += v.length;
         if (this._onread) { this._intoBuffer(v); break; }
         if (!this.push(Buffer.from(v.buffer)) && this._handle) { n.read(this._handle, false); this._keepAlive(false); }
@@ -309,7 +311,7 @@ function connect(...args) {
   for (const k of ['objectMode', 'readableObjectMode', 'writableObjectMode']) if (options[k]) throw invalidArgValue(`options.${k}`, options[k], 'is not supported');
   const s = new Socket(options);
   if (options.timeout) s.setTimeout(options.timeout);
-  return s.connect(options, cb);
+  return s.connect([options, cb]);
 }
 
 // ---------------------------------------------------------------- Server
@@ -327,6 +329,8 @@ function Server(options, listener) {
   this._refed = true;
   this.allowHalfOpen = !!options?.allowHalfOpen;
   this.pauseOnConnect = !!options?.pauseOnConnect;
+  this.noDelay = !!options?.noDelay;
+  this.keepAlive = !!options?.keepAlive;
 }
 inherit(Server, EE);
 Object.assign(Server.prototype, {
@@ -344,6 +348,7 @@ Object.assign(Server.prototype, {
     checkSignal(signal);
     if (signal) { const stop = () => this.close(); if (signal.aborted) nextTick(stop); else signal.addEventListener('abort', stop, { once: true }); }
     this._starting = true;
+    this._closing = false;
     const start = (address) => {
       if (!this._starting) return;
       this._starting = false;
@@ -412,9 +417,14 @@ Object.assign(Server.prototype, {
       else this.once('close', () => cb(codedError(Error, 'ERR_SERVER_NOT_RUNNING', 'Server is not running.')));
     }
     this._starting = false;
+    this._closing = true;
     if (this._handle) { n.close(this._handle); this._handle = null; }
     this._closeIfIdle();
     return this;
+  },
+  [EE.captureRejectionSymbol](e, event, socket) { if (event === 'connection') socket.destroy(e); else this.emit('error', e); },
+  async* [Symbol.asyncIterator]() {
+    for await (const [socket] of EE.on(this, 'connection', { close: ['close'] })) yield socket;
   },
   _closeIfIdle() { if (!this._handle && !this._starting && this._connections === 0) nextTick(() => this.emit('close')); },
   ref() { this._refed = true; if (this._handle) n.setRef(this._handle, true); return this; },
@@ -428,6 +438,12 @@ class BlockList {
   #bits(a, family) { return [family.toLowerCase(), family.toLowerCase() === 'ipv6' ? v6(a) : a.split('.').reduce((x, y) => (x << 8n) | BigInt(y), 0n)]; }
   addAddress(a, family = 'ipv4') { this.addRange(a, a, family); }
   addRange(a, b, family = 'ipv4') { const [f, lo] = this.#bits(a, family); this.#rules.push([f, lo, this.#bits(b, family)[1]]); }
+  addCIDR(cidr) {
+    checkString(cidr, 'cidr');
+    const [net, prefix] = cidr.split('/'), v = isIP(net);
+    if (!v || !/^\d+$/.test(prefix) || +prefix > (v === 6 ? 128 : 32)) throw invalidArgValue('cidr', cidr);
+    this.addSubnet(net, +prefix, `ipv${v}`);
+  }
   addSubnet(net, prefix, family = 'ipv4') {
     const [f, x] = this.#bits(net, family), host = BigInt((f === 'ipv6' ? 128 : 32) - prefix);
     this.#rules.push([f, (x >> host) << host, ((x >> host) << host) | ((1n << host) - 1n)]);
