@@ -47,6 +47,7 @@ mod url;
 mod view;
 mod window;
 mod worker;
+mod xml;
 
 #[cfg(feature = "audio")]
 pub use nw_audio;

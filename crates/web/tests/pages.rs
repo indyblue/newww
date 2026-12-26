@@ -571,6 +571,7 @@ fn network() {
         ("/m/late2.js", "log.push('late2')"),
         ("/pic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#),
         ("/two", "<title>two</title>"),
+        ("/old", "<meta charset=windows-1251><title>é</title>"),
     ]);
     let mut page = Page::new(Options::default());
     page.load(&format!("{base}/"));
@@ -608,6 +609,8 @@ fn network() {
         log.push(x.status, x.responseText, x.getResponseHeader('X-Test'));
         const s = new XMLHttpRequest(); s.open('GET', 'm/b.js', false); s.send(); log.push(s.responseText.length);
         const j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', 'data:application/json,{"a":1}'); j.send(); await new Promise(r => (j.onload = r)); log.push(j.response.a);
+        const p = new XMLHttpRequest(); p.upload.onprogress = e => log.push(e.loaded + '/' + e.total); p.open('POST', 'echo'); p.send(new URLSearchParams({ a: 1 }));
+        await new Promise(r => (p.onload = r)); log.push(p.responseText.slice(-3)); try { p.responseType = 'json'; } catch (e) { log.push(e.name); } p.abort(); log.push(p.status + p.responseText);
         log.push((await fetch('nothing')).status, await (await fetch('/one.js')).text().then(t => t.length));
         const u = URL.createObjectURL(new Blob(['log.push("blob")'], { type: 'text/javascript' })); await import(u); log.push(window.log.at(-1));
         out = log.join(' ');
@@ -618,7 +621,7 @@ fn network() {
             break;
         }
     }
-    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 404 38 blob");
+    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 3/3 a=1 InvalidStateError 0 404 38 blob");
 
     // Back and forward across documents.
     let title = |page: &mut Page, want: &str| {
@@ -645,6 +648,8 @@ fn network() {
     page.go(2);
     title(&mut page, "two");
     assert!(!page.can_go(1));
+    page.load(&format!("{base}/old"));
+    title(&mut page, "Г©");
 }
 
 #[test]
@@ -1075,7 +1080,7 @@ fn custom_highlights() {
          <script>const range = (n, a, z) => { const r = new Range(); r.setStart(n, a); r.setEnd(n, z); return r };
          const box = r => { const b = r.getBoundingClientRect(); return b.x + b.width / 2 - 5 };
          const first = range(p.firstChild, 0, 4), link = range(a.firstChild, 0, 4), h = new Highlight(first, link);
-         CSS.highlights.set('find', h); CSS.highlights.set('error', new Highlight(link));</script>",
+         CSS.highlights.set('find', h); CSS.highlights.set('error', new Highlight(new StaticRange(link)));</script>",
         "file:///highlights.html",
     );
     let mut look = |script: &str| {
@@ -1203,6 +1208,19 @@ fn pages_go_away() {
         let left = pages.iter().map(|p| (p.0, -count(&[*p]) + count(&[*p])));
         panic!("objects left: {:?}", left.collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn errors_in_error_handlers() {
+    let mut page = Page::new(Options::default());
+    page.load_html(
+        "<script>n = 0; onerror = () => { n++; throw new Error('again') }; addEventListener('error', () => { throw new Error('and again') });
+         dispatchEvent(new ErrorEvent('error', { message: 'first' })); setTimeout(() => { throw new Error('second') })</script>",
+        "file:///errors.html",
+    );
+    settle(&mut page);
+    let n = page.eval("n").ok().and_then(|v| v.as_f64()).unwrap();
+    assert!((2.0..6.0).contains(&n), "{n}");
 }
 
 #[test]

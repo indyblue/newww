@@ -28,16 +28,17 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/geometry.js"),
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
-    ("highlight", include_str!("js/highlight.js"), "Highlight HighlightRegistry"),
+    ("highlight", include_str!("js/highlight.js"), "Highlight HighlightRegistry StaticRange"),
     (
         "indexeddb",
         include_str!("js/indexeddb.js"),
-        "indexedDB IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList",
+        "indexedDB IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList",
     ),
     ("media", include_str!("js/media.js"), "Audio MediaError TextTrack TextTrackList TimeRanges"),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
     ("transition", include_str!("js/transition.js"), "ViewTransition"),
     ("platform", include_str!("js/platform.js"), "PermissionStatus"),
+    ("reader", include_str!("js/reader.js"), "FileReader FileList"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
     // Only for pages that are debugged.
     ("socket", include_str!("js/socket.js"), "WebSocket"),
@@ -285,7 +286,7 @@ const NATIVE: Methods = &[
         let name = str_arg(ctx, args, 0)?;
         nw_node::builtin::require(ctx, &name)
     }),
-    // `on…` properties: (prototype, types)
+    // Gives an object `onclick` and the like for some types of events.
     ("handlers", 2, |ctx, _, args| {
         let (Some(o), types) = (args.at(0).as_object().cloned(), str_arg(ctx, args, 1)?) else { return Ok(U) };
         nw_node::events::define_handlers(ctx, &o, &types.split(' ').collect::<Vec<_>>());

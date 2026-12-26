@@ -147,7 +147,7 @@ pub struct Embedder {
     frame: Cell<bool>,
     user_agent: RefCell<String>,
     pub session: Session,
-    /// `sessionStorage` by origin, shared with frames.
+    /// `sessionStorage` and `localStorage` that are not saved, by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
     storage: Option<PathBuf>,
     web_security: bool,
@@ -332,7 +332,12 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         }
     });
     ctx.set_data(Rc::new(crate::indexeddb::Place(databases)));
-    let session_storage = hooks.session_storage.borrow_mut().entry(if site.starts_with("opaque:") { site.clone() } else { origin.clone() }).or_default().clone();
+    let who = if site.starts_with("opaque:") { &site } else { &origin };
+    let unsaved = |kind: &str| hooks.session_storage.borrow_mut().entry(format!("{kind} {who}")).or_default().clone();
+    let session_storage = unsaved("session");
+    let local_storage = storage.map_or_else(|| unsaved("local"), |path| Store::open(&mut ctx, path));
+    session_storage.join(&mut ctx);
+    local_storage.join(&mut ctx);
     let setup = Setup {
         hooks: hooks.clone(),
         resources,
@@ -341,7 +346,7 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         site,
         local,
         view: crate::view::State::new(layout, media),
-        local_storage: Store::open(&mut ctx, storage),
+        local_storage,
         session_storage,
     };
     let s = Shared::new(Document::new(), setup);
@@ -394,7 +399,7 @@ impl Page {
         page.focused = false;
         page.s.view.focused.set(false);
         let s = page.s.clone();
-        s.load_html(&mut page.ctx, "");
+        s.load_html(&mut page.ctx, "", false);
         page
     }
     fn with(ctx: Context, options: Options, hooks: Rc<Embedder>) -> Page {
@@ -528,7 +533,7 @@ impl Page {
             _ if l.ticket != self.ticket => {}
             Ok(reply) => match reply.html() {
                 Some(html) => {
-                    self.show(&html, &reply.url, l.entry);
+                    self.show(&html, reply.is_xhtml(), &reply.url, l.entry);
                     self.status = reply.status;
                 }
                 None => {
@@ -545,9 +550,9 @@ impl Page {
             return self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: ABORTED.into() });
         }
         self.ticket += 1;
-        self.show(html, base_url, None);
+        self.show(html, false, base_url, None);
     }
-    fn show(&mut self, html: &str, base_url: &str, entry: Option<usize>) {
+    fn show(&mut self, html: &str, is_xhtml: bool, base_url: &str, entry: Option<usize>) {
         let Some(url) = Url::parse(base_url, None) else {
             self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: "invalid URL".into() });
             return;
@@ -561,8 +566,10 @@ impl Page {
         let old = std::mem::replace(&mut self.ctx, ctx);
         self.s = s;
         if self.hooks.reached.get() {
+            if self.retired.len() == MAX_RETIRED {
+                self.retired.pop_front();
+            }
             self.retired.push_back(old);
-            self.retired.truncate(MAX_RETIRED);
         }
         self.closed = false;
         self.routing = Routing::default();
@@ -574,7 +581,7 @@ impl Page {
             d.started(&self.ctx, &s, html);
         }
         self.guarded(|p| {
-            s.load_html(&mut p.ctx, html);
+            s.load_html(&mut p.ctx, html, is_xhtml);
             s.enter_entry(&mut p.ctx);
         });
         self.after();

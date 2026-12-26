@@ -163,13 +163,19 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let languages = ctx.new_array(vec![js_str(&language)]);
     let o = ctx.new_object_with_proto(Some(n.1.clone()));
-    let values: [(&str, Value); 14] = [
+    let (plugins, types) = (ctx.new_array(vec![]), ctx.new_array(vec![]));
+    let values = [
         ("userAgent", js_str(user_agent)),
         ("appVersion", js_str(user_agent.trim_start_matches("Mozilla/"))),
         ("appName", js_str("Netscape")),
         ("appCodeName", js_str("Mozilla")),
         ("product", js_str("Gecko")),
+        ("productSub", js_str("20030107")),
         ("vendor", js_str("")),
+        ("vendorSub", js_str("")),
+        ("plugins", plugins.into()),
+        ("mimeTypes", types.into()),
+        ("pdfViewerEnabled", false.into()),
         ("platform", js_str(platform)),
         ("language", js_str(&language)),
         ("languages", languages.into()),
@@ -220,7 +226,31 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
     builtin::lazy_property(ctx, &c.1, "write", "web/clipboard", false);
     let clipboard = ctx.new_object_with_proto(Some(c.1));
     ctx.def(&o, "clipboard", clipboard, ALL);
+    ctx.def(&ctx.global(), "clientInformation", &o, ALL);
     ctx.def(&ctx.global(), "navigator", o, ALL);
+}
+
+/// `setTimeout("code", 1)`, which Node does not have.
+fn timers_with_code(ctx: &mut Context) {
+    let g = ctx.global();
+    for name in ["setTimeout", "setInterval"] {
+        let Ok(timer) = ctx.get(&g, name) else { continue };
+        let f = ctx.new_data_function(
+            name,
+            1,
+            |ctx, _, args, d| {
+                need(ctx, args, 1)?;
+                if args[0].is_callable() {
+                    return ctx.call(&d[0], &U, args);
+                }
+                let code = js_str(&string(ctx, &args[0])?);
+                let run = ctx.new_data_function("", 0, |ctx, _, _, d| ctx.eval(d[0].as_str().unwrap().to_string().as_bytes(), "timer"), vec![code]);
+                ctx.call(&d[0], &U, &[run.into(), args.at(1).clone()])
+            },
+            vec![timer],
+        );
+        ctx.def(&g, name, f, ALL);
+    }
 }
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
@@ -288,4 +318,5 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
         ],
     );
     navigator(ctx, user_agent);
+    timers_with_code(ctx);
 }

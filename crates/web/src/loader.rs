@@ -231,10 +231,15 @@ pub fn fire_later(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, ty: &'static st
 }
 
 impl Shared {
-    /// Fills the empty document from HTML, runs its scripts and announces the result.
-    pub fn load_html(self: &Rc<Self>, ctx: &mut Context, html: &str) {
+    /// Fills the empty document from HTML or XHTML, runs its scripts and announces the result.
+    pub fn load_html(self: &Rc<Self>, ctx: &mut Context, html: &str, is_xhtml: bool) {
         let root = self.doc().root();
-        self.doc_mut().parse_into(root, html, true);
+        if is_xhtml {
+            self.doc_mut().parse_xml_into(root, html);
+            self.infos.borrow_mut().insert(root, DocInfo { mime: "application/xhtml+xml".into(), url: None, quirks: false });
+        } else {
+            self.doc_mut().parse_into(root, html, true);
+        }
         self.touch(ctx);
         enter(ctx, |ctx| {
             self.parsed_handlers(ctx, root);

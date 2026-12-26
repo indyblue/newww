@@ -76,7 +76,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] `examples/notebook`: cells of JavaScript in a process of their own, plots, tables, completion
 
 ## 7. Checkpoint
-- [ ] Clean dev build in 60s or less (105s next to two other builds; time it on an idle machine)
+- [x] Clean dev build in 60s or less (46s; a clean release build takes 71s, both next to light load)
 - [x] Default crate downloads 25 MB or less (21.7 MB)
 - [x] Offline build works after `cargo fetch`
 - [x] README: how to run, limits, test262 results, `unsafe` list, crate list

@@ -28,13 +28,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Store {
-    pub fn open(ctx: &mut Context, path: Option<PathBuf>) -> Arc<Store> {
-        let page = EventLoop::of(ctx).handle();
-        let Some(path) = path else { return Arc::default() };
+    /// Tells a page about changes that others make.
+    pub fn join(&self, ctx: &mut Context) {
+        lock(&self.pages).push(EventLoop::of(ctx).handle());
+    }
+    pub fn open(ctx: &mut Context, path: PathBuf) -> Arc<Store> {
         let mut stores = lock(&STORES);
         stores.retain(|s| s.strong_count() > 0);
         if let Some(s) = stores.iter().filter_map(Weak::upgrade).find(|s| s.path.as_ref() == Some(&path)) {
-            lock(&s.pages).push(page);
             return s;
         }
         let mut map = BTreeMap::new();
@@ -50,7 +51,7 @@ impl Store {
                 }
             }
         }
-        let store = Arc::new(Store { path: Some(path), map: map.into(), pages: vec![page].into(), ..Default::default() });
+        let store = Arc::new(Store { path: Some(path), map: map.into(), ..Default::default() });
         stores.push(Arc::downgrade(&store));
         store
     }
@@ -106,25 +107,23 @@ impl Store {
         }
     }
     fn changed(self: &Arc<Self>, ctx: &mut Context, key: Option<String>, old: Option<String>, new: Option<String>) {
-        if self.path.is_none() {
-            return;
-        }
         let me = EventLoop::of(ctx).handle();
         let url = ctx.data::<Shared>().map(|s| s.location.href()).unwrap_or_default();
         let mut pages = lock(&self.pages);
         pages.retain(|p| !p.is_closed());
         for p in pages.iter().filter(|p| !p.is_same(&me)) {
-            let (key, old, new, url) = (key.clone(), old.clone(), new.clone(), url.clone());
+            let (key, old, new, url, store) = (key.clone(), old.clone(), new.clone(), url.clone(), Arc::downgrade(self));
             p.post(move |ctx| {
                 let g = ctx.global();
-                let area = ctx.get(&g, "localStorage").unwrap_or(Value::Null);
+                let session = ctx.data::<Shared>().is_some_and(|s| Arc::downgrade(&s.session_storage).ptr_eq(&store));
+                let area = ctx.get(&g, if session { "sessionStorage" } else { "localStorage" }).unwrap_or(Value::Null);
                 let text = |v: &Option<String>| v.as_deref().map_or(Value::Null, js_str);
                 let fields = [("key", text(&key)), ("oldValue", text(&old)), ("newValue", text(&new)), ("url", js_str(&url)), ("storageArea", area)];
                 fire(ctx, &g, "StorageEvent", "storage", EventInit::default(), &fields);
             });
         }
         drop(pages);
-        if !self.dirty.swap(true, Relaxed) {
+        if self.path.is_some() && !self.dirty.swap(true, Relaxed) {
             let store = self.clone();
             EventLoop::of(ctx).add_timer(Duration::from_millis(100), false, move |ctx| {
                 store.save(ctx);

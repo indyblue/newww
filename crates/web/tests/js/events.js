@@ -161,3 +161,40 @@ test('listeners added to the target while an event is on its way', () => {
   b.dispatchEvent(new Event('x', { bubbles: true }));
   eq(log, ['late']);
 });
+test('window.event and flags', () => {
+  const root = mount('<p></p>'), p = root.firstChild, seen = [];
+  p.addEventListener('x', e => seen.push(window.event === e));
+  const e = new Event('x', { cancelable: true, bubbles: true });
+  p.dispatchEvent(e);
+  eq([seen, window.event], [[true], undefined]);
+  p.addEventListener('y', e => { e.returnValue = false; e.cancelBubble = true; });
+  root.addEventListener('y', () => seen.push('bubbled'));
+  eq([p.dispatchEvent(new Event('y', { cancelable: true, bubbles: true })), seen.length], [false, 1]);
+
+  // Listeners for scrolling on the root do not hold it up, unless they ask to.
+  addEventListener('wheel', e => { e.preventDefault(); seen.push(e.defaultPrevented); }, { once: true });
+  dispatchEvent(new WheelEvent('wheel', { cancelable: true }));
+  eq(seen.slice(1), [false]);
+});
+test('submitting while submitting', () => {
+  let submits = 0;
+  const form = mount('<form></form>').firstChild;
+  form.onsubmit = e => { submits++; form.requestSubmit(); e.preventDefault(); };
+  form.requestSubmit();
+  form.requestSubmit();
+  eq(submits, 2);
+});
+test('timers with code', async () => {
+  setTimeout('window.timed = (window.timed ?? 0) + 1', 0);
+  setTimeout((a, b) => (window.sum = a + b), 0, 1, 2);
+  await sleep(10);
+  eq([window.timed, window.sum], [1, 3]);
+});
+test('controls that share a name', () => {
+  const form = mount('<form><input type=radio name=c value=red><input type=radio name=c value=blue checked><input name=one value=1></form>').firstChild;
+  const { elements } = form;
+  eq([elements.c instanceof RadioNodeList, elements.c.length, elements.c.value, form.c.value, elements.namedItem('c').value], [true, 2, 'blue', 'blue', 'blue']);
+  elements.c.value = 'red';
+  eq([form.querySelector(':checked').value, new FormData(form).get('c')], ['red', 'red']);
+  eq([elements.one.value, elements.none], ['1', undefined]);
+});

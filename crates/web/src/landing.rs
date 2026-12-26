@@ -1,6 +1,6 @@
 //! What a navigation ends at: a page, another kind of file that a page can show, or a download.
 
-use crate::loader::decode;
+use nw_node::encoding::decode_labelled;
 use nw_node::http_client::{Head, header};
 
 pub struct Reply {
@@ -54,6 +54,10 @@ impl Reply {
         Reply { url: url.to_owned(), status: 200, mime, charset: String::new(), download: false, body }
     }
 
+    /// Whether [`Self::html`] is to be parsed as XML.
+    pub fn is_xhtml(&self) -> bool {
+        self.mime == "application/xhtml+xml"
+    }
     /// Source of the page to show. None if this is a file to save.
     pub fn html(&self) -> Option<String> {
         const HEAD: &str = "<!doctype html><meta name=color-scheme content='light dark'>";
@@ -72,11 +76,9 @@ impl Reply {
     }
     fn text(&self) -> String {
         let declared = if self.charset.is_empty() { meta_charset(&self.body) } else { Some(self.charset.clone()) };
-        let western = match declared.as_deref() {
-            Some(name) => matches!(name, "iso-8859-1" | "latin1" | "windows-1252" | "cp1252" | "us-ascii" | "ascii"),
-            None => std::str::from_utf8(&self.body).is_err(),
-        };
-        if western { self.body.iter().map(|&b| windows_1252(b)).collect() } else { decode(&self.body) }
+        let guess = || if std::str::from_utf8(&self.body).is_ok() { "utf-8" } else { "windows-1252" };
+        let text = declared.and_then(|name| decode_labelled(&self.body, &name));
+        text.or_else(|| decode_labelled(&self.body, guess())).unwrap_or_default()
     }
 }
 
@@ -85,12 +87,7 @@ fn meta_charset(body: &[u8]) -> Option<String> {
     let start = String::from_utf8_lossy(&body[..body.len().min(1024)]).to_ascii_lowercase();
     let i = start.find("charset=")? + "charset=".len();
     let name = start[i..].trim_start_matches(['"', '\'', ' ']);
-    Some(name.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect())
-}
-fn windows_1252(b: u8) -> char {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—',
-        '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
-    ];
-    if (0x80..0xa0).contains(&b) { HIGH[b as usize - 0x80] } else { b as char }
+    let name: String = name.chars().take_while(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
+    // It could not be read here if it were.
+    Some(if name.starts_with("utf-16") { "utf-8".into() } else { name })
 }
