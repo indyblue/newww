@@ -224,7 +224,7 @@ pub(crate) struct Update<'a> {
     pub old: Option<&'a ComputedStyle>,
     /// The new style without animations.
     pub base: &'a Rc<ComputedStyle>,
-    pub keyframes: &'a FxHashMap<Str, Rc<Keyframes>>,
+    pub keyframes: &'a dyn Fn(&str) -> Option<Rc<Keyframes>>,
     pub properties: &'a FxHashMap<Str, Rc<PropertyRule>>,
 }
 
@@ -396,7 +396,7 @@ impl AnimationEngine {
         // Animations are matched up by name.
         let mut old: Vec<Animation> = std::mem::take(&mut state.animations);
         for (index, name) in style.names.iter().enumerate() {
-            let Some(keyframes) = u.keyframes.get(name) else { continue };
+            let Some(keyframes) = (u.keyframes)(name) else { continue };
             let paused = at(&style.play_states, index) == AnimationPlayState::Paused;
             let mut a = match old.iter().position(|a| a.keyframes.name == *name) {
                 Some(i) => old.remove(i),
@@ -411,7 +411,7 @@ impl AnimationEngine {
                     timeline: None,
                 },
             };
-            if !Rc::ptr_eq(&a.keyframes, keyframes) {
+            if !Rc::ptr_eq(&a.keyframes, &keyframes) {
                 a.keyframes = keyframes.clone();
                 a.timeline = None;
             }
