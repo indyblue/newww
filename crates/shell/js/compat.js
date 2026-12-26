@@ -86,6 +86,7 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
     },
     set userAgentFallback(value) {
       userAgent = String(value);
+      require('newww/session').session.defaultSession.setUserAgent(userAgent);
     },
   });
 

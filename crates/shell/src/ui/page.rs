@@ -143,6 +143,13 @@ pub struct Page {
     debug: Option<Rc<nw_inspect::Target>>,
 }
 
+impl Drop for Page {
+    fn drop(&mut self) {
+        // They would keep the page's objects alive, open message ports among them.
+        self.bridge.on_message.take();
+        self.bridge.on_reply.take();
+    }
+}
 impl Page {
     pub fn new(o: PageOptions) -> Page {
         let bridge = Rc::new(Bridge {
@@ -161,6 +168,7 @@ impl Page {
             fonts: o.fonts,
             media: nw_dom::MediaContext { dark: o.dark, ..Default::default() },
             background: o.background,
+            user_agent: crate::session::user_agent(),
             storage: o.storage.map(|d| d.join("localStorage.json")),
             preload: Some(Rc::new(move |ctx: &mut Context| {
                 let wake = wake.clone();
@@ -177,6 +185,9 @@ impl Page {
                 nw_node::builtin::register_module(ctx, "newww/remote", include_str!("../../js/remote.js"));
                 nw_node::builtin::register_module(ctx, "@electron/remote", "module.exports = require('newww').remote;");
                 nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
+                nw_node::builtin::register_module(ctx, "newww/request", include_str!("../../js/request.js"));
+                nw_node::builtin::register_module(ctx, "newww/page-request", include_str!("../../js/page_request.js"));
+                ctx.set_data(Rc::new(nw_node::fetch::Policy("newww/page-request")));
                 nw_node::builtin::register_native(ctx, "page", native);
                 if production {
                     nw_node::modules::modules(ctx).node_env.replace("production".into());
@@ -455,6 +466,7 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
     ctx.methods(
         &o,
         &[
+            ("requestHandlers", 0, crate::session::get_handlers),
             ("send", 3, |ctx, _, args| {
                 let b = bridge(ctx)?;
                 let channel = ctx.to_string(args.at(0))?.to_string();

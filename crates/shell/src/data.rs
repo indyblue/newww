@@ -1,6 +1,6 @@
 //! Plain values passed between the main process and the UI thread.
 
-use nw_js::{ALL, Context, Host, JsResult, JsStr, Object, Value};
+use nw_js::{ALL, Args, Context, Host, JsResult, JsStr, Object, Value};
 use nw_node::clone::{self, Message};
 use std::cell::RefCell;
 
@@ -141,20 +141,28 @@ fn wrap(ctx: &mut Context, m: Message) -> Object {
     let proto = ctx.intr(nw_js::I::ObjectP);
     ctx.new_host(Packed(RefCell::new(Some(m))), proto)
 }
-/// Defines `pack(value)` and `unpack(packed)` on a binding object.
+/// Defines `pack(value, transfer)` and `unpack(packed, ports)` on a binding object. Ports that came
+/// along are added to `ports`, an array.
 pub fn install_packing(ctx: &mut Context, o: &Object) {
     ctx.methods(
         o,
         &[
-            ("pack", 1, |ctx, _, args| {
+            ("pack", 2, |ctx, _, args| {
                 let v = args.first().cloned().unwrap_or_default();
-                let m = clone::serialize(ctx, &v, &[])?;
+                let transfer = nw_node::ports::transfer_arg(ctx, args.at(1))?;
+                let m = clone::serialize(ctx, &v, &transfer)?;
                 Ok(wrap(ctx, m).into())
             }),
-            ("unpack", 1, |ctx, _, args| {
+            ("unpack", 2, |ctx, _, args| {
                 let m = args.first().and_then(|v| v.as_object()).and_then(|o| o.host::<Packed>()?.0.take());
                 match m {
-                    Some(m) => Ok(m.deserialize(ctx)?.0),
+                    Some(m) => {
+                        let (v, ports) = m.deserialize(ctx)?;
+                        if !args.at(1).is_undefined() {
+                            ctx.invoke(args.at(1), "push", &ports)?;
+                        }
+                        Ok(v)
+                    }
                     None => Err(ctx.type_error("message was already read")),
                 }
             }),

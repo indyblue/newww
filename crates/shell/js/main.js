@@ -6,7 +6,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const ui = native('ui');
-const { protocol, net, session, load } = require('newww/net');
+const { protocol, net, load } = require('newww/net');
 process._become('browser');
 
 // ---------------------------------------------------------------- app
@@ -98,6 +98,8 @@ class App extends EventEmitter {
     relaunch = [execPath, args.map(String)];
   }
   exit(code = 0) {
+    // The last window must not make the app quit with another code.
+    quitting = true;
     for (const w of [...windows.values()]) w.destroy();
     app.emit('quit', {}, code);
     if (relaunch) ui.relaunch(...relaunch);
@@ -285,6 +287,9 @@ class WebContents extends EventEmitter {
   send(channel, ...args) {
     this.#op('ipc', String(channel), ui.pack(args));
   }
+  postMessage(channel, message, transfer) {
+    this.#op('ipc', String(channel), ui.pack([message], require('newww/ports').unwrap(transfer)));
+  }
   async executeJavaScript(code) {
     return ui.unpack(await this.#ask('eval', String(code)));
   }
@@ -397,7 +402,7 @@ class WebContents extends EventEmitter {
     return windows.get(id)?.webContents;
   }
   get session() {
-    return session.defaultSession;
+    return require('newww/session').session.defaultSession;
   }
   getURL() {
     return this.#url;
@@ -935,9 +940,12 @@ function onIpcSync(win, channel, args, call) {
     throw e;
   }
 }
-function onIpc(win, channel, args, call) {
+function onIpc(win, channel, data, call) {
   const sender = win.webContents;
-  const event = { sender, senderId: sender.id, reply: (c, ...a) => sender.send(c, ...a) };
+  let ports = [];
+  const args = ui.unpack(data, ports);
+  if (ports.length) ports = ports.map(require('newww/ports').wrap);
+  const event = { sender, senderId: sender.id, ports, reply: (c, ...a) => sender.send(c, ...a) };
   if (call == null) {
     sender.ipc.emit(channel, event, ...args);
     ipcMain.emit(channel, event, ...args);
@@ -974,6 +982,7 @@ ui.onEvent((id, name, ...args) => {
     if (name === 'ready') {
       ready = true;
       if (args[0].length) displays = args[0];
+      native('cookies').open(path.join(app.getPath('sessionData'), 'cookies.txt'));
       app.emit('will-finish-launching');
       readyResolve();
       app.emit('ready', {}, {});
@@ -992,7 +1001,7 @@ ui.onEvent((id, name, ...args) => {
   // Whoever waits must get an answer.
   if (!win) return name === 'ipc-sync' ? ui.answerSync(args[2], ui.pack(null)) : name === 'before-input' && ui.answerSync(args[1], false);
   if (name === 'ipc-sync') onIpcSync(win, args[0], ui.unpack(args[1]), args[2]);
-  else if (name === 'ipc') onIpc(win, args[0], ui.unpack(args[1]), args[2]);
+  else if (name === 'ipc') onIpc(win, args[0], args[1], args[2]);
   else win._event(name, args);
 });
 
@@ -1323,7 +1332,6 @@ module.exports = {
   webContents: WebContents,
   protocol,
   net,
-  session,
   nativeImage,
   globalShortcut,
   ipcMain,
@@ -1339,4 +1347,13 @@ module.exports = {
     return require('newww/tray').Tray;
   },
 };
+// Parts that load when an app first asks for them.
+for (const [file, names] of Object.entries({
+  'safe-storage': ['safeStorage'],
+  power: ['powerMonitor', 'powerSaveBlocker'],
+  ports: ['MessageChannelMain', 'MessagePortMain'],
+  utility: ['utilityProcess'],
+  session: ['session'],
+  stubs: ['crashReporter', 'autoUpdater', 'systemPreferences', 'desktopCapturer', 'netLog', 'contentTracing'],
+})) for (const name of names) Object.defineProperty(module.exports, name, { get: () => require('newww/' + file)[name], enumerable: true });
 require('newww/remote').serve(ipcMain, module.exports);

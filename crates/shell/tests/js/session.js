@@ -1,0 +1,140 @@
+// `session` and `net`, with a server of our own.
+const { app, session, net, BrowserWindow } = require('electron');
+const assert = require('assert');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const { once } = require('events');
+const { sleep, within, runAll } = require('./harness');
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'newww-session-'));
+app.setPath('userData', dir);
+app.setPath('sessionData', dir);
+const file = path.join(dir, 'cookies.txt');
+fs.writeFileSync(file, `localhost\tFALSE\t/\tFALSE\t${Math.floor(Date.now() / 1000) + 1000}\told\t1\tlax\nlocalhost\tFALSE\t/\tFALSE\t10\tgone\t1\tlax\n`);
+
+const seen = [];
+const server = http.createServer((q, r) => {
+  seen.push({ url: q.url, method: q.method, headers: q.headers });
+  if (q.url === '/login') r.setHeader('set-cookie', ['sid=1; HttpOnly; Path=/', 'keep=2; Max-Age=100; SameSite=Strict', 'bad=1; Domain=other.org']);
+  if (q.url === '/there') return r.writeHead(302, { location: '/login' }).end();
+  q.on('data', (b) => r.write(b));
+  q.on('end', () => r.end(`${q.method} ${q.url}`));
+});
+let url;
+const last = () => seen.at(-1);
+const names = async (filter) => (await session.defaultSession.cookies.get(filter)).map((c) => c.name).sort();
+const text = async (...args) => (await net.fetch(...args)).text();
+
+runAll({
+  async 'cookies'() {
+    server.listen(0, 'localhost');
+    await once(server, 'listening');
+    url = `http://localhost:${server.address().port}`;
+    const { cookies } = session.defaultSession;
+    assert.deepStrictEqual(await names({}), ['old']);
+    const changes = [];
+    cookies.on('changed', (_e, c, cause, removed) => changes.push([c.name, cause, removed]));
+
+    // Also from answers that redirect, and to where they lead.
+    await text(`${url}/there`);
+    assert.strictEqual(last().headers.cookie, 'old=1');
+    await text(url);
+    assert.strictEqual(last().headers.cookie, 'old=1; sid=1; keep=2');
+    await text(url, { credentials: 'omit' });
+    await fetch(url).then((r) => r.text());
+    assert.ok(seen.slice(-2).every((r) => !r.headers.cookie));
+
+    const [sid] = await cookies.get({ url, name: 'sid' });
+    assert.deepStrictEqual(sid, { name: 'sid', value: '1', domain: 'localhost', hostOnly: true, path: '/', secure: false, httpOnly: true, session: true, sameSite: 'unspecified' });
+    await cookies.set({ url: 'https://a.example.com/x/y', name: 'n', value: 'v', domain: 'example.com', secure: true, expirationDate: 4e9 });
+    assert.deepStrictEqual(await names({ url: 'https://example.com/x' }), ['n']);
+    assert.deepStrictEqual(await names({ url: 'http://example.com/x' }), []);
+    assert.deepStrictEqual(await names({ domain: 'example.com' }), ['n']);
+    assert.deepStrictEqual(await names({ session: true }), ['sid']);
+    await assert.rejects(cookies.set({ url, name: 'a', value: 'b', domain: 'example.com' }), /invalid domain/);
+    await assert.rejects(cookies.set({ name: 'a' }));
+    await cookies.set({ url, name: 'sid', value: '2' });
+    await cookies.remove(url, 'sid');
+    await cookies.flushStore();
+    await sleep(0);
+    assert.deepStrictEqual(changes, [
+      ['sid', 'explicit', false], ['keep', 'explicit', false], ['n', 'explicit', false],
+      ['sid', 'overwrite', true], ['sid', 'explicit', false], ['sid', 'explicit', true],
+    ]);
+    const saved = fs.readFileSync(file, 'utf8');
+    assert.ok(/\tkeep\t2\tstrict\n/.test(saved) && !saved.includes('sid'), saved);
+    assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+  },
+  async 'pages'() {
+    session.defaultSession.setUserAgent('mine/1');
+    const win = new BrowserWindow({ show: false });
+    fs.writeFileSync(path.join(dir, 'page.html'), '<p>x');
+    await win.loadFile(path.join(dir, 'page.html'));
+    const get = (path, options = {}) => win.webContents.executeJavaScript(`fetch(${JSON.stringify(url + path)}, ${JSON.stringify(options)}).then((r) => r.text())`);
+    assert.strictEqual(await win.webContents.executeJavaScript('navigator.userAgent'), 'mine/1');
+    await get('/a');
+    assert.strictEqual(last().headers.cookie, undefined);
+    assert.strictEqual(last().headers['user-agent'], 'mine/1');
+    await get('/a', { credentials: 'include' });
+    assert.match(last().headers.cookie, /keep=2/);
+
+    const { webRequest } = session.defaultSession;
+    webRequest.onBeforeRequest({ urls: [`${url.replace(/\d+$/, '*')}/x*`] }, (d, done) => {
+      assert.strictEqual(d.webContentsId, win.webContents.id);
+      done(d.url.endsWith('/x1') ? { cancel: true } : { redirectURL: `${url}/other` });
+    });
+    webRequest.onBeforeSendHeaders((d, done) => done({ requestHeaders: { ...d.requestHeaders, 'User-Agent': 'changed', Extra: '1' } }));
+    webRequest.onHeadersReceived((d, done) => done({ responseHeaders: { ...d.responseHeaders, 'X-Added': ['yes'] } }));
+    const done = new Promise((resolve) => webRequest.onCompleted(resolve));
+    await assert.rejects(get('/x1'));
+    assert.strictEqual(await get('/x2', { method: 'POST', body: 'b' }), 'bPOST /other');
+    assert.deepStrictEqual([last().headers['user-agent'], last().headers.extra], ['changed', '1']);
+    assert.strictEqual((await done).statusCode, 200);
+    assert.strictEqual(await win.webContents.executeJavaScript(`fetch('${url}').then((r) => r.headers.get('x-added'))`), 'yes');
+    // The same for `net`.
+    webRequest.onBeforeRequest((d, done) => done({ cancel: d.webContentsId === undefined }));
+    await assert.rejects(net.fetch(url), (e) => e.cause.code === 'ERR_BLOCKED_BY_CLIENT');
+    for (const event of ['onBeforeRequest', 'onBeforeSendHeaders', 'onHeadersReceived', 'onCompleted']) webRequest[event](null);
+    await get('/a');
+    assert.strictEqual(last().headers['user-agent'], 'mine/1');
+
+    await win.webContents.executeJavaScript('localStorage.a = 1');
+    await session.defaultSession.clearStorageData();
+    assert.deepStrictEqual(await names({}), []);
+    assert.strictEqual(await win.webContents.executeJavaScript('localStorage.length'), 0);
+    await session.defaultSession.clearCache();
+  },
+  async 'modules that only say so'() {
+    const { crashReporter, autoUpdater, systemPreferences, desktopCapturer, netLog, contentTracing } = require('electron');
+    crashReporter.start({ uploadToServer: false, extra: { a: '1' } });
+    assert.deepStrictEqual([crashReporter.getParameters(), crashReporter.getUploadedReports()], [{ a: '1' }, []]);
+    autoUpdater.setFeedURL({ url: 'https://example.com' });
+    autoUpdater.checkForUpdates();
+    assert.match((await within(once(autoUpdater, 'error'), 'an error'))[0].message, /not supported/);
+    assert.strictEqual(systemPreferences.getMediaAccessStatus, undefined);
+    for (const f of [desktopCapturer.getSources, netLog.startLogging, contentTracing.startRecording]) await assert.rejects(f({}), { code: 'ERR_NOT_SUPPORTED' });
+  },
+  async 'net.request'() {
+    const request = net.request({ method: 'POST', url: `${url}/there`, redirect: 'manual', headers: { A: 'b' } });
+    request.write('x');
+    request.end();
+    request.on('redirect', (status, method, to) => {
+      assert.deepStrictEqual([status, method, to], [302, 'GET', `${url}/login`]);
+      request.followRedirect();
+    });
+    const [response] = await within(once(request, 'response'), 'the response');
+    assert.strictEqual(response.statusCode, 200);
+    assert.strictEqual(response.headers['set-cookie'].length, 3);
+    let body = '';
+    for await (const b of response) body += b;
+    assert.strictEqual(body, 'GET /login');
+    assert.strictEqual(last().headers.a, 'b');
+    const failing = net.request('http://localhost:1/');
+    failing.end();
+    assert.match((await within(once(failing, 'error'), 'an error'))[0].message, /REFUSED/);
+    server.close();
+    server.closeAllConnections();
+  },
+}).finally(() => fs.rmSync(dir, { recursive: true, force: true }));

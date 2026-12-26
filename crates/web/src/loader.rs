@@ -30,6 +30,7 @@ pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), Str
         url: nw_node::url::Url::parse(url, None).ok_or("invalid URL")?,
         headers: vec![("user-agent".into(), user_agent.into())],
         body: None,
+        cookies: true,
     };
     let mut r = send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())?;
     if !(200..300).contains(&r.head.status) {

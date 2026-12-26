@@ -1,4 +1,4 @@
-// `protocol`, `net` and `session`: where the resources of pages come from.
+// `protocol` and `net`: where the resources of pages come from.
 'use strict';
 
 const fs = require('fs');
@@ -47,7 +47,12 @@ const net = {
     const scheme = schemeOf(url);
     if (scheme === 'file') return fileResponse(fileURLToPath(url));
     const handler = handlers.get(scheme);
-    return handler ? handler(new Request(input, options)) : fetch(input, options);
+    if (handler) return handler(new Request(input, options));
+    return require('internal/fetch').fetchWith(require('newww/session').requestPolicy, input, options);
+  },
+  request(options, listener) {
+    const { ClientRequest } = require('newww/net-request');
+    return new ClientRequest(options, listener);
   },
 };
 
@@ -65,19 +70,4 @@ async function load(url) {
   }
 }
 
-// Pages have no permissions to ask for and send their own requests, so handlers for those never run.
-const ignore = () => {};
-const webRequest = Object.fromEntries(
-  ['onBeforeRequest', 'onBeforeSendHeaders', 'onSendHeaders', 'onHeadersReceived', 'onBeforeRedirect', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map((n) => [n, ignore]),
-);
-const defaultSession = Object.assign(new (require('events'))(), {
-  protocol,
-  webRequest,
-  fetch: net.fetch,
-  setPermissionRequestHandler: ignore,
-  setPermissionCheckHandler: ignore,
-  isPersistent: () => true,
-});
-const session = { defaultSession, fromPartition: () => defaultSession };
-
-module.exports = { protocol, net, session, load };
+module.exports = { protocol, net, load };
