@@ -3,7 +3,8 @@
 use crate::host::{self, Loader};
 use crate::meta::Meta;
 use crate::{Options, Outcome};
-use nw_js::{Context, JsResult, Kind, Value};
+use nw_js::promise::PromiseState;
+use nw_js::{Context, JsResult, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -303,13 +304,11 @@ impl Test<'_> {
             return ctx.eval(src, name).map(drop);
         }
         let p = ctx.eval_module(src, name)?;
-        host::run_loop(ctx, || !is_pending(&p))?;
-        match nw_js::promise::state(&p) {
-            nw_js::promise::State::Rejected(e) => Err(e),
-            nw_js::promise::State::Pending if !self.meta.flag("async") => {
-                Err(ctx.error("module evaluation never finished"))
-            }
-            _ => Ok(()),
+        host::run_loop(ctx, || false)?;
+        match ctx.promise_state(&p) {
+            Some((PromiseState::Rejected, e)) => Err(e),
+            Some((PromiseState::Fulfilled, _)) => Ok(()),
+            _ => Err(ctx.error("module evaluation never finished")),
         }
     }
 
@@ -320,8 +319,4 @@ impl Test<'_> {
         }
         Err(format!("expected {want}, got {}", ctx.describe_error(e)))
     }
-}
-
-fn is_pending(p: &nw_js::Object) -> bool {
-    matches!(p.kind(), Kind::Promise(_)) && matches!(nw_js::promise::state(p), nw_js::promise::State::Pending)
 }

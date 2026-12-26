@@ -3,7 +3,7 @@
 use crate::worker::{lock, new_context};
 use nw_js::module::{ModuleLoader, ModuleSource};
 use nw_js::typed::SharedMem;
-use nw_js::{Args, Context, HIDDEN, JsResult, JsStr, Object, Value};
+use nw_js::{Args, Context, HIDDEN, I, JsResult, JsStr, Object, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -286,6 +286,14 @@ impl ModuleLoader for Loader {
             None => Ok(ModuleSource::Js(src)),
             Some((_, t)) if t.eq_str("json") => Ok(ModuleSource::Json(src)),
             Some((_, t)) if t.eq_str("text") => Ok(ModuleSource::Text(src)),
+            Some((_, t)) if t.eq_str("bytes") => {
+                // A Uint8Array on an immutable buffer.
+                let buf = ctx.new_array_buffer(src).into();
+                let buf = ctx.invoke(&buf, "transferToImmutable", &[])?;
+                let ctor = ctx.intr(I::Uint8Array);
+                let bytes = ctx.construct(&ctor, &[buf], None)?;
+                Ok(ModuleSource::Synthetic(vec![("default".into(), bytes)]))
+            }
             Some((_, t)) => Err(ctx.type_error(&format!("Unsupported module type '{t}'"))),
         }
     }

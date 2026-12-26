@@ -1231,7 +1231,7 @@ fn is_after(ctx: &mut Context, f: &Value, a: &Value, b: &Value) -> JsResult<bool
 
 /// Merge sort that tolerates comparison functions that throw or are inconsistent, which the
 /// standard library sort does not.
-fn merge_sort(ctx: &mut Context, v: &mut Vec<Value>, f: &Value) -> JsResult<()> {
+pub(super) fn merge_sort(ctx: &mut Context, v: &mut Vec<Value>, f: &Value) -> JsResult<()> {
     const RUN: usize = 8;
     let n = v.len();
     for start in (0..n).step_by(RUN) {

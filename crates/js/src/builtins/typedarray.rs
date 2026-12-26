@@ -1,5 +1,6 @@
 //! ArrayBuffer, SharedArrayBuffer, typed arrays and DataView.
 
+use super::array::merge_sort;
 use super::collections::{callable, species};
 use crate::iter::IterKind;
 use crate::object::*;
@@ -1026,30 +1027,6 @@ fn sort_bytes(b: &mut [u8], ty: ElemType) {
     }
 }
 
-/// Stable merge sort with a comparator that may throw.
-fn sort_values(ctx: &mut Context, v: Vec<Value>, cmp: &Value) -> JsResult<Vec<Value>> {
-    let n = v.len();
-    let (mut a, mut b) = (v, Vec::with_capacity(n));
-    let mut width = 1;
-    while width < n {
-        for lo in (0..n).step_by(width * 2) {
-            let (mid, hi) = ((lo + width).min(n), (lo + width * 2).min(n));
-            let (mut i, mut j) = (lo, mid);
-            while i < mid && j < hi {
-                let r = ctx.call(cmp, &Value::Undefined, &[a[i].clone(), a[j].clone()])?;
-                let from = if ctx.to_number(&r)? > 0.0 { &mut j } else { &mut i };
-                b.push(std::mem::take(&mut a[*from]));
-                *from += 1;
-            }
-            let rest = if i < mid { i..mid } else { j..hi };
-            b.extend(a[rest].iter_mut().map(std::mem::take));
-        }
-        a.clear();
-        std::mem::swap(&mut a, &mut b);
-        width *= 2;
-    }
-    Ok(a)
-}
 /// Elements in sorted order, encoded.
 fn sorted(ctx: &mut Context, t: &ViewData, len: usize, cmp: &Value) -> JsResult<Vec<u8>> {
     if cmp.is_undefined() {
@@ -1057,8 +1034,8 @@ fn sorted(ctx: &mut Context, t: &ViewData, len: usize, cmp: &Value) -> JsResult<
         sort_bytes(&mut b, t.ty);
         return Ok(b);
     }
-    let v = (0..len).map(|i| elem(t, i)).collect();
-    let v = sort_values(ctx, v, cmp)?;
+    let mut v = (0..len).map(|i| elem(t, i)).collect();
+    merge_sort(ctx, &mut v, cmp)?;
     let s = t.ty.size();
     let mut b = Vec::with_capacity(len * s);
     v.iter().for_each(|x| b.extend_from_slice(&t.ty.write(x)[..s]));
