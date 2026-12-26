@@ -1360,6 +1360,9 @@ for (const name of ['showMessageBox', 'showOpenDialog', 'showSaveDialog', 'showE
   dialog[name] = (...args) => require('newww/dialog')[name](...args);
 }
 
+// Tests of an app end it, whatever windows are still open.
+if (process._test) process.on('newww:tests-done', () => app.exit(process.exitCode ?? 0));
+
 require('newww/compat')({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeImage, screen, net, Notification });
 
 module.exports = {

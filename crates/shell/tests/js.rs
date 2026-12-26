@@ -50,6 +50,15 @@ fn debugger() {
     run_alone("debugger");
 }
 
+/// `newww --test`, with a test that leaves its window open.
+#[test]
+fn test_files() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js/window.test.js");
+    let out = Command::new(env!("CARGO_BIN_EXE_newww")).arg("--test").arg(file).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && text.contains("ℹ pass 1\n"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+}
+
 /// Debugs an app through the DevTools protocol.
 #[test]
 fn inspect() {

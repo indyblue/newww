@@ -11,6 +11,7 @@ fn main() {
         let eval = if argv.get(1).is_some_and(|a| a == "-e") && argv.len() > 2 { Some(argv.drain(1..3).nth(1)) } else { None };
         nw_node::install(&mut ctx, argv.clone());
         match (eval.flatten(), argv.get(1)) {
+            (None, Some(a)) if a == "--test" => nw_node::run_tests(&mut ctx, &argv[2..], &[]),
             (Some(code), _) => nw_node::eval(&mut ctx, &code),
             (None, Some(file)) => nw_node::run_main(&mut ctx, Path::new(file)),
             (None, None) => {
