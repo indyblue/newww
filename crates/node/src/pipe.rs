@@ -7,6 +7,7 @@ use nw_js::{Args, Context, Host, I, JsResult, Object, Value};
 use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -94,6 +95,13 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let s = UnixStream::connect(&path).map_err(|e| io_error(ctx, &e, "connect", Some(&path)))?;
             Ok(wrap(ctx, Pipe::from_file(Arc::new(File::from(OwnedFd::from(s))))))
         }),
+        // Ends a socket for both sides. A read in progress sees the end.
+        ("hangUp", 1, |_, _, args| Ok(with(args.at(0), |p| {
+            if let Some(Ok(f)) = p.file.borrow().as_ref().map(|f| f.try_clone()) {
+                // Fails when the other side is gone, which is as good.
+                let _ = UnixStream::from(OwnedFd::from(f)).shutdown(Shutdown::Both);
+            }
+        }))),
         ("close", 1, |_, _, args| Ok(with(args.at(0), |p| drop(p.file.take())))),
         ("setRef", 2, |ctx, _, args| {
             let on = args.at(1).truthy();

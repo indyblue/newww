@@ -77,6 +77,8 @@ for (const [name, fn, kind] of [['Deflate', 'deflate', 'deflate'], ['Inflate', '
   api[fn] = (b, o, cb) => { if (typeof o === 'function') { cb = o; o = undefined; } checkFunction(cb); run(b, o, cb); };
   api[`${fn}Sync`] = (b, o) => run(b, o);
 }
-const noBrotli = () => { throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'Brotli compression is not supported'); };
-Object.assign(api, { createBrotliCompress: noBrotli, brotliCompress: noBrotli, brotliCompressSync: noBrotli });
+const missing = (what) => () => { throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', `${what} is not supported`); };
+for (const f of ['createBrotliCompress', 'brotliCompress', 'brotliCompressSync']) api[f] = missing('Brotli compression');
+// Packages prepare calls to these while loading.
+for (const f of ['createZstdCompress', 'createZstdDecompress', 'zstdCompress', 'zstdCompressSync', 'zstdDecompress', 'zstdDecompressSync']) api[f] = missing('Zstandard');
 api.crc32 = (data, value = 0) => n.crc32(input(data), value);

@@ -115,6 +115,7 @@ pub struct Font {
     upem: f32,
     glyphs: RwLock<GlyphCache>,
     hinting: Mutex<HashMap<u32, Option<Arc<HintingInstance>>>>,
+    pub(crate) plans: Mutex<Vec<Arc<harfrust::ShapePlan>>>,
 }
 
 #[derive(Default)]
@@ -1122,6 +1123,7 @@ impl State {
             upem,
             glyphs: RwLock::default(),
             hinting: Mutex::default(),
+            plans: Mutex::default(),
         });
         self.fonts.insert(key, font.clone());
         Some(font)

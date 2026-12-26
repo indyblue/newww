@@ -53,6 +53,7 @@ Main process and windows run on separate threads and talk through structured clo
 - No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree, devtools or native addons.
 - `Intl` formats like `en-US`.
+- Node modules without an implementation: `http2`, `dgram`, `cluster`, `inspector`. No WebAssembly, public-key crypto or brotli compression.
 
 ## Conformance
 
