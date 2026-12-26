@@ -393,6 +393,13 @@ impl Page {
             crate::input::mouse(ctx, s, kind, x, y, button, modifiers, hit);
         });
     }
+    /// Whether the nearest `-webkit-app-region` around a point is `drag`.
+    pub fn is_drag_region(&self, x: f64, y: f64) -> bool {
+        let Some(hit) = self.s.hit_test(x, y) else { return false };
+        let (doc, styles) = (self.s.doc(), self.s.styles.borrow());
+        let mut regions = doc.ancestors_or_self(hit.node).filter_map(|n| Some(nw_dom::get_property_value(styles.style_of(n)?, "-webkit-app-region")));
+        regions.find(|r| r != "none").is_some_and(|r| r == "drag")
+    }
     /// As [`Page::mouse`], for a known target instead of the one under the pointer.
     pub fn mouse_at(&mut self, target: NodeId, kind: MouseKind, button: MouseButton, modifiers: Modifiers) {
         self.task(|ctx, s| crate::input::mouse(ctx, s, kind, 0.0, 0.0, button, modifiers, Some(crate::view::Hit { node: target, text: None, scrollbar: None })));

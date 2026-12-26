@@ -24,8 +24,8 @@ pub struct PageOptions {
     pub production: bool,
     pub headless: bool,
     pub fonts: FontContext,
-    /// Sends a message to the main process and waits for the answer.
-    pub ask_main: Box<dyn Fn(String, Message) -> Option<Message>>,
+    /// Sends an event to the main process and waits for the answer.
+    pub ask_main: Box<dyn Fn(&'static str, Vec<Data>) -> Option<Data>>,
     /// Wakes the UI thread for this page.
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -54,7 +54,7 @@ pub type Reply = Box<dyn FnOnce(Result<Data, String>)>;
 
 /// Shared by the page's contexts and the window.
 struct Bridge {
-    ask_main: Box<dyn Fn(String, Message) -> Option<Message>>,
+    ask_main: Box<dyn Fn(&'static str, Vec<Data>) -> Option<Data>>,
     events: RefCell<Vec<PageEvent>>,
     /// Handlers set by `js/renderer.js` in the current context.
     on_message: RefCell<Option<Object>>,
@@ -82,6 +82,17 @@ impl Shell {
     }
 }
 impl nw_web::Shell for Shell {
+    fn load(&self, url: &str) -> Result<Vec<u8>, String> {
+        if let Some(path) = nw_node::url::file_url_to_path(url) {
+            return std::fs::read(path).map_err(|e| e.to_string());
+        }
+        // The app may have a `protocol.handle` for it.
+        match (self.bridge.ask_main)("load", vec![url.into()]) {
+            Some(Data::Bytes(b)) => Ok(b),
+            Some(Data::Str(why)) => Err(why),
+            _ => Err("no answer".into()),
+        }
+    }
     fn alert(&self, text: &str) {
         self.ask("alert", text, "");
     }
@@ -254,6 +265,10 @@ impl Page {
     pub fn mouse(&mut self, k: MouseKind, x: f32, y: f32, b: MouseButton, m: Modifiers) {
         self.page.mouse(k, x as f64, y as f64, b, m);
     }
+    /// Whether pressing there moves the window: `-webkit-app-region: drag`.
+    pub fn is_drag_region(&self, x: f32, y: f32) -> bool {
+        self.page.is_drag_region(x as f64, y as f64)
+    }
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32, m: Modifiers) {
         self.page.wheel(x as f64, y as f64, dx as f64, dy as f64, m);
     }
@@ -388,8 +403,8 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 let Data::Message(m) = Data::from_js(ctx, args.at(1))? else {
                     return Err(ctx.type_error("expected a packed message"));
                 };
-                match (b.ask_main)(channel, m) {
-                    Some(m) => Data::Message(m).into_js(ctx),
+                match (b.ask_main)("ipc-sync", vec![channel.into(), Data::Message(m)]) {
+                    Some(m) => m.into_js(ctx),
                     None => Err(ctx.error("the main process is gone")),
                 }
             }),

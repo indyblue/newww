@@ -10,6 +10,7 @@ const path = require('path');
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'todo-test-'));
 app.setPath('userData', dir);
+fs.writeFileSync(path.join(dir, 'again.js'), `require('newww').app.setPath('userData', ${JSON.stringify(dir)})`);
 const saved = () => JSON.parse(fs.readFileSync(path.join(dir, 'todos.json'), 'utf8'));
 
 app.once('browser-window-created', (_event, win) => {
@@ -145,10 +146,13 @@ async function run(win) {
   await new Promise((resolve) => setTimeout(resolve, 50));
   await step('dropped', async () => assert.deepStrictEqual((await texts()).slice(0, 2), ['From a file', 'Another one']));
 
-  const opened = new Promise((resolve) => app.once('browser-window-created', (_event, w) => resolve(w)));
-  await key('i', 'control');
-  const stats = await opened;
-  await new Promise((resolve) => stats.webContents.once('did-finish-load', resolve));
+  /** The window that `open` makes appear, once loaded. */
+  const appears = async (event, open) => {
+    const loaded = new Promise((resolve) => app.once(event, (_event, w) => w.webContents.once('did-finish-load', () => resolve(w))));
+    await open();
+    return loaded;
+  };
+  const stats = await appears('browser-window-created', () => key('i', 'control'));
   await click('.todo input[type=checkbox]', 0);
   await stats.webContents.settle();
   if (process.env.SHOTS) fs.writeFileSync(path.join(process.env.SHOTS, 'stats.png'), (await stats.capturePage()).toPNG());
@@ -157,10 +161,8 @@ async function run(win) {
   stats.close();
 
   // Another device, played by this script.
-  const box = new Promise((resolve) => app.once('dialog-created', (_event, w) => resolve(w)));
-  Menu.getApplicationMenu().items[0].submenu.items.find((i) => i.label.startsWith('Share')).click();
-  const message = await box;
-  await new Promise((resolve) => message.webContents.once('did-finish-load', resolve));
+  const shareItem = Menu.getApplicationMenu().items[0].submenu.items.find((i) => i.label.startsWith('Share'));
+  const message = await appears('dialog-created', () => void shareItem.click());
   const [url] = (await message.webContents.executeJavaScript('document.body.textContent')).match(/http:\S+\//);
   message.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
   assert.match(await (await fetch(url)).text(), /<h1>Todo/);
@@ -171,10 +173,29 @@ async function run(win) {
   assert.strictEqual(JSON.parse((await events.read()).value.slice(5))[0].text, 'From the phone');
   await step('shared', async () => assert.strictEqual((await texts())[0], 'From the phone'));
 
+  // The window without a frame.
+  const mini = await appears('browser-window-created', () => key('M', 'control'));
+  await mini.webContents.settle();
+  if (process.env.SHOTS) fs.writeFileSync(path.join(process.env.SHOTS, 'mini.png'), (await mini.capturePage()).toPNG());
+  const inMini = (code) => mini.webContents.executeJavaScript(code);
+  const open = await inMini('document.querySelectorAll("li").length');
+  await inMini('document.querySelector("input").click()');
+  await step('mini', async () => {
+    assert.strictEqual(saved().todos[0].done, true);
+    assert.strictEqual(await inMini('document.querySelector("header").textContent'), `${open - 1} open×`);
+  });
+  await inMini('document.querySelector("button").click()');
+
+  // Running the app again adds to this one.
+  const again = require('child_process').spawn(process.execPath, ['--headless', '--require', path.join(dir, 'again.js'), __dirname, '--add', 'From a terminal']);
+  await new Promise((resolve) => again.once('close', resolve));
+  await page.settle();
+  await step('second-run', async () => assert.strictEqual((await texts())[0], 'From a terminal'));
+
   win.reload();
   await new Promise((resolve) => page.once('did-finish-load', resolve));
   await step('reloaded', async () => {
-    assert.strictEqual((await texts()).length, 7);
+    assert.strictEqual((await texts()).length, 8);
     assert.strictEqual(await js('document.documentElement.dataset.theme'), 'dark');
   });
 }

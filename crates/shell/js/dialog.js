@@ -5,6 +5,8 @@ const { BrowserWindow, nativeTheme, app } = require('newww');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { spawnSync } = require('child_process');
+const info = native('ui').appInfo();
 
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -273,10 +275,22 @@ const TYPES = {
   'application/pdf': ['pdf'],
 };
 
-/** Runs in a process of its own for the page functions `alert`, `confirm` and `prompt`. */
+/** The dialog in a process of its own, while this one waits. */
+function wait(name, win, options) {
+  const [, o] = args(win, options);
+  if (info.headless) throw new Error(`dialog.${name}Sync needs a display`);
+  const { stdout } = spawnSync(process.execPath, ['--ask', name, JSON.stringify(o), ''], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+  return JSON.parse(stdout || '{}');
+}
+
+/** Runs in a process of its own for `wait` and the page functions `alert`, `confirm` and `prompt`. */
 async function answer(kind, text, value) {
   await app.whenReady();
   app.on('window-all-closed', () => {});
+  if (kind.startsWith('show')) {
+    process.stdout.write(JSON.stringify(await module.exports[kind](JSON.parse(text))));
+    app.exit(0);
+  }
   if (kind === 'files') {
     const { multiple, directory, accept } = JSON.parse(text);
     const properties = [directory ? 'openDirectory' : 'openFile', multiple && 'multiSelections'].filter(Boolean);
@@ -322,4 +336,10 @@ module.exports = {
   showErrorBox,
   showOpenDialog: (win, options) => fileDialog(...args(win, options), false),
   showSaveDialog: (win, options) => fileDialog(...args(win, options), true),
+  showMessageBoxSync: (win, options) => wait('showMessageBox', win, options).response,
+  showOpenDialogSync(win, options) {
+    const { filePaths } = wait('showOpenDialog', win, options);
+    return filePaths?.length ? filePaths : undefined;
+  },
+  showSaveDialogSync: (win, options) => wait('showSaveDialog', win, options).filePath ?? '',
 };

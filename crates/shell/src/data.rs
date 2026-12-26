@@ -22,6 +22,9 @@ impl Host for Packed {}
 
 impl Data {
     pub fn from_js(ctx: &mut Context, v: &Value) -> JsResult<Data> {
+        if let Some(b) = nw_node::util::with_bytes(v, <[u8]>::to_vec) {
+            return Ok(Data::Bytes(b));
+        }
         Ok(match v {
             Value::Undefined | Value::Null => Data::Null,
             Value::Bool(b) => Data::Bool(b.get()),
@@ -91,6 +94,9 @@ impl Data {
     }
     pub fn str(&self) -> Option<&str> {
         if let Data::Str(s) = self { Some(s) } else { None }
+    }
+    pub fn bytes(&self) -> Option<&[u8]> {
+        if let Data::Bytes(b) = self { Some(b) } else { None }
     }
     pub fn num(&self) -> Option<f64> {
         if let Data::Num(n) = self { Some(*n) } else { None }
