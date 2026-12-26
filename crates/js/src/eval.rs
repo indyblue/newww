@@ -82,7 +82,7 @@ impl Context {
         self.eval_in(s, &scope, Box::new([]), &name)
     }
     fn caller_name(&self) -> String {
-        self.activations.last().map_or_else(|| "<eval>".to_string(), |a| a.code.source.name.clone())
+        self.activations.last().map_or_else(|| "<eval>".to_string(), |a| a.code().source.name.clone())
     }
     pub(crate) fn is_eval(&self, f: &Value) -> bool {
         matches!(f, Value::Object(f) if self.realm.try_intr(I::Eval).is_some_and(|e| e == *f))

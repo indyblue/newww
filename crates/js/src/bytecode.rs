@@ -515,6 +515,7 @@ pub(crate) enum EvalNameKind {
     /// Assignable; the flag says the temporal dead zone must be checked.
     Var { check: bool, lexical: bool },
     Const { silent: bool, check: bool },
+    CatchParam,
     With,
     /// Eval variable object; closest one receives `var` declarations.
     VarObject,
@@ -643,6 +644,8 @@ pub struct FunctionCode {
     pub(crate) coerces_this: bool,
     /// Runs to the end in registers alone: no generator, no captured variables, no `arguments`.
     pub(crate) is_simple: bool,
+    /// A script, module or eval.
+    pub(crate) is_program: bool,
     pub(crate) uses_new_target: bool,
     pub(crate) strict: bool,
     pub(crate) is_async: bool,
@@ -662,6 +665,13 @@ pub struct FunctionCode {
 impl FunctionCode {
     pub(crate) fn is_constructor(&self) -> bool {
         self.is_ctor
+    }
+    /// The property that the instruction reads by a simple `object.name`.
+    pub(crate) fn field_name(&self, pc: usize) -> Option<&Atom> {
+        match self.ops[pc] {
+            Op::Field(_, _, i) => Some(&self.ics[i as usize].atom),
+            _ => None,
+        }
     }
     /// Source offset of an instruction.
     pub(crate) fn offset(&self, pc: usize) -> u32 {

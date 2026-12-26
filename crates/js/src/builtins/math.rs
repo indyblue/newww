@@ -36,7 +36,7 @@ pub(crate) fn init(ctx: &mut Context) {
         "asin" => f64::asin,
         "asinh" => asinh,
         "atan" => f64::atan,
-        "atanh" => f64::atanh,
+        "atanh" => atanh,
         "cbrt" => f64::cbrt,
         "cos" => f64::cos,
         "cosh" => f64::cosh,
@@ -101,6 +101,10 @@ fn round(n: f64) -> f64 {
 
 /// The standard library's version loses precision for small arguments and drops the sign of
 /// negative zero on some platforms.
+fn atanh(n: f64) -> f64 {
+    // `f64::atanh` loses digits near -1.
+    n.abs().atanh().copysign(n)
+}
 fn asinh(n: f64) -> f64 {
     if n == 0.0 || !n.is_finite() {
         return n;

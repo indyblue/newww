@@ -332,8 +332,12 @@ impl Compiler<'_> {
                 });
             if blocked {
                 self.emit(Op::Drop);
-                return Ok(());
+            } else if self.eval_var_object().is_some() {
+                self.define_eval_or_global_function(name)?;
+            } else {
+                self.put_target(name, &Target::Global);
             }
+            return Ok(());
         }
         self.put_name(name)
     }

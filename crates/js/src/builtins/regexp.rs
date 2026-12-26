@@ -727,6 +727,7 @@ fn split(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let to_limit = |ctx: &mut Context| if limit.is_undefined() { Ok(u32::MAX) } else { ctx.to_u32(limit) };
     if let Some(d) = pristine(ctx, r)
         && !has(&d.flags.borrow(), b'y')
+        && !limit.is_object()
         && default_species(ctx)
     {
         let program = d.program.borrow().clone();
