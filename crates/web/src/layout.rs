@@ -59,6 +59,9 @@ impl Resources {
     fn absolute(&self, url: &str) -> Option<String> {
         Url::parse(url, self.base.borrow().as_ref()).map(|u| u.href())
     }
+    pub fn is_ready(&self, url: &str) -> bool {
+        matches!(self.images.borrow().get(url), Some(Picture::Ready(_)))
+    }
     /// The image behind an absolute URL. Starts loading it if needed; `Shared::image_done` hears
     /// about the end.
     pub fn picture(&self, url: &str) -> Picture {
@@ -97,6 +100,10 @@ impl nw_layout::Resources for Resources {
             None => self.picture(&self.absolute(url)?),
         };
         if let Picture::Ready(p) = picture { Some(p) } else { None }
+    }
+    fn element_image(&self, doc: &Document, id: NodeId) -> Option<nw_layout::Picture> {
+        let source = self.page.get()?.upgrade()?.image_source(doc, id)?;
+        self.image(&source.url).map(|p| p.with_density(source.density))
     }
     fn node_image(&self, id: NodeId) -> Option<Arc<Image>> {
         let context = self.page.get()?.upgrade()?.context_2d(id)?;

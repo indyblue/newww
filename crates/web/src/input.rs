@@ -909,23 +909,41 @@ pub fn composition(ctx: &mut Context, s: &Rc<Shared>, kind: Composition, data: &
 // ---------------------------------------------------------------------------------------------
 // Things the shell shows
 
-/// Asks for a menu with editing commands, or none if there is nothing to edit or copy.
+/// Tells the shell about a right click the page left to it.
 fn context_menu(s: &Rc<Shared>, id: NodeId, x: f64, y: f64) {
-    let (can_copy, can_edit) = {
+    let control = {
         let doc = s.doc();
-        let control = doc.flat_ancestors(id).find(|&n| doc.element(n).is_some_and(is_text_control));
-        match control {
-            Some(c) => {
-                let e = doc.element(c).unwrap();
-                let (a, b, _) = crate::editing::selection(s, c);
-                (a != b && control_type(e) != "password", !e.has_attr("readonly") && !doc.is_disabled(c))
-            }
-            None => (s.selected_range().is_some_and(|(a, b)| a != b), crate::editing::is_editable(&doc, id)),
-        }
+        doc.flat_ancestors(id).find(|&n| doc.element(n).is_some_and(is_text_control))
     };
-    if can_copy || can_edit {
-        s.hooks.emit(crate::page::Event::EditMenu { x, y, can_copy, can_edit });
-    }
+    let selection_text = crate::editing::selected_text(s, control.unwrap_or(id));
+    let doc = s.doc();
+    let host = doc.flat_ancestors(id).filter(|&n| crate::editing::is_editable(&doc, n)).last();
+    let is_editable = control.map_or(host.is_some(), |c| crate::editing::is_mutable(&doc, c));
+    let can_copy = !selection_text.is_empty();
+    let (can_undo, can_redo) = control.or(host).filter(|_| is_editable).map_or((false, false), |id| s.edit_steps(id));
+    let link = doc.flat_ancestors(id).find_map(|n| {
+        let e = doc.element(n).filter(|e| e.is("a") || e.is("area"))?;
+        Some((s.resolve_url(e.attr("href")?.trim()), crate::html::inner_text(&doc, n, None)))
+    });
+    let e = doc.element(id);
+    let media_type = ["image", "video", "audio", "canvas"].into_iter().find(|t| e.is_some_and(|e| e.is(if *t == "image" { "img" } else { t })));
+    let src = e.filter(|_| media_type.is_some()).and_then(|e| e.attr("src"));
+    let (link_url, link_text) = link.unwrap_or_default();
+    let target = crate::page::MenuTarget {
+        link_url,
+        link_text,
+        src_url: src.map(|u| s.resolve_url(u.trim())).unwrap_or_default(),
+        media_type: media_type.unwrap_or("none"),
+        selection_text,
+        is_editable,
+        can_undo,
+        can_redo,
+        can_cut: can_copy && is_editable,
+        can_copy,
+        can_paste: is_editable,
+        can_select_all: true,
+    };
+    s.hooks.emit(crate::page::Event::EditMenu { x, y, can_copy, can_edit: is_editable, target: target.into() });
 }
 
 /// Asks for the drop-down of a `<select>`.

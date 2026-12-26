@@ -69,6 +69,25 @@ pub struct SelectOption {
     pub group: Option<String>,
 }
 
+/// What was clicked, as in Electron's `context-menu` event.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuTarget {
+    pub link_url: String,
+    pub link_text: String,
+    /// Address of an image, video or audio element.
+    pub src_url: String,
+    /// `none`, `image`, `video`, `audio` or `canvas`.
+    pub media_type: &'static str,
+    pub selection_text: String,
+    pub is_editable: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub can_cut: bool,
+    pub can_copy: bool,
+    pub can_paste: bool,
+    pub can_select_all: bool,
+}
+
 /// What a page wants from the shell. Collected until [`Page::take_events`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -87,8 +106,9 @@ pub enum Event {
     Caret(Option<Rect>),
     /// A `<select>` was opened. Answer with [`Page::select`].
     Select { select: NodeId, rect: Rect, options: Vec<SelectOption>, selected: Option<usize> },
-    /// Offer cut, copy and paste. Answer with [`Page::edit`].
-    EditMenu { x: f64, y: f64, can_copy: bool, can_edit: bool },
+    /// A right click the page did not handle. With something to copy or edit, offer cut, copy
+    /// and paste and answer with [`Page::edit`].
+    EditMenu { x: f64, y: f64, can_copy: bool, can_edit: bool, target: Box<MenuTarget> },
     /// Why a form was not submitted.
     Invalid { control: NodeId, rect: Rect, message: String },
 }

@@ -431,6 +431,7 @@ impl Shared {
             }
         }
         self.update_layout();
+        self.update_images(ctx);
         crate::observe::after_layout(self, ctx, now);
         self.update_layout();
         let more = !self.view.callbacks.borrow().is_empty() || self.styles.borrow().animations().running();

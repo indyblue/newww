@@ -210,8 +210,14 @@ impl Shared {
         if name.ns.is_empty() {
             if name.local.starts_with("on") {
                 self.handler_attribute(ctx, id, &name.local, new);
-            } else if new.is_some() && matches!(&*name.local, "src" | "srcset") {
-                self.resource_inserted(ctx, id);
+            } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type") {
+                let tag = self.doc().element(id).map(|e| e.local_name().to_string()).unwrap_or_default();
+                match &*tag {
+                    "img" => self.image_changed(ctx, id),
+                    "source" => self.picture_changed(ctx, id),
+                    _ if &*name.local == "src" && new.is_some() => self.resource_inserted(ctx, id),
+                    _ => {}
+                }
             }
         }
     }

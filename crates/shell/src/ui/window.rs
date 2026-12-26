@@ -616,6 +616,7 @@ impl Window {
                     });
                     self.open_menu(items.collect(), r.x, r.y + r.h + 1.0, r.w, selected, Purpose::Select);
                 }
+                PageEvent::EditMenu { can_copy, can_edit } if !can_copy && !can_edit => {}
                 PageEvent::EditMenu { can_copy, can_edit } => {
                     let (x, y) = self.pointer;
                     let separator = Item { separator: true, ..Default::default() };

@@ -166,6 +166,7 @@ pub struct Element {
     pub(crate) template_content: Option<NodeId>,
     pub(crate) shadow: Option<NodeId>,
     /// `:state()` names of a custom element.
+    #[allow(clippy::box_collection)] // rare, so elements stay small
     pub(crate) custom_states: Option<Box<Vec<Atom>>>,
     pub(crate) state: ElementState,
     pub(crate) form: Option<Box<FormControl>>,

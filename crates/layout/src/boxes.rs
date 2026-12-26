@@ -757,7 +757,7 @@ impl<'a> Builder<'a> {
         let fixed = |w: f32, h: f32| Natural { w: Some(w), h: Some(h), ratio: (w > 0.0 && h > 0.0).then_some(w / h) };
         let attr = |a: &str| self.doc.attr(id, a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
         match r {
-            Replaced::Image(u) => match self.res.image(u) {
+            Replaced::Image(u) => match if self.tree[b].part == Part::Main { self.res.element_image(self.doc, id) } else { self.res.image(u) } {
                 Some(p) => p.natural(),
                 None => {
                     self.marks |= Marks::VOLATILE;

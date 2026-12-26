@@ -180,6 +180,9 @@ pub fn inner_text(doc: &Document, id: NodeId, part: Option<(Point, Point)>) -> S
         }
     }
     fn newlines(out: &mut String, n: usize) {
+        if n == 0 {
+            return;
+        }
         while out.ends_with(' ') {
             out.pop();
         }
@@ -212,7 +215,7 @@ pub fn inner_text(doc: &Document, id: NodeId, part: Option<(Point, Point)>) -> S
                         continue;
                     }
                     let gap = if name == "p" { 2 } else { is_block(doc, c) as usize };
-                    newlines(out, gap.min(1) * gap);
+                    newlines(out, gap);
                     walk(doc, c, pre || matches!(name, "pre" | "textarea"), part, out);
                     newlines(out, gap);
                     if matches!(name, "td" | "th") && doc.next_element(c).is_some() {

@@ -143,7 +143,7 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
             problems.extend(failures);
             return problems;
         }
-        if start.elapsed() > Duration::from_secs(20) {
+        if start.elapsed() > Duration::from_secs(15) {
             problems.push("timed out".into());
             return problems;
         }
@@ -183,7 +183,7 @@ fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: !file.ends_with("layout.js"),
+        headless: !file.ends_with("layout.js") && !file.ends_with("images.js"),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -308,6 +308,21 @@ fn paints_and_reacts() {
     assert_eq!((n, selected), (3, Some(1)));
     page.select(id, Some(0));
     assert_eq!(text(&mut page, "s.value"), "One");
+    let menu = |page: &mut Page, id: &str| {
+        let (x, y) = center(page, id);
+        page.take_events();
+        page.mouse(MouseKind::Down, x, y, MouseButton::Right, none);
+        page.mouse(MouseKind::Up, x, y, MouseButton::Right, none);
+        page.take_events().into_iter().find_map(|e| if let Event::EditMenu { target, .. } = e { Some(*target) } else { None })
+    };
+    text(&mut page, "scroll.insertAdjacentHTML('beforebegin', '<p><a href=\"https://a.test/x y\">a <b id=lk>link</b></a></p><p id=no oncontextmenu=\"return false\">no</p>')");
+    let m = menu(&mut page, "lk").unwrap();
+    assert_eq!((&*m.link_url, &*m.link_text, m.media_type, m.is_editable), ("https://a.test/x%20y", "a link", "none", false));
+    assert_eq!(menu(&mut page, "no"), None);
+    text(&mut page, "i.focus(), i.select()");
+    let m = menu(&mut page, "i").unwrap();
+    assert_eq!(&*m.selection_text, "Xhello world");
+    assert!(m.is_editable && m.can_undo && !m.can_redo && m.can_cut && m.can_paste);
     let (x, y) = center(&mut page, "scroll");
     page.wheel(x, y, 0.0, 50.0, none);
     assert_eq!(text(&mut page, "scroll.scrollTop"), "50");

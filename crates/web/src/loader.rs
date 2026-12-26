@@ -1,13 +1,13 @@
 //! Loading pages: scripts, modules, stylesheets and images.
 
 use crate::bind::*;
-use crate::layout::Picture;
+use crate::images::Source;
 use crate::page::{Embedder, Event};
 use crate::shared::*;
 use crate::url::{Url, decode_data_url};
-use nw_dom::NodeId;
+use nw_dom::{MediaContext, NodeId};
 use nw_js::module::{ModuleLoader, ModuleSource};
-use nw_js::{Args, Context, JsResult, JsStr, Object, Value};
+use nw_js::{Args, Context, JsResult, JsStr, Value};
 use nw_node::event_loop::{EventLoop, enter, report_uncaught};
 use nw_node::events::{EventInit, fire};
 use nw_node::modules::find_file;
@@ -16,7 +16,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::time::Duration;
 
 pub fn is_remote(url: &str) -> bool {
@@ -81,7 +80,12 @@ pub struct State {
     import_map: RefCell<ImportMap>,
     modules: Cell<u32>,
     /// `<img>` elements whose `load` or `error` is still to come, and their URLs.
-    waiting: RefCell<Vec<(NodeId, String)>>,
+    pub waiting: RefCell<Vec<(NodeId, String)>>,
+    /// What each `<img>` shows, chosen for these media.
+    pub images: RefCell<FxHashMap<NodeId, Source>>,
+    pub images_for: Cell<MediaContext>,
+    /// Images that load when they come near the window.
+    pub lazy: RefCell<Vec<NodeId>>,
     /// Remote scripts by URL: on their way, or there and not used yet.
     remote: RefCell<FxHashMap<String, Option<Loaded>>>,
     /// Remote style sheets on their way, and `<link>`s whose events wait for them.
@@ -105,6 +109,9 @@ impl Default for State {
             import_map: RefCell::default(),
             modules: Cell::new(0),
             waiting: RefCell::default(),
+            images: RefCell::default(),
+            images_for: Cell::default(),
+            lazy: RefCell::default(),
             remote: RefCell::default(),
             sheets: RefCell::default(),
             links: RefCell::default(),
@@ -149,7 +156,7 @@ fn script_kind(ty: Option<&str>) -> Option<Kind> {
 }
 
 /// Fires an event at a node in a later task.
-fn fire_later(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, ty: &'static str) {
+pub fn fire_later(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, ty: &'static str) {
     let o = s.wrap(id);
     EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
         fire(ctx, &o, "Event", ty, EventInit::default(), &[]);
@@ -286,7 +293,7 @@ impl Shared {
         });
     }
     /// Fires `load` once no image of the page is left to wait for.
-    fn finish_load(self: &Rc<Self>, ctx: &mut Context) {
+    pub fn finish_load(self: &Rc<Self>, ctx: &mut Context) {
         let l = &self.loading;
         if l.loaded.get() || !l.steps.borrow().is_empty() || !l.waiting.borrow().is_empty() || !l.sheets.borrow().is_empty() {
             return;
@@ -514,7 +521,7 @@ impl Shared {
             });
         }
     }
-    fn failed(&self, ctx: &mut Context, url: &str, why: &str) {
+    pub fn failed(&self, ctx: &mut Context, url: &str, why: &str) {
         let text = format!("Failed to load {url}: {why}");
         nw_node::web_api::console_write(ctx, nw_node::web_api::ConsoleLevel::Error, &text);
     }
@@ -529,7 +536,7 @@ impl Shared {
             (e.local_name().to_string(), doc.is_connected(id), kind.map(|k| external || k == Kind::Module))
         };
         match tag.as_str() {
-            "img" => self.image_changed(ctx, id),
+            "img" => self.image_inserted(ctx, id),
             "script" if connected => match script {
                 // Inline classic scripts run right away, like in browsers.
                 Some(false) => self.run_script(ctx, id),
@@ -597,66 +604,6 @@ impl Shared {
         all.imports.splice(0..0, imports);
         all.scopes.splice(0..0, scopes);
         Ok(())
-    }
-
-    // -------------------------------------------------------------------------------- images
-
-    /// URL an `<img>` shows.
-    fn image_url(&self, id: NodeId) -> Option<String> {
-        self.attr(id, "src").filter(|u| !u.trim().is_empty()).map(|u| self.resolve_url(u.trim()))
-    }
-    /// Pixels of a loaded `<img>` and its size in CSS px. SVG is drawn at twice its size.
-    pub fn image_pixels(&self, id: NodeId) -> Option<(Arc<nw_gfx::Image>, f32, f32)> {
-        let Picture::Ready(p) = self.resources.picture(&self.image_url(id)?) else { return None };
-        let (w, h) = Picture::Ready(p.clone()).size();
-        if w <= 0.0 || h <= 0.0 {
-            return None;
-        }
-        let image = match p {
-            nw_layout::Picture::Bitmap { image, .. } => image,
-            nw_layout::Picture::Svg(svg) => {
-                let mut list = nw_gfx::DisplayList::new();
-                svg.draw(&mut list, nw_gfx::Rect::new(0.0, 0.0, w, h), &Default::default(), &self.resources.fonts);
-                let mut c = nw_gfx::Canvas::new((w * 2.0).ceil().min(8192.0) as u32, (h * 2.0).ceil().min(8192.0) as u32);
-                nw_gfx::render(&list, &mut c, 2.0, None);
-                Arc::new(nw_gfx::Image::from_premul(c.w, c.h, c.data))
-            }
-        };
-        Some((image, w, h))
-    }
-    fn image_changed(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
-        self.loading.waiting.borrow_mut().retain(|w| w.0 != id);
-        let Some(url) = self.image_url(id) else { return };
-        match self.resources.picture(&url) {
-            Picture::Loading => {
-                // Keeps the element alive until its event was fired.
-                self.wrap(id);
-                self.loading.waiting.borrow_mut().push((id, url));
-            }
-            Picture::Failed(_) => fire_later(ctx, self, id, "error"),
-            Picture::Ready(_) => fire_later(ctx, self, id, "load"),
-        }
-    }
-    /// An image was decoded, or turned out to be broken.
-    pub fn image_done(self: &Rc<Self>, ctx: &mut Context, url: &str, picture: &Picture) {
-        let ty = match picture {
-            Picture::Failed(why) => {
-                self.failed(ctx, url, why);
-                "error"
-            }
-            _ => "load",
-        };
-        self.restyle_soon();
-        let mut waiting = self.loading.waiting.borrow_mut();
-        let done: Vec<_> = waiting.extract_if(.., |w| w.1 == url).map(|w| w.0).collect();
-        drop(waiting);
-        for id in done {
-            if self.doc().get(id).is_some() {
-                let o = self.wrap(id);
-                fire(ctx, &o, "Event", ty, EventInit::default(), &[]);
-            }
-        }
-        self.finish_load(ctx);
     }
 }
 
@@ -788,76 +735,4 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let fallback = ctx.loader.take().unwrap_or_else(nw_node::modules::loader);
     nw_node::modules::modules(ctx).conditions.borrow_mut().push("browser".into());
     ctx.loader = Some(Rc::new(Modules { page: Some(Rc::downgrade(s)), base: String::new(), fallback }));
-
-    fn picture(ctx: &mut Context, this: &Value) -> JsResult<Option<Picture>> {
-        let h = this_element(ctx, this)?;
-        Ok(h.s.image_url(h.id).map(|u| h.s.resources.picture(&u)))
-    }
-    fn natural(ctx: &mut Context, this: &Value) -> JsResult<(i32, i32)> {
-        let (w, h) = picture(ctx, this)?.map_or((0.0, 0.0), |p| p.size());
-        Ok((w.round() as i32, h.round() as i32))
-    }
-    /// Rendered size, else the attribute, else the natural size.
-    fn size(ctx: &mut Context, this: &Value, name: &str) -> R {
-        let h = this_element(ctx, this)?;
-        let used = h.s.with_layout(|l, _| l.used(h.id));
-        if let Some(u) = used {
-            return Ok(((if name == "width" { u.width } else { u.height }).round() as i32).into());
-        }
-        if let Some(n) = h.s.attr(h.id, name).and_then(|v| crate::reflect::parse_int(&v)) {
-            return Ok((n as f64).into());
-        }
-        let n = natural(ctx, this)?;
-        Ok(if name == "width" { n.0 } else { n.1 }.into())
-    }
-    fn set_size(ctx: &mut Context, this: &Value, name: &str, v: &Value) -> R {
-        let h = this_element(ctx, this)?;
-        let n = num(ctx, v)? as i64;
-        h.s.set_attr(ctx, h.id, name, Some(&n.to_string()));
-        Ok(U)
-    }
-    let proto: Object = s.proto("HTMLImageElement");
-    accessors(
-        ctx,
-        &proto,
-        &[
-            ("width", |ctx, this, _| size(ctx, this, "width"), |ctx, this, args| set_size(ctx, this, "width", args.at(0))),
-            ("height", |ctx, this, _| size(ctx, this, "height"), |ctx, this, args| set_size(ctx, this, "height", args.at(0))),
-        ],
-    );
-    getters(
-        ctx,
-        &proto,
-        &[
-            ("naturalWidth", |ctx, this, _| Ok(natural(ctx, this)?.0.into())),
-            ("naturalHeight", |ctx, this, _| Ok(natural(ctx, this)?.1.into())),
-            ("complete", |ctx, this, _| Ok((!matches!(picture(ctx, this)?, Some(Picture::Loading))).into())),
-            ("currentSrc", |ctx, this, _| {
-                let h = this_element(ctx, this)?;
-                Ok(js_str(&h.s.image_url(h.id).unwrap_or_default()))
-            }),
-        ],
-    );
-    methods(
-        ctx,
-        &proto,
-        &[("decode", 0, |ctx, this, _| {
-            let p = ctx.new_promise();
-            match picture(ctx, this)? {
-                Some(Picture::Ready(_)) => ctx.resolve_promise(&p, U),
-                Some(Picture::Loading) => {
-                    let Value::Object(img) = this else { return Ok(U) };
-                    let (yes, no) = ctx.resolving_functions(&p);
-                    let once = nw_node::events::ListenerOptions { once: true, ..Default::default() };
-                    nw_node::events::add_listener(ctx, img, "load", &yes, once);
-                    nw_node::events::add_listener(ctx, img, "error", &no, once);
-                }
-                _ => {
-                    let e = exception(ctx, "EncodingError", "The source image cannot be decoded.");
-                    ctx.reject_promise(&p, e);
-                }
-            }
-            Ok(p.into())
-        })],
-    );
 }

@@ -882,6 +882,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let picture = match r {
+            Replaced::Image(_) if b.part == Part::Main => self.res.element_image(self.doc, b.node),
             Replaced::Image(u) => self.res.image(u),
             Replaced::Node => self.res.node_image(b.node).map(|image| Picture::Bitmap { image, density: 1.0 }),
             Replaced::Svg => {

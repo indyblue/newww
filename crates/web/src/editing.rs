@@ -30,6 +30,11 @@ pub struct History {
 }
 
 impl Shared {
+    /// Whether there are steps to undo and to redo.
+    pub fn edit_steps(&self, id: NodeId) -> (bool, bool) {
+        let h = self.history.borrow();
+        if h.id == Some(id) { (!h.undo.is_empty(), !h.redo.is_empty()) } else { (false, false) }
+    }
     /// A script replaced the value, so old steps no longer apply. Frameworks that write back
     /// what the user typed do not get here, because then the value does not change.
     pub fn forget_edits(&self, id: NodeId) {
@@ -49,7 +54,7 @@ fn is_multiline(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| e.is("textarea"))
 }
 /// Whether the user may change the control.
-fn is_mutable(doc: &Document, id: NodeId) -> bool {
+pub fn is_mutable(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| !e.has_attr("readonly")) && !doc.is_disabled(id)
 }
 
@@ -457,7 +462,7 @@ fn this_transfer<'a>(ctx: &mut Context, v: &'a Value) -> nw_js::JsResult<&'a Dat
     v.as_object().and_then(|o| o.host::<DataTransfer>()).ok_or_else(|| ctx.type_error("Illegal invocation"))
 }
 
-fn selected_text(s: &Rc<Shared>, id: NodeId) -> String {
+pub fn selected_text(s: &Rc<Shared>, id: NodeId) -> String {
     if s.doc().element(id).is_some_and(is_text_control) {
         if s.attr(id, "type").is_some_and(|t| t.eq_ignore_ascii_case("password")) {
             return String::new();

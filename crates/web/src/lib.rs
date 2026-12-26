@@ -13,6 +13,7 @@ mod element;
 mod events;
 mod forms;
 mod html;
+mod images;
 mod input;
 mod layout;
 mod loader;
@@ -81,6 +82,7 @@ fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     let _ = custom::setup(ctx);
     window::setup(ctx, s, user_agent);
     loader::setup(ctx, s);
+    images::setup(ctx, s);
     desktop::setup(ctx, s);
     canvas::setup(ctx, s);
     script::setup(ctx, s);

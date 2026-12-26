@@ -1308,7 +1308,7 @@ impl Document {
 /// Attributes that layout reads directly rather than through CSS.
 fn affects_layout(e: &Element, name: &str) -> bool {
     match &*e.name.local {
-        "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "image" => matches!(name, "src" | "srcset" | "width" | "height" | "alt" | "href"),
+        "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "image" => matches!(name, "src" | "srcset" | "sizes" | "loading" | "width" | "height" | "alt" | "href"),
         "input" | "textarea" | "select" | "option" | "optgroup" | "progress" | "meter" => {
             matches!(
                 name,
