@@ -140,15 +140,6 @@ impl Context {
         }
     }
 
-    #[inline]
-    fn count_interrupt(&mut self) -> JsResult<()> {
-        if self.interrupt_count == 0 {
-            return self.poll_interrupt();
-        }
-        self.interrupt_count -= 1;
-        Ok(())
-    }
-
     /// Runs `f` with the realm of the function being called.
     #[inline]
     fn in_realm<R>(&mut self, realm: &Rc<Realm>, f: impl FnOnce(&mut Context) -> JsResult<R>) -> JsResult<R> {
@@ -201,13 +192,13 @@ impl Context {
         let body = code.body();
         if !code.is_simple
             || regs.len() < body.frame_size as usize
-            || self.interrupt_count == 0
+            || self.interrupt_count.get() == 0
             || self.stack_low()
             || !Rc::ptr_eq(&self.realm, &c.realm)
         {
             return self.enter_other(o, c, regs, argc);
         }
-        self.interrupt_count -= 1;
+        self.interrupt_count.set(self.interrupt_count.get() - 1);
         self.fill_registers(code, regs, argc);
         let mut state = State::default();
         let r = self.run_frame(o, c, body, regs, &mut state);
@@ -229,7 +220,7 @@ impl Context {
         let size = body.frame_size as usize;
         let short = regs.len() < size;
         let given = &mut regs[..ARGS + argc];
-        if let Err(e) = self.check_stack().and_then(|()| self.count_interrupt()) {
+        if let Err(e) = self.check_stack().and_then(|()| self.poll()) {
             given.iter_mut().for_each(Value::release);
             return self.throw(e);
         }
@@ -288,6 +279,7 @@ impl Context {
     }
 
     fn enter_native(&mut self, n: &NativeFunc, this: &Value, args: &[Value], new_target: Option<&Object>) -> JsResult<Value> {
+        self.poll()?;
         self.in_realm(&n.realm, |ctx| {
             ctx.guard(|ctx| match &n.f {
                 NativeKind::Fn(f) => f(ctx, this, args),
@@ -1005,7 +997,7 @@ impl Context {
                         // ---------------------------------------- control flow
                         Op::Jump(l) => pc = l as usize,
                         Op::Loop(l) => {
-                            ok!(self.count_interrupt());
+                            ok!(self.poll());
                             pc = l as usize;
                         }
                         Op::BranchIf(v, l) => {
@@ -1094,9 +1086,11 @@ impl Context {
         if op == Op::Add
             && (a == d || a >= first_temp)
             && let Ok([Value::String(s), Value::String(t)]) = regs.get_disjoint_mut([a as usize, b as usize])
-            && s.len() + t.len() <= MAX_STRING
         {
-            s.append(t);
+            self.check_string_len(s.len() + t.len())?;
+            if !s.append(t) {
+                self.charge(s.len());
+            }
             release_temp(regs, b, first_temp);
             if a != d {
                 regs[d as usize] = std::mem::take(&mut regs[a as usize]);
@@ -1104,7 +1098,7 @@ impl Context {
             return Ok(());
         }
         let v = match (op, &regs[a as usize], &regs[b as usize]) {
-            (Op::Add, Value::String(s), Value::String(t)) if s.len() + t.len() <= MAX_STRING => Value::String(s.concat(t)),
+            (Op::Add, Value::String(s), Value::String(t)) => self.concat(s, t)?,
             (Op::Add, Value::String(s), Value::Int(i)) if s.len() < 1 << 20 => Value::String(s.concat(&JsStr::from(*i as i32))),
             (Op::Add, x, y) => self.add(x, y)?,
             (_, x, y) => self.arith(op, x, y)?,
@@ -1186,4 +1180,3 @@ fn catch(code: &FunctionCode, regs: &mut [Value], at: usize, e: Value) -> JsResu
     Ok(h.target as usize)
 }
 
-pub(crate) const MAX_STRING: usize = (1 << 30) - 1;

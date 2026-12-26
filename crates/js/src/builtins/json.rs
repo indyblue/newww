@@ -1,8 +1,8 @@
 //! JSON.
 
 use crate::shape::Shape;
-use crate::string::MAX_LEN;
 use crate::*;
+use rustc_hash::FxHashSet;
 use std::rc::Rc;
 use thin_vec::ThinVec;
 
@@ -488,7 +488,8 @@ struct Serializer {
     replacer: Option<Value>,
     keys: Option<Vec<PropKey>>,
     /// Objects being serialized, to find cycles.
-    stack: Vec<Object>,
+    /// Addresses of the objects being written.
+    open: FxHashSet<usize>,
 }
 
 fn stringify(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
@@ -498,7 +499,7 @@ fn stringify(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         gap: JsStr::empty(),
         replacer: None,
         keys: None,
-        stack: Vec::new(),
+        open: FxHashSet::default(),
     };
     if replacer.is_callable() {
         s.replacer = Some(replacer.clone());
@@ -510,6 +511,7 @@ fn stringify(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         let len = ctx.length_of(o)?;
         let mut i = 0usize;
         while (i as f64) < len {
+            ctx.poll()?;
             let v = ctx.get(o, i)?;
             let usable = match &v {
                 Value::Object(o) => matches!(o.kind(), Kind::Number(_) | Kind::String(_)),
@@ -554,10 +556,7 @@ fn stringify(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         return Ok(Value::Undefined);
     }
     s.write(ctx, &v)?;
-    if s.out.len() > MAX_LEN {
-        return Err(ctx.range_error("Invalid string length"));
-    }
-    Ok(s.out.finish().into())
+    ctx.finish_string(s.out)
 }
 
 /// Values without a JSON form, which are left out of objects.
@@ -620,13 +619,12 @@ impl Serializer {
             }
             Value::Object(o) => {
                 ctx.check_stack()?;
-                if self.stack.contains(o) {
+                if !self.open.insert(o.addr()) {
                     return Err(ctx.type_error("Converting circular structure to JSON"));
                 }
                 let array = ctx.is_array(v)?;
-                self.stack.push(o.clone());
                 if array { self.array(ctx, o)? } else { self.object(ctx, o)? }
-                self.stack.pop();
+                self.open.remove(&o.addr());
             }
             _ => self.out.push_str("null"),
         }
@@ -693,11 +691,13 @@ impl Serializer {
     }
 
     fn array(&mut self, ctx: &mut Context, o: &Object) -> JsResult<()> {
-        let depth = self.stack.len();
+        let depth = self.open.len();
         let len = ctx.length_of(o)?;
         self.out.push_unit(0x5B);
         let mut i = 0usize;
         while (i as f64) < len {
+            ctx.check_string_len(self.out.len())?;
+            ctx.poll()?;
             if i > 0 {
                 self.out.push_unit(0x2C);
             }
@@ -771,13 +771,15 @@ impl Serializer {
             }
         }
         if !first {
-            self.newline(self.stack.len() - 1);
+            self.newline(self.open.len() - 1);
         }
         self.out.push_unit(0x7D);
         Ok(())
     }
 
     fn member(&mut self, ctx: &mut Context, o: &Object, key: &PropKey, v: Value, first: &mut bool) -> JsResult<()> {
+        ctx.check_string_len(self.out.len())?;
+        ctx.poll()?;
         let v = self.prepare(ctx, Some(o), key, v)?;
         if omitted(&v) {
             return Ok(());
@@ -785,7 +787,7 @@ impl Serializer {
         if !std::mem::replace(first, false) {
             self.out.push_unit(0x2C);
         }
-        self.newline(self.stack.len());
+        self.newline(self.open.len());
         match key {
             PropKey::Atom(a) => self.quote(a.as_str()),
             k => self.quote(&k.to_js_str()),

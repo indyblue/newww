@@ -9,7 +9,7 @@ use crate::heap::Tracer;
 use crate::iter::IterKind;
 use crate::object::*;
 use crate::shape::*;
-use crate::string::{MAX_LEN, StrBuilder};
+use crate::string::StrBuilder;
 use crate::*;
 use std::cell::{Cell, RefCell};
 use thin_vec::ThinVec;
@@ -98,15 +98,6 @@ fn species(_: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
 
 // ------------------------------------------------------------ raw access
 
-/// Checks for an interrupt every so often. For loops whose length the script chooses.
-#[inline]
-pub(super) fn poll(ctx: &mut Context) -> JsResult<()> {
-    if ctx.interrupt_count == 0 {
-        return ctx.poll_interrupt();
-    }
-    ctx.interrupt_count -= 1;
-    Ok(())
-}
 
 /// True when no object on the prototype chain has or intercepts index properties, so that
 /// reading a hole gives undefined and writing to one creates an own property.
@@ -210,6 +201,7 @@ fn after_hole(o: &Object, i: usize) -> Option<usize> {
 /// there are none.
 fn next_elem(ctx: &mut Context, o: &Object, k: &mut usize, len: usize) -> JsResult<Option<Value>> {
     while *k < len {
+        ctx.poll()?;
         if let Some(v) = elem_if_present(ctx, o, *k)? {
             return Ok(Some(v));
         }
@@ -217,7 +209,6 @@ fn next_elem(ctx: &mut Context, o: &Object, k: &mut usize, len: usize) -> JsResu
             Some(n) => n.min(len),
             None => *k + 1,
         };
-        poll(ctx)?;
     }
     Ok(None)
 }
@@ -241,7 +232,7 @@ fn prev_elem(ctx: &mut Context, o: &Object, end: &mut usize) -> JsResult<Option<
                 }
             };
         }
-        poll(ctx)?;
+        ctx.poll()?;
     }
     Ok(None)
 }
@@ -424,7 +415,7 @@ fn from(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
             v = ctx.call(f, this_arg, &[v, k.into()])?;
         }
         out.set(ctx, k, v)?;
-        poll(ctx)?;
+        ctx.poll()?;
     }
     out.finish(ctx, len)
 }
@@ -457,7 +448,7 @@ fn relative(ctx: &mut Context, v: &Value, len: usize, default: usize) -> JsResul
 
 /// Moves `o[from]` to `o[to]`, or deletes the target when the source is a hole.
 fn move_elem(ctx: &mut Context, o: &Object, from: usize, to: usize) -> JsResult<()> {
-    poll(ctx)?;
+    ctx.poll()?;
     match elem_if_present(ctx, o, from)? {
         Some(v) => ctx.put(o, to, v),
         None => ctx.delete_or_throw(o, to),
@@ -509,7 +500,7 @@ fn includes(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> 
         if elem(ctx, &o, k)?.same_value_zero(x) {
             return Ok(Value::TRUE);
         }
-        poll(ctx)?;
+        ctx.poll()?;
     }
     Ok(Value::FALSE)
 }
@@ -567,7 +558,7 @@ fn find(ctx: &mut Context, this: &Value, args: &[Value], last: bool) -> JsResult
         if ctx.call(f, this_arg, &[v.clone(), k.into(), o.clone().into()])?.truthy() {
             return Ok((k.into(), v));
         }
-        poll(ctx)?;
+        ctx.poll()?;
     }
     Ok((Value::int(-1), Value::Undefined))
 }
@@ -728,9 +719,7 @@ fn join_elems(
     sep: &JsStr,
     convert: impl Fn(&mut Context, &Value) -> JsResult<JsStr>,
 ) -> JsResult<Value> {
-    if len > 1 && (len - 1).saturating_mul(sep.len()) > MAX_LEN {
-        return Err(ctx.range_error("Invalid string length"));
-    }
+    ctx.check_string_len(len.saturating_sub(1).saturating_mul(sep.len()))?;
     ctx.check_stack()?;
     if JOINING.with_borrow(|j| j.contains(o)) {
         return Ok(JsStr::empty().into());
@@ -746,20 +735,18 @@ fn join_elems(
                 Value::Undefined | Value::Null => {}
                 v => {
                     let s = convert(ctx, &v)?;
-                    if out.len() + s.len() > MAX_LEN {
-                        return Err(ctx.range_error("Invalid string length"));
-                    }
+                    ctx.check_string_len(out.len() + s.len())?;
                     out.push(&s);
                 }
             }
-            poll(ctx)?;
+            ctx.poll()?;
         }
         Ok(())
     };
-    let r = run();
+    let r: JsResult<()> = run();
     drop(JOINING.with_borrow_mut(|j| j.pop()));
     r?;
-    Ok(out.finish().into())
+    ctx.finish_string(out)
 }
 
 fn join(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -896,7 +883,7 @@ fn reverse(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
             }
             (None, None) => {}
         }
-        poll(ctx)?;
+        ctx.poll()?;
     }
     Ok(o.into())
 }
@@ -908,6 +895,7 @@ fn fill(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let x = args.at(0);
     // `new Array(n).fill(x)` stores all elements anyway.
     let gap = if start == 0 && end == len { 1 << 26 } else { MAX_GAP };
+    ctx.charge(end.saturating_sub(start) * size_of::<Value>());
     let done = dense_mut_gap(&o, len, gap, |v| {
         if start < end {
             v[start..end].fill(x.clone());
@@ -916,7 +904,7 @@ fn fill(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     if done.is_none() {
         for k in start..end {
             ctx.put(&o, k, x.clone())?;
-            poll(ctx)?;
+            ctx.poll()?;
         }
     }
     Ok(o.into())
@@ -983,7 +971,7 @@ fn splice(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         }
         for k in (new_len..len).rev() {
             ctx.delete_or_throw(&o, k)?;
-            poll(ctx)?;
+            ctx.poll()?;
         }
     } else if items.len() > count {
         for k in (start..len - count).rev() {
@@ -1083,7 +1071,7 @@ fn read_range(ctx: &mut Context, o: &Object, start: usize, end: usize) -> JsResu
     let mut out = ThinVec::new();
     for k in start..end {
         out.push(elem(ctx, o, k)?);
-        poll(ctx)?;
+        ctx.poll()?;
     }
     Ok(out)
 }
@@ -1097,7 +1085,7 @@ fn to_reversed(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> 
             let mut out = ThinVec::new();
             for k in (0..len).rev() {
                 out.push(elem(ctx, &o, k)?);
-                poll(ctx)?;
+                ctx.poll()?;
             }
             out
         }
@@ -1195,7 +1183,7 @@ fn sort(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
             Some(n) => n,
             None => k + 1,
         };
-        poll(ctx)?;
+        ctx.poll()?;
     }
     Ok(o.into())
 }

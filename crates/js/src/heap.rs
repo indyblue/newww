@@ -67,6 +67,8 @@ struct WeakInfo {
     values: HashMap<u64, Value>,
     /// (registry, held value, unregister token).
     finalizers: Vec<(Weak<ObjInner>, Value, Option<WeakKey>)>,
+    /// Targets that have this object as unregister token.
+    token_of: Vec<Weak<ObjInner>>,
 }
 
 /// Weak reference to an object.
@@ -131,6 +133,15 @@ pub trait HostRoots {
     fn sweep(&self, t: &Tracer);
 }
 
+/// See [`limit_memory`].
+#[derive(Clone, Copy)]
+struct Memory {
+    used: fn() -> usize,
+    limit: usize,
+    /// Bytes in use at which to collect.
+    collect_at: usize,
+}
+
 /// All objects, and the unused entries.
 struct Registry {
     all: Vec<Weak<ObjInner>>,
@@ -162,6 +173,7 @@ struct Heap {
     /// Weak collections that died but still have values in `weak`.
     dead_weak_ids: RefCell<Vec<u64>>,
     collecting: Cell<bool>,
+    memory: Cell<Option<Memory>>,
 }
 
 thread_local! {
@@ -181,6 +193,7 @@ thread_local! {
         next_weak_id: Cell::new(1),
         dead_weak_ids: RefCell::new(Vec::new()),
         collecting: Cell::new(false),
+        memory: Cell::new(None),
     };
 }
 
@@ -432,6 +445,34 @@ pub fn collect_idle(next: Option<Instant>) {
     }
 }
 
+/// Growth in bytes that is worth a collection.
+const MEMORY_STEP: usize = 128 << 20;
+
+/// Lets this thread's contexts throw a `RangeError` when `used` returns more than `limit` bytes even
+/// after a collection. It also makes them collect when few objects hold much memory.
+pub fn limit_memory(used: fn() -> usize, limit: usize) {
+    HEAP.with(|h| h.memory.set(Some(Memory { used, limit, collect_at: MEMORY_STEP.min(limit) })));
+}
+
+/// Collects when much memory came into use. True if that did not bring it below the limit.
+pub(crate) fn out_of_memory() -> bool {
+    let Some(mut m) = HEAP.with(|h| h.memory.get()) else { return false };
+    let used = (m.used)();
+    if used <= m.limit {
+        m.collect_at = m.collect_at.min(m.limit);
+    }
+    let mut over = false;
+    if used > m.collect_at {
+        collect();
+        let used = (m.used)();
+        over = used > m.limit;
+        // Beyond the limit there is some room for handling the error.
+        m.collect_at = if over { used + MEMORY_STEP } else { (used * 2).max(used + MEMORY_STEP).min(m.limit) };
+    }
+    HEAP.with(|h| h.memory.set(Some(m)));
+    over
+}
+
 /// Number of live objects on this thread.
 pub fn live_objects() -> usize {
     HEAP.with(|h| h.live.get())
@@ -580,11 +621,18 @@ impl Object {
     pub fn add_finalizer(&self, registry: &Object, held: Value, token: Option<WeakKey>) {
         self.0.header.has_weak.set(true);
         HEAP.with(|h| {
-            h.weak.borrow_mut().entry(self.addr()).or_default().finalizers.push((
-                Rc::downgrade(&registry.0),
-                held,
-                token,
-            ))
+            let mut weak = h.weak.borrow_mut();
+            if let Some(WeakKey::Object(t)) = &token
+                && let Some(t) = t.upgrade()
+            {
+                t.0.header.has_weak.set(true);
+                let targets = &mut weak.entry(t.addr()).or_default().token_of;
+                if targets.len() == targets.capacity() {
+                    targets.retain(|t| t.strong_count() > 0);
+                }
+                targets.push(Rc::downgrade(&self.0));
+            }
+            weak.entry(self.addr()).or_default().finalizers.push((Rc::downgrade(&registry.0), held, token));
         });
     }
 }
@@ -627,18 +675,29 @@ fn sweep_weak_ids() {
 pub fn remove_finalizers(registry: &Object, token: &WeakKey) -> bool {
     let mut dead = Vec::new();
     HEAP.with(|h| {
-        for info in h.weak.borrow_mut().values_mut() {
-            let (gone, keep) = std::mem::take(&mut info.finalizers).into_iter().partition(
-                |(r, _, t)| {
-                    std::ptr::eq(r.as_ptr(), Rc::as_ptr(&registry.0))
-                        && t.as_ref() == Some(token)
-                },
-            );
-            info.finalizers = keep;
-            dead.push(gone);
+        let mut weak = h.weak.borrow_mut();
+        // Removes them from one target. False if other registries use the token with it.
+        let mut remove = |info: &mut WeakInfo| {
+            dead.extend(info.finalizers.extract_if(.., |(r, _, t)| {
+                std::ptr::eq(r.as_ptr(), Rc::as_ptr(&registry.0)) && t.as_ref() == Some(token)
+            }));
+            info.finalizers.iter().all(|(_, _, t)| t.as_ref() != Some(token))
+        };
+        match token {
+            WeakKey::Object(t) => {
+                let Some(t) = t.upgrade() else { return };
+                let Some(info) = weak.get_mut(&t.addr()) else { return };
+                let mut targets = std::mem::take(&mut info.token_of);
+                targets.retain(|o| o.upgrade().and_then(|o| weak.get_mut(&Object(o).addr()).map(&mut remove)) == Some(false));
+                weak.entry(t.addr()).or_default().token_of = targets;
+            }
+            // Rare enough to look at all.
+            WeakKey::Symbol(_) => weak.values_mut().for_each(|info| {
+                remove(info);
+            }),
         }
     });
-    dead.iter().any(|d: &Vec<_>| !d.is_empty())
+    !dead.is_empty()
 }
 
 /// Finalization callbacks that are due, of the registries that `wanted` accepts.

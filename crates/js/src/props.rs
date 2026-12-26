@@ -297,12 +297,15 @@ impl Context {
         }
     }
 
+    fn index_keys(&mut self, n: usize) -> JsResult<Vec<PropKey>> {
+        (0..n as u32).map(|i| self.poll().map(|()| PropKey::Index(i))).collect()
+    }
     /// `[[OwnPropertyKeys]]`: indexes, strings, symbols.
     pub fn own_keys(&mut self, o: &Object) -> JsResult<Vec<PropKey>> {
         let mut extra = match o.kind() {
             Kind::Proxy(p) => return self.proxy_own_keys(p),
-            Kind::String(s) => (0..s.len() as u32).map(PropKey::Index).collect(),
-            Kind::TypedArray(t) => (0..t.len().unwrap_or(0) as u32).map(PropKey::Index).collect(),
+            Kind::String(s) => self.index_keys(s.len())?,
+            Kind::TypedArray(t) => self.index_keys(t.len().unwrap_or(0))?,
             Kind::Host(h) => match h.exotic() {
                 Some(e) => e.keys(self, o)?,
                 None => Vec::new(),
@@ -328,6 +331,7 @@ impl Context {
     pub fn enumerable_keys(&mut self, o: &Object) -> JsResult<Vec<PropKey>> {
         let mut out = Vec::new();
         for k in self.own_keys(o)? {
+            self.poll()?;
             if k.is_string() && self.get_own(o, &k)?.is_some_and(|p| p.enumerable()) {
                 out.push(k);
             }
@@ -789,6 +793,7 @@ impl Context {
         let n = self.length_of(o)? as usize;
         let mut out = Vec::new();
         for i in 0..n {
+            self.poll()?;
             out.push(self.get(o, i)?);
         }
         Ok(out)
@@ -844,7 +849,7 @@ impl Context {
     /// Function.prototype.bind without the name and length bookkeeping.
     pub fn new_bound(&mut self, target: &Object, this: Value, args: Vec<Value>) -> JsResult<Object> {
         let proto = self.get_proto(target)?;
-        let b = BoundFunc { target: target.clone(), this, args: args.into() };
+        let b = BoundFunc { target: target.clone(), this, args: args.into(), constructor: target.is_constructor() };
         Ok(Object::new(Kind::Bound(Box::new(b)), proto))
     }
 

@@ -2,7 +2,7 @@
 const n = native('encoding');
 const { codedError, invalidArgType, invalidArgValue, outOfRange, checkInteger, checkNumber } = require('internal/errors');
 const inspectSymbol = Symbol.for('nodejs.util.inspect.custom');
-const MAX = 2 ** 31 - 1, MAX_STRING = 2 ** 30 - 1;
+const MAX = 2 ** 31 - 1, MAX_STRING = 2 ** 29 - 24;
 const ENCODINGS = { utf8: 'utf8', 'utf-8': 'utf8', hex: 'hex', base64: 'base64', base64url: 'base64url', latin1: 'latin1', binary: 'latin1', ascii: 'ascii', ucs2: 'utf16le', 'ucs-2': 'utf16le', utf16le: 'utf16le', 'utf-16le': 'utf16le' };
 const normalize = (e) => (e === undefined || e === null || e === '' ? 'utf8' : ENCODINGS[e] ?? ENCODINGS[String(e).toLowerCase()]);
 function encoding(e) {

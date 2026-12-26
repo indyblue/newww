@@ -17,7 +17,7 @@ pub const ARCH: &str = match std::env::consts::ARCH.as_bytes() {
 };
 
 /// Bytes from a `Name:   123 kB` line.
-fn meminfo(name: &str) -> f64 {
+pub fn meminfo(name: &str) -> f64 {
     let text = read_to_string("/proc/meminfo").unwrap_or_default();
     let line = text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'));
     line.and_then(|l| l.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(0.0) * 1024.0

@@ -135,7 +135,7 @@ fn encode(ctx: &mut Context, v: &Value, extra: &[u8]) -> JsResult<Value> {
     if (0..s.len()).all(|i| keep(s.at(i))) {
         return Ok(s.into());
     }
-    let mut out = String::with_capacity(s.len() * 2);
+    let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
         let (c, n) = s.code_point_at(i);
@@ -150,6 +150,8 @@ fn encode(ctx: &mut Context, v: &Value, extra: &[u8]) -> JsResult<Value> {
             out.push(HEX[b as usize >> 4] as char);
             out.push(HEX[b as usize & 15] as char);
         }
+        ctx.check_string_len(out.len())?;
+        ctx.poll()?;
     }
     Ok(out.into())
 }
@@ -215,6 +217,8 @@ fn escape(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         } else {
             out.push_str(&format!("%u{c:04X}"));
         }
+        ctx.check_string_len(out.len())?;
+        ctx.poll()?;
     }
     Ok(out.into())
 }

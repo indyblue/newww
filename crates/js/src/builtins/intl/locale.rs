@@ -330,6 +330,7 @@ pub(super) fn locale_list(ctx: &mut Context, v: &Value) -> JsResult<Vec<Tag>> {
     let o = ctx.to_object(v)?;
     let mut out = Vec::new();
     for i in 0..ctx.length_of(&o)? as usize {
+        ctx.poll()?;
         if ctx.has_property(&o, i)? {
             let v = ctx.get(&o, i)?;
             let tag = to_tag(ctx, &v)?;

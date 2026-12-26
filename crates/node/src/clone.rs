@@ -85,6 +85,7 @@ fn clone_error(ctx: &mut Context, what: &str) -> Value {
 
 impl Writer {
     fn val(&mut self, ctx: &mut Context, v: &Value) -> JsResult<Val> {
+        ctx.poll()?;
         Ok(match v {
             Value::Undefined | Value::Uninit => Val::Undefined,
             Value::Null => Val::Null,

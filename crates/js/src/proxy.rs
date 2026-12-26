@@ -240,6 +240,8 @@ impl Context {
     }
 
     pub(crate) fn proxy_get_proto(&mut self, p: &ProxyData) -> JsResult<Option<Object>> {
+        // Only proxies make chains without an end.
+        self.poll()?;
         let (t, h, trap) = self.proxy_trap(p, "getPrototypeOf")?;
         let Some(trap) = trap else { return self.get_proto(&t) };
         let r = match self.call_trap(trap, h, &[t.clone().into()])? {

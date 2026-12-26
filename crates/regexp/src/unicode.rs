@@ -636,17 +636,25 @@ pub fn combining_class(c: u32) -> u8 {
 
 /// `String.prototype.normalize`. Lone surrogates are kept.
 pub fn normalize(s: &[u16], form: Normalization) -> Vec<u16> {
+    normalize_within(s, form, usize::MAX).unwrap_or_default()
+}
+
+/// `None` if it takes more than `max` code points: one can become 18.
+pub fn normalize_within(s: &[u16], form: Normalization, max: usize) -> Option<Vec<u16>> {
     use Normalization::*;
     // ASCII is unaffected by every form, Latin-1 by NFC.
     let unchanged_below = if form == Nfc { 0x100 } else { 0x80 };
     if s.iter().all(|&c| c < unchanged_below) {
-        return s.to_vec();
+        return Some(s.to_vec());
     }
     let compat = matches!(form, Nfkc | Nfkd);
     let mut chars = Vec::with_capacity(s.len());
     let mut pos = 0;
     while let Some(c) = next_code_point(s, &mut pos) {
         decompose(&mut chars, c, compat);
+        if chars.len() > max {
+            return None;
+        }
     }
 
     // Canonical ordering: stable sort of each run of non-starters.
@@ -695,7 +703,7 @@ pub fn normalize(s: &[u16], form: Normalization) -> Vec<u16> {
 
     let mut out = Vec::with_capacity(chars.len());
     chars.iter().for_each(|&c| push_utf16(&mut out, c));
-    out
+    Some(out)
 }
 
 // ---- Property sets for \p{...} ----

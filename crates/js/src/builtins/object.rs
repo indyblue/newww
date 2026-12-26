@@ -92,6 +92,7 @@ fn assign(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     for src in args.iter().skip(1).filter(|s| !s.is_nullish()) {
         let from = ctx.to_object(src)?;
         for key in ctx.own_keys(&from)? {
+            ctx.poll()?;
             if let Some(p) = ctx.get_own(&from, &key)?
                 && p.enumerable()
             {

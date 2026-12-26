@@ -1,5 +1,6 @@
 //! BigInt.
 
+use crate::ops::MAX_BIGINT_BITS;
 use crate::*;
 use num_bigint::{BigInt, Sign};
 use num_traits::{FromPrimitive, One, Zero};
@@ -58,7 +59,7 @@ fn as_n(ctx: &mut Context, args: &[Value], signed: bool) -> JsResult<Value> {
     if size < bits && (signed || b.sign() != Sign::Minus) {
         return Ok(Value::BigInt(b));
     }
-    if bits > (1 << 30) as f64 {
+    if bits > MAX_BIGINT_BITS as f64 {
         return if signed { Ok(Value::BigInt(b)) } else { Err(ctx.range_error("Maximum BigInt size exceeded")) };
     }
     let bits = bits as usize;

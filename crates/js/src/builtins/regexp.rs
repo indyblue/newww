@@ -261,6 +261,7 @@ fn run(ctx: &mut Context, program: &Regex, s: &JsStr, at: usize) -> JsResult<Opt
         Flat::Latin1(b) => Input::Latin1(b),
         Flat::Utf16(u) => Input::Utf16(u),
     };
+    ctx.poll()?;
     let interrupt = ctx.interrupt.clone();
     match program.exec(input, at, &mut || interrupt.as_ref().is_some_and(|f| f())) {
         Ok(m) => Ok(m),
@@ -475,11 +476,17 @@ fn default_species(ctx: &Context) -> bool {
 
 /// Calls `f` for each match of a pristine `g` RegExp (or the first match otherwise), with the
 /// same effect on `lastIndex` as the generic algorithms.
-fn each_match(ctx: &mut Context, o: &Object, d: &RegExpData, s: &JsStr, mut f: impl FnMut(&Captures)) -> JsResult<()> {
+fn each_match(
+    ctx: &mut Context,
+    o: &Object,
+    d: &RegExpData,
+    s: &JsStr,
+    mut f: impl FnMut(&mut Context, &Captures) -> JsResult<()>,
+) -> JsResult<()> {
     let flags = d.flags.borrow().clone();
     if !has(&flags, b'g') {
         if let Some(m) = exec_raw(ctx, o, d, s)? {
-            f(&m);
+            f(ctx, &m)?;
             record(ctx, s, m);
         }
         return Ok(());
@@ -491,7 +498,7 @@ fn each_match(ctx: &mut Context, o: &Object, d: &RegExpData, s: &JsStr, mut f: i
     let mut last = None;
     while at <= s.len() {
         let Some(m) = run(ctx, &program, s, at)? else { break };
-        f(&m);
+        f(ctx, &m)?;
         let (a, b) = whole(&m);
         at = if a == b { advance(s, b, unicode) } else { b };
         last = Some(m);
@@ -511,7 +518,10 @@ fn match_(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         && has(&d.flags.borrow(), b'g')
     {
         let mut out: Vec<Value> = Vec::new();
-        each_match(ctx, r, d, &s, |m| out.push(capture(&s, m[0])))?;
+        each_match(ctx, r, d, &s, |_, m| {
+            out.push(capture(&s, m[0]));
+            Ok(())
+        })?;
         return Ok(if out.is_empty() { Value::Null } else { ctx.new_array(out).into() });
     }
     let flags = ctx.get(r, K::flags)?;
@@ -613,6 +623,7 @@ fn replace(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         let pos = ctx.to_integer(&v)?.clamp(0.0, s.len() as f64) as usize;
         let mut captures = Vec::new();
         for i in 1..n {
+            ctx.poll()?;
             let v = ctx.get(&m, i)?;
             captures.push(if v.is_undefined() { v } else { ctx.to_string(&v)?.into() });
         }
@@ -647,16 +658,15 @@ fn replace(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
             out.push(&piece.finish());
             end = pos + matched.len();
         }
+        ctx.check_string_len(out.len())?;
+        ctx.poll()?;
     }
     finish_replace(ctx, &s, end, out)
 }
 
 fn finish_replace(ctx: &mut Context, s: &JsStr, end: usize, mut out: StrBuilder) -> JsResult<Value> {
     out.push_range(s, end, s.len());
-    if out.len() > string::MAX_LEN {
-        return Err(ctx.range_error("Invalid string length"));
-    }
-    Ok(out.finish().into())
+    ctx.finish_string(out)
 }
 
 fn replace_fast(
@@ -672,17 +682,21 @@ fn replace_fast(
     if let Some(t) = template
         && t.index_of(&JsStr::from_unit(36), 0).is_none()
     {
-        each_match(ctx, r, d, s, |m| {
+        each_match(ctx, r, d, s, |ctx, m| {
             let (a, b) = whole(m);
             out.push_range(s, end, a);
             out.push(t);
             end = b;
+            ctx.check_string_len(out.len())
         })?;
         return if end == 0 && out.is_empty() { Ok(s.into()) } else { finish_replace(ctx, s, end, out) };
     }
     let program = d.program.borrow().clone();
     let mut matches: Vec<Captures> = Vec::new();
-    each_match(ctx, r, d, s, |m| matches.push(m.clone()))?;
+    each_match(ctx, r, d, s, |_, m| {
+        matches.push(m.clone());
+        Ok(())
+    })?;
     if matches.is_empty() {
         return Ok(s.into());
     }
@@ -717,6 +731,8 @@ fn replace_fast(
                 m.expand(ctx, t, &mut out)?;
             }
         }
+        ctx.check_string_len(out.len())?;
+        ctx.poll()?;
     }
     finish_replace(ctx, s, end, out)
 }
@@ -773,6 +789,7 @@ fn split(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         }
         p = e;
         for i in 1..ctx.length_of(&m)? as usize {
+            ctx.poll()?;
             out.push(ctx.get(&m, i)?);
             if out.len() == limit {
                 return Ok(ctx.new_array(out).into());

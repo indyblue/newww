@@ -123,6 +123,7 @@ fn alloc(ctx: &mut Context, n: f64) -> JsResult<Vec<u8>> {
     if n > MAX_BYTES || (n > 64e6 && Vec::<u8>::new().try_reserve_exact(n as usize).is_err()) {
         return Err(ctx.range_error("Array buffer allocation failed"));
     }
+    ctx.charge(n as usize);
     Ok(vec![0; n as usize])
 }
 
@@ -440,6 +441,7 @@ fn encode_values(ctx: &mut Context, ty: ElemType, n: f64, mut next: impl FnMut(&
     let size = ty.size();
     let mut data = alloc(ctx, n * size as f64)?;
     for i in 0..n as usize {
+        ctx.poll()?;
         let v = next(ctx, i)?;
         let v = to_element(ctx, ty, &v)?;
         data[i * size..(i + 1) * size].copy_from_slice(&ty.write(&v)[..size]);
@@ -575,6 +577,7 @@ fn typed_from(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value
     };
     let out = create_from_ctor(ctx, c, &[len.into()], true)?;
     for i in 0..len as usize {
+        ctx.poll()?;
         let mut v = match (&list, &like) {
             (Some(l), _) => l[i].clone(),
             (_, Some(o)) => ctx.get(o, i)?,
@@ -765,9 +768,6 @@ fn join(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         v => ctx.to_string(v)?,
     };
     let mut out = StrBuilder::new();
-    if sep.len().saturating_mul(len) > string::MAX_LEN {
-        return Err(ctx.range_error("Invalid string length"));
-    }
     for i in 0..len {
         if i > 0 {
             out.push(&sep);
@@ -775,8 +775,10 @@ fn join(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         if let Some(v) = t.get(i) {
             out.push(&ctx.to_string(&v)?);
         }
+        ctx.check_string_len(out.len())?;
+        ctx.poll()?;
     }
-    Ok(out.finish().into())
+    ctx.finish_string(out)
 }
 fn to_locale_string(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (t, len) = validate(ctx, this, false)?;
@@ -789,8 +791,10 @@ fn to_locale_string(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult
             let s = ctx.invoke(&v, "toLocaleString", &[args.at(0).clone(), args.at(1).clone()])?;
             out.push(&ctx.to_string(&s)?);
         }
+        ctx.check_string_len(out.len())?;
+        ctx.poll()?;
     }
-    Ok(out.finish().into())
+    ctx.finish_string(out)
 }
 
 fn set(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -824,6 +828,7 @@ fn set(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         return Err(ctx.range_error("offset is out of bounds"));
     }
     for i in 0..n as usize {
+        ctx.poll()?;
         let v = ctx.get(&src, i)?;
         store(ctx, this, offset as usize + i, &v)?;
     }
@@ -1028,6 +1033,8 @@ fn sort_bytes(b: &mut [u8], ty: ElemType) {
         u64::from_le_bytes(a)
     };
     match ty {
+        ElemType::U8 | ElemType::U8C => b.sort_unstable(),
+        ElemType::I8 => b.sort_unstable_by_key(|&c| c as i8),
         ElemType::F16 | ElemType::F32 | ElemType::F64 => run(
             b,
             s,
@@ -1038,7 +1045,7 @@ fn sort_bytes(b: &mut [u8], ty: ElemType) {
             f64::total_cmp,
             |f| ty.write(&Value::float(f)),
         ),
-        ElemType::I8 | ElemType::I16 | ElemType::I32 | ElemType::I64 => {
+        ElemType::I16 | ElemType::I32 | ElemType::I64 => {
             let shift = 64 - 8 * s as u32;
             run(b, s, |c| ((wide(c) << shift) as i64) >> shift, i64::cmp, i64::to_le_bytes);
         }
@@ -1143,6 +1150,7 @@ fn to_base64(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value>
         abc[62] = b'-';
         abc[63] = b'_';
     }
+    ctx.check_string_len(t.with_bytes(<[u8]>::len).div_ceil(3) * 4)?;
     let out = t.with_bytes(|b| {
         let mut out = Vec::with_capacity(b.len().div_ceil(3) * 4);
         for c in b.chunks(3) {
