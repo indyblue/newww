@@ -3,6 +3,7 @@
 use crate::atom::{Atom, PropKey};
 use crate::bytecode::FunctionCode;
 use crate::function::*;
+use crate::heap::Tracer;
 use crate::module::{Module, ModuleLoader};
 use crate::object::*;
 use crate::ops::Lexicals;
@@ -188,10 +189,29 @@ pub struct Realm {
     pub host: RefCell<Option<Rc<dyn Any>>>,
     /// See [`Context::set_data`].
     data: Data,
+    pub(crate) found: crate::heap::Found,
+    /// Made by [`Context::new_realm`], so that it may go before the context does.
+    pub(crate) secondary: Cell<bool>,
 }
 type Data = Rc<RefCell<HashMap<TypeId, Rc<dyn Any>>>>;
 
 impl Realm {
+    /// Modules and embedder data are left out. If they refer to objects, those count as in use.
+    pub(crate) fn trace(&self, t: &mut Tracer) {
+        self.intrinsics.borrow().iter().chain([&*self.global.borrow()]).flatten().for_each(|o| t.object(o));
+        self.lexicals.borrow().cells.iter().for_each(|(c, _)| t.cell(c));
+    }
+    /// Realms, functions and globals refer to each other through plain `Rc`s, so this takes them apart.
+    pub(crate) fn clear(&self) {
+        drop(self.waiting.take());
+        for m in self.modules.take().values() {
+            m.dispose();
+        }
+        self.lexicals.take().cells.iter().for_each(|(c, _)| c.set(Value::Undefined));
+        drop(self.intrinsics.take());
+        drop(self.global.take());
+        drop(self.host.take());
+    }
     /// Makes `o`, which may have behaviour of its own, the global object. It gets the properties
     /// of the old one.
     pub fn set_global(&self, o: Object) {
@@ -373,10 +393,13 @@ impl Context {
             regexp_statics: RefCell::default(),
             host: RefCell::new(None),
             data,
+            found: Default::default(),
+            secondary: Cell::new(false),
         })
     }
 
     fn init_realm(&mut self) {
+        self.realms.retain(|r| r.strong_count() > 0);
         self.realms.push(Rc::downgrade(&self.realm));
         let object_p = Object::new(Kind::Ordinary, None);
         self.realm.set_intr(I::ObjectP, &object_p);
@@ -385,11 +408,13 @@ impl Context {
         crate::builtins::init(self);
     }
 
-    /// Creates another realm sharing this context's jobs, symbols and data.
+    /// Creates another realm sharing this context's jobs, symbols and data. It is freed when
+    /// neither the embedder nor a function or regular expression from it refers to it any more.
     pub fn new_realm(&mut self) -> Rc<Realm> {
         let new = Context::empty_realm(self.realm.data.clone());
         let old = std::mem::replace(&mut self.realm, new);
         self.init_realm();
+        self.realm.secondary.set(true);
         std::mem::replace(&mut self.realm, old)
     }
 
@@ -770,7 +795,6 @@ impl<T: ToKey + ?Sized> ToKey for &T {
     }
 }
 
-/// Realms, functions and globals refer to each other through plain `Rc`s, so take them apart.
 impl Drop for Context {
     fn drop(&mut self) {
         drop(crate::heap::take_finalized(|r| crate::builtins::runs_finalizers(self, r)));
@@ -783,16 +807,7 @@ impl Drop for Context {
         self.debugging = None;
         let data = self.home.data.take();
         drop(data);
-        for r in self.realms.iter().filter_map(|r| r.upgrade()) {
-            drop(r.waiting.take());
-            for m in r.modules.take().values() {
-                m.dispose();
-            }
-            r.lexicals.take().cells.iter().for_each(|(c, _)| c.set(Value::Undefined));
-            drop(r.intrinsics.take());
-            drop(r.global.take());
-            drop(r.host.take());
-        }
+        self.realms.iter().filter_map(|r| r.upgrade()).for_each(|r| r.clear());
         crate::heap::collect();
     }
 }

@@ -109,6 +109,13 @@ pub trait Exotic {
     fn set(&self, _ctx: &mut Context, _obj: &Object, _key: &PropKey, _v: &Value) -> JsResult<Option<bool>> {
         Ok(None)
     }
+    /// `Object.defineProperty`. By default, a value is set and its attributes are ignored.
+    fn define(&self, ctx: &mut Context, obj: &Object, key: &PropKey, d: &Desc) -> JsResult<Option<bool>> {
+        match &d.value {
+            Some(v) if d.is_data() => self.set(ctx, obj, key, v),
+            _ => Ok(None),
+        }
+    }
     fn delete(&self, _ctx: &mut Context, _obj: &Object, _key: &PropKey) -> JsResult<Option<bool>> {
         Ok(None)
     }
@@ -653,6 +660,7 @@ impl Object {
             Kind::Generator(g) => g.trace(t),
             Kind::TypedArray(v) | Kind::DataView(v) => t.object(&v.buffer),
             Kind::Host(h) => h.trace(t),
+            Kind::RegExp(r) => r.legacy.iter().for_each(|r| t.realm(r)),
             _ => {}
         }
     }
