@@ -57,14 +57,16 @@ enum Reaction {
 pub struct PromiseData {
     pub state: PromiseState,
     pub result: Value,
-    reactions: Vec<Reaction>,
+    /// Each with the async context it was made in.
+    reactions: Vec<(Reaction, Value)>,
     pub handled: bool,
 }
 
 impl PromiseData {
     pub(crate) fn trace(&self, t: &mut Tracer) {
         t.value(&self.result);
-        for r in &self.reactions {
+        for (r, context) in &self.reactions {
+            t.value(context);
             match r {
                 Reaction::Js { ok, err, cap } => {
                     ok.iter().chain(err).for_each(|o| t.object(o));
@@ -133,10 +135,13 @@ impl Context {
         if !then.is_callable() {
             return self.settle(p, PromiseState::Fulfilled, v);
         }
-        let p = p.clone();
+        let (p, context) = (p.clone(), self.async_context.clone());
         self.enqueue_job(move |ctx| {
             let (res, rej) = ctx.resolving_functions(&p);
-            if let Err(e) = ctx.call(&then, &v, &[res.into(), rej.clone().into()]) {
+            let outer = std::mem::replace(&mut ctx.async_context, context);
+            let r = ctx.call(&then, &v, &[res.into(), rej.clone().into()]);
+            ctx.async_context = outer;
+            if let Err(e) = r {
                 ctx.call(&rej.into(), &Value::Undefined, &[e])?;
             }
             Ok(())
@@ -162,29 +167,35 @@ impl Context {
         {
             h(self, p, &v, RejectionEvent::Reject);
         }
-        for r in reactions {
-            self.enqueue_reaction(r, state == PromiseState::Fulfilled, v.clone());
+        for (r, context) in reactions {
+            self.enqueue_reaction(r, context, state == PromiseState::Fulfilled, v.clone());
         }
     }
 
-    fn enqueue_reaction(&mut self, r: Reaction, ok: bool, v: Value) {
+    fn enqueue_reaction(&mut self, r: Reaction, context: Value, ok: bool, v: Value) {
         self.enqueue_job(move |ctx| {
-            match r {
-                Reaction::Native { target, f } => f(ctx, &target, v, ok),
-                Reaction::Js { ok: on_ok, err: on_err, cap } => {
-                    let handler = if ok { on_ok } else { on_err };
-                    let r = match handler {
-                        Some(h) => ctx.call(&h.into(), &Value::Undefined, &[v]),
-                        None if ok => Ok(v),
-                        None => Err(v),
-                    };
-                    if !ctx.is_terminated() {
-                        ctx.settle_capability(&cap, r)?;
-                    }
+            let outer = std::mem::replace(&mut ctx.async_context, context);
+            let r = ctx.run_reaction(r, ok, v);
+            ctx.async_context = outer;
+            r
+        });
+    }
+    fn run_reaction(&mut self, r: Reaction, ok: bool, v: Value) -> JsResult<()> {
+        match r {
+            Reaction::Native { target, f } => f(self, &target, v, ok),
+            Reaction::Js { ok: on_ok, err: on_err, cap } => {
+                let handler = if ok { on_ok } else { on_err };
+                let r = match handler {
+                    Some(h) => self.call(&h.into(), &Value::Undefined, &[v]),
+                    None if ok => Ok(v),
+                    None => Err(v),
+                };
+                if !self.is_terminated() {
+                    self.settle_capability(&cap, r)?;
                 }
             }
-            Ok(())
-        });
+        }
+        Ok(())
     }
     fn settle_capability(&mut self, cap: &Capability, r: JsResult<Value>) -> JsResult<()> {
         match (cap, r) {
@@ -207,7 +218,7 @@ impl Context {
             let mut d = c.borrow_mut();
             let handled = std::mem::replace(&mut d.handled, true);
             if d.state == PromiseState::Pending {
-                d.reactions.push(r);
+                d.reactions.push((r, self.async_context.clone()));
                 return;
             }
             (d.state, d.result.clone(), handled)
@@ -218,7 +229,7 @@ impl Context {
         {
             h(self, p, &result, RejectionEvent::Handle);
         }
-        self.enqueue_reaction(r, state == PromiseState::Fulfilled, result);
+        self.enqueue_reaction(r, self.async_context.clone(), state == PromiseState::Fulfilled, result);
     }
 
     /// Calls `f(target, value, fulfilled)` in a job once `p` settles.

@@ -12,6 +12,7 @@ const ui = native('ui');
 const info = ui.appInfo(); // { path, name, version, packaged, headless }
 let ready = false;
 let quitting = false;
+let relaunch;
 let customPaths = {};
 let readyResolve;
 const readyPromise = new Promise((r) => (readyResolve = r));
@@ -85,9 +86,14 @@ class App extends EventEmitter {
     if (windows.size) quitting = false;
     else finishQuit();
   }
+  /** Starts the app again once it has quit. */
+  relaunch({ args = info.args, execPath = process.execPath } = {}) {
+    relaunch = [execPath, args.map(String)];
+  }
   exit(code = 0) {
     for (const w of [...windows.values()]) w.destroy();
     this.emit('quit', {}, code);
+    if (relaunch) ui.relaunch(...relaunch);
     ui.quit();
     process.exit(code);
   }
