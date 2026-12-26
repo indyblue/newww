@@ -143,7 +143,7 @@ const SVG_OTHER: &str = "animate animateMotion animateTransform desc feBlend feC
 fn click(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     if !h.s.doc().is_disabled(h.id) {
-        crate::input::synthetic_click(ctx, &h.s, h.id);
+        crate::input::click(ctx, &h.s, h.id, true);
     }
     Ok(U)
 }

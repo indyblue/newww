@@ -498,6 +498,7 @@ impl Document {
         let mut flags = if connected { NodeFlags::CONNECTED } else { NodeFlags::empty() };
         flags.set(NodeFlags::IN_SHADOW, connected && shadow);
         let mut slots = false;
+        let mut radios = Vec::new();
         let mut next = Some(top);
         while let Some(id) = next {
             let node = self.node_mut(id);
@@ -510,6 +511,9 @@ impl Document {
                 let id_attr = e.id.clone().filter(|_| !shadow);
                 let inner = e.shadow;
                 let auto = e.is("bdi") || e.has_attr("dir");
+                if connected && e.name.local == local_name!("input") && e.state.contains(ElementState::CHECKED) {
+                    radios.push(id);
+                }
                 slots |= e.name.local == local_name!("slot");
                 if matches!(e.name.local, local_name!("style") | local_name!("link") | local_name!("base")) {
                     self.track.sheets_changed.insert(tree);
@@ -528,6 +532,10 @@ impl Document {
         }
         if shadow && slots && top != tree {
             self.slots_changed(tree);
+        }
+        // Of several checked ones in a group the last wins.
+        for id in radios.into_iter().rev() {
+            self.uncheck_others(id);
         }
     }
 
@@ -928,8 +936,10 @@ impl Document {
                             self.set_state(o, ElementState::CHECKED, false);
                         }
                     }
+                    self.uncheck_others(id);
                 }
             }
+            local_name!("name") | local_name!("type") | local_name!("form") => self.uncheck_others(id),
             _ => {}
         }
     }
@@ -1099,14 +1109,20 @@ impl Document {
 
     /// Like `set_checked`, also unchecking the rest of a radio group.
     pub fn set_checked_exclusive(&mut self, id: NodeId, checked: bool) {
-        if checked && self.is_radio(id) {
-            for other in self.radio_group(id) {
-                if other != id && self.element(other).unwrap().state.contains(ElementState::CHECKED) {
-                    self.set_checked(other, false);
-                }
+        self.set_checked(id, checked);
+        self.uncheck_others(id);
+    }
+
+    /// A checked radio button is the only one of its group.
+    fn uncheck_others(&mut self, id: NodeId) {
+        if !self.is_radio(id) || !self.element(id).unwrap().state.contains(ElementState::CHECKED) {
+            return;
+        }
+        for other in self.radio_group(id) {
+            if other != id {
+                self.set_state(other, ElementState::CHECKED, false);
             }
         }
-        self.set_checked(id, checked);
     }
 
     fn is_radio(&self, id: NodeId) -> bool {

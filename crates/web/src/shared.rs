@@ -30,7 +30,8 @@ pub struct Extra {
     pub attributes: Option<Object>,
     /// The `Attr` objects scripts asked for.
     pub attrs: Vec<Object>,
-    pub options: Option<Object>,
+    /// `options` or `elements`
+    pub list: Option<Object>,
     pub sheet: Option<Object>,
     pub implementation: Option<Object>,
     /// Chosen in an `<input type=file>`.
@@ -64,7 +65,7 @@ pub struct Extra {
 
 impl Extra {
     fn objects(&self) -> impl Iterator<Item = &Object> {
-        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.options, &self.sheet, &self.implementation, &self.files, &self.context]
+        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.list, &self.sheet, &self.implementation, &self.files, &self.context]
             .into_iter()
             .chain(&self.refers)
             .flatten()

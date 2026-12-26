@@ -93,10 +93,14 @@ pub fn fire_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<
 pub fn report_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>) {
     // Errors in the handlers for errors only go to the console.
     thread_local!(static REPORTING: Cell<bool> = const { Cell::new(false) });
-    let settled = !REPORTING.replace(true) && {
-        let r = fire_error(ctx, e, kind, promise);
-        REPORTING.set(false);
-        r
+    let settled = if kind == Uncaught::Rejection {
+        fire_error(ctx, e, kind, promise)
+    } else {
+        !REPORTING.replace(true) && {
+            let r = fire_error(ctx, e, kind, promise);
+            REPORTING.set(false);
+            r
+        }
     };
     if !settled {
         let text = describe(ctx, e);

@@ -44,6 +44,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let blob = nw_node::blob_urls::get(&url);
     let thread = Thread::spawn(&title, move |ctx| {
         web_api::install(ctx);
+        EventLoop::of(ctx).report_rejections_later();
         nw_node::events::install_global(ctx);
         crate::canvas::setup_worker(ctx, fonts.clone());
         ctx.set_data(Rc::new(own.clone()));

@@ -374,7 +374,8 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
                 if s.can_focus(c) {
                     s.set_focus(ctx, Some(c), false);
                 }
-                crate::input::synthetic_click(ctx, s, c);
+                let untrusted = event.host::<Event>().is_some_and(|e| !e.trusted.get());
+                crate::input::click(ctx, s, c, untrusted);
             }
         }
         ("summary", _) => {

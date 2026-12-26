@@ -328,6 +328,7 @@ const BLINK: Duration = Duration::from_millis(500);
 /// Creates a context whose global object is a window with an empty document.
 fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaContext) -> (Context, Rc<Shared>) {
     nw_node::web_api::install(&mut ctx);
+    event_loop::EventLoop::of(&mut ctx).report_rejections_later();
     let console = hooks.clone();
     nw_node::web_api::set_console_hook(&mut ctx, move |_, level, text| console.emit(Event::Console(level, text.to_owned())));
     let resources = Rc::new(Resources::new(hooks.clone(), options.fonts.clone(), event_loop::EventLoop::of(&mut ctx)));

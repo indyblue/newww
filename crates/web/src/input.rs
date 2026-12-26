@@ -7,7 +7,7 @@ use crate::shared::*;
 use crate::view::Hit;
 use nw_dom::{Document, NodeId, SelectionDirection};
 use nw_js::{Context, JsResult, Object, Value};
-use nw_node::events::{EventInit, fire};
+use nw_node::events::{Event, EventInit, dispatch, fire, new_event};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -305,8 +305,12 @@ fn pointer_fields(fields: &[(&'static str, Value)], pressed: bool) -> Vec<(&'sta
     f
 }
 
-/// `element.click()` and other clicks that no pointer made.
-pub fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
+/// A click that no pointer made.
+fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
+    click(ctx, s, id, false);
+}
+/// `untrusted` for `element.click()`
+pub fn click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, untrusted: bool) {
     if s.input.clicking.borrow().contains(&id) {
         return;
     }
@@ -320,7 +324,11 @@ pub fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
         ("altKey", m.alt.into()),
         ("metaKey", m.meta.into()),
     ];
-    fire(ctx, &s.wrap(id), "PointerEvent", "click", COMPOSED, &fields);
+    let event = new_event(ctx, "PointerEvent", "click", COMPOSED, &fields);
+    if let Some(e) = event.host::<Event>() {
+        e.trusted.set(!untrusted);
+    }
+    dispatch(ctx, &s.wrap(id), &event);
     s.input.clicking.borrow_mut().pop();
 }
 

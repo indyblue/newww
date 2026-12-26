@@ -55,6 +55,29 @@ test('validity of controls that are not checked', () => {
   eq(long.validity.valid, true, 'scripts may exceed the limit');
   mount('<input type=radio name=r id=r1><input type=radio name=r required>');
   eq(failed(r1), 'valueMissing');
+  const file = field('file', 'required');
+  eq(failed(file), 'valueMissing');
+  const chosen = new DataTransfer();
+  chosen.items.add(new File(['a'], 'a.txt'));
+  file.files = chosen.files;
+  eq(failed(file), undefined);
+  eq(failed(field('email', 'multiple pattern=".+@b.c" value="a@b.c, d@b.c"')), undefined);
+});
+
+test('one checked radio button in a group', () => {
+  const on = root => [...root.querySelectorAll('input')].filter(r => r.checked).map(r => r.id).join();
+  const root = mount('<form id=f><input type=radio name=r id=a checked><input type=radio name=r id=b checked></form><input type=radio name=r id=c checked>');
+  eq(on(root), 'b,c');
+  f.append(c);
+  eq(on(root), 'c');
+  a.name = 'other';
+  a.checked = true;
+  eq(on(root), 'a,c');
+  a.name = 'r';
+  eq(on(root), 'a');
+  b.removeAttribute('checked');
+  b.setAttribute('checked', '');
+  eq(on(root), 'b');
 });
 
 test('options of a select', () => {
