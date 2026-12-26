@@ -356,9 +356,16 @@ impl ShorthandId {
                 out = v.join(" / ");
             }
             Shape::GridTemplate | Shape::Grid => {
-                let auto = v.len() > 3 && !(is_initial(3) && is_initial(4) && is_initial(5));
-                if auto {
-                    return None;
+                if self == Self::Grid && !(is_initial(3) && is_initial(4) && is_initial(5)) {
+                    // Tracks that `auto-flow` makes on one side, given ones on the other.
+                    let (given, made, none, auto) = if v[5].starts_with("column") { (0, 4, 1, 3) } else { (1, 3, 0, 4) };
+                    if !(is_initial(none) && is_initial(2) && is_initial(auto)) {
+                        return None;
+                    }
+                    let dense = if v[5].contains("dense") { " dense" } else { "" };
+                    let size = if is_initial(made) { String::new() } else { format!(" {}", v[made]) };
+                    let flow = format!("auto-flow{dense}{size}");
+                    return Some(if given == 0 { format!("{} / {flow}", v[0]) } else { format!("{flow} / {}", v[1]) });
                 }
                 if is_initial(0) && is_initial(1) && is_initial(2) {
                     out.push_str("none");
@@ -534,9 +541,6 @@ fn flex(p: &mut Parser) -> Res<[String; 3]> {
 }
 
 fn grid_template(p: &mut Parser) -> Res<[String; 3]> {
-    if ident(p, "none") {
-        return Ok(["none".into(), "none".into(), "none".into()]);
-    }
     let rows = long(LonghandId::GridTemplateRows);
     let columns = |p: &mut Parser| take(p, long(LonghandId::GridTemplateColumns));
     let plain = p.try_parse(|p| -> Res<[String; 3]> {
@@ -574,7 +578,8 @@ fn grid_template(p: &mut Parser) -> Res<[String; 3]> {
         sizes.push(joined.trim().to_owned());
     }
     if areas.is_empty() {
-        return bad();
+        p.expect_ident_matching("none")?;
+        return Ok(["none".into(), "none".into(), "none".into()]);
     }
     let columns = if slash(p) { columns(p)? } else { "none".into() };
     Ok([sizes.join(" ").replace("] [", " "), columns, areas.join(" ")])

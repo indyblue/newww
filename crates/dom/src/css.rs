@@ -598,8 +598,17 @@ pub(crate) fn number(p: &mut Parser, cx: &Cx) -> Res<f32> {
     if n.kind == Kind::Number { n.scalar().map(finite).ok_or_else(ParseError::unexpected_token) } else { bad() }
 }
 
-pub(crate) fn non_negative(v: f32) -> Res<f32> {
-    if v >= 0.0 { Ok(v) } else { bad() }
+/// Read a value that must not be negative: a plain one is invalid, the result of a math
+/// function becomes zero.
+pub(crate) fn non_negative<T: Default>(p: &mut Parser, read: impl FnOnce(&mut Parser) -> Res<T>, negative: impl FnOnce(&T) -> bool) -> Res<T> {
+    let start = p.state();
+    let math = matches!(p.next(), Ok(Token::Function(_)));
+    p.reset(&start);
+    match read(p)? {
+        v if !negative(&v) => Ok(v),
+        _ if math => Ok(T::default()),
+        _ => bad(),
+    }
 }
 
 /// A number or a percentage as a fraction.
@@ -702,9 +711,9 @@ impl LengthPercentage {
     pub(crate) fn measured_from_end(&self) -> Self {
         Self::from_calc(add(Calc::Linear { px: 0.0, percent: 1.0 }, scale(self.to_calc(), -1.0)))
     }
-    /// Rejects plainly negative values; calculations are clamped by the consumer.
-    pub(crate) fn non_negative(self) -> Res<Self> {
-        if matches!(self, Self::Px(v) | Self::Percent(v) if v < 0.0) { bad() } else { Ok(self) }
+    /// Whether it is negative whatever the basis is. The consumer clamps other calculations.
+    pub(crate) fn is_negative(&self) -> bool {
+        matches!(self, Self::Px(v) | Self::Percent(v) if *v < 0.0)
     }
 }
 
