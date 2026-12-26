@@ -398,7 +398,7 @@ impl EventLoop {
 pub fn enter<R: Default>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> JsResult<R>) -> R {
     let l = EventLoop::of(ctx);
     l.depth.set(l.depth.get() + 1);
-    let r = f(ctx);
+    let r = ctx.guard(f);
     let r = r.unwrap_or_else(|e| {
         report_uncaught(ctx, &e);
         R::default()

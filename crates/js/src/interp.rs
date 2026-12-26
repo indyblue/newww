@@ -13,6 +13,7 @@ use crate::object::*;
 use crate::shape::*;
 use crate::value::{JsResult, Value};
 use std::cmp::Ordering;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
 /// Why a frame stopped running.
@@ -179,13 +180,26 @@ impl Context {
     }
 
     fn enter_native(&mut self, n: &NativeFunc, this: &Value, args: &[Value], new_target: Option<&Object>) -> JsResult<Value> {
-        self.in_realm(&n.realm, |ctx| match &n.f {
-            NativeKind::Fn(f) => f(ctx, this, args),
-            NativeKind::Ctor(f) => f(ctx, args, new_target),
-            NativeKind::Data(f) => f(ctx, this, args, &n.data),
-            NativeKind::Closure(f) => f(ctx, this, args),
-            NativeKind::CtorClosure(f) => f(ctx, args, new_target),
+        self.in_realm(&n.realm, |ctx| {
+            ctx.guard(|ctx| match &n.f {
+                NativeKind::Fn(f) => f(ctx, this, args),
+                NativeKind::Ctor(f) => f(ctx, args, new_target),
+                NativeKind::Data(f) => f(ctx, this, args, &n.data),
+                NativeKind::Closure(f) => f(ctx, this, args),
+                NativeKind::CtorClosure(f) => f(ctx, args, new_target),
+            })
         })
+    }
+    /// Turns a Rust panic, which is a bug in a native function, into a JS exception, so that it
+    /// does not take the application down.
+    #[inline]
+    pub fn guard<T>(&mut self, f: impl FnOnce(&mut Context) -> JsResult<T>) -> JsResult<T> {
+        catch_unwind(AssertUnwindSafe(|| f(self))).unwrap_or_else(|p| Err(self.panic_error(&*p)))
+    }
+    #[cold]
+    fn panic_error(&mut self, p: &(dyn std::any::Any + Send)) -> Value {
+        let text = p.downcast_ref::<String>().map(String::as_str).or_else(|| p.downcast_ref::<&str>().copied());
+        self.error(&format!("internal error: {}", text.unwrap_or("unknown")))
     }
 
     #[cold]
