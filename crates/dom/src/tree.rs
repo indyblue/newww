@@ -304,6 +304,8 @@ pub struct Document {
     pub(crate) focused: Option<NodeId>,
     /// Connected shadow roots.
     pub(crate) shadows: rustc_hash::FxHashSet<NodeId>,
+    /// Connected elements whose direction follows their text (`dir=auto`), and whether that is right to left.
+    pub(crate) auto_dirs: rustc_hash::FxHashMap<NodeId, bool>,
 }
 
 impl Default for Document {
@@ -336,6 +338,7 @@ impl Document {
             active: None,
             focused: None,
             shadows: Default::default(),
+            auto_dirs: Default::default(),
         }
     }
 

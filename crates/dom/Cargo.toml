@@ -15,3 +15,4 @@ precomputed-hash = "0.1"
 rustc-hash = "2"
 selectors = "0.44"
 smallvec = "1"
+unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }

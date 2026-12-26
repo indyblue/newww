@@ -508,12 +508,16 @@ impl Document {
                 }
                 let id_attr = e.id.clone().filter(|_| !shadow);
                 let inner = e.shadow;
+                let auto = e.is("bdi") || e.has_attr("dir");
                 slots |= e.name.local == local_name!("slot");
                 if matches!(e.name.local, local_name!("style") | local_name!("link") | local_name!("base")) {
                     self.track.sheets_changed.insert(tree);
                 }
                 if let Some(key) = id_attr {
                     self.index_id(id, &key, connected);
+                }
+                if auto {
+                    self.note_auto_dir(id);
                 }
                 if let Some(root) = inner {
                     self.connect_shadow(root, connected);
@@ -541,6 +545,7 @@ impl Document {
         self.track.style_changes.push(StyleChange::Children(parent));
         self.mark_boxes_dirty(parent);
         self.sheet_content_changed(parent);
+        self.auto_dir_changed(parent);
         if let Some(root) = self.shadow_root(parent) {
             self.slots_changed(root);
         }
@@ -673,6 +678,65 @@ impl Document {
             }
             self.mark_layout_dirty(id);
             self.sheet_content_changed(parent);
+            self.auto_dir_changed(parent);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Direction
+
+    /// Whether an element's `dir` makes it right to left (`:dir(rtl)`), its own or an inherited one.
+    pub fn is_rtl(&self, id: NodeId) -> bool {
+        self.composed_ancestors(id).find_map(|n| self.own_dir(n).map(|d| d.unwrap_or_else(|| self.auto_rtl(n)))).unwrap_or(false)
+    }
+
+    /// `Some(None)` for `auto`, `Some(Some(true))` for right to left.
+    fn own_dir(&self, id: NodeId) -> Option<Option<bool>> {
+        let e = self.element(id)?;
+        match e.attr("dir") {
+            Some(d) if d.eq_ignore_ascii_case("rtl") => Some(Some(true)),
+            Some(d) if d.eq_ignore_ascii_case("ltr") => Some(Some(false)),
+            Some(d) if d.eq_ignore_ascii_case("auto") => Some(None),
+            _ => e.is("bdi").then_some(None),
+        }
+    }
+
+    /// Whether the first letter with a direction in an element's text or value is written right to left.
+    fn auto_rtl(&self, id: NodeId) -> bool {
+        use unicode_bidi::BidiClass::{AL, L, R};
+        let first = |text: &str| text.chars().map(unicode_bidi::bidi_class).find(|c| matches!(c, L | R | AL)).map(|c| c != L);
+        if self.element(id).is_some_and(|e| e.is("input") || e.is("textarea")) {
+            return first(&self.value(id)).unwrap_or(false);
+        }
+        let mut next = self.node(id).first_child;
+        while let Some(n) = next {
+            if let Some(rtl) = self.node(n).as_text().and_then(first) {
+                return rtl;
+            }
+            let skip = self.own_dir(n).is_some() || self.element(n).is_some_and(|e| matches!(&**e.local_name(), "script" | "style" | "textarea"));
+            next = if skip { self.next_skipping_children(id, n) } else { self.next_in(id, n) };
+        }
+        false
+    }
+
+    /// Text or a value at `id` changed: the closest `dir=auto` may have turned around.
+    fn auto_dir_changed(&mut self, id: NodeId) {
+        if self.auto_dirs.is_empty() {
+            return;
+        }
+        let Some(n) = self.ancestors_or_self(id).find(|n| self.auto_dirs.contains_key(n)) else { return };
+        let rtl = self.auto_rtl(n);
+        if self.auto_dirs.insert(n, rtl) != Some(rtl) {
+            self.track.style_changes.push(StyleChange::Attr(n, local_name!("dir")));
+        }
+    }
+
+    /// Take note of whether an element of the document has `dir=auto`.
+    fn note_auto_dir(&mut self, id: NodeId) {
+        if self.is_connected(id) && self.own_dir(id) == Some(None) {
+            self.auto_dirs.insert(id, self.auto_rtl(id));
+        } else {
+            self.auto_dirs.remove(&id);
         }
     }
 
@@ -804,6 +868,7 @@ impl Document {
                     }
                 }
             }
+            local_name!("dir") => self.note_auto_dir(id),
             local_name!("class") => {
                 let mut new: Vec<Atom> = Vec::new();
                 for c in value.unwrap_or("").split_ascii_whitespace() {
@@ -1090,6 +1155,7 @@ impl Document {
                 self.track.style_changes.push(StyleChange::Attr(id, local_name!("placeholder")));
             }
             self.mark_boxes_dirty(id);
+            self.auto_dir_changed(id);
         }
     }
 
@@ -1101,6 +1167,7 @@ impl Document {
         self.set_state(id, ElementState::CHECKED_DIRTY | ElementState::INDETERMINATE, false);
         self.set_state(id, ElementState::CHECKED, checked);
         self.mark_boxes_dirty(id);
+        self.auto_dir_changed(id);
     }
 
     /// Selection offsets in UTF-16 code units, clamped to the value.

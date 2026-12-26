@@ -1555,6 +1555,7 @@ dependencies = [
  "rustc-hash",
  "selectors",
  "smallvec",
+ "unicode-bidi",
 ]
 
 [[package]]
