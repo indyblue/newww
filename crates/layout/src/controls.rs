@@ -45,7 +45,7 @@ pub(crate) fn is_atomic(el: &Element) -> bool {
     el.is_html()
         && matches!(
             &**el.local_name(),
-            "input" | "textarea" | "select" | "img" | "canvas" | "video" | "audio" | "iframe" | "embed" | "object" | "progress" | "meter"
+            "input" | "textarea" | "select" | "img" | "canvas" | "video" | "iframe" | "embed" | "object" | "progress" | "meter"
         )
 }
 

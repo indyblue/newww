@@ -2,12 +2,9 @@
 const handler = Symbol('handler');
 const active = new Set(); // animations that need every frame
 const onElement = new WeakMap(); // element -> animations in effect
-let nextId = 1, frameTime = null;
-/** Time stands still while a script runs. */
-function now() {
-  if (frameTime === null) { frameTime = performance.now(); queueMicrotask(() => frameTime = null); }
-  return frameTime;
-}
+let nextId = 1, time = null;
+/** Stands still until the next frame. */
+const now = () => time ??= (native.requestFrame(), performance.now());
 const abort = () => new DOMException('The user aborted a request.', 'AbortError');
 const kebab = p => p === 'cssOffset' ? 'offset' : p === 'cssFloat' ? 'float' : p.startsWith('--') ? p : p.replace(/^(webkit|moz|ms)(?=[A-Z])/, '-$1').replace(/[A-Z]/g, c => '-' + c.toLowerCase());
 const special = new Set(['offset', 'easing', 'composite']);
@@ -114,14 +111,25 @@ class DocumentTimeline {
 const timeline = new DocumentTimeline();
 
 class Animation extends EventTarget {
-  #id = nextId++; #effect = null; #place = []; #start = null; #hold = null; #rate = 1; #paused = false; #done = false; #ready; #finished;
+  #id = nextId++; #effect = null; #place = []; #start = null; #hold = null; #rate = 1; #paused = false; #done = false; #finished;
+  /** Until the frame after `play()` or `pause()`; an animation starts with it. */
+  #pending = null; #ready = Promise.resolve(this);
   id = ''; replaceState = 'active';
   constructor(effect = null, line = timeline) {
     super();
     this.timeline = line;
-    this.#ready = Promise.resolve(this);
     this.#renew();
     this.effect = effect;
+  }
+  #wait() {
+    if (this.#pending) return;
+    this.#pending = Promise.withResolvers();
+    this.#ready = this.#pending.promise;
+    this.#ready.catch(() => {});
+  }
+  #settle() {
+    this.#pending?.resolve(this);
+    this.#pending = null;
   }
   #renew() {
     this.#finished = Promise.withResolvers();
@@ -137,7 +145,7 @@ class Animation extends EventTarget {
   }
   get ready() { return this.#ready; }
   get finished() { return this.#finished.promise; }
-  get pending() { return false; }
+  get pending() { return this.#pending !== null; }
   get #end() { return this.#effect?._end ?? 0; }
   get currentTime() { this._sync(); return this.#hold ?? (this.#start === null ? null : (now() - this.#start) * this.#rate); }
   set currentTime(t) {
@@ -149,7 +157,7 @@ class Animation extends EventTarget {
     this._refresh();
   }
   get startTime() { this._sync(); return this.#hold === null ? this.#start : null; }
-  set startTime(t) { this.#paused = false; this.#hold = t === null ? this.currentTime : null; this.#start = t; this._refresh(); }
+  set startTime(t) { this.#paused = false; this.#hold = t === null ? this.currentTime : null; this.#start = t; this.#settle(); this._refresh(); }
   get playbackRate() { return this.#rate; }
   set playbackRate(r) { const t = this.currentTime; this.#rate = Number(r); if (t !== null) this.currentTime = t; }
   updatePlaybackRate(r) { this.playbackRate = r; }
@@ -166,12 +174,20 @@ class Animation extends EventTarget {
       t = this.#end;
     }
     this.#paused = false;
-    this.#hold = this.#rate ? null : t;
-    this.#start = now() - (this.#rate ? t / this.#rate : 0);
+    this.#hold = t;
+    this.#start = null;
     if (this.#done) this.#renew();
+    this.#wait();
     this._attach();
   }
-  pause() { this.#hold = this.currentTime ?? (this.#rate < 0 ? this.#end : 0); this.#paused = true; if (this.#done) this.#renew(); this._attach(); }
+  pause() {
+    this.#hold = this.currentTime ?? (this.#rate < 0 ? this.#end : 0);
+    this.#start = null;
+    this.#paused = true;
+    if (this.#done) this.#renew();
+    this.#wait();
+    this._attach();
+  }
   reverse() { this.#rate = this.currentTime === null ? -this.#rate : (this.playbackRate = -this.#rate, this.#rate); this.play(); }
   finish() {
     if (!this.#rate || this.#rate > 0 && this.#end === Infinity) throw new DOMException('Cannot finish this animation', 'InvalidStateError');
@@ -179,6 +195,7 @@ class Animation extends EventTarget {
     this.#paused = false;
     this.#hold = null;
     this.#start = now() - (this.#rate > 0 ? this.#end / this.#rate : 0);
+    this.#settle();
     this._attach();
   }
   cancel() {
@@ -187,22 +204,37 @@ class Animation extends EventTarget {
       this.#renew();
       queueMicrotask(() => this.#event('cancel', null));
     }
+    if (this.#pending) {
+      this.#pending.reject(abort());
+      this.#pending = null;
+      this.#ready = Promise.resolve(this);
+    }
     this.#start = this.#hold = null;
     this.#paused = false;
     this._detach();
   }
-  persist() { this.replaceState = 'persisted'; }
+  persist() { this.replaceState = 'persisted'; this._attach(); }
+  get #properties() { return new Set(this.#effect.getKeyframes().flatMap(Object.keys).filter(p => !special.has(p) && p !== 'computedOffset')); }
+  /** Finished animations under this one that change nothing it does not change, too, are not needed anymore. */
+  #replaceOthers() {
+    const [target, pseudo] = this.#place, mine = this.#properties;
+    for (const a of [...onElement.get(target) ?? []]) {
+      if (a.#id >= this.#id || !a.#done || a.replaceState !== 'active' || a.#place[1] !== pseudo || !a.#properties.isSubsetOf(mine)) continue;
+      a.replaceState = 'removed';
+      a._detach();
+      a.#event('remove', a.currentTime);
+    }
+  }
   commitStyles() {
     const e = this.#effect?.target, computed = e && getComputedStyle(e);
-    const names = new Set(this.#effect?.getKeyframes().flatMap(f => Object.keys(f)).filter(p => !special.has(p) && p !== 'computedOffset').map(kebab));
-    const values = [...names].map(n => [n, computed.getPropertyValue(n)]);
+    const values = e ? [...this.#properties].map(kebab).map(n => [n, computed.getPropertyValue(n)]) : [];
     for (const [n, v] of values) e.style.setProperty(n, v);
   }
   #event(type, currentTime) { this.dispatchEvent(new AnimationPlaybackEvent(type, { currentTime, timelineTime: timeline.currentTime })); }
 
   _attach() {
     const e = this.#effect;
-    if (!e?.target || this.currentTime === null) return;
+    if (!e?.target || this.currentTime === null || this.replaceState === 'removed') return this._refresh();
     this.#place = e.pseudoElement?.startsWith('::view-transition') ? [native.transitionPart(e.pseudoElement), null] : [e.target, e.pseudoElement];
     const [target, pseudo] = this.#place;
     if (!target) return this._refresh();
@@ -223,12 +255,21 @@ class Animation extends EventTarget {
     onElement.get(target).delete(this);
   }
   _refresh() {
-    if (this.playState === 'running') active.add(this);
-    this._tick();
+    if (this.playState === 'running' || this.#pending) active.add(this);
+    this.#update();
     this._moved(this.#start, this.#hold, this.#rate);
     if (active.size) native.requestFrame();
   }
+  /** A new frame */
   _tick() {
+    if (this.#pending && !this.#paused) {
+      this.#start = now() - (this.#rate ? this.#hold / this.#rate : 0);
+      if (this.#rate) this.#hold = null;
+    }
+    this.#settle();
+    this.#update();
+  }
+  #update() {
     const t = this.currentTime, e = this.#effect;
     if (t === null) return;
     const over = !this.#paused && this.#over(t);
@@ -236,7 +277,7 @@ class Animation extends EventTarget {
     const phase = e?._phase(over ? this.#hold : t);
     const [target, pseudo] = this.#place;
     if (e && onElement.get(target)?.has(this)) native.setProgress(target, pseudo, this.#id, phase ? phase.progress : null);
-    if (this.#paused || over) active.delete(this);
+    if ((this.#paused || over) && !this.#pending) active.delete(this);
     if (over && !this.#done) {
       this.#done = true;
       const { promise, resolve } = this.#finished, at = this.#hold;
@@ -245,7 +286,8 @@ class Animation extends EventTarget {
         if (!this.#done || promise !== this.finished) return;
         resolve(this);
         this.#event('finish', at);
-        if (!phase && e?.target) this._detach();
+        if (!e?.target) return;
+        if (phase) this.#replaceOthers(); else this._detach();
       });
     }
   }
@@ -329,10 +371,10 @@ function getAnimations(options) {
   return [...cssAnimations(this, all), ...scripted.filter(a => all || !a.effect.pseudoElement)];
 }
 /** Called before every frame with its time. Returns whether to go on. */
-function tick(time) {
-  frameTime = time;
+function tick(at) {
+  time = Math.max(time ?? 0, at);
   for (const a of [...active]) a._tick();
-  frameTime = null;
+  if (!active.size) time = null;
   return active.size > 0;
 }
 return { Animation, AnimationEffect, KeyframeEffect, DocumentTimeline, AnimationPlaybackEvent, CSSTransition, CSSAnimation, animate, getAnimations, tick, timeline: () => timeline };

@@ -448,19 +448,21 @@ fn encode_values(ctx: &mut Context, ty: ElemType, n: f64, mut next: impl FnMut(&
 }
 
 fn typed_ctor<const T: usize>(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsResult<Value> {
-    let ty = TYPES[T];
+    new_typed(ctx, TYPES[T], PROTOS[T], args, nt)
+}
+fn new_typed(ctx: &mut Context, ty: ElemType, proto: I, args: &[Value], nt: Option<&Object>) -> JsResult<Value> {
     if nt.is_none() {
         return Err(ctx.type_error(&format!("Constructor {} requires 'new'", ty.name())));
     }
     let size = ty.size();
     let Value::Object(first) = args.at(0) else {
         let n = ctx.to_index(args.at(0))?;
-        let proto = ctx.proto_from_ctor(nt, PROTOS[T])?;
+        let proto = ctx.proto_from_ctor(nt, proto)?;
         let data = alloc(ctx, n * size as f64)?;
         let buffer = ctx.new_array_buffer(data);
         return Ok(typed_object(ty, proto, buffer, 0, Some(n as usize)).into());
     };
-    let proto = ctx.proto_from_ctor(nt, PROTOS[T])?;
+    let proto = ctx.proto_from_ctor(nt, proto)?;
     let data = match first.kind() {
         Kind::ArrayBuffer(b) => {
             let (offset, length) = view_on_buffer(ctx, b, args, size)?;
@@ -776,7 +778,7 @@ fn join(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     }
     Ok(out.finish().into())
 }
-fn to_locale_string(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
+fn to_locale_string(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (t, len) = validate(ctx, this, false)?;
     let mut out = StrBuilder::new();
     for i in 0..len {
@@ -784,7 +786,7 @@ fn to_locale_string(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Va
             out.push_unit(b',' as u16);
         }
         if let Some(v) = t.get(i) {
-            let s = ctx.invoke(&v, "toLocaleString", &[])?;
+            let s = ctx.invoke(&v, "toLocaleString", &[args.at(0).clone(), args.at(1).clone()])?;
             out.push(&ctx.to_string(&s)?);
         }
     }

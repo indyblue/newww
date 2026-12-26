@@ -143,6 +143,17 @@ test('frames of other sites come and go', async () => {
     await sleep(20);
   }
 });
+test('frames hear of changes to storage', async () => {
+  const f = await open({ src: 'about:blank' }), heard = [];
+  f.contentWindow.addEventListener('storage', e => heard.push([e.key, e.newValue, e.storageArea === f.contentWindow[e.key]]));
+  addEventListener('storage', () => heard.push('self'));
+  sessionStorage.sessionStorage = 1;
+  localStorage.localStorage = 2;
+  await sleep(20);
+  sessionStorage.clear();
+  localStorage.clear();
+  eq(heard, [['sessionStorage', '1', true], ['localStorage', '2', true]]);
+});
 test('scripts as addresses', async () => {
   const f = await open({ src: `javascript:'<p id=p>' + (1 + 1)`, name: 'code' });
   eq(f.contentDocument.querySelector('#p').textContent, '2');
@@ -172,6 +183,7 @@ test('load waits for frames, document.write', async () => {
   const d = g.contentDocument;
   d.open();
   d.write('<title>w</title><p>one');
+  eq([d.readyState, d.body.textContent, d.compatMode], ['loading', 'one', 'CSS1Compat']);
   d.write(' two</p><script>window.ran = 1</' + 'script>');
   d.close();
   eq([d.title, d.body.textContent.slice(0, 7), g.contentWindow.ran], ['w', 'one two', 1]);

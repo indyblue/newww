@@ -17,6 +17,8 @@ pub struct PageOptions {
     pub preloads: Vec<PathBuf>,
     /// `nodeIntegration`
     pub node: bool,
+    /// `webSecurity`
+    pub web_security: bool,
     /// Folder for `localStorage`.
     pub storage: Option<PathBuf>,
     pub background: Color,
@@ -106,6 +108,11 @@ impl nw_web::Shell for Shell {
             _ => Err("no answer".into()),
         }
     }
+    #[cfg(feature = "audio")]
+    fn sound(&self) -> nw_web::nw_audio::Open {
+        use nw_web::nw_audio::{Silent, device};
+        if self.headless { Box::new(|| Box::new(Silent::default())) } else { Box::new(device) }
+    }
     fn leave_anyway(&self) -> bool {
         (self.bridge.ask_main)("leave-anyway", vec![]).is_some_and(|a| a.bool() == Some(true))
     }
@@ -184,6 +191,7 @@ impl Page {
             media: nw_dom::MediaContext { dark: o.dark, ..Default::default() },
             background: o.background,
             user_agent: crate::session::user_agent(),
+            web_security: o.web_security,
             storage: o.storage.map(|d| d.join("localStorage.json")),
             inspect: debug.get().is_some(),
             worker_preload: Some(|ctx, owner| {

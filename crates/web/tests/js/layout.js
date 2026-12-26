@@ -232,3 +232,18 @@ test('Clipped boxes do not scroll, the text of fields does', async () => {
   await input.key('Home');
   eq(f.scrollLeft, 0);
 });
+test('Inert elements are not hit', () => {
+  const root = mount('<div style="position: relative"><div id=under style="height: 50px"></div><p inert style="position: absolute; inset: 0; margin: 0"><b>some</b></p></div>');
+  const r = root.querySelector('b').getBoundingClientRect();
+  eq(document.elementFromPoint(r.x + 5, r.y + 5).id, 'under');
+});
+test('innerText is the text that shows', () => {
+  const root = mount(`<style>.h { display: none } .u { text-transform: uppercase } .v { visibility: hidden } .w { white-space: pre }</style>
+    <div id=t>  a <b>b</b>  c<i class=h>no</i><p class=u>up</p><span class=v>no<i style="visibility: visible">yes</i></span><br>x <input> y
+    <pre> p  q
+</pre><div class=w>1  2</div><table><tr><td>k<td>l<tr><td>m</table><select><option>o<option>n</select></div>`);
+  eq(root.querySelector('#t').innerText, 'a b c\n\nUP\n\nyes\nx  y\n p  q\n\n1  2\nk\tl\nm\no\nn');
+  eq(root.querySelector('.h').innerText, 'no');
+  getSelection().selectAllChildren(root.querySelector('p'));
+  eq(String(getSelection()), 'UP');
+});

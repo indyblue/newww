@@ -6,6 +6,7 @@ Desktop apps from HTML, CSS and JavaScript, like Electron, but with everything w
 cargo run -- examples/todo                          # the demo, in a window
 cargo run -- examples/browser https://react.dev      # a browser with tabs, for sites you trust
 cargo run -- examples/notebook                      # cells of JavaScript with plots and tables, kept in a .js file
+cargo run -- examples/photos                        # a photo editor: light and color, crop, undo
 cargo run --features typescript -- examples/monitor # React and TypeScript, after `newww add` in that folder
 cargo run -- --shot todo.png examples/todo          # the same without a screen
 cargo run -- --headless --require examples/todo/test.js examples/todo   # its automated test
@@ -28,7 +29,7 @@ const { app, BrowserWindow } = require('newww');
 app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFile('index.html'));
 ```
 
-Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history, `examples/notebook` a process of its own for code that may never end.
+Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history, `examples/notebook` a process of its own for code that may never end, `examples/photos` canvas filters, workers and pictures on the clipboard.
 
 - `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `-D` adds to `devDependencies` and `--prod` leaves them out, and `electron` is always skipped.
 - `overrides` in `package.json` replace packages wherever they are needed. Vite 6 works like this, in builds with `--features wasm`: `"overrides": { "rollup": "npm:@rollup/wasm-node@4" }`. Vite 8 needs a native addon.
@@ -38,6 +39,7 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents` (fi
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
 - `node:sqlite` is there in builds with `--features sqlite`, which need a C compiler.
+- `<audio>`, `new Audio()` and the simple part of Web Audio (gain, oscillator, buffers, analyser) play in builds with `--features audio`: MP3, AAC/M4A, FLAC, Ogg Vorbis and WAV, through PulseAudio or PipeWire. Files are loaded as a whole before they play. Without the feature, media elements fail as with an unknown format, and there is no `AudioContext`. `<video>` shows nothing.
 - `WebAssembly` is there in builds with `--features wasm`, in the main process and in pages. It is interpreted, and has no SIMD or threads.
 - `webContents.printToPDF` writes vector PDFs with selectable text and working links; `print()` and `window.print()` ask for a printer (through CUPS) or a file.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
@@ -61,29 +63,31 @@ Breakpoints, stepping, exceptions, variables and the console work. Elements, sty
 | `crates/layout`, `crates/gfx` | Layout and text; painting, fonts, images, SVG |
 | `crates/web` | DOM bindings for scripts, events, forms, editing |
 | `crates/inspect` | Debugging server for the Chrome DevTools Protocol |
+| `crates/audio` | Decodes, mixes and plays sound, only with the `audio` feature. Knows nothing of JS |
 | `crates/transpile` | TypeScript and JSX through `oxc`, only with the `typescript` feature |
 | `crates/shell` | The `newww` program: windows, menus, dialogs, processes, command line |
 | `crates/test262` | Conformance test runner |
-| `crates/wpt` | Runner for the CSS tests of web-platform-tests, [results](crates/wpt/README.md) |
+| `crates/wpt` | Runner for web-platform-tests, [results](crates/wpt/README.md) |
 
 Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context; only the preload script, CommonJS or ES module, sees Node's globals.
 
 ## Limits
 
-- **For your own code only.** There is no sandbox. Do not open untrusted web pages.
+- **For your own code only.** There is no sandbox. Do not open untrusted web pages. Pages that are not files themselves cannot load `file:` URLs, unless `webSecurity` is `false`.
 - Linux is the only system tried so far.
 - No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.
 - `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools look into them like into the page.
-- IndexedDB keeps a database in memory as a whole while it is open. `OffscreenCanvas` draws in 2D only.
+- IndexedDB keeps a database in memory as a whole while it is open. Canvases draw in 2D only; their `filter` knows no `url(#…)`.
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
-- `Intl` formats like `en-US`.
+- `Intl` knows 62 locales and the calendars that count months as the Gregorian does. Without a locale it follows `LC_ALL`, `LC_MESSAGES` and `LANG`, the first that is set; `app.getLocale()` and `navigator.language` say the same. Words are split without a dictionary, which does not work for Thai, Chinese and Japanese, and Chinese is sorted by code point.
+- `Temporal` has the ISO calendar only, and takes time zones from the system (`/usr/share/zoneinfo`).
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
 - Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
 
 ## Conformance
 
-test262: 45,369 of 45,375 tests pass. 5,300 tests of `Intl`, `Temporal` and unfinished proposals are skipped.
+test262: 51,314 of 51,375 tests pass, `Intl` and `Temporal` included; most of the others need calendars that we do not have. 665 tests of unfinished proposals and 2,071 of `Temporal` with other calendars are skipped.
 
 Node's own tests for the modules below: 1,466 of 2,483 pass (59%). 57 are skipped, and those of V8, of Node's insides and of unplanned modules are left out. A file with one failing check counts as failed, and the tests are those of Node's main branch, newer than the version 22 that we follow.
 
@@ -110,4 +114,4 @@ Crates do what is not the point of this project: `html5ever`, `cssparser` and `s
 
 ## License
 
-MIT. `crates/js` and `crates/regexp` contain code ported from [QuickJS](https://bellard.org/quickjs/), copyright Fabrice Bellard and Charlie Gordon; see `LICENSE-QUICKJS` there.
+MIT. `crates/js` and `crates/regexp` contain code ported from [QuickJS](https://bellard.org/quickjs/), copyright Fabrice Bellard and Charlie Gordon; see `LICENSE-QUICKJS` there. The data of `Intl` in `crates/js` comes from the [Unicode CLDR](https://cldr.unicode.org/); see `LICENSE-UNICODE` there.

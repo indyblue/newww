@@ -67,6 +67,8 @@ declare module 'newww' {
     preload?: string;
     /** Gives the page itself `require` and `process`. Only for pages you wrote. */
     nodeIntegration?: boolean;
+    /** With `false`, pages that are not files themselves may load `file:` URLs. Nothing else changes. */
+    webSecurity?: boolean;
     zoomFactor?: number;
   }
   export interface BrowserWindowOptions extends Partial<Rectangle> {

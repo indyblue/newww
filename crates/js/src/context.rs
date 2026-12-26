@@ -173,6 +173,18 @@ pub enum I {
     IntlSegmenterP,
     IntlSegmentsP,
     IntlSegmentIteratorP,
+    IntlLocaleP,
+    IntlDisplayNamesP,
+    IntlDurationFormatP,
+    Temporal,
+    TemporalInstantP,
+    TemporalZonedDateTimeP,
+    TemporalPlainDateTimeP,
+    TemporalPlainDateP,
+    TemporalPlainTimeP,
+    TemporalPlainYearMonthP,
+    TemporalPlainMonthDayP,
+    TemporalDurationP,
     Count,
 }
 
@@ -260,6 +272,8 @@ impl Realm {
     }
 }
 
+/// The symbols of `Symbol.for`. Contexts whose objects may meet have one in common.
+pub(crate) type SymbolRegistry = RefCell<HashMap<JsStr, Atom>>;
 pub(crate) type Job = Box<dyn FnOnce(&mut Context) -> JsResult<()>>;
 
 /// One active call, for stack traces.
@@ -304,7 +318,7 @@ pub struct Context {
     pub(crate) passed: Value,
     /// Lowest stack address JS may reach.
     stack_limit: usize,
-    pub(crate) symbol_registry: Rc<RefCell<HashMap<JsStr, Atom>>>,
+    pub(crate) symbol_registry: Rc<SymbolRegistry>,
     /// Objects a `WeakRef` returned during this job.
     pub(crate) kept_alive: Vec<Value>,
     pub loader: Option<Rc<dyn ModuleLoader>>,
@@ -342,8 +356,11 @@ impl Context {
     /// Context with a full realm. Assumes the current thread has at least 6 MB of stack left;
     /// see [`Context::set_stack_size`].
     pub fn new() -> Context {
-        let symbols = SYMBOL_NAMES.iter().map(|n| Atom::new_symbol(Some(&JsStr::from(format!("Symbol.{n}"))))).collect();
-        let mut ctx = Context::bare(symbols, Rc::default());
+        // One set per thread, so that contexts also share the layouts of objects with them.
+        thread_local! {
+            static SYMBOLS: Rc<[Atom]> = SYMBOL_NAMES.iter().map(|n| Atom::new_symbol(Some(&JsStr::from(format!("Symbol.{n}"))))).collect();
+        }
+        let mut ctx = Context::bare(SYMBOLS.with(Rc::clone), Rc::default());
         ctx.set_stack_size(6 << 20);
         ctx.init_realm();
         ctx
@@ -361,7 +378,7 @@ impl Context {
         ctx
     }
 
-    fn bare(symbols: Rc<[Atom]>, symbol_registry: Rc<RefCell<HashMap<JsStr, Atom>>>) -> Context {
+    fn bare(symbols: Rc<[Atom]>, symbol_registry: Rc<SymbolRegistry>) -> Context {
         let realm = Context::empty_realm(Rc::default());
         Context {
             home: realm.clone(),
@@ -834,6 +851,12 @@ impl Drop for Context {
         let data = self.home.data.take();
         drop(data);
         self.realms.iter().filter_map(|r| r.upgrade()).for_each(|r| r.clear());
-        crate::heap::collect();
+        let is_other = |r: &std::rc::Weak<Realm>| r.strong_count() > 0 && !self.realms.iter().any(|own| own.ptr_eq(r));
+        if REALMS.with(|all| all.borrow().iter().any(is_other)) {
+            // Pages lose many frames, often several at once.
+            crate::heap::collect_soon();
+        } else {
+            crate::heap::collect();
+        }
     }
 }

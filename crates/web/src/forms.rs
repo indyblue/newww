@@ -2,6 +2,7 @@
 
 use crate::bind::*;
 use crate::collection::{self, Query};
+use crate::fields;
 use crate::shared::*;
 use nw_dom::{Document, Element, ElementState, NodeId, SelectionDirection};
 use nw_js::{Args, Context, JsResult, Object, PropKey, Value};
@@ -21,6 +22,7 @@ pub fn control_type(e: &Element) -> &'static str {
     let find = |list: &[&'static str]| list.iter().copied().find(|t| t.eq_ignore_ascii_case(ty)).unwrap_or(list[0]);
     match &**e.local_name() {
         "input" => find(INPUT),
+        "button" if e.has_attr("command") || e.has_attr("commandfor") => find(&["button", "submit", "reset"]),
         "button" => find(&["submit", "reset", "button"]),
         "textarea" => "textarea",
         "select" if e.has_attr("multiple") => "select-multiple",
@@ -95,15 +97,26 @@ pub fn named_item(h: &NodeHost, key: &PropKey) -> Option<Object> {
             match key {
                 PropKey::Index(i) => controls(&doc, h.id).get(*i as usize).copied()?,
                 PropKey::Atom(a) if a.is_string() && !a.as_str().is_empty() => {
-                    let name = a.as_str().to_string();
-                    let named = |n: NodeId| doc.element(n).is_some_and(|e| e.id().is_some_and(|i| **i == *name) || e.attr("name") == Some(&name));
-                    controls(&doc, h.id).into_iter().find(|&n| named(n))?
+                    drop(doc);
+                    return controls_named(&h.s, h.id, &a.as_str().to_string());
                 }
                 _ => return None,
             }
         }
     };
     Some(h.s.wrap(id))
+}
+pub fn is_named(doc: &Document, id: NodeId, name: &str) -> bool {
+    doc.element(id).is_some_and(|e| e.id().is_some_and(|i| **i == *name) || e.is_html() && e.attr("name") == Some(name))
+}
+/// The control with a name or ID, or a list of them if there are several.
+pub fn controls_named(s: &Rc<Shared>, owner: NodeId, name: &str) -> Option<Object> {
+    let found = Query::ControlsNamed(name.to_owned()).run(&s.doc(), owner);
+    match found[..] {
+        [] => None,
+        [one] => Some(s.wrap(one)),
+        _ => Some(collection::live(s, &s.wrap(owner).into(), Query::ControlsNamed(name.to_owned()))),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -115,34 +128,19 @@ fn sanitize(e: &Element, v: String) -> String {
         return if v.contains('\r') { v.replace("\r\n", "\n").replace('\r', "\n") } else { v };
     }
     let line = |v: String| if v.contains(['\n', '\r']) { v.replace(['\n', '\r'], "") } else { v };
-    let digits = |s: &str, pattern: &str| {
-        s.len() >= pattern.len() && s.bytes().zip(pattern.bytes()).all(|(c, p)| if p == b'0' { c.is_ascii_digit() } else { c == p })
-    };
     match control_type(e) {
-        "number" => {
-            let ok = v.parse::<f64>().is_ok_and(f64::is_finite) && !v.starts_with('+') && !v.ends_with('.') && !v.contains(['i', 'n', 'N', 'I']);
-            if ok { v } else { String::new() }
-        }
         "range" => {
-            let get = |name: &str| e.attr(name).and_then(|v| v.trim().parse::<f64>().ok());
-            let (min, max) = (get("min").unwrap_or(0.0), get("max").unwrap_or(100.0));
-            let max = max.max(min);
-            let n = v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or((min + max) / 2.0);
-            let step = if e.attr("step") == Some("any") { 0.0 } else { get("step").filter(|s| *s > 0.0).unwrap_or(1.0) };
-            let n = if step > 0.0 { min + ((n.clamp(min, max) - min) / step).round() * step } else { n };
-            let n = if n > max { n - step } else { n.max(min) };
-            // Undo binary rounding such as 0.30000000000000004.
-            nw_js::convert::number_to_string((n * 1e9).round() / 1e9)
+            let limits = fields::limits(e);
+            let middle = || (limits.min.unwrap_or(0.0) + limits.max.unwrap_or(0.0)) / 2.0;
+            fields::format("range", limits.closest(fields::parse("range", &v).unwrap_or_else(middle)))
         }
+        ty @ "datetime-local" => fields::parse(ty, &v).map(|n| fields::format(ty, n)).unwrap_or_default(),
+        ty if fields::is_numeric(ty) => if fields::parse(ty, &v).is_some() { v } else { String::new() },
         "color" => {
             let ok = v.len() == 7 && v.starts_with('#') && v[1..].bytes().all(|b| b.is_ascii_hexdigit());
             if ok { v.to_ascii_lowercase() } else { "#000000".into() }
         }
-        "date" if !digits(&v, "0000-00-00") => String::new(),
-        "month" if !digits(&v, "0000-00") => String::new(),
-        "week" if !digits(&v, "0000-W00") => String::new(),
-        "time" if !digits(&v, "00:00") => String::new(),
-        "datetime-local" if !digits(&v.replace(' ', "T"), "0000-00-00T00:00") => String::new(),
+        "email" if e.has_attr("multiple") => line(v).split(',').map(str::trim).collect::<Vec<_>>().join(","),
         "email" | "url" => line(v).trim().to_owned(),
         _ => line(v),
     }
@@ -170,9 +168,7 @@ impl Shared {
                 return Err(exception(ctx, "InvalidStateError", "This input element accepts a filename, which may only be set to the empty string."));
             }
         } else if select {
-            let options = self.doc().options(id);
-            let index = options.iter().position(|&o| self.doc().value(o) == v);
-            self.select_index(id, index);
+            self.doc_mut().set_value(id, &v);
         } else if live {
             self.doc_mut().set_value(id, &v);
             self.forget_edits(id);
@@ -185,11 +181,8 @@ impl Shared {
 
     /// Makes one option of a `<select>` the only selected one.
     pub fn select_index(&self, select: NodeId, index: Option<usize>) {
-        let mut doc = self.doc_mut();
-        for (i, o) in doc.options(select).into_iter().enumerate() {
-            doc.set_checked(o, Some(i) == index);
-        }
-        doc.mark_boxes_dirty(select);
+        let option = index.and_then(|i| self.doc().options(select).get(i).copied());
+        self.doc_mut().select_option(select, option);
         self.version.set(self.version.get() + 1);
     }
 
@@ -212,6 +205,10 @@ pub fn reset(ctx: &mut Context, s: &Rc<Shared>, form: NodeId) {
         s.reset_form(form);
         let all = controls(&s.doc(), form);
         for c in all {
+            let text = s.existing(c).and_then(|o| o.host::<NodeHost>()?.extra().default_value.take());
+            if let Some(text) = text {
+                s.set_text_content(ctx, c, &text);
+            }
             crate::shadow::form_callback(ctx, s, c, "formResetCallback", &[]);
         }
     }
@@ -228,16 +225,25 @@ const VALIDITY: &[&str] = &[
 fn will_validate(doc: &Document, id: NodeId) -> bool {
     let Some(e) = doc.element(id).filter(|e| is_listed(e)) else { return false };
     let barred = matches!(control_type(e), "hidden" | "reset" | "button" | "fieldset" | "output" | "object");
-    !barred && !doc.is_disabled(id) && !(e.has_attr("readonly") && is_text_control(e))
+    let suggestion = || doc.ancestors_or_self(id).any(|n| doc.element(n).is_some_and(|e| e.is("datalist")));
+    !barred && is_mutable(doc, id) && !suggestion()
+}
+fn is_mutable(doc: &Document, id: NodeId) -> bool {
+    !doc.is_disabled(id) && !doc.element(id).is_some_and(|e| e.has_attr("readonly") && is_text_control(e))
 }
 
 /// Failed checks (as indices into `VALIDITY`) and a message for the first.
 fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) {
     let custom = s.existing(id).and_then(|o| o.host::<NodeHost>().map(|h| h.extra().validity_message.clone())).unwrap_or_default();
-    let value = s.value(id);
+    let object = s.wrap(id);
+    let value = match object.host::<NodeHost>().map(|h| current_value(ctx, h)) {
+        Some(Ok(v)) => v,
+        _ => String::new(),
+    };
     let mut out = Vec::new();
     let mut message = String::new();
     let mut pattern = None;
+    let several;
     {
         let doc = s.doc();
         let e = doc.element(id).unwrap();
@@ -248,22 +254,31 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
             out.push(i);
         };
         let ty = control_type(e);
+        several = ty == "email" && e.has_attr("multiple");
         let number = |name: &str| e.attr(name).and_then(|v| v.trim().parse::<f64>().ok());
-        if e.has_attr("required") {
-            let checked = |n: NodeId| doc.element(n).unwrap().state().contains(ElementState::CHECKED);
+        let checked = |n: NodeId| doc.element(n).unwrap().state().contains(ElementState::CHECKED);
+        if ty == "radio" {
+            let group = doc.radio_group(id);
+            if group.iter().any(|&r| doc.attr(r, "required").is_some()) && !group.iter().any(|&r| checked(r)) {
+                fail(0, "Please select one of these options.".into());
+            }
+        } else if e.has_attr("required") {
             match ty {
                 "checkbox" if !checked(id) => fail(0, "Please check this box if you want to proceed.".into()),
-                "radio" if !doc.radio_group(id).iter().any(|&r| checked(r)) => fail(0, "Please select one of these options.".into()),
-                "checkbox" | "radio" => {}
-                "select-one" | "select-multiple" if value.is_empty() => fail(0, "Please select an item in the list.".into()),
-                _ if value.is_empty() => fail(0, "Please fill out this field.".into()),
+                "checkbox" => {}
+                "select-one" | "select-multiple" => {
+                    if doc.selected_options(id).iter().all(|&o| doc.is_placeholder(id, o)) {
+                        fail(0, "Please select an item in the list.".into());
+                    }
+                }
+                _ if value.is_empty() && is_mutable(&doc, id) => fail(0, "Please fill out this field.".into()),
                 _ => {}
             }
         }
         if !value.is_empty() && (e.is("input") || e.is("textarea")) {
             if ty == "email" {
                 let ok = |v: &str| v.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@') && !v.contains(char::is_whitespace));
-                let all = if e.has_attr("multiple") { value.split(',').all(|v| ok(v.trim())) } else { ok(&value) };
+                let all = if several { value.split(',').all(|v| ok(v.trim())) } else { ok(&value) };
                 if !all {
                     fail(1, "Please enter an email address.".into());
                 }
@@ -271,38 +286,32 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
             if ty == "url" && crate::url::Url::parse(&value, None).is_none() {
                 fail(1, "Please enter a URL.".into());
             }
-            let dirty = e.form().is_some_and(|f| f.dirty);
+            // Scripts may set what they like.
+            let edited = e.form().is_some_and(|f| f.edited);
             let len = utf16_len(&value) as f64;
-            if let Some(max) = number("maxlength").filter(|&m| dirty && m >= 0.0 && len > m) {
+            if let Some(max) = number("maxlength").filter(|&m| edited && m >= 0.0 && len > m) {
                 fail(3, format!("Please shorten this text to {max} characters or less."));
             }
-            if let Some(min) = number("minlength").filter(|&m| dirty && len < m) {
+            if let Some(min) = number("minlength").filter(|&m| edited && len < m) {
                 fail(4, format!("Please lengthen this text to {min} characters or more."));
             }
-            if matches!(ty, "number" | "range") {
-                let v = value.parse::<f64>().unwrap_or(0.0);
-                let min = number("min").or((ty == "range").then_some(0.0));
-                if let Some(min) = min.filter(|&m| v < m) {
-                    fail(5, format!("Value must be greater than or equal to {min}."));
+            if let Some(v) = fields::parse(ty, &value).filter(|_| fields::is_numeric(ty)) {
+                let limits = fields::limits(e);
+                let (low, high) = (limits.min.is_some_and(|m| v < m), limits.max.is_some_and(|m| v > m));
+                // From late at night to early in the morning
+                let over_midnight = ty == "time" && limits.min.zip(limits.max).is_some_and(|(a, b)| a > b);
+                let (low, high) = if over_midnight { (low && high, low && high) } else { (low, high) };
+                let is_date = fields::is_date(ty);
+                if low {
+                    let min = fields::format(ty, limits.min.unwrap_or(0.0));
+                    fail(5, if is_date { format!("Value must be {min} or later.") } else { format!("Value must be greater than or equal to {min}.") });
                 }
-                if let Some(max) = number("max").filter(|&m| v > m) {
-                    fail(6, format!("Value must be less than or equal to {max}."));
+                if high {
+                    let max = fields::format(ty, limits.max.unwrap_or(0.0));
+                    fail(6, if is_date { format!("Value must be {max} or earlier.") } else { format!("Value must be less than or equal to {max}.") });
                 }
-                if e.attr("step") != Some("any") {
-                    let step = number("step").filter(|s| *s > 0.0).unwrap_or(1.0);
-                    let base = min.or(number("value")).unwrap_or(0.0);
-                    let k = (v - base) / step;
-                    if (k - k.round()).abs() > 1e-7 {
-                        fail(7, "Please enter a valid value.".into());
-                    }
-                }
-            } else if matches!(ty, "date" | "month" | "week" | "time" | "datetime-local") {
-                // These formats sort as text.
-                if let Some(min) = e.attr("min").filter(|m| value.as_str() < *m) {
-                    fail(5, format!("Value must be {min} or later."));
-                }
-                if let Some(max) = e.attr("max").filter(|m| !m.is_empty() && value.as_str() > *m) {
-                    fail(6, format!("Value must be {max} or earlier."));
+                if !limits.is_step(v) {
+                    fail(7, "Please enter a valid value.".into());
                 }
             }
             if e.is("input") {
@@ -312,7 +321,8 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
     }
     if let Some(p) = pattern
         && let Ok(re) = regexp(ctx, &p)
-        && ctx.invoke(&re, "test", &[js_str(&value)]).is_ok_and(|v| !v.truthy())
+        && let parts = if several { value.split(',').map(str::trim).collect() } else { vec![&*value] }
+        && parts.iter().any(|v| ctx.invoke(&re, "test", &[js_str(v)]).is_ok_and(|v| !v.truthy()))
     {
         if out.is_empty() {
             message = "Please match the requested format.".into();
@@ -327,6 +337,8 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
 }
 fn regexp(ctx: &mut Context, pattern: &str) -> R {
     let c = ctx.intr(nw_js::I::RegExp);
+    // It has to be valid without the group, too.
+    ctx.construct(&c, &[js_str(pattern), js_str("v")], None)?;
     ctx.construct(&c, &[js_str(&format!("^(?:{pattern})$")), js_str("v")], None)
 }
 
@@ -366,7 +378,7 @@ fn validation(ctx: &mut Context, protos: &[Object]) {
                 }),
                 ("validity", |ctx, this, _| {
                     let h = this_element(ctx, this)?;
-                    let failed = if will_validate(&h.s.doc(), h.id) { check(ctx, &h.s, h.id).0 } else { vec![] };
+                    let failed = check(ctx, &h.s, h.id).0;
                     let o = ctx.new_object_with_proto(Some(h.s.proto("ValidityState")));
                     for (i, name) in VALIDITY.iter().enumerate() {
                         ctx.def(&o, *name, failed.contains(&i), nw_js::ALL);
@@ -432,14 +444,12 @@ pub fn entries(s: &Shared, form: NodeId, submitter: Option<NodeId>) -> Vec<(Stri
         }
         let Some(name) = name else { continue };
         if e.is("select") {
-            let selected: Vec<_> = if e.has_attr("multiple") {
-                doc.options(c).into_iter().filter(|&o| doc.element(o).unwrap().state().contains(ElementState::CHECKED)).collect()
-            } else {
-                doc.selected_option(c).into_iter().collect()
-            };
-            out.extend(selected.into_iter().filter(|&o| !doc.is_disabled(o)).map(|o| (name.to_owned(), doc.value(o))));
+            out.extend(doc.selected_options(c).into_iter().filter(|&o| !doc.is_disabled(o)).map(|o| (name.to_owned(), doc.value(o))));
         } else {
             out.push((name.to_owned(), s.value(c)));
+            if let Some(name) = e.attr("dirname").filter(|n| !n.is_empty() && (e.is("textarea") || has_selection(e) || matches!(ty, "email" | "hidden"))) {
+                out.push((name.to_owned(), if doc.is_rtl(c) { "rtl" } else { "ltr" }.to_owned()));
+            }
         }
     }
     out
@@ -482,18 +492,29 @@ fn post(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeI
 }
 /// Validates, fires `submit` and submits. `submitter` is the button used, if any.
 pub fn request_submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) {
+    let o = s.wrap(form);
+    let submitting = |on: bool| std::mem::replace(&mut o.host::<NodeHost>().expect("a form is a node").extra().submitting, on);
+    // Its own listeners asked for it again.
+    if submitting(true) {
+        return;
+    }
+    let sent = s.doc().is_connected(form) && may_submit(ctx, s, form, submitter);
+    submitting(false);
+    if sent && s.doc().get(form).is_some_and(|_| s.doc().is_connected(form)) {
+        submit(ctx, s, form, submitter);
+    }
+}
+fn may_submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) -> bool {
     let validate = s.attr(form, "novalidate").is_none() && submitter.is_none_or(|b| s.attr(b, "formnovalidate").is_none());
     if validate {
         let invalid = invalid_controls(ctx, s, form);
         if !invalid.is_empty() {
             report(ctx, s, &invalid);
-            return;
+            return false;
         }
     }
     let by = node_value(s, submitter);
-    if fire(ctx, &s.wrap(form), "SubmitEvent", "submit", CANCELABLE, &[("submitter", by)]) && s.doc().get(form).is_some() {
-        submit(ctx, s, form, submitter);
-    }
+    fire(ctx, &s.wrap(form), "SubmitEvent", "submit", CANCELABLE, &[("submitter", by)])
 }
 /// Submits without an event, as `form.submit()` does.
 fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) {
@@ -523,7 +544,8 @@ fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<Nod
         url = format!("{base}?{}", urlencode(&entries(s, form, submitter)));
         None
     };
-    s.navigate(&crate::Navigation { url, target: setting("target"), post });
+    let target = s.target_of([submitter.and_then(|b| s.attr(b, "formtarget")), s.attr(form, "target")]);
+    s.submit_later(ctx, crate::Navigation { url, target, post });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -531,7 +553,18 @@ fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<Nod
 
 fn get_value(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    Ok(js_str(&h.s.value(h.id)))
+    Ok(js_str(&current_value(ctx, h)?))
+}
+fn current_value(ctx: &mut Context, h: &NodeHost) -> JsResult<String> {
+    let is_file = h.s.doc().element(h.id).is_some_and(|e| e.is("input") && control_type(e) == "file");
+    if is_file {
+        // All a page learns about the place of a file.
+        let files = crate::desktop::files(ctx, h)?;
+        let Some(first) = ctx.get(&files, 0u32)?.as_object().cloned() else { return Ok(String::new()) };
+        let name = ctx.get(&first, "name")?;
+        return Ok(format!("C:\\fakepath\\{}", string(ctx, &name)?));
+    }
+    Ok(h.s.value(h.id))
 }
 fn set_value(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
@@ -554,8 +587,18 @@ fn get_form(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let form = h.s.doc().form_owner(h.id);
     Ok(node_value(&h.s, form))
 }
+fn form_of(ctx: &mut Context, this: &Value, control: fn(&Document, NodeId) -> Option<NodeId>) -> R {
+    let h = this_element(ctx, this)?;
+    let doc = h.s.doc();
+    let form = control(&doc, h.id).and_then(|c| doc.form_owner(c));
+    drop(doc);
+    Ok(node_value(&h.s, form))
+}
 fn get_labels(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
+    if control_type(h.s.doc().element(h.id).unwrap()) == "hidden" {
+        return Ok(Value::Null);
+    }
     Ok(collection::live(&h.s, this, Query::Labels).into())
 }
 fn get_state(ctx: &mut Context, this: &Value, bit: ElementState) -> R {
@@ -586,6 +629,11 @@ fn set_selection(ctx: &mut Context, h: &NodeHost, start: u32, end: u32, dir: Sel
     h.s.doc_mut().set_selection(h.id, start.min(end), end, dir);
     if selection(h) != Some(old) {
         h.s.selection_changed(ctx, Some(h.id));
+        let o = h.s.wrap(h.id);
+        nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| {
+            fire(ctx, &o, "Event", "select", BUBBLE, &[]);
+            Ok(())
+        });
     }
     Ok(())
 }
@@ -599,57 +647,65 @@ fn direction(name: &str) -> SelectionDirection {
 
 fn step(ctx: &mut Context, this: &Value, args: &[Value], sign: f64) -> R {
     let h = this_element(ctx, this)?;
-    let n = if args.at(0).is_undefined() { 1.0 } else { num(ctx, &args[0])? };
+    let n = if args.at(0).is_undefined() { 1.0 } else { num(ctx, &args[0])?.trunc() };
+    if numeric_type(ctx, h)?.step.is_none() {
+        return Err(exception(ctx, "InvalidStateError", "This form element does not have an allowed value step."));
+    }
     crate::input::step_number(ctx, &h.s, h.id, n * sign);
     Ok(U)
 }
-/// Days since 1970 of a `yyyy-mm-dd` date.
-fn days(date: &str) -> Option<i64> {
-    let mut p = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
-    let (y, m, d) = (p.next()??, p.next()??, p.next()??);
-    let (y, m) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
-    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-    Some(era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * m + 2) / 5 + d - 1 - 719_468)
+/// The limits of an input whose values are numbers; an error for the others.
+fn numeric_type(ctx: &mut Context, h: &NodeHost) -> JsResult<fields::Limits> {
+    let limits = fields::limits(h.s.doc().element(h.id).unwrap());
+    if fields::is_numeric(limits.ty) { Ok(limits) } else { Err(exception(ctx, "InvalidStateError", "This input element does not support Number values.")) }
 }
-/// Milliseconds since 1970 of a `time` value.
-fn millis(time: &str) -> Option<f64> {
-    let mut p = time.splitn(3, ':');
-    let (h, m) = (p.next()?.parse::<f64>().ok()?, p.next()?.parse::<f64>().ok()?);
-    let s = p.next().map_or(Some(0.0), |s| s.parse::<f64>().ok())?;
-    Some((h * 3600.0 + m * 60.0 + s) * 1000.0)
+/// Whether the type has a `valueAsDate`.
+fn has_date(ty: &str) -> bool {
+    fields::is_date(ty) && ty != "datetime-local"
 }
 fn value_as_number(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    let v = h.s.value(h.id);
-    let n = match control_type(h.s.doc().element(h.id).unwrap()) {
-        "number" | "range" => v.parse().ok(),
-        "date" => days(&v).map(|d| d as f64 * 864e5),
-        "datetime-local" => v.split_once(['T', ' ']).and_then(|(d, t)| Some(days(d)? as f64 * 864e5 + millis(t)?)),
-        "time" => millis(&v),
-        _ => None,
-    };
+    let ty = control_type(h.s.doc().element(h.id).unwrap());
+    let n = if fields::is_numeric(ty) { fields::parse(ty, &h.s.value(h.id)) } else { None };
     Ok(n.unwrap_or(f64::NAN).into())
 }
 fn set_value_as_number(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     let n = ctx.to_number(args.at(0))?;
+    if n.is_infinite() {
+        return Err(ctx.type_error("The value provided is infinite."));
+    }
+    let ty = numeric_type(ctx, h)?.ty;
+    h.s.set_value(ctx, h.id, fields::format(ty, n))?;
+    Ok(U)
+}
+fn value_as_date(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+    let h = this_element(ctx, this)?;
     let ty = control_type(h.s.doc().element(h.id).unwrap());
-    let text = if n.is_nan() {
-        String::new()
-    } else if matches!(ty, "number" | "range") {
-        nw_js::convert::number_to_string(n)
+    match fields::parse(ty, &h.s.value(h.id)).filter(|_| has_date(ty)) {
+        // Months are counted, dates are not.
+        Some(n) if ty == "month" => date_object(ctx, fields::parse("date", &format!("{}-01", fields::format(ty, n))).unwrap_or(f64::NAN)),
+        Some(n) => date_object(ctx, n),
+        None => Ok(Value::Null),
+    }
+}
+fn set_value_as_date(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_element(ctx, this)?;
+    let ty = control_type(h.s.doc().element(h.id).unwrap());
+    if !has_date(ty) {
+        return Err(exception(ctx, "InvalidStateError", "This input element does not support Date values."));
+    }
+    let n = if args.at(0).is_null() {
+        f64::NAN
+    } else if args.at(0).as_object().is_some_and(|o| o.class_name() == "Date") {
+        num(ctx, args.at(0))?
     } else {
-        let date = date_object(ctx, n)?;
-        let iso = ctx.invoke(&date, "toISOString", &[])?;
-        let iso = string(ctx, &iso)?;
-        match ty {
-            "date" => iso[..10].to_owned(),
-            "time" => iso[11..16].to_owned(),
-            "datetime-local" => iso[..16].to_owned(),
-            "month" => iso[..7].to_owned(),
-            _ => return Err(exception(ctx, "InvalidStateError", "This input element does not support Number values.")),
-        }
+        return Err(ctx.type_error("The provided value is not a Date."));
     };
+    let mut text = fields::format(if ty == "month" { "date" } else { ty }, if ty == "time" { n.rem_euclid(864e5) } else { n });
+    if ty == "month" {
+        text.truncate(text.rfind('-').unwrap_or(0));
+    }
     h.s.set_value(ctx, h.id, text)?;
     Ok(U)
 }
@@ -664,18 +720,17 @@ fn date_object(ctx: &mut Context, n: f64) -> R {
 fn selected_index(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     let doc = h.s.doc();
-    let i = if doc.element(h.id).unwrap().has_attr("multiple") {
-        doc.options(h.id).iter().position(|&o| doc.element(o).unwrap().state().contains(ElementState::CHECKED))
-    } else {
-        let selected = doc.selected_option(h.id);
-        doc.options(h.id).iter().position(|&o| Some(o) == selected)
-    };
+    let i = doc.selected_option(h.id).and_then(|s| doc.options(h.id).iter().position(|&o| o == s));
     Ok(i.map_or(Value::Int(-1), Value::from))
 }
 fn options(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    let list = h.extra().options.clone();
-    Ok(list.unwrap_or_else(|| h.extra().options.insert(collection::live(&h.s, this, Query::Options)).clone()).into())
+    Ok(own_list(h, this, Query::Options))
+}
+/// The one list object that an element always returns for its options or controls.
+fn own_list(h: &NodeHost, this: &Value, query: Query) -> Value {
+    let list = h.extra().list.clone();
+    list.unwrap_or_else(|| h.extra().list.insert(collection::live(&h.s, this, query)).clone()).into()
 }
 fn select_add(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
@@ -731,6 +786,13 @@ fn keyword(ctx: &mut Context, this: &Value, name: &str, known: &[&'static str]) 
     let h = this_element(ctx, this)?;
     let v = h.s.attr(h.id, name).unwrap_or_default();
     Ok(js_str(known.iter().copied().find(|k| k.eq_ignore_ascii_case(&v)).unwrap_or(known[0])))
+}
+
+/// Where a form or button sends to; the page itself if it does not say.
+fn target_url(ctx: &mut Context, this: &Value, attr: &str) -> R {
+    let h = this_element(ctx, this)?;
+    let url = h.s.attr(h.id, attr).filter(|u| !u.is_empty());
+    Ok(js_str(&url.map_or_else(|| h.s.location.href(), |u| h.s.resolve_at(h.id, &u))))
 }
 
 fn progress_value(h: &NodeHost) -> (Option<f64>, f64) {
@@ -812,9 +874,13 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     for p in [&textarea, &select, &fieldset, &output] {
         getters(ctx, p, &[("type", get_type)]);
     }
-    for p in [&input, &textarea, &select, &button, &output, &fieldset, &label, &option, &s.proto("HTMLLegendElement"), &s.proto("HTMLObjectElement")] {
+    for p in [&input, &textarea, &select, &button, &output, &fieldset, &s.proto("HTMLObjectElement")] {
         getters(ctx, p, &[("form", get_form)]);
     }
+    // These belong to the form of another element.
+    getters(ctx, &label, &[("form", |ctx, this, _| form_of(ctx, this, labeled_control))]);
+    getters(ctx, &option, &[("form", |ctx, this, _| form_of(ctx, this, owner_select))]);
+    getters(ctx, &s.proto("HTMLLegendElement"), &[("form", |ctx, this, _| form_of(ctx, this, |doc, id| doc.parent(id).filter(|&p| doc.element(p).is_some_and(|e| e.is("fieldset")))))]);
     for p in [&input, &textarea, &select, &button, &output, &s.proto("HTMLProgressElement"), &s.proto("HTMLMeterElement")] {
         getters(ctx, p, &[("labels", get_labels)]);
     }
@@ -831,17 +897,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 Ok(U)
             }),
             ("valueAsNumber", value_as_number, set_value_as_number),
-            (
-                "valueAsDate",
-                |ctx, this, _| {
-                    let n = value_as_number(ctx, this, &[])?;
-                    if n.as_f64().is_none_or(f64::is_nan) { Ok(Value::Null) } else { date_object(ctx, n.as_f64().unwrap()) }
-                },
-                |ctx, this, args| {
-                    let n = if args.at(0).is_null() { f64::NAN.into() } else { args.at(0).clone() };
-                    set_value_as_number(ctx, this, &[n])
-                },
-            ),
+            ("valueAsDate", value_as_date, set_value_as_date),
         ],
     );
     getters(
@@ -851,7 +907,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("list", |ctx, this, _| {
                 let h = this_element(ctx, this)?;
                 let list = h.s.attr(h.id, "list").and_then(|l| h.s.doc().element_by_id_near(h.id, &l));
-                Ok(node_value(&h.s, list))
+                Ok(node_value(&h.s, list.filter(|&l| h.s.doc().element(l).is_some_and(|e| e.is("datalist")))))
             }),
         ],
     );
@@ -943,7 +999,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                     let h = this_element(ctx, this)?;
                     if selection(h).is_some() {
                         set_selection(ctx, h, 0, u32::MAX, SelectionDirection::None)?;
-                        fire(ctx, this.as_object().unwrap(), "Event", "select", BUBBLE, &[]);
                     }
                     Ok(U)
                 }),
@@ -1097,7 +1152,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 "label",
                 |ctx, this, _| {
                     let h = this_element(ctx, this)?;
-                    match h.s.attr(h.id, "label").filter(|l| !l.is_empty()) {
+                    match h.s.attr(h.id, "label") {
                         Some(l) => Ok(js_str(&l)),
                         None => ctx.get_v(this, "text"),
                     }
@@ -1114,10 +1169,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 |ctx, this, _| {
                     let h = this_element(ctx, this)?;
                     let doc = h.s.doc();
-                    if doc.element(h.id).unwrap().state().contains(ElementState::CHECKED) {
-                        return Ok(true.into());
-                    }
-                    Ok(owner_select(&doc, h.id).is_some_and(|s| doc.selected_option(s) == Some(h.id)).into())
+                    let checked = || doc.element(h.id).unwrap().state().contains(ElementState::CHECKED);
+                    Ok(owner_select(&doc, h.id).map_or_else(checked, |s| doc.selected_options(s).contains(&h.id)).into())
                 },
                 |ctx, this, args| {
                     let h = this_element(ctx, this)?;
@@ -1152,27 +1205,18 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     ctx.def(&ctor, nw_js::K::prototype, &option, 0);
     ctx.def(&ctx.global(), "Option", ctor, nw_js::HIDDEN);
 
+    for p in ["HTMLButtonElement", "HTMLInputElement"].map(|c| s.proto(c)) {
+        let set: nw_js::function::NativeFn = |ctx, this, args| crate::element::set_from(ctx, this, args, "formaction");
+        accessors(ctx, &p, &[("formAction", |ctx, this, _| target_url(ctx, this, "formaction"), set)]);
+    }
     for p in [&form, &fieldset] {
-        getters(ctx, p, &[("elements", |ctx, this, _| Ok(collection::live(&this_element(ctx, this)?.s, this, Query::Controls).into()))]);
+        getters(ctx, p, &[("elements", |ctx, this, _| Ok(own_list(this_element(ctx, this)?, this, Query::Controls)))]);
     }
     accessors(
         ctx,
         &form,
         &[
-            (
-                "action",
-                |ctx, this, _| {
-                    let h = this_element(ctx, this)?;
-                    let action = h.s.attr(h.id, "action").unwrap_or_default();
-                    Ok(js_str(&h.s.resolve_url(&action)))
-                },
-                |ctx, this, args| {
-                    let v = string(ctx, args.at(0))?;
-                    let h = this_element(ctx, this)?;
-                    h.s.set_attr(ctx, h.id, "action", Some(&v));
-                    Ok(U)
-                },
-            ),
+            ("action", |ctx, this, _| target_url(ctx, this, "action"), |ctx, this, args| crate::element::set_from(ctx, this, args, "action")),
             ("method", |ctx, this, _| keyword(ctx, this, "method", &["get", "post", "dialog"]), |ctx, this, args| {
                 let v = string(ctx, args.at(0))?;
                 let h = this_element(ctx, this)?;
@@ -1201,6 +1245,10 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("requestSubmit", 0, |ctx, this, args| {
                 let h = this_element(ctx, this)?;
                 let by = opt_node_arg(ctx, args, 0)?;
+                let submits = |b: NodeId| h.s.doc().element(b).is_some_and(|e| matches!(control_type(e), "submit" | "image"));
+                if by.is_some_and(|b| !submits(b)) {
+                    return Err(ctx.type_error("The specified element is not a submit button."));
+                }
                 if by.is_some_and(|b| h.s.doc().form_owner(b) != Some(h.id)) {
                     return Err(exception(ctx, "NotFoundError", "The specified element is not owned by this form element."));
                 }
@@ -1237,16 +1285,44 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     accessors(
         ctx,
         &output,
-        &[(
-            "value",
-            |ctx, this, _| ctx.get_v(this, "textContent"),
-            |ctx, this, args| {
-                let v = string(ctx, args.at(0))?;
-                let h = this_element(ctx, this)?;
-                h.s.set_text_content(ctx, h.id, &v);
-                Ok(U)
-            },
-        )],
+        &[
+            (
+                "value",
+                |ctx, this, _| ctx.get_v(this, "textContent"),
+                |ctx, this, args| {
+                    let v = string(ctx, args.at(0))?;
+                    let h = this_element(ctx, this)?;
+                    let text = h.s.doc().text_content(h.id);
+                    h.extra().default_value.get_or_insert(text);
+                    h.s.set_text_content(ctx, h.id, &v);
+                    Ok(U)
+                },
+            ),
+            (
+                "defaultValue",
+                |ctx, this, _| {
+                    let h = this_element(ctx, this)?;
+                    let own = h.extra().default_value.clone();
+                    Ok(js_str(&own.unwrap_or_else(|| h.s.doc().text_content(h.id))))
+                },
+                |ctx, this, args| {
+                    let v = string(ctx, args.at(0))?;
+                    let h = this_element(ctx, this)?;
+                    if h.extra().default_value.is_some() {
+                        h.extra().default_value = Some(v);
+                    } else {
+                        h.s.set_text_content(ctx, h.id, &v);
+                    }
+                    Ok(U)
+                },
+            ),
+            ("htmlFor", |ctx, this, _| crate::element::token_list(ctx, this, "for"), |ctx, this, args| crate::element::set_from(ctx, this, args, "for")),
+        ],
+    );
+    getters(
+        ctx,
+        &s.proto("HTMLDataListElement"),
+        &[("options", |ctx, this, _| Ok(collection::live(&this_element(ctx, this)?.s, this, Query::Options).into()))],
     );
     let progress = s.proto("HTMLProgressElement");
     crate::reflect::define(ctx, &progress, "f:max~1");

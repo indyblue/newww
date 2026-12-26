@@ -10,9 +10,17 @@ Waiting is waste. Match the size of the check to the size of the change.
 - Parallel workers each set `CARGO_TARGET_DIR=target-<worker>`.
 - If edit-to-result exceeds 10s twice in a row, fix the loop before continuing.
 
+## Safety
+
+- Scripts start with `set -euo pipefail`.
+- `rm -r`, `cp -r` and `kill` only take literal or just checked paths in your own worktree, and PIDs you started.
+- Apps and packages from elsewhere run in `bwrap`, without the user's files. Read nothing in `/tmp` that you did not make.
+- At most 6 GB of build output per worker.
+
 ## Budgets (default Linux build, recorded at checkpoints)
 
-- Clean dev build: 60s. Crate downloads: 25 MB.
+- Clean dev build: 60s. Clean release build: 90s. Crate downloads: 25 MB.
+- Start-up in million instructions, at most 5% above what `crates/shell/tests/startup.rs` records: `cargo test --release -p newww --test startup -- --ignored --nocapture`. Record new numbers when they improve.
 
 ## Dependencies
 
@@ -27,6 +35,7 @@ Waiting is waste. Match the size of the check to the size of the change.
 ## Code
 
 - The JS engine and the renderer must not depend on each other.
+- Clean code first. If something needs a convoluted solution, propose it with its gain and cost instead of merging it.
 - Avoid `unsafe`. Where unavoidable, comment why and list it in the README.
 - `refs/` is gitignored reference material. The build must not need it.
 - Commit only paths you own. Never push.

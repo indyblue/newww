@@ -324,6 +324,7 @@ impl<'a> Painter<'a> {
             return;
         }
         if self.point(state).is_some_and(|(x, y)| shape.contains(x, y))
+            && !self.doc.flat_ancestors(b.node).any(|n| self.doc.attr(n, "inert").is_some())
             && let Some(p) = &mut self.probe
         {
             p.hit = Some((id, text, None));
@@ -1318,11 +1319,13 @@ impl<'a> Painter<'a> {
             && let Some(marks) = self.marked.get(&b.node)
         {
             for &(a, z, i) in marks {
-                if let Some(r) = part(a, z) {
+                if let Some(mut r) = part(a, z) {
                     let (fg, bg) = match self.opts.highlights[i].1 {
                         Mark::Colors(fg, bg) => (fg, bg),
                         Mark::Styled(which) => {
                             let Some(s) = el.and_then(|e| self.styles.pseudo_style(e, which)) else { continue };
+                            // As high as the text, not the line.
+                            (r.y, r.h) = (y - f.base + f.y, f.h);
                             let mut list = Vec::new();
                             self.decoration(&s, style.font.size, &mut list);
                             lines.push((r, list));
@@ -1368,13 +1371,24 @@ impl<'a> Painter<'a> {
                     self.list.text(run.clone(), x, y, br);
                 }
             }
-            if fill.a > 0 {
-                self.list.text(run.clone(), x, y, fill);
+            // The color of highlighted text replaces that of the text: from where to where which one goes.
+            let k = self.scale;
+            let snap = |x: f32| (x * k).round() / k;
+            let mut parts = vec![(x - 1e5, x + 1e5, fill)];
+            for (r, fg) in &picked {
+                let (a, z) = (snap(r.x), snap(r.x + r.w));
+                parts = parts.iter().flat_map(|&(from, to, c)| [(from, to.min(a), c), (from.max(z), to, c)]).filter(|p| p.0 < p.1).collect();
+                parts.push((a, z, *fg));
             }
-            for (r, fg) in picked {
-                self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(r)));
-                self.list.text(run.clone(), x, y, fg);
-                self.list.push(Cmd::PopClip);
+            for (from, to, color) in parts.into_iter().filter(|p| p.2.a > 0) {
+                if picked.is_empty() {
+                    self.list.text(run.clone(), x, y, color);
+                } else {
+                    let clip = Rect { x: from, y: line.y - line.h, w: to - from, h: 3.0 * line.h };
+                    self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(clip)));
+                    self.list.text(run.clone(), x, y, color);
+                    self.list.push(Cmd::PopClip);
+                }
             }
             let sw = style.text.stroke_width;
             if sw > 0.0 {
@@ -1554,6 +1568,10 @@ pub(crate) fn text_node(b: &LBox) -> Option<NodeId> {
     matches!(b.part, Part::Main | Part::Value).then_some(b.node)
 }
 
+/// The filters of a canvas, whose font has the size `em`. `url(#…)` finds nothing.
+pub fn parse_filter(css: &str, em: f32) -> Option<Vec<gfx::Filter>> {
+    Some(filters(&ComputedStyle::initial(), &nw_dom::effects::parse_filter(css, em)?, |_| None))
+}
 /// `find` looks for `url(#…)`.
 pub(crate) fn filters(style: &ComputedStyle, f: &[FilterOp], find: impl Fn(&str) -> Option<gfx::Filter>) -> Vec<gfx::Filter> {
     use gfx::Filter as F;

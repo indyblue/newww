@@ -105,6 +105,14 @@ const tests = {
     win.destroy();
     await closed;
   },
+  async 'the language of the system'() { // js.rs sets it
+    const used = () => new Intl.NumberFormat().resolvedOptions().locale;
+    assert.deepStrictEqual([app.getLocale(), app.getLocaleCountryCode(), used()], ['en-GB', 'GB', 'en-GB']);
+    const win = new BrowserWindow({ show: false });
+    await win.loadURL('about:blank');
+    assert.deepStrictEqual(await win.webContents.executeJavaScript(`[navigator.language, ...navigator.languages, (${used})()]`), ['en-GB', 'en-GB', 'en-GB']);
+    win.destroy();
+  },
   async 'handlers for files, and older forms'() {
     write('real.html', '<title>real</title><script src="more.js"></script>');
     write('more.js', 'document.title += "?"');

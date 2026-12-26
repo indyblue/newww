@@ -556,6 +556,9 @@ fn highlights() {
     let rgb = |c: Color| u32::from_le_bytes([c.r, c.g, c.b, 255]);
     assert_eq!([0.5, 1.9, 2.5, 4.5, 5.5, 6.5, 7.5, 11.5, 13.5].map(at), [Color::WHITE, Color::WHITE, yellow, yellow, Color::BLACK, Color::BLACK, yellow, yellow, Color::WHITE].map(rgb));
     assert!(c.data.contains(&rgb(green)) || c.data.iter().any(|p| p.to_le_bytes()[1] > 90 && p.to_le_bytes()[0] == 0));
+    // Nothing is left of the text's own color.
+    let all = PaintOptions { highlights: vec![(range((t[0], 0), (t[2], 5)), Mark::Colors(Some(Color::WHITE), Color::WHITE))], ..Default::default() };
+    assert!(p.draw(&all).data.iter().all(|&p| p == rgb(Color::WHITE)));
 }
 
 #[test]

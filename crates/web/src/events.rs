@@ -318,7 +318,7 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
     match (name.as_str(), ty) {
         ("a" | "area", _) => {
             let href = s.attr(id, "href").unwrap_or_default();
-            let target = s.attr(id, "target").unwrap_or_default();
+            let target = s.target_of([s.attr(id, "target"), None]);
             if let Some(filename) = s.attr(id, "download") {
                 let url = s.resolve_url(&href);
                 let content = nw_node::blob_urls::get(&url);
@@ -374,7 +374,8 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
                 if s.can_focus(c) {
                     s.set_focus(ctx, Some(c), false);
                 }
-                crate::input::synthetic_click(ctx, s, c);
+                let untrusted = event.host::<Event>().is_some_and(|e| !e.trusted.get());
+                crate::input::click(ctx, s, c, untrusted);
             }
         }
         ("summary", _) => {
@@ -382,9 +383,6 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
             if let Some(d) = details {
                 let open = s.attr(d, "open").is_some();
                 s.set_attr(ctx, d, "open", (!open).then_some(""));
-                let state = |open: bool| js_str(if open { "open" } else { "closed" });
-                let o = s.wrap(d);
-                events::fire(ctx, &o, "ToggleEvent", "toggle", EventInit::default(), &[("oldState", state(open)), ("newState", state(!open))]);
             }
         }
         _ => {}
@@ -392,10 +390,10 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
 }
 fn is_interactive(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| {
-        matches!(&**e.local_name(), "button" | "select" | "textarea" | "iframe")
+        matches!(&**e.local_name(), "button" | "select" | "textarea" | "iframe" | "details" | "embed" | "label")
             || e.is("a") && e.has_attr("href")
+            || (e.is("audio") || e.is("video")) && e.has_attr("controls")
             || e.is("input") && control_type(e) != "hidden"
-            || e.has_attr("tabindex")
     })
 }
 
@@ -411,6 +409,12 @@ impl Shared {
         if self.attr(id, "open").is_none() {
             return;
         }
+        self.before_toggle(ctx, id, false);
+        if self.attr(id, "open").is_none() {
+            return;
+        }
+        self.toggled(ctx, id, false);
+        let was_modal = self.doc().element(id).is_some_and(|e| e.state().contains(ElementState::MODAL));
         self.set_attr(ctx, id, "open", None);
         self.doc_mut().set_state(id, ElementState::MODAL, false);
         let o = self.wrap(id);
@@ -420,8 +424,13 @@ impl Shared {
         let mut dialogs = self.dialogs.borrow_mut();
         let back = dialogs.iter().rposition(|d| d.0 == id).and_then(|i| dialogs.remove(i).1);
         drop(dialogs);
-        if let Some(back) = back.filter(|&b| self.doc().get(b).is_some_and(|n| n.flags().contains(nw_dom::NodeFlags::CONNECTED))) {
-            self.set_focus(ctx, Some(back), false);
+        let (back, inside) = {
+            let doc = self.doc();
+            let back = back.filter(|&b| doc.get(b).is_some() && doc.is_connected(b));
+            (back, doc.focused().is_some_and(|f| doc.composed_ancestors(f).any(|n| n == id)))
+        };
+        if inside || was_modal && back.is_some() {
+            self.set_focus(ctx, back, false);
         }
         nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| {
             events::fire(ctx, &o, "Event", "close", EventInit::default(), &[]);
@@ -435,9 +444,9 @@ impl Shared {
         let target = {
             let all = self.doc().flat_descendants(id);
             let auto = all.iter().find(|&&n| self.attr(n, "autofocus").is_some() && self.can_focus(n));
-            auto.or_else(|| all.iter().find(|&&n| self.can_focus(n))).copied()
+            auto.or_else(|| all.iter().find(|&&n| self.can_focus(n))).copied().filter(|_| self.attr(id, "autofocus").is_none())
         };
-        self.set_focus(ctx, target, target.is_some());
+        self.set_focus(ctx, Some(target.unwrap_or(id)), target.is_some());
     }
     /// The topmost modal dialog, which makes everything outside inert.
     pub fn modal(&self) -> Option<NodeId> {

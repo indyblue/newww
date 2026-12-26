@@ -1,6 +1,7 @@
 //! WeakMap, WeakSet, WeakRef and FinalizationRegistry.
 
 use super::collections::{add_entries, adder, callable};
+use crate::context::SymbolRegistry;
 use crate::heap::{self, Tracer, WeakKey};
 use crate::*;
 use std::cell::{Cell, RefCell};
@@ -218,8 +219,8 @@ fn weak_ref_deref(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Valu
 
 struct RegistryData {
     cleanup: Object,
-    /// Context it was made in, by its symbols. Others on the same thread share the heap.
-    owner: Weak<[Atom]>,
+    /// Context it was made in, by its symbol registry. Others on the same thread share the heap.
+    owner: Weak<SymbolRegistry>,
     /// Unregister tokens of symbol targets, which are never finalized.
     symbols: RefCell<Vec<WeakKey>>,
 }
@@ -241,7 +242,7 @@ fn registry_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsRe
     };
     callable(ctx, args.at(0))?;
     let proto = ctx.proto_from_ctor(nt, I::FinalizationRegistryP)?;
-    let data = RegistryData { cleanup: cleanup.clone(), owner: Rc::downgrade(&ctx.symbols), symbols: RefCell::default() };
+    let data = RegistryData { cleanup: cleanup.clone(), owner: Rc::downgrade(&ctx.symbol_registry), symbols: RefCell::default() };
     Ok(ctx.new_host(data, proto).into())
 }
 fn this_registry<'a>(ctx: &mut Context, this: &'a Value) -> JsResult<(&'a Object, &'a RegistryData)> {
@@ -285,7 +286,7 @@ fn registry_unregister(ctx: &mut Context, this: &Value, args: &[Value]) -> JsRes
 
 /// Whether `ctx` runs the callbacks of this registry, or nobody does any more.
 pub(crate) fn runs_finalizers(ctx: &Context, registry: &Object) -> bool {
-    registry.host::<RegistryData>().is_none_or(|r| r.owner.upgrade().is_none_or(|o| Rc::ptr_eq(&o, &ctx.symbols)))
+    registry.host::<RegistryData>().is_none_or(|r| r.owner.upgrade().is_none_or(|o| Rc::ptr_eq(&o, &ctx.symbol_registry)))
 }
 /// Calls the cleanup function for one dead target.
 pub(crate) fn run_finalizer(ctx: &mut Context, registry: &Object, held: Value) -> JsResult<()> {

@@ -10,10 +10,11 @@ use nw_dom::{Document, MediaContext, NodeId, PseudoElement, StyleEngine};
 use nw_gfx::{DisplayList, PageBreaks, Rect};
 use nw_layout::PaintOptions;
 use nw_js::{Args, Context, Host, Object, Value};
-use nw_node::event_loop::{EventLoop, report_uncaught};
+use nw_node::event_loop::{EventLoop, enter};
 use nw_node::events::{EventInit, fire, has_listeners};
 pub use nw_layout::Used;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -158,6 +159,8 @@ pub struct State {
     pub screen_position: Cell<(f64, f64)>,
     pub screen_size: Cell<(f64, f64)>,
     callbacks: RefCell<Vec<(u32, Value)>>,
+    /// Those of this frame that are still to run.
+    running: RefCell<VecDeque<(u32, Value)>>,
     next_id: Cell<u32>,
     queries: RefCell<Vec<Object>>,
     /// Nodes that scrolled since the last frame.
@@ -181,6 +184,7 @@ impl State {
             screen_position: Cell::default(),
             screen_size: Cell::new((1920.0, 1080.0)),
             callbacks: RefCell::default(),
+            running: RefCell::default(),
             next_id: Cell::new(1),
             queries: RefCell::default(),
             scrolled: RefCell::default(),
@@ -236,7 +240,11 @@ impl Shared {
     pub fn update_layout(&self) {
         let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
-        if self.view.stale.replace(false) || styles.needs_update(&doc) || doc.needs_relayout() {
+        if self.view.stale.replace(false) {
+            let root = doc.root();
+            doc.mark_layout_dirty(root);
+        }
+        if styles.needs_update(&doc) || doc.needs_relayout() {
             let mut layout = self.view.layout.borrow_mut();
             self.view.epoch.set(self.view.epoch.get() + 1);
             layout.update(&mut doc, &mut styles, &media);
@@ -448,9 +456,26 @@ impl Shared {
 // Frames
 
 impl Shared {
-    /// Everything that happens once per frame before painting. `now` is in milliseconds on the
-    /// clock of `performance.now()`.
-    pub fn frame(self: &Rc<Self>, ctx: &mut Context, now: f64) {
+    /// Everything that happens once per frame before painting.
+    pub fn frame(self: &Rc<Self>, ctx: &mut Context) {
+        let now = nw_node::events::now(ctx);
+        enter(ctx, |ctx| {
+            self.before_callbacks(ctx, now);
+            Ok(())
+        });
+        let g = Value::from(&ctx.global());
+        self.view.running.replace(self.view.callbacks.take().into());
+        loop {
+            let next = self.view.running.borrow_mut().pop_front();
+            let Some((_, f)) = next else { break };
+            enter(ctx, |ctx| ctx.call(&f, &g, &[now.into()]));
+        }
+        enter(ctx, |ctx| {
+            self.after_callbacks(ctx, now);
+            Ok(())
+        });
+    }
+    fn before_callbacks(self: &Rc<Self>, ctx: &mut Context, now: f64) {
         let g = ctx.global();
         if self.view.resized.take() {
             fire(ctx, &g, "UIEvent", "resize", EventInit::default(), &[("view", (&g).into())]);
@@ -472,16 +497,8 @@ impl Shared {
         self.media_changed(ctx);
         self.animation_events(ctx, now);
         self.animate(ctx, now);
-        let callbacks = self.view.callbacks.take();
-        for (_, f) in &callbacks {
-            // `cancelAnimationFrame` may run during the frame.
-            if f.is_undefined() {
-                continue;
-            }
-            if let Err(e) = ctx.call(f, &(&g).into(), &[now.into()]) {
-                report_uncaught(ctx, &e);
-            }
-        }
+    }
+    fn after_callbacks(self: &Rc<Self>, ctx: &mut Context, now: f64) {
         self.update_layout();
         crate::input::rehover(ctx, self);
         let focused = self.doc().focused();
@@ -568,7 +585,9 @@ fn request_frame(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 }
 fn cancel_frame(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let id = u32_arg(ctx, args, 0)?;
-    shared(ctx).view.callbacks.borrow_mut().retain(|c| c.0 != id);
+    let view = &shared(ctx).view;
+    view.callbacks.borrow_mut().retain(|c| c.0 != id);
+    view.running.borrow_mut().retain(|c| c.0 != id);
     Ok(U)
 }
 
@@ -780,15 +799,28 @@ fn scroll_into_view_if_needed(ctx: &mut Context, this: &Value, args: &[Value]) -
 }
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
-    let rect = class(ctx, "DOMRect", None, 0, |ctx, args, nt| {
-        ctor_proto(ctx, nt)?;
-        let mut v = [0.0; 4];
-        for (i, v) in v.iter_mut().enumerate() {
-            *v = if args.at(i).is_undefined() { 0.0 } else { num(ctx, &args[i])? as f32 };
+    let new: nw_js::function::NativeCtor = |ctx, args, nt| {
+        let o = ctor_proto(ctx, nt).map(|p| ctx.new_object_with_proto(Some(p)))?;
+        for (i, name) in ["x", "y", "width", "height"].into_iter().enumerate() {
+            let v = if args.at(i).is_undefined() { 0.0 } else { num(ctx, &args[i])? };
+            ctx.def(&o, name, v, nw_js::ALL);
         }
-        let s = shared(ctx);
-        Ok(rect_object(ctx, &s, Rect::new(v[0], v[1], v[2], v[3])))
-    });
+        Ok(o.into())
+    };
+    let base = class(ctx, "DOMRectReadOnly", None, 0, new);
+    methods(
+        ctx,
+        &base.0,
+        &[("fromRect", 0, |ctx, this, args| {
+            let mut v = Vec::new();
+            for name in ["x", "y", "width", "height"] {
+                v.push(opt(ctx, args.at(0), name)?);
+            }
+            let Some(class) = this.as_object() else { return Err(ctx.type_error("Illegal invocation")) };
+            ctx.construct(class, &v, None)
+        })],
+    );
+    let rect = class(ctx, "DOMRect", Some((&base.0, &base.1)), 0, new);
     fn edge(ctx: &mut Context, this: &Value, at: &str, size: Option<&str>) -> R {
         let a = ctx.get_v(this, at)?.as_f64().unwrap_or(0.0);
         let Some(size) = size else { return Ok(a.into()) };
@@ -796,7 +828,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     }
     getters(
         ctx,
-        &rect.1,
+        &base.1,
         &[
             ("left", |ctx, this, _| edge(ctx, this, "x", None)),
             ("top", |ctx, this, _| edge(ctx, this, "y", None)),
@@ -806,7 +838,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     );
     methods(
         ctx,
-        &rect.1,
+        &base.1,
         &[("toJSON", 0, |ctx, this, _| {
             let o = ctx.new_object();
             for name in ["x", "y", "width", "height", "top", "right", "bottom", "left"] {

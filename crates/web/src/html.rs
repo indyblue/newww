@@ -2,9 +2,9 @@
 
 use crate::bind::*;
 use crate::collection::{self, Query};
-use crate::range::Point;
+
 use crate::shared::*;
-use nw_dom::{Document, NodeId, NodeKind};
+use nw_dom::{Document, NodeId};
 use nw_js::{Args, Context, Object, Value};
 use std::rc::Rc;
 
@@ -13,13 +13,18 @@ const CLASSES: &[(&str, &str, &str)] = &[
     (
         "Anchor",
         "a",
-        "s:target s:download s:ping s:rel s:hreflang s:type s:referrerPolicy s:name s:charset s:coords s:rev s:shape",
+        "s:target s:download s:ping s:rel s:hreflang s:type e:referrerPolicy~||@referrer s:name s:charset s:coords s:rev s:shape",
     ),
-    ("Area", "area", "s:alt s:coords s:shape s:target s:download s:ping s:rel s:referrerPolicy"),
+    ("Area", "area", "s:alt s:coords s:shape s:target s:download s:ping s:rel e:referrerPolicy~||@referrer b:noHref"),
     ("Base", "base", "u:href s:target"),
     ("Body", "body", "s:bgColor s:text s:link s:vLink s:aLink s:background"),
     ("BR", "br", "s:clear"),
-    ("Button", "button", "b:disabled s:name s:value s:formAction s:formEnctype s:formMethod b:formNoValidate s:formTarget"),
+    (
+        "Button",
+        "button",
+        "b:disabled s:name s:value e:formEnctype~application/x-www-form-urlencoded||@enctype e:formMethod~get||get,post,dialog b:formNoValidate \
+         s:formTarget",
+    ),
     ("Canvas", "canvas", "n:width~300 n:height~150"),
     ("Data", "data", "s:value"),
     ("DataList", "datalist", ""),
@@ -27,9 +32,11 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("Dialog", "dialog", "b:open"),
     ("Div", "div", "s:align"),
     ("DList", "dl", "b:compact"),
-    ("Embed", "embed", "u:src s:type s:width s:height"),
+    ("Embed", "embed", "u:src s:type s:width s:height s:align s:name"),
     ("FieldSet", "fieldset", "b:disabled s:name"),
-    ("Form", "form", "s:acceptCharset=accept-charset s:autocomplete s:name b:noValidate s:target s:rel s:enctype s:encoding=enctype"),
+    ("Form", "form", "s:acceptCharset=accept-charset e:autocomplete~on|on|on,off s:name b:noValidate s:target s:rel \
+         e:enctype~application/x-www-form-urlencoded|application/x-www-form-urlencoded|@enctype \
+         e:encoding=enctype~application/x-www-form-urlencoded|application/x-www-form-urlencoded|@enctype"),
     ("Head", "head", ""),
     ("Heading", "h1 h2 h3 h4 h5 h6", "s:align"),
     ("HR", "hr", "s:align s:color b:noShade s:size s:width"),
@@ -37,18 +44,22 @@ const CLASSES: &[(&str, &str, &str)] = &[
     (
         "IFrame",
         "iframe",
-        "u:src s:srcdoc s:name s:allow b:allowFullscreen s:width s:height s:referrerPolicy s:loading s:align s:frameBorder s:scrolling",
+        "u:src s:srcdoc s:name s:allow b:allowFullscreen s:width s:height e:referrerPolicy~||@referrer e:loading~eager|eager|lazy,eager s:align \
+         s:frameBorder s:scrolling u:longDesc s:marginHeight s:marginWidth",
     ),
     (
         "Image",
         "img",
-        "s:alt u:src s:srcset s:sizes o:crossOrigin s:useMap b:isMap s:referrerPolicy e:decoding~auto e:loading~eager e:fetchPriority~auto s:name s:align s:border",
+        "s:alt u:src s:srcset s:sizes c:crossOrigin~anonymous||anonymous,use-credentials s:useMap b:isMap e:referrerPolicy~||@referrer \
+         e:decoding~auto|auto|async,sync,auto e:loading~eager|eager|lazy,eager e:fetchPriority~auto|auto|high,low,auto s:name s:align s:border \
+         n:hspace n:vspace u:longDesc",
     ),
     (
         "Input",
         "input",
-        "s:accept s:alt s:autocomplete s:dirName b:disabled s:formAction s:formEnctype s:formMethod b:formNoValidate s:formTarget n:height s:max \
-         i:maxLength~-1 s:min i:minLength~-1 b:multiple s:name s:pattern s:placeholder b:readOnly b:required n:size~20 u:src s:step n:width \
+        "s:accept s:alt s:autocomplete s:dirName b:disabled e:formEnctype~application/x-www-form-urlencoded||@enctype \
+         e:formMethod~get||get,post,dialog b:formNoValidate s:formTarget n:height s:max \
+         l:maxLength~-1 s:min l:minLength~-1 b:multiple s:name s:pattern s:placeholder b:readOnly b:required p:size~20 u:src s:step n:width \
          s:defaultValue=value b:defaultChecked=checked s:align s:useMap",
     ),
     ("LI", "li", "i:value s:type"),
@@ -57,8 +68,10 @@ const CLASSES: &[(&str, &str, &str)] = &[
     (
         "Link",
         "link",
-        "u:href o:crossOrigin s:rel s:as s:media s:integrity s:hreflang s:type s:referrerPolicy b:disabled s:imageSrcset s:imageSizes \
-         e:fetchPriority~auto",
+        "u:href c:crossOrigin~anonymous||anonymous,use-credentials s:rel \
+         e:as~||fetch,audio,document,embed,font,image,manifest,object,report,script,sharedworker,style,track,video,worker,xslt,json s:media \
+         s:integrity s:hreflang s:type e:referrerPolicy~||@referrer b:disabled s:imageSrcset s:imageSizes e:fetchPriority~auto|auto|high,low,auto \
+         s:charset s:rev s:target",
     ),
     ("Map", "map", "s:name"),
     ("Menu", "menu", "b:compact"),
@@ -79,7 +92,8 @@ const CLASSES: &[(&str, &str, &str)] = &[
     (
         "Script",
         "script",
-        "u:src s:type b:noModule b:defer o:crossOrigin s:integrity s:referrerPolicy s:charset s:event s:htmlFor=for e:fetchPriority~auto",
+        "u:src s:type b:noModule b:defer c:crossOrigin~anonymous||anonymous,use-credentials s:integrity e:referrerPolicy~||@referrer s:charset \
+         s:event s:htmlFor=for e:fetchPriority~auto|auto|high,low,auto",
     ),
     ("Select", "select", "s:autocomplete b:disabled b:multiple s:name b:required n:size"),
     ("Slot", "slot", "s:name"),
@@ -87,33 +101,33 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("Span", "span", ""),
     ("Style", "style", "s:media s:type"),
     ("Table", "table", "s:align s:border s:frame s:rules s:summary s:width s:bgColor s:cellPadding s:cellSpacing"),
-    ("Slot", "slot", "s:name"),
     ("TableCaption", "caption", "s:align"),
     (
         "TableCell",
         "td th",
-        "n:colSpan~1 n:rowSpan~1 s:headers s:scope s:abbr s:align s:axis s:height s:width b:noWrap s:vAlign s:bgColor",
+        "n:colSpan~1|1|1000 n:rowSpan~1|0|65534 s:headers e:scope~||row,col,rowgroup,colgroup s:abbr s:align s:axis s:height s:width b:noWrap s:vAlign s:bgColor",
     ),
-    ("TableCol", "col colgroup", "n:span~1 s:align s:width s:vAlign"),
+    ("TableCol", "col colgroup", "n:span~1|1|1000 s:align s:width s:vAlign"),
     ("TableRow", "tr", "s:align s:vAlign s:bgColor"),
     ("TableSection", "tbody thead tfoot", "s:align s:vAlign"),
     (
         "Template",
         "template",
-        "s:shadowRootMode b:shadowRootDelegatesFocus b:shadowRootClonable b:shadowRootSerializable",
+        "e:shadowRootMode~||open,closed e:shadowRootSlotAssignment~named|named|named,manual b:shadowRootDelegatesFocus b:shadowRootClonable b:shadowRootSerializable",
     ),
     (
         "TextArea",
         "textarea",
-        "s:autocomplete n:cols~20 s:dirName b:disabled i:maxLength~-1 i:minLength~-1 s:name s:placeholder b:readOnly b:required n:rows~2 s:wrap",
+        "s:autocomplete n:cols~20|1 s:dirName b:disabled l:maxLength~-1 l:minLength~-1 s:name s:placeholder b:readOnly b:required n:rows~2|1 s:wrap",
     ),
     ("Time", "time", "s:dateTime"),
     ("Title", "title", ""),
-    ("Track", "track", "s:kind u:src s:srclang s:label b:default"),
+    ("Track", "track", "e:kind~metadata|subtitles|subtitles,captions,descriptions,chapters,metadata u:src s:srclang s:label b:default"),
     ("UList", "ul", "b:compact s:type"),
 ];
-/// `HTMLMediaElement` subclasses. Media does not play; the properties exist so that apps run.
-const MEDIA: &str = "u:src o:crossOrigin e:preload~auto b:autoplay b:loop b:controls b:defaultMuted=muted";
+/// `HTMLMediaElement` subclasses.
+const MEDIA: &str = "u:src c:crossOrigin~anonymous||anonymous,use-credentials e:preload~auto|auto|none,metadata,auto b:autoplay b:loop b:controls \
+    b:defaultMuted=muted e:loading~eager|eager|lazy,eager";
 
 /// HTML elements without a class of their own. Others are `HTMLUnknownElement`.
 const PLAIN: &str = "abbr acronym address article aside b basefont bdi bdo big center cite code dd dfn dt em figcaption figure footer header hgroup \
@@ -129,7 +143,7 @@ const SVG_OTHER: &str = "animate animateMotion animateTransform desc feBlend feC
 fn click(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     if !h.s.doc().is_disabled(h.id) {
-        crate::input::synthetic_click(ctx, &h.s, h.id);
+        crate::input::click(ctx, &h.s, h.id, true);
     }
     Ok(U)
 }
@@ -163,81 +177,14 @@ pub fn is_block(doc: &Document, id: NodeId) -> bool {
         )
     })
 }
-/// `innerText`, going by tag names rather than by layout. Only the part between two points if given.
-pub fn inner_text(doc: &Document, id: NodeId, part: Option<(Point, Point)>) -> String {
-    /// Appends text with collapsed white space.
-    fn push(out: &mut String, t: &str, pre: bool) {
-        if pre {
-            out.push_str(t);
-            return;
-        }
-        for c in t.chars() {
-            if !matches!(c, ' ' | '\t' | '\n' | '\r') {
-                out.push(c);
-            } else if !out.is_empty() && !out.ends_with([' ', '\n', '\t']) {
-                out.push(' ');
-            }
-        }
-    }
-    fn newlines(out: &mut String, n: usize) {
-        if n == 0 {
-            return;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        if !out.is_empty() {
-            let have = out.len() - out.trim_end_matches('\n').len();
-            (have..n).for_each(|_| out.push('\n'));
-        }
-    }
-    fn walk(doc: &Document, id: NodeId, pre: bool, part: Option<(Point, Point)>, out: &mut String) {
-        for c in doc.children(id) {
-            let clipped = part.map(|(a, b)| crate::range::clip(doc, c, a, b));
-            if clipped == Some(None) {
-                continue;
-            }
-            match &doc.node(c).kind {
-                NodeKind::Text(t) => push(out, clipped.flatten().map_or(&**t, |r| &t[r]), pre),
-                NodeKind::Element(e) => {
-                    let name = &**e.local_name();
-                    if matches!(name, "script" | "style" | "template" | "head" | "title" | "noscript") || e.has_attr("hidden") {
-                        continue;
-                    }
-                    if e.inline_style().is_some_and(|s| s.get("display") == "none") {
-                        continue;
-                    }
-                    if name == "br" {
-                        while out.ends_with(' ') {
-                            out.pop();
-                        }
-                        out.push('\n');
-                        continue;
-                    }
-                    let gap = if name == "p" { 2 } else { is_block(doc, c) as usize };
-                    newlines(out, gap);
-                    walk(doc, c, pre || matches!(name, "pre" | "textarea"), part, out);
-                    newlines(out, gap);
-                    if matches!(name, "td" | "th") && doc.next_element(c).is_some() {
-                        out.push('\t');
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut out = String::new();
-    walk(doc, id, doc.element(id).is_some_and(|e| e.is("pre")), part, &mut out);
-    out.trim_end_matches(['\n', ' ']).to_owned()
-}
 fn get_inner_text(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    Ok(js_str(&inner_text(&h.s.doc(), h.id, None)))
+    Ok(js_str(&crate::rendered::text(&h.s, h.id, None)))
 }
 fn text_with_breaks(h: &NodeHost, text: &str) -> NodeId {
     let mut doc = h.s.doc_mut();
     let f = doc.create_fragment();
-    for (i, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
+    for (i, line) in text.replace("\r\n", "\n").split(['\n', '\r']).enumerate() {
         if i > 0 {
             let br = doc.create_element("br");
             doc.append(f, br);
@@ -340,6 +287,17 @@ pub const HANDLERS: &[&str] = &[
     "webkitAnimationIteration", "webkitAnimationStart", "webkitTransitionEnd", "wheel",
 ];
 
+/// The code sees the members of the element, its form and the document as variables.
+fn compile_handler(ctx: &mut Context, target: &Object, for_window: bool, name: &str, code: &str) -> R {
+    if for_window {
+        let params: &[&str] = if name == "onerror" { &["event", "source", "lineno", "colno", "error"] } else { &["event"] };
+        return Ok(ctx.compile_function(params, code.as_bytes(), name)?.into());
+    }
+    let scoped = format!("with (document) with (this.form || {{}}) with (this) return function {name}(event) {{ {code}\n}}");
+    let make = ctx.compile_function(&[], scoped.as_bytes(), name)?;
+    ctx.call(&make.into(), &target.into(), &[])
+}
+
 impl Shared {
     /// Compiles an `onclick="..."` attribute, or removes its handler.
     pub fn handler_attribute(self: &Rc<Self>, ctx: &mut Context, id: NodeId, name: &str, code: Option<&str>) {
@@ -353,8 +311,8 @@ impl Shared {
         }
         let target = if for_window { ctx.global() } else { self.wrap(id) };
         let f = match code {
-            Some(code) => match ctx.compile_function(&["event"], code.as_bytes(), name) {
-                Ok(f) => f.into(),
+            Some(code) => match compile_handler(ctx, &target, for_window, name, code) {
+                Ok(f) => f,
                 Err(e) => {
                     nw_node::event_loop::report_uncaught(ctx, &e);
                     Value::Null
@@ -367,11 +325,15 @@ impl Shared {
 
     /// Compiles the handler attributes of elements that came from the HTML parser.
     pub fn parsed_handlers(self: &Rc<Self>, ctx: &mut Context, root: NodeId) {
+        let all: Vec<_> = std::iter::once(root).chain(self.doc().composed_descendants(root)).collect();
+        self.handler_attributes(ctx, &all);
+    }
+    pub fn handler_attributes(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
         let found: Vec<_> = {
             let doc = self.doc();
-            std::iter::once(root)
-                .chain(doc.composed_descendants(root))
-                .filter_map(|n| Some((n, doc.element(n)?)))
+            nodes
+                .iter()
+                .filter_map(|&n| Some((n, doc.element(n)?)))
                 .flat_map(|(n, e)| e.attributes().iter().map(move |a| (n, a)))
                 .filter(|(_, a)| a.name.local.starts_with("on") && a.name.ns.is_empty())
                 .map(|(n, a)| (n, a.name.local.clone(), a.value.clone()))
@@ -406,7 +368,7 @@ fn set_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
 
 fn link_url(h: &NodeHost) -> Option<crate::url::Url> {
     let href = h.s.attr(h.id, "href")?;
-    crate::url::Url::parse(&h.s.resolve_url(&href), None)
+    crate::url::Url::parse(&h.s.resolve_at(h.id, &href), None)
 }
 const REL_LIST: (&str, nw_js::function::NativeFn, nw_js::function::NativeFn) =
     ("relList", |ctx, this, _| crate::element::token_list(ctx, this, "rel"), |ctx, this, args| crate::element::set_from(ctx, this, args, "rel"));
@@ -658,6 +620,10 @@ fn dialog_show(ctx: &mut Context, this: &Value, modal: bool) -> R {
     if modal && !h.s.doc().is_connected(h.id) {
         return Err(exception(ctx, "InvalidStateError", "The element is not in a Document."));
     }
+    if !h.s.before_toggle(ctx, h.id, true) || h.s.attr(h.id, "open").is_some() {
+        return Ok(U);
+    }
+    h.s.toggled(ctx, h.id, true);
     h.s.set_attr(ctx, h.id, "open", Some(""));
     h.s.doc_mut().set_state(h.id, nw_dom::ElementState::MODAL, modal);
     h.s.dialog_opened(ctx, h.id);
@@ -691,41 +657,25 @@ fn image_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> R {
     Ok(s.wrap(id).into())
 }
 
-/// Media elements answer like ones that never load anything.
-fn media(ctx: &mut Context, proto: &Object) {
+/// `HTMLMediaElement` and its subclasses, see `js/media.js`.
+fn media(ctx: &mut Context, ctor: &Object, proto: &Object) {
+    use crate::script::{accessors, members};
     crate::reflect::define(ctx, proto, MEDIA);
-    for (name, v) in [("currentTime", 0.0), ("volume", 1.0), ("playbackRate", 1.0), ("defaultPlaybackRate", 1.0)] {
-        ctx.def(proto, name, v, nw_js::ALL);
-    }
-    ctx.def(proto, "muted", false, nw_js::ALL);
-    getters(
-        ctx,
-        proto,
-        &[
-            ("paused", |_, _, _| Ok(true.into())),
-            ("ended", |_, _, _| Ok(false.into())),
-            ("duration", |_, _, _| Ok(f64::NAN.into())),
-            ("readyState", |_, _, _| Ok(0.into())),
-            ("networkState", |_, _, _| Ok(3.into())),
-            ("error", |_, _, _| Ok(Value::Null)),
-            ("currentSrc", |ctx, this, _| ctx.get_v(this, "src")),
-        ],
-    );
-    methods(
-        ctx,
-        proto,
-        &[
-            ("play", 0, |ctx, _, _| {
-                let p = ctx.new_promise();
-                let e = exception(ctx, "NotSupportedError", "Media playback is not supported.");
-                ctx.reject_promise(&p, e);
-                Ok(p.into())
-            }),
-            ("pause", 0, |_, _, _| Ok(U)),
-            ("load", 0, |_, _, _| Ok(U)),
-            ("canPlayType", 1, |_, _, _| Ok(js_str(""))),
-        ],
-    );
+    let numbers = [
+        ("NETWORK_EMPTY", 0),
+        ("NETWORK_IDLE", 1),
+        ("NETWORK_LOADING", 2),
+        ("NETWORK_NO_SOURCE", 3),
+        ("HAVE_NOTHING", 0),
+        ("HAVE_METADATA", 1),
+        ("HAVE_CURRENT_DATA", 2),
+        ("HAVE_FUTURE_DATA", 3),
+        ("HAVE_ENOUGH_DATA", 4),
+    ];
+    constants(ctx, ctor, proto, &numbers);
+    let state = "error currentSrc networkState readyState paused ended seeking duration buffered seekable played textTracks";
+    members(ctx, proto, "media", "load play pause canPlayType addTextTrack", state);
+    accessors(ctx, proto, "media", "currentTime volume muted playbackRate defaultPlaybackRate preservesPitch srcObject");
 }
 
 fn svg_owner(ctx: &mut Context, this: &Value, outermost: bool) -> R {
@@ -787,7 +737,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     crate::reflect::define(
         ctx,
         p,
-        "s:title s:lang s:dir b:hidden b:inert s:accessKey s:autocapitalize s:enterKeyHint s:inputMode s:itemId s:itemProp",
+        "s:title s:lang e:dir~||ltr,rtl,auto b:hidden b:inert s:accessKey s:autocapitalize \
+         e:enterKeyHint~||enter,done,go,next,previous,search,send e:inputMode~||none,text,tel,url,email,numeric,decimal,search s:itemId s:itemProp",
     );
     keyword_bool(ctx, p, "draggable", "true", "false", false);
     keyword_bool(ctx, p, "spellcheck", "true", "false", true);
@@ -834,22 +785,21 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     };
     for (short, tags, attrs) in CLASSES {
         let name = intern(format!("HTML{short}Element"));
-        let (_, proto) = class(ctx, name, Some(parent), 0, illegal);
+        let (_, proto) = class(ctx, name, Some(parent), 0, crate::custom::construct_element);
         crate::reflect::define(ctx, &proto, attrs);
         if *short == "Track" {
-            crate::script::members(ctx, &proto, "platform", "", "track");
+            crate::script::members(ctx, &proto, "media", "", "track");
         }
         register(name, tags, proto);
     }
-    let base = class(ctx, "HTMLMediaElement", Some(parent), 0, illegal);
-    media(ctx, &base.1);
-    crate::script::members(ctx, &base.1, "platform", "addTextTrack", "textTracks buffered played seekable");
-    let audio = class(ctx, "HTMLAudioElement", Some((&base.0, &base.1)), 0, illegal);
+    let base = class(ctx, "HTMLMediaElement", Some(parent), 0, crate::custom::construct_element);
+    media(ctx, &base.0, &base.1);
+    let audio = class(ctx, "HTMLAudioElement", Some((&base.0, &base.1)), 0, crate::custom::construct_element);
     register("HTMLAudioElement", "audio", audio.1);
-    let video = class(ctx, "HTMLVideoElement", Some((&base.0, &base.1)), 0, illegal);
+    let video = class(ctx, "HTMLVideoElement", Some((&base.0, &base.1)), 0, crate::custom::construct_element);
     crate::reflect::define(ctx, &video.1, "n:width n:height u:poster b:playsInline");
     register("HTMLVideoElement", "video", video.1);
-    let unknown = class(ctx, "HTMLUnknownElement", Some(parent), 0, illegal);
+    let unknown = class(ctx, "HTMLUnknownElement", Some(parent), 0, crate::custom::construct_element);
     register("HTMLUnknownElement", "", unknown.1);
     register("HTMLElement", PLAIN, html.1.clone());
 
@@ -869,7 +819,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
                 },
                 |ctx, this, args| {
                     let h = this_element(ctx, this)?;
-                    h.s.set_attr(ctx, h.id, "async", args.at(0).truthy().then_some(""));
+                    let is_async = args.at(0).truthy();
+                    h.extra().in_order = !is_async;
+                    h.s.set_attr(ctx, h.id, "async", is_async.then_some(""));
                     Ok(U)
                 },
             ),
@@ -939,7 +891,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     );
     tables(ctx, s);
 
-    // `Image` and `Audio` create elements but are not classes of their own.
+    // `Image` creates elements but is not a class of its own. The same goes for `Audio` in `js/media.js`.
     let image = ctx.new_ctor("Image", 0, image_ctor);
     ctx.def(&image, nw_js::K::prototype, s.proto("HTMLImageElement"), 0);
     ctx.def(&ctx.global(), "Image", image, nw_js::HIDDEN);

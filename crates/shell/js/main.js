@@ -12,7 +12,7 @@ process._become('browser');
 
 // ---------------------------------------------------------------- app
 
-const info = ui.appInfo(); // { path, name, version, packaged, headless }
+const info = ui.appInfo(); // { path, name, version, packaged, headless, locale }
 let ready = false;
 let quitting = false;
 let exiting = false;
@@ -46,7 +46,7 @@ class App extends EventEmitter {
     return info.path;
   }
   getLocale() {
-    return (process.env.LANG || 'en-US').split('.')[0].replace('_', '-');
+    return info.locale;
   }
   getPath(name) {
     if (customPaths[name]) {
@@ -643,6 +643,7 @@ class BrowserWindow extends EventEmitter {
       icon: imageFile(options.icon),
       preloads: [...preloads.map((p) => p.filePath), ...(web.preload ? [path.resolve(info.path, web.preload)] : [])],
       nodeIntegration: !!web.nodeIntegration,
+      webSecurity: web.webSecurity !== false,
       zoomFactor: web.zoomFactor,
       storage: path.join(app.getPath('userData'), 'Local Storage'),
       webPreferences: undefined,

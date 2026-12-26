@@ -3,6 +3,27 @@ const make = (w = 20, h = 10) => {
   return [c, c.getContext('2d')];
 };
 const px = (c, x, y) => [...c.getImageData(x, y, 1, 1).data].join();
+test('filters', () => {
+  const [el, c] = make();
+  eq(c.filter, 'none');
+  c.fillStyle = '#804020';
+  c.save();
+  c.filter = 'brightness(1.5)';
+  c.filter = 'brighter(2)';
+  eq(c.filter, 'brightness(1.5)');
+  c.fillRect(0, 0, 10, 10);
+  c.restore();
+  c.fillRect(10, 0, 10, 10);
+  eq([c.filter, px(c, 5, 5), px(c, 15, 5)], ['none', '192,96,48,255', '128,64,32,255']);
+  const [, d] = make();
+  d.filter = 'invert(1) opacity(50%)';
+  d.drawImage(el, 0, 0);
+  // 127,191,223 but for the rounding of half transparent pixels
+  eq(px(d, 15, 5), '128,191,223,128');
+  d.filter = 'none';
+  d.drawImage(el, 0, 0);
+  eq(px(d, 15, 5), '128,64,32,255');
+});
 test('rectangles and state', () => {
   const [el, c] = make();
   eq([el.getContext('2d') === c, c.canvas === el, el.getContext('webgl')], [true, true, null]);

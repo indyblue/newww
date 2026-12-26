@@ -128,37 +128,70 @@ fn new_range(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point) -> Obj
     ctx.new_host(RangeHost(data), s.proto("Range"))
 }
 
-/// Moves range boundaries along with DOM changes.
-pub fn adjust(s: &Rc<Shared>, records: &[MutationRecord]) {
+/// Changes the boundaries of all ranges.
+fn move_points(s: &Rc<Shared>, f: impl Fn(&Document, &mut Point)) {
     let ranges: Vec<_> = s.selection.ranges.borrow().iter().filter_map(Weak::upgrade).collect();
     for data in ranges {
-        let (a, b) = data.points();
-        let (mut start, mut end) = (a, b);
-        for r in records {
-            for p in [&mut start, &mut end] {
-                let doc = s.doc();
-                match r {
-                    MutationRecord::ChildList { target, added, removed, previous_sibling, .. } => {
-                        // A sibling may have moved on since; then the start is a safe guess.
-                        let known = previous_sibling.filter(|&n| doc.get(n).is_some() && doc.parent(n) == Some(*target));
-                        let index = known.map_or(0, |n| doc.child_index(n) as u32 + 1);
-                        if removed.iter().any(|&n| doc.get(n).is_some() && doc.contains(n, p.0)) {
-                            *p = (*target, index);
-                        } else if p.0 == *target && p.1 > index {
-                            let gone = (removed.len() as u32).min(p.1 - index);
-                            p.1 = p.1 - gone + added.len() as u32;
-                        }
-                    }
-                    MutationRecord::CharacterData { target, .. } if p.0 == *target => p.1 = p.1.min(length(&doc, p.0)),
-                    _ => {}
-                }
-            }
+        let old = data.points();
+        let mut new = old;
+        for p in [&mut new.0, &mut new.1] {
+            f(&s.doc(), p);
         }
-        if (start, end) != (a, b) {
-            let max = (length(&s.doc(), start.0), length(&s.doc(), end.0));
-            data.set(s, (start.0, start.1.min(max.0)), (end.0, end.1.min(max.1)));
+        if new != old {
+            data.set(s, new.0, new.1);
         }
     }
+}
+/// Moves range boundaries along with DOM changes.
+pub fn adjust(s: &Rc<Shared>, records: &[MutationRecord]) {
+    move_points(s, |doc, p| {
+        for r in records {
+            match r {
+                MutationRecord::ChildList { target, added, removed, previous_sibling, .. } => {
+                    // A sibling may have moved on since; then the start is a safe guess.
+                    let known = previous_sibling.filter(|&n| doc.get(n).is_some() && doc.parent(n) == Some(*target));
+                    let index = known.map_or(0, |n| doc.child_index(n) as u32 + 1);
+                    if removed.iter().any(|&n| doc.get(n).is_some() && doc.contains(n, p.0)) {
+                        *p = (*target, index);
+                    } else if p.0 == *target && p.1 > index {
+                        let gone = (removed.len() as u32).min(p.1 - index);
+                        p.1 = p.1 - gone + added.len() as u32;
+                    }
+                }
+                MutationRecord::CharacterData { target, .. } if p.0 == *target => {}
+                _ => continue,
+            }
+            p.1 = p.1.min(length(doc, p.0));
+        }
+    });
+}
+/// `count` units of a text from `at` on are about to be replaced by `added` others.
+pub fn text_replaced(s: &Rc<Shared>, id: NodeId, at: u32, count: u32, added: u32) {
+    move_points(s, |_, p| {
+        if p.0 == id && p.1 > at {
+            p.1 = if p.1 <= at + count { at } else { p.1 - count + added };
+        }
+    });
+}
+/// What a text has from `at` on is now in `rest`, right after it.
+pub fn text_split(s: &Rc<Shared>, id: NodeId, at: u32, rest: NodeId) {
+    move_points(s, |doc, p| {
+        if p.0 == id && p.1 > at {
+            *p = (rest, p.1 - at);
+        } else if doc.parent(id) == Some(p.0) && p.1 == doc.child_index(id) as u32 + 1 {
+            p.1 += 1;
+        }
+    });
+}
+/// The text of `old` is now in `new` from `at` on, and `old` is about to go.
+pub fn text_merged(s: &Rc<Shared>, old: NodeId, new: NodeId, at: u32) {
+    move_points(s, |doc, p| {
+        if p.0 == old {
+            *p = (new, at + p.1);
+        } else if doc.parent(old) == Some(p.0) && p.1 == doc.child_index(old) as u32 {
+            *p = (new, at);
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -211,6 +244,7 @@ pub fn clip(doc: &Document, id: NodeId, start: Point, end: Point) -> Option<std:
 /// Copies or moves everything between two points into a fragment.
 pub fn take(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point, remove: bool) -> JsResult<NodeId> {
     let fragment = s.doc_mut().create_fragment();
+    s.set_owner(&[fragment], s.owner_document(start.0));
     if start == end {
         return Ok(fragment);
     }
@@ -221,9 +255,7 @@ pub fn take(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point, remove:
         let copy = s.doc_mut().clone_node(id, false);
         s.doc_mut().set_text(copy, &text[range.clone()]);
         if remove {
-            let mut rest = text;
-            rest.replace_range(range, "");
-            s.set_text(ctx, id, &rest);
+            s.replace_text(ctx, id, from, to - from, "");
         }
         copy
     }
@@ -242,6 +274,9 @@ pub fn take(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point, remove:
         let middle: Vec<_> = doc.children(common).skip(from as usize).take(to.saturating_sub(from) as usize).collect();
         (first, middle, last)
     };
+    if middle.iter().any(|&n| matches!(s.doc().node(n).kind, NodeKind::Doctype(_))) {
+        return Err(exception(ctx, "HierarchyRequestError", "The range contains a doctype."));
+    }
     let partial = |ctx: &mut Context, child: NodeId, start: Point, end: Point| -> JsResult<()> {
         let copy = if s.doc().text(child).is_some() {
             cut(ctx, s, child, start.1, end.1, remove)
@@ -284,24 +319,14 @@ pub fn cut_out(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point) -> J
 
 /// Inserts a node at a point, splitting text.
 pub fn insert_at(ctx: &mut Context, s: &Rc<Shared>, at: Point, node: NodeId) -> JsResult<()> {
-    let text = s.doc().text(at.0).map(str::to_owned);
+    let text = s.doc().text(at.0).map(|t| utf16_len(t) as u32);
     let (parent, before) = match text {
-        Some(t) => {
+        Some(len) => {
             let Some(parent) = s.doc().parent(at.0) else {
                 return Err(exception(ctx, "HierarchyRequestError", "The text node has no parent."));
             };
-            let cut = byte_at(&t, at.1 as usize);
             let next = s.doc().node(at.0).next_sibling();
-            if cut == 0 {
-                (parent, Some(at.0))
-            } else if cut == t.len() {
-                (parent, next)
-            } else {
-                let rest = s.doc_mut().create_text(&t[cut..]);
-                s.set_text(ctx, at.0, &t[..cut]);
-                s.insert(ctx, parent, rest, next)?;
-                (parent, Some(rest))
-            }
+            (parent, if at.1 == 0 { Some(at.0) } else if at.1 == len { next } else { Some(s.split_text(ctx, at.0, at.1)?) })
         }
         None => (at.0, s.doc().children(at.0).nth(at.1 as usize)),
     };
@@ -309,6 +334,35 @@ pub fn insert_at(ctx: &mut Context, s: &Rc<Shared>, at: Point, node: NodeId) -> 
         return Ok(());
     }
     s.insert(ctx, parent, node, before)
+}
+/// `insertNode`. Unlike [`insert_at`] it splits text at its ends too, as pages may rely on that.
+fn insert_node(ctx: &mut Context, s: &Rc<Shared>, r: &Data, node: NodeId) -> JsResult<()> {
+    let (start, end) = r.points();
+    let (parent, mut before, is_text) = {
+        let doc = s.doc();
+        let is_text = doc.node(start.0).is_text();
+        let place = if is_text { (doc.parent(start.0), Some(start.0)) } else { (Some(start.0), doc.children(start.0).nth(start.1 as usize)) };
+        (place.0.filter(|&p| start.0 != node && doc.can_insert(p, node, place.1)), place.1, is_text)
+    };
+    let Some(parent) = parent else {
+        return Err(exception(ctx, "HierarchyRequestError", "The new node cannot be inserted at the start of the range."));
+    };
+    if is_text {
+        before = Some(s.split_text(ctx, start.0, start.1)?);
+    }
+    if before == Some(node) {
+        before = s.doc().node(node).next_sibling();
+    }
+    let last = {
+        let doc = s.doc();
+        if matches!(doc.node(node).kind, NodeKind::Fragment { .. }) { doc.node(node).last_child() } else { Some(node) }
+    };
+    s.insert(ctx, parent, node, before)?;
+    if start == end && let Some(last) = last {
+        let after = s.doc().child_index(last) as u32 + 1;
+        r.set(s, r.points().0, (parent, after));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -371,7 +425,8 @@ pub fn selected_text(s: &Rc<Shared>) -> String {
     let doc = s.doc();
     let Some(scope) = common(&doc, a.0, b.0) else { return String::new() };
     let scope = if doc.text(scope).is_some() { doc.parent(scope).unwrap_or(scope) } else { scope };
-    crate::html::inner_text(&doc, scope, Some((a, b)))
+    drop(doc);
+    crate::rendered::text(s, scope, Some((a, b)))
 }
 /// The selection as HTML, for the clipboard.
 pub fn selected_html(ctx: &mut Context, s: &Rc<Shared>) -> String {
@@ -474,27 +529,23 @@ pub fn insert_text(ctx: &mut Context, s: &Rc<Shared>, mut at: Point, text: &str)
         if line.is_empty() {
             continue;
         }
-        let old = s.doc().text(at.0).map(str::to_owned);
-        at = match old {
-            Some(mut t) => {
-                t.insert_str(byte_at(&t, at.1 as usize), line);
-                s.set_text(ctx, at.0, &t);
-                (at.0, at.1 + utf16_len(line) as u32)
+        let is_text = s.doc().text(at.0).is_some();
+        at = if is_text {
+            s.replace_text(ctx, at.0, at.1, 0, line);
+            (at.0, at.1 + utf16_len(line) as u32)
+        } else {
+            // Text replaces the break that kept the block open.
+            let filler = {
+                let doc = s.doc();
+                let next = doc.children(at.0).nth(at.1 as usize);
+                next.filter(|&n| doc.element(n).is_some_and(|e| e.is("br")) && doc.node(n).next_sibling().is_none())
+            };
+            let n = s.doc_mut().create_text(line);
+            insert_at(ctx, s, at, n)?;
+            if let Some(br) = filler {
+                s.remove(ctx, br);
             }
-            None => {
-                // Text replaces the break that kept the block open.
-                let filler = {
-                    let doc = s.doc();
-                    let next = doc.children(at.0).nth(at.1 as usize);
-                    next.filter(|&n| doc.element(n).is_some_and(|e| e.is("br")) && doc.node(n).next_sibling().is_none())
-                };
-                let n = s.doc_mut().create_text(line);
-                insert_at(ctx, s, at, n)?;
-                if let Some(br) = filler {
-                    s.remove(ctx, br);
-                }
-                (n, utf16_len(line) as u32)
-            }
+            (n, utf16_len(line) as u32)
         };
     }
     Ok(at)
@@ -510,10 +561,29 @@ fn this_range<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a Data> {
 fn point_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<Point> {
     let id = node_arg(ctx, args, i)?;
     let offset = u32_arg(ctx, args, i + 1)?;
+    not_doctype(ctx, id)?;
     if offset > length(&shared(ctx).doc(), id) {
         return Err(exception(ctx, "IndexSizeError", &format!("There is no child at offset {offset}.")));
     }
     Ok((id, offset))
+}
+fn not_doctype(ctx: &mut Context, id: NodeId) -> JsResult<()> {
+    match shared(ctx).doc().node(id).kind {
+        NodeKind::Doctype(_) => Err(exception(ctx, "InvalidNodeTypeError", "A doctype cannot be part of a range.")),
+        _ => Ok(()),
+    }
+}
+/// Whether a node is in the same tree as the range.
+fn same_tree(ctx: &mut Context, r: &Data, id: NodeId) -> bool {
+    let s = shared(ctx);
+    let doc = s.doc();
+    doc.root_of(r.points().0.0) == doc.root_of(id)
+}
+fn compare_point(ctx: &mut Context, r: &Data, p: Point) -> i32 {
+    let (s, (a, b)) = (shared(ctx), r.points());
+    let doc = s.doc();
+    let before = compare(&doc, p, a) == Some(Ordering::Less);
+    if before { -1 } else { (compare(&doc, p, b) == Some(Ordering::Greater)) as i32 }
 }
 fn around(ctx: &mut Context, args: &[Value]) -> JsResult<(Point, Point)> {
     let id = node_arg(ctx, args, 0)?;
@@ -614,6 +684,7 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
             }),
             ("selectNodeContents", 1, |ctx, this, args| {
                 let (r, id) = (this_range(ctx, this)?, node_arg(ctx, args, 0)?);
+                not_doctype(ctx, id)?;
                 let s = shared(ctx);
                 let len = length(&s.doc(), id);
                 r.set(&s, (id, 0), (id, len));
@@ -655,26 +726,43 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
             }),
             ("insertNode", 1, |ctx, this, args| {
                 let (r, id) = (this_range(ctx, this)?, new_node_arg(ctx, args, 0)?);
-                let s = shared(ctx);
-                let start = r.points().0;
-                insert_at(ctx, &s, start, id)
-            .map(|_| U)
+                insert_node(ctx, &shared(ctx), r, id).map(|_| U)
             }),
             ("surroundContents", 1, |ctx, this, args| {
                 let (r, id) = (this_range(ctx, this)?, new_node_arg(ctx, args, 0)?);
                 let s = shared(ctx);
                 let (a, b) = r.points();
+                let (partial, fits) = {
+                    let doc = s.doc();
+                    let cuts = |x: Point, y: Point| doc.ancestors_or_self(x.0).take_while(|&n| !doc.contains(n, y.0)).any(|n| !doc.node(n).is_text());
+                    (cuts(a, b) || cuts(b, a), !matches!(doc.node(id).kind, NodeKind::Document | NodeKind::Doctype(_) | NodeKind::Fragment { .. }))
+                };
+                if partial {
+                    return Err(exception(ctx, "InvalidStateError", "The range contains only a part of a node that is not a text."));
+                }
+                if !fits {
+                    return Err(exception(ctx, "InvalidNodeTypeError", "This kind of node cannot surround others."));
+                }
                 let (f, at) = cut_out(ctx, &s, a, b)?;
+                r.set(&s, at, at);
+                let old: Vec<_> = s.doc().children(id).collect();
+                old.into_iter().for_each(|n| s.remove(ctx, n));
+                insert_node(ctx, &s, r, id)?;
                 s.insert(ctx, id, f, None)?;
-                insert_at(ctx, &s, at, id)?;
                 let around = around(ctx, args)?;
                 r.set(&s, around.0, around.1);
                 Ok(U)
             }),
             ("compareBoundaryPoints", 2, |ctx, this, args| {
-                let how = u32_arg(ctx, args, 0)?;
-                let (a, b) = this_range(ctx, this)?.points();
-                let (c, d) = this_range(ctx, args.at(1))?.points();
+                let how = u32_arg(ctx, args, 0)? & 0xFFFF;
+                let (r, other) = (this_range(ctx, this)?, this_range(ctx, args.at(1))?);
+                let ((a, b), (c, d)) = (r.points(), other.points());
+                if how > 3 {
+                    return Err(exception(ctx, "NotSupportedError", "The comparison method provided is not one of the four supported ones."));
+                }
+                if !same_tree(ctx, r, c.0) {
+                    return Err(exception(ctx, "WrongDocumentError", "The two ranges are not in the same tree."));
+                }
                 let (x, y) = match how {
                     0 => (a, c),
                     1 => (b, c),
@@ -685,21 +773,29 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
                 Ok((o.map_or(0, |o| o as i32)).into())
             }),
             ("comparePoint", 2, |ctx, this, args| {
-                let ((a, b), p) = (this_range(ctx, this)?.points(), point_arg(ctx, args, 0)?);
-                let s = shared(ctx);
-                let doc = s.doc();
-                let before = compare(&doc, p, a) == Some(Ordering::Less);
-                let after = compare(&doc, p, b) == Some(Ordering::Greater);
-                Ok(if before { -1 } else { after as i32 }.into())
+                let (r, id) = (this_range(ctx, this)?, node_arg(ctx, args, 0)?);
+                if !same_tree(ctx, r, id) {
+                    return Err(exception(ctx, "WrongDocumentError", "The point is not in the same tree as the range."));
+                }
+                let p = point_arg(ctx, args, 0)?;
+                Ok(compare_point(ctx, r, p).into())
             }),
             ("isPointInRange", 2, |ctx, this, args| {
-                let v = ctx.invoke(this, "comparePoint", args)?;
-                Ok((v.as_f64() == Some(0.0)).into())
+                let (r, id) = (this_range(ctx, this)?, node_arg(ctx, args, 0)?);
+                if !same_tree(ctx, r, id) {
+                    return Ok(false.into());
+                }
+                let p = point_arg(ctx, args, 0)?;
+                Ok((compare_point(ctx, r, p) == 0).into())
             }),
             ("intersectsNode", 1, |ctx, this, args| {
-                let (a, b) = this_range(ctx, this)?.points();
+                let (r, id) = (this_range(ctx, this)?, node_arg(ctx, args, 0)?);
+                let ((a, b), s) = (r.points(), shared(ctx));
+                let whole = s.doc().parent(id).is_none();
+                if whole || !same_tree(ctx, r, id) {
+                    return Ok((whole && same_tree(ctx, r, id)).into());
+                }
                 let (x, y) = around(ctx, args)?;
-                let s = shared(ctx);
                 let doc = s.doc();
                 Ok((compare(&doc, x, b) == Some(Ordering::Less) && compare(&doc, y, a) == Some(Ordering::Greater)).into())
             }),
@@ -713,6 +809,7 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
                 };
                 let context = context.unwrap_or(start);
                 let f = s.fragment(ctx, context, &html, false);
+                s.set_scripts_started(f, false);
                 Ok(s.wrap(f).into())
             }),
             ("getBoundingClientRect", 0, |ctx, this, _| {
@@ -740,6 +837,15 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
 
 fn selection_class(ctx: &mut Context, s: &Rc<Shared>) {
     let c = class(ctx, "Selection", None, 0, illegal);
+    /// Only what is on the page can be selected.
+    fn select(ctx: &mut Context, anchor: Point, focus: Point) -> R {
+        let s = shared(ctx);
+        let shown = s.doc().is_connected(anchor.0) && s.doc().is_connected(focus.0);
+        if shown {
+            s.select(ctx, anchor, focus);
+        }
+        Ok(U)
+    }
     fn point(ctx: &mut Context, focus: bool) -> Option<(Value, u32)> {
         let s = shared(ctx);
         let (a, f) = s.anchor_focus()?;
@@ -753,8 +859,7 @@ fn selection_class(ctx: &mut Context, s: &Rc<Shared>) {
             return Ok(U);
         }
         let p = point_arg(ctx, args, 0)?;
-        s.select(ctx, p, p);
-        Ok(U)
+        select(ctx, p, p)
     }
     fn clear(ctx: &mut Context, _: &Value, _: &[Value]) -> R {
         let s = shared(ctx);
@@ -811,9 +916,9 @@ fn selection_class(ctx: &mut Context, s: &Rc<Shared>) {
                 }
             }),
             ("addRange", 1, |ctx, _, args| {
-                this_range(ctx, args.at(0))?;
+                let start = this_range(ctx, args.at(0))?.points().0;
                 let s = shared(ctx);
-                if s.selected_range().is_none() {
+                if s.selected_range().is_none() && s.doc().is_connected(start.0) {
                     s.selection.backward.set(false);
                     s.set_selected(ctx, args[0].as_object().cloned());
                 }
@@ -842,23 +947,25 @@ fn selection_class(ctx: &mut Context, s: &Rc<Shared>) {
             ("collapseToStart", 0, |ctx, _, _| collapse_to(ctx, false)),
             ("collapseToEnd", 0, |ctx, _, _| collapse_to(ctx, true)),
             ("extend", 1, |ctx, _, args| {
+                let (id, s) = (node_arg(ctx, args, 0)?, shared(ctx));
+                if !s.doc().is_connected(id) {
+                    return Ok(U);
+                }
+                let Some((anchor, _)) = s.anchor_focus() else {
+                    return Err(exception(ctx, "InvalidStateError", "There is no selection to extend."));
+                };
                 let p = point_arg(ctx, args, 0)?;
-                let s = shared(ctx);
-                let anchor = s.anchor_focus().map_or(p, |a| a.0);
-                s.select(ctx, anchor, p);
-                Ok(U)
+                select(ctx, anchor, p)
             }),
             ("setBaseAndExtent", 4, |ctx, _, args| {
                 let (a, b) = (point_arg(ctx, args, 0)?, point_arg(ctx, args, 2)?);
-                shared(ctx).select(ctx, a, b);
-                Ok(U)
+                select(ctx, a, b)
             }),
             ("selectAllChildren", 1, |ctx, _, args| {
                 let id = node_arg(ctx, args, 0)?;
-                let s = shared(ctx);
-                let len = length(&s.doc(), id);
-                s.select(ctx, (id, 0), (id, len));
-                Ok(U)
+                not_doctype(ctx, id)?;
+                let children = shared(ctx).doc().children(id).count() as u32;
+                select(ctx, (id, 0), (id, children))
             }),
             ("containsNode", 1, |ctx, _, args| {
                 let partly = args.at(1).truthy();
@@ -1158,7 +1265,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     range_class(ctx, s);
     selection_class(ctx, s);
     walkers(ctx, s);
-    let selection: nw_js::function::NativeFn = |ctx, _, _| {
+    fn selection(ctx: &mut Context, _: &Value, _: &[Value]) -> R {
         let s = shared(ctx);
         let old = s.selection.object.borrow().clone();
         Ok(old
@@ -1168,18 +1275,22 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 o
             })
             .into())
-    };
-    let document = s.protos.get().expect("classes are set up").document.clone();
+    }
+    let html = s.protos.get().expect("classes are set up").document.clone();
+    let document = ctx.get_proto(&html).ok().flatten().unwrap_or(html);
     methods(
         ctx,
         &document,
         &[
-            ("createRange", 0, |ctx, _, _| {
-                let s = shared(ctx);
-                let root = s.doc().root();
-                Ok(new_range(ctx, &s, (root, 0), (root, 0)).into())
+            ("createRange", 0, |ctx, this, _| {
+                let h = this_node(ctx, this)?;
+                Ok(new_range(ctx, &h.s, (h.id, 0), (h.id, 0)).into())
             }),
-            ("getSelection", 0, selection),
+            ("getSelection", 0, |ctx, this, args| {
+                let h = this_node(ctx, this)?;
+                let shown = h.id == h.s.doc().root();
+                if shown { selection(ctx, this, args) } else { Ok(Value::Null) }
+            }),
             ("createTreeWalker", 1, |ctx, _, args| new_walker(ctx, args, "TreeWalker")),
             ("createNodeIterator", 1, |ctx, _, args| new_walker(ctx, args, "NodeIterator")),
         ],

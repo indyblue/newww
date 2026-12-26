@@ -156,7 +156,7 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
             return problems;
         }
         if start.elapsed() > Duration::from_secs(15) {
-            problems.push("timed out".into());
+            problems.push(format!("timed out in {}", string(page, "currentTest")));
             return problems;
         }
         if idle && !page.wants_frame() {
@@ -195,7 +195,7 @@ fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: !["layout.js", "images.js", "scroll.js", "drag.js", "frame.js"].iter().any(|f| file.ends_with(f)),
+        headless: !["layout.js", "images.js", "scroll.js", "drag.js", "frame.js", "media.js", "audio.js"].iter().any(|f| file.ends_with(f)),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -215,6 +215,7 @@ fn js_files() {
     let filter = std::env::var("NW_TEST").unwrap_or_default();
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/js");
     let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).collect();
+    files.retain(|f| cfg!(feature = "audio") || !f.ends_with("audio.js"));
     files.retain(|f| f.extension().is_some_and(|e| e == "js") && !f.ends_with("harness.js") && f.to_string_lossy().contains(&filter));
     files.sort();
     // The JS heap belongs to a thread, so each file gets its own.
@@ -493,6 +494,11 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
                         continue;
                     }
                     let (status, text) = match files.iter().find(|f| f.0 == path) {
+                        _ if path == "/who" => {
+                            let head = |name: &str| lines.iter().find_map(|l| Some(l.split_once(':').filter(|l| l.0.eq_ignore_ascii_case(name))?.1.trim())).unwrap_or("-");
+                            let own = format!("http://{}", head("host"));
+                            ("200 OK", format!("{} {}", head("referer").replace(&own, ""), head("origin").replace(&own, "own")))
+                        }
                         _ if path == "/echo" => ("200 OK", format!("{} {}", lines[0], String::from_utf8_lossy(&body))),
                         Some(f) => ("200 OK", f.1.to_owned()),
                         None => ("404 Not Found", "nothing".to_owned()),
@@ -554,9 +560,67 @@ document.fonts.ready.then(f => log.push('ready ' + width('a') + ' ' + width('b')
 }
 
 #[test]
+fn servers_hear_who_asks() {
+    let base = serve(&[
+        ("/?a", "<!DOCTYPE html><iframe src=/inner></iframe><script>window.log = []; const get = (...a) => fetch(...a).then(r => r.text()).then(t => log.push(t));</script>"),
+        ("/inner", "<p>frame"),
+        ("/quiet", "<meta name=referrer content=no-referrer><script>window.log = []; fetch('/who').then(r => r.text()).then(t => log.push(document.referrer, t))</script>"),
+    ]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/?a#b"));
+    wait_for(&mut page, "document.readyState === 'complete' && !!frames[0].document.body");
+    assert_eq!(string(&mut page, "document.referrer + ' ' + frames[0].document.referrer.replace(location.origin, '')"), " /?a");
+    let ask = "(async () => { await get('/who'); await get('/who', { method: 'POST' }); await get('/who', { referrerPolicy: 'origin' });
+        const x = new XMLHttpRequest(); x.open('GET', '/who', false); x.send(); log.push(x.responseText); })(); 0";
+    string(&mut page, ask);
+    wait_for(&mut page, "log.length > 3");
+    assert_eq!(string(&mut page, "log.join()"), "/?a -,/?a own,/ -,/?a -");
+    // Another server only hears where we are from.
+    let other = serve(&[]);
+    string(&mut page, &format!("log.length = 0; get('{other}/who'); 0"));
+    wait_for(&mut page, "log.length > 0");
+    assert_eq!(string(&mut page, "log.join()"), format!("{base}/ {base}"));
+
+    string(&mut page, "location.href = '/quiet'; 0");
+    let to = page.take_events().into_iter().find_map(|e| if let nw_web::Event::Navigate(n) = e { Some(n.url) } else { None });
+    page.load(&to.unwrap());
+    wait_for(&mut page, "location.pathname === '/quiet' && log.length > 1");
+    assert_eq!(string(&mut page, "log.join()"), format!("{base}/?a,- -"));
+}
+
+#[test]
+fn scripts_see_the_page_up_to_themselves() {
+    let base = serve(&[
+        (
+            "/",
+            r#"<!DOCTYPE html><title>x</title><script>window.log = [document.body, document.scripts.length];
+new MutationObserver(l => l.forEach(r => r.addedNodes.forEach(n => n.id && log.push('+' + n.id)))).observe(document, { childList: true, subtree: true });
+customElements.define('x-a', class extends HTMLElement { connectedCallback() { log.push('x-a') } });</script>
+<div id=a><x-a></x-a><script>document.write('<b id=b>one'); log.push(b.textContent); document.write(' two</b><i id=i>'); document.write('three</i>'); log.push(a.lastChild.textContent)</script>!</div>
+<p id=p>text<script>document.write('<script src=w.js><\/script><script>log.push("inline " + p.lastChild.localName)<\/script>end'); log.push(document.scripts.length)</script></p>
+<script defer src=d.js></script><script>
+for (const n of [1, 2, 3]) { const s = document.createElement('script'); s.async = false; s.src = 'o' + n + '.js'; document.head.append(s) }</script><u id=u></u>"#,
+        ),
+        ("/w.js", "document.write('w1<script>document.write(\"w2\")<\\/script>w3'); log.push('w.js')"),
+        ("/d.js", "document.write('ignored'); log.push('d.js ' + document.readyState); onload = () => log.push('load')"),
+        ("/o1.js", "log.push(1)"),
+        ("/o2.js", "log.push(2); { const s = document.createElement('script'); s.src = 'last.js'; document.head.append(s) }"),
+        ("/o3.js", "log.push(3)"),
+        ("/last.js", "log.push('last')"),
+    ]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    wait_for(&mut page, "log.includes('load')");
+    let log = string(&mut page, "log.filter(l => typeof l != 'number' || l > 3).join()");
+    assert_eq!(log, ",x-a,+a,one,three,+b,+i,+p,4,w.js,inline script,+u,d.js interactive,last,load");
+    assert_eq!(string(&mut page, "[1, 2, 3].map(n => log.lastIndexOf(n)).every((n, i, a) => !i || n > a[i - 1])"), "true");
+    assert_eq!(string(&mut page, "a.innerText + '|' + p.innerText"), "one twothree!|textw1w2w3end");
+}
+
+#[test]
 fn network() {
     let base = serve(&[
-        ("/", r#"<!DOCTYPE html><title>net</title><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>window.log = [getComputedStyle(document.documentElement).color]</script>
+        ("/", r#"<!DOCTYPE html><title>net</title><script>window.log = []</script><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>log.push(getComputedStyle(document.documentElement).color)</script>
 <script src=one.js></script><script>log.push('inline'); Promise.resolve().then(() => log.push(document.currentScript.localName))</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
 <script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg#a><img src=pic.svg#b><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
         ("/a.css", "@import 'b.css';"),
@@ -570,6 +634,7 @@ fn network() {
         ("/m/late2.js", "log.push('late2')"),
         ("/pic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#),
         ("/two", "<title>two</title>"),
+        ("/old", "<meta charset=windows-1251><title>é</title>"),
     ]);
     let mut page = Page::new(Options::default());
     page.load(&format!("{base}/"));
@@ -607,6 +672,8 @@ fn network() {
         log.push(x.status, x.responseText, x.getResponseHeader('X-Test'));
         const s = new XMLHttpRequest(); s.open('GET', 'm/b.js', false); s.send(); log.push(s.responseText.length);
         const j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', 'data:application/json,{"a":1}'); j.send(); await new Promise(r => (j.onload = r)); log.push(j.response.a);
+        const p = new XMLHttpRequest(); p.upload.onprogress = e => log.push(e.loaded + '/' + e.total); p.open('POST', 'echo'); p.send(new URLSearchParams({ a: 1 }));
+        await new Promise(r => (p.onload = r)); log.push(p.responseText.slice(-3)); try { p.responseType = 'json'; } catch (e) { log.push(e.name); } p.abort(); log.push(p.status + p.responseText);
         log.push((await fetch('nothing')).status, await (await fetch('/one.js')).text().then(t => t.length));
         const u = URL.createObjectURL(new Blob(['log.push("blob")'], { type: 'text/javascript' })); await import(u); log.push(window.log.at(-1));
         out = log.join(' ');
@@ -617,7 +684,7 @@ fn network() {
             break;
         }
     }
-    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 404 38 blob");
+    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 3/3 a=1 InvalidStateError 0 404 38 blob");
 
     // Back and forward across documents.
     let title = |page: &mut Page, want: &str| {
@@ -644,6 +711,8 @@ fn network() {
     page.go(2);
     title(&mut page, "two");
     assert!(!page.can_go(1));
+    page.load(&format!("{base}/old"));
+    title(&mut page, "Г©");
 }
 
 #[test]
@@ -1053,8 +1122,8 @@ fn forms_are_sent() {
     }
     // The page itself is up to the embedder.
     page.take_events();
-    page.eval("f.target = ''; f.enctype = ''; f.submit()").ok().unwrap();
-    let events = page.take_events();
+    page.eval("f.target = ''; f.enctype = ''; f.submit(); f.submit()").ok().unwrap();
+    let events = settle(&mut page);
     let sent = events.iter().find_map(|e| if let Event::Navigate(n) = e { Some(n.clone()) } else { None }).unwrap_or_else(|| panic!("{events:?}"));
     let post = sent.post.unwrap();
     assert_eq!((post.content_type.as_str(), std::str::from_utf8(&post.body).unwrap()), ("application/x-www-form-urlencoded", "a=%C3%A9+%221%22"));
@@ -1070,11 +1139,11 @@ fn custom_highlights() {
          ::highlight(find) { background: rgb(255, 255, 0) }
          ::highlight(over) { background: rgb(0, 255, 0) }
          ::highlight(error) { text-decoration: underline 4px rgb(255, 0, 0); text-underline-offset: 8px }</style>
-         <p id=p style='margin: 0'>████ ████ <a id=a href=x>████</a></p>
+         <p id=p style='margin: 0'>▄▄▄▄ ▄▄▄▄ <a id=a href=x>▄▄▄▄</a></p>
          <script>const range = (n, a, z) => { const r = new Range(); r.setStart(n, a); r.setEnd(n, z); return r };
          const box = r => { const b = r.getBoundingClientRect(); return b.x + b.width / 2 - 5 };
          const first = range(p.firstChild, 0, 4), link = range(a.firstChild, 0, 4), h = new Highlight(first, link);
-         CSS.highlights.set('find', h); CSS.highlights.set('error', new Highlight(link));</script>",
+         CSS.highlights.set('find', h); CSS.highlights.set('error', new Highlight(new StaticRange(link)));</script>",
         "file:///highlights.html",
     );
     let mut look = |script: &str| {
@@ -1083,15 +1152,15 @@ fn custom_highlights() {
         let mut canvas = nw_gfx::Canvas::new(400, 100);
         page.frame(&mut canvas, true);
         let [first, second, link] = ["first", "range(p.firstChild, 5, 9)", "link"].map(|r| page.eval(&format!("box({r})")).ok().and_then(|v| v.as_f64()).unwrap() as usize);
-        // Above the letters, in them, and below.
+        // In the upper half of the text, which is empty, in the lower one, and below.
         let at = |x: usize, y: usize| canvas.data[y * 400 + x] & 0xFFFFFF;
-        [at(first, 3), at(first, 22), at(second, 3), at(link, 3), at(link, 22), at(link, 37)]
+        [at(first, 13), at(first, 25), at(second, 13), at(link, 13), at(link, 25), at(link, 37)]
     };
     // Blue comes first in the pixels.
     let (white, yellow, green, red, blue) = (0xFFFFFF, 0x00FFFF, 0x00FF00, 0x0000FF, 0xFF0000);
     assert_eq!(look("0"), [yellow, 0, white, yellow, blue, red]);
-    assert_eq!(look("CSS.highlights.set('over', new Highlight(first)); CSS.highlights.delete('error')"), [green, 0, white, yellow, blue, yellow]);
-    assert_eq!(look("h.priority = 1; first.setStart(p.firstChild, 5); first.setEnd(p.firstChild, 9)"), [yellow, 0, yellow, yellow, blue, yellow]);
+    assert_eq!(look("CSS.highlights.set('over', new Highlight(first)); CSS.highlights.delete('error')"), [green, 0, white, yellow, blue, white]);
+    assert_eq!(look("h.priority = 1; first.setStart(p.firstChild, 5); first.setEnd(p.firstChild, 9)"), [yellow, 0, yellow, yellow, blue, white]);
     assert_eq!(string(&mut page, "[CSS.highlights.size, h.size, getComputedStyle(a, '::highlight(find)').backgroundColor].join()"), "2,2,rgb(255, 255, 0)");
 }
 
@@ -1193,6 +1262,8 @@ fn pages_go_away() {
             page.load_html(html, "file:///page.html");
             settle(&mut page);
         }
+        // What a page held goes with the collection after its own.
+        nw_js::heap::collect();
         nw_js::heap::collect();
         nw_js::heap::live_objects() as i64
     };
@@ -1202,6 +1273,19 @@ fn pages_go_away() {
         let left = pages.iter().map(|p| (p.0, -count(&[*p]) + count(&[*p])));
         panic!("objects left: {:?}", left.collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn errors_in_error_handlers() {
+    let mut page = Page::new(Options::default());
+    page.load_html(
+        "<script>n = 0; onerror = () => { n++; throw new Error('again') }; addEventListener('error', () => { throw new Error('and again') });
+         dispatchEvent(new ErrorEvent('error', { message: 'first' })); setTimeout(() => { throw new Error('second') })</script>",
+        "file:///errors.html",
+    );
+    settle(&mut page);
+    let n = page.eval("n").ok().and_then(|v| v.as_f64()).unwrap();
+    assert!((2.0..6.0).contains(&n), "{n}");
 }
 
 #[test]
@@ -1255,4 +1339,45 @@ fn view_transitions() {
         assert!(start.elapsed() < Duration::from_secs(20), "{}", string(&mut page, "log"));
         show(&mut page);
     }
+}
+
+/// What a page plays reaches the output.
+#[cfg(feature = "audio")]
+#[test]
+fn sound_goes_to_the_shell() {
+    use nw_web::nw_audio::{Open, Recorder};
+    struct Loud(Recorder);
+    impl Shell for Loud {
+        fn sound(&self) -> Open {
+            let r = self.0.clone();
+            Box::new(move || r.sink())
+        }
+    }
+    let heard = Recorder::default();
+    let mut page = Page::new(Options { shell: Rc::new(Loud(heard.clone())), headless: true, ..Default::default() });
+    let file = nw_node::url::path_to_file_url(concat!(env!("CARGO_MANIFEST_DIR"), "/../audio/tests/tones/tone.wav"));
+    page.load_html(&format!("<script>a = new Audio('{file}'); a.volume = 0.5; a.onended = () => document.title = 'over'; a.play()</script>"), "file:///x.html");
+    let start = Instant::now();
+    while page.title() != "over" {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        page.turn();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let all: Vec<f32> = heard.frames().iter().map(|f| f[0]).collect();
+    let (top, ups) = (all.iter().copied().fold(0.0, f32::max), all.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count());
+    assert!((0.055..0.07).contains(&top) && (218..=221).contains(&ups), "{top} {ups}");
+    // It ends with the page.
+    page.eval("a.loop = true; a.play(); c = new AudioContext(); o = c.createOscillator(); o.connect(c.destination); o.start()").ok().unwrap();
+    let wait = |page: &mut Page, more: bool| {
+        let before = heard.frames().len();
+        for _ in 0..20 {
+            page.turn();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(heard.frames().len() > before, more);
+    };
+    wait(&mut page, true);
+    page.load_html("another", "file:///y.html");
+    std::thread::sleep(Duration::from_millis(30));
+    wait(&mut page, false);
 }

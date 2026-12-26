@@ -224,19 +224,22 @@ class ReadableStreamBYOBReader extends ReadableStreamDefaultReader {
     super(stream);
   }
   async read(view) {
-    if (!ArrayBuffer.isView(view)) throw new TypeError('view must be an ArrayBufferView');
-    const s = this._s;
+    if (!ArrayBuffer.isView(view) || !view.byteLength) throw new TypeError('view must be a non-empty ArrayBufferView');
+    const s = this._s, { byteOffset, byteLength, BYTES_PER_ELEMENT: size = 1 } = view;
+    const buffer = view.buffer.transfer();
     const { value, done } = await super.read();
-    const out = new Uint8Array(view.buffer.transfer?.() ?? view.buffer, view.byteOffset, view.byteLength);
-    if (done) return { value: out.subarray(0, 0), done };
+    // The caller gets a view of the same kind.
+    const filled = (n) => new view.constructor(buffer, byteOffset, n / size);
+    if (done) return { value: filled(0), done };
     const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-    out.set(bytes.subarray(0, out.length));
-    if (bytes.length > out.length) {
-      const rest = bytes.subarray(out.length);
+    const n = Math.min(bytes.length, byteLength);
+    new Uint8Array(buffer, byteOffset, n).set(bytes.subarray(0, n));
+    if (bytes.length > n) {
+      const rest = bytes.subarray(n);
       s._queue.unshift([rest, rest.length]);
       s._size += rest.length;
     }
-    return { value: out.subarray(0, bytes.length), done: false };
+    return { value: filled(n), done: false };
   }
 }
 

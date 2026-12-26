@@ -18,13 +18,17 @@ fn key(s: &Shared) -> String {
 fn store(s: &Shared, local: bool) -> &Arc<Store> {
     if local { &s.local_storage } else { &s.session_storage }
 }
+fn known(s: &Shared) -> Known {
+    [true, false].map(|local| store(s, local).entries())
+}
 
 impl Devtools {
     pub fn storage(&self, ctx: &mut Context, s: &Rc<Shared>, name: &str, p: &Json) -> Option<Answer> {
         let store = store(s, p["storageId"]["isLocalStorage"] == true);
         Some((|| {
             match name {
-                "enable" | "disable" => drop(self.stored.take()),
+                "enable" => *self.stored.borrow_mut() = Some(known(s)),
+                "disable" => drop(self.stored.take()),
                 "getDOMStorageItems" => return Ok(json!({ "entries": store.entries().into_iter().collect::<Vec<_>>() })),
                 "setDOMStorageItem" => store.set(ctx, text(p, "key")?.into(), text(p, "value")?.into()),
                 "removeDOMStorageItem" => drop(store.remove(ctx, text(p, "key")?)),
@@ -40,7 +44,7 @@ impl Devtools {
     /// Tells the client what changed.
     pub fn flush_storage(&self, s: &Shared, c: &Client) {
         let mut stored = self.stored.borrow_mut();
-        let known = stored.get_or_insert_with(|| [true, false].map(|l| store(s, l).entries()));
+        let known = stored.get_or_insert_with(|| known(s));
         for (known, local) in known.iter_mut().zip([true, false]) {
             let store = store(s, local);
             if store.is(known) {

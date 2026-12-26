@@ -7,7 +7,7 @@ use crate::shared::*;
 use crate::view::Hit;
 use nw_dom::{Document, NodeId, SelectionDirection};
 use nw_js::{Context, JsResult, Object, Value};
-use nw_node::events::{EventInit, fire};
+use nw_node::events::{Event, EventInit, dispatch, fire, new_event};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -79,6 +79,8 @@ pub struct State {
     last_target: Cell<Option<NodeId>>,
     /// Text control being selected with the mouse, and the fixed end.
     selecting: Cell<Option<(NodeId, u32)>>,
+    /// The slider being dragged, and whether its value changed.
+    sliding: Cell<Option<(NodeId, bool)>>,
     /// `setPointerCapture`
     pub capture: Cell<Option<NodeId>>,
     /// The focused control and its value at focus or the last `change`.
@@ -305,8 +307,12 @@ fn pointer_fields(fields: &[(&'static str, Value)], pressed: bool) -> Vec<(&'sta
     f
 }
 
-/// `element.click()` and other clicks that no pointer made.
-pub fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
+/// A click that no pointer made.
+fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
+    click(ctx, s, id, false);
+}
+/// `untrusted` for `element.click()`
+pub fn click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, untrusted: bool) {
     if s.input.clicking.borrow().contains(&id) {
         return;
     }
@@ -320,7 +326,11 @@ pub fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
         ("altKey", m.alt.into()),
         ("metaKey", m.meta.into()),
     ];
-    fire(ctx, &s.wrap(id), "PointerEvent", "click", COMPOSED, &fields);
+    let event = new_event(ctx, "PointerEvent", "click", COMPOSED, &fields);
+    if let Some(e) = event.host::<Event>() {
+        e.trusted.set(!untrusted);
+    }
+    dispatch(ctx, &s.wrap(id), &event);
     s.input.clicking.borrow_mut().pop();
 }
 
@@ -442,6 +452,9 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
             if !disabled {
                 fire(ctx, &target, "MouseEvent", "mousemove", COMPOSED, &f);
             }
+            if let Some((slider, _)) = s.input.sliding.get().filter(|_| pressed) {
+                slide(ctx, s, slider, x);
+            }
             if let Some((control, anchor)) = s.input.selecting.get().filter(|(c, _)| pressed && s.doc().get(*c).is_some())
                 && let Some(at) = s.caret_at(control, x, y)
             {
@@ -483,6 +496,11 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
         MouseKind::Up => {
             s.input.buttons.set(s.input.buttons.get() & !bit);
             s.input.selecting.set(None);
+            if let Some((slider, true)) = s.input.sliding.take()
+                && s.doc().get(slider).is_some()
+            {
+                fire(ctx, &s.wrap(slider), "Event", "change", BUBBLE, &[]);
+            }
             if button == MouseButton::Left && s.take_drag() {
                 // It was only a click, which ends a selection.
                 select_text(ctx, s, id, x, y, 1, Modifiers::default());
@@ -579,6 +597,11 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
         open_select(s, f);
         return;
     }
+    let slider = s.doc().element(id).is_some_and(|e| e.is("input") && control_type(e) == "range");
+    if slider && button == MouseButton::Left && s.input.inside.get() {
+        s.input.sliding.set(Some((id, false)));
+        return slide(ctx, s, id, x);
+    }
     if !text && button == MouseButton::Left {
         // Text of buttons cannot be selected, and pressing one keeps the selection.
         let in_control = {
@@ -607,6 +630,30 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
     let dir = if end < start { SelectionDirection::Backward } else { SelectionDirection::Forward };
     s.doc_mut().set_selection(control, start.min(end), start.max(end), dir);
     s.selection_changed(ctx, Some(control));
+}
+
+/// Moves the thumb of a slider to the pointer.
+fn slide(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64) {
+    /// Of the thumb
+    const WIDTH: f32 = 16.0;
+    let Some([.., content]) = s.with_layout(|l, doc| l.quads(doc, id)) else { return };
+    let (left, right) = (content[0].0, content[1].0);
+    let part = ((x as f32 - left - WIDTH / 2.0) / (right - left - WIDTH).max(1.0)).clamp(0.0, 1.0) as f64;
+    let rtl = s.styles.borrow().style_of(id).is_some_and(|st| st.text.direction == nw_dom::values::Direction::Rtl);
+    let value = {
+        let doc = s.doc();
+        let Some(e) = doc.element(id) else { return };
+        let get = |name: &str, or: f64| e.attr(name).and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(or);
+        let (min, max) = (get("min", 0.0), get("max", 100.0));
+        min + (max - min) * if rtl { 1.0 - part } else { part }
+    };
+    let old = s.value(id);
+    let _ = s.set_value(ctx, id, value.to_string());
+    if s.value(id) != old {
+        s.input.sliding.set(Some((id, true)));
+        s.version.set(s.version.get() + 1);
+        fire(ctx, &s.wrap(id), "Event", "input", EventInit { composed: true, ..BUBBLE }, &[]);
+    }
 }
 
 /// Starts selecting text of the page.
@@ -933,31 +980,10 @@ impl Shared {
 
 /// `stepUp`/`stepDown` by `n` steps. Returns whether the value changed.
 pub fn step_number(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, n: f64) -> bool {
-    let old = s.value(id);
-    let new = {
-        let doc = s.doc();
-        let e = doc.element(id).unwrap();
-        let get = |name: &str| e.attr(name).and_then(|v| v.trim().parse::<f64>().ok());
-        let range = control_type(e) == "range";
-        let step = get("step").filter(|s| *s > 0.0).unwrap_or(1.0);
-        let min = get("min").or(range.then_some(0.0));
-        let max = get("max").or(range.then_some(100.0));
-        let base = min.unwrap_or(0.0);
-        let v = old.parse::<f64>().unwrap_or(0.0);
-        let k = (v - base) / step;
-        // From between two steps, go to the next one.
-        let k = if (k - k.round()).abs() < 1e-9 { k.round() + n } else if n > 0.0 { k.floor() + n } else { k.ceil() + n };
-        let mut v = base + k * step;
-        if let Some(m) = max.filter(|&m| v > m) {
-            v = base + ((m - base) / step).floor() * step;
-        }
-        if let Some(m) = min {
-            v = v.max(m);
-        }
-        nw_js::convert::number_to_string((v * 1e9).round() / 1e9)
-    };
-    let _ = s.set_value(ctx, id, new.clone());
-    new != old
+    let limits = crate::fields::limits(s.doc().element(id).unwrap());
+    let old = crate::fields::parse(limits.ty, &s.value(id)).unwrap_or(0.0);
+    let Some(new) = limits.stepped(old, n) else { return false };
+    s.set_value(ctx, id, crate::fields::format(limits.ty, new)).is_ok()
 }
 pub fn step_by_user(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, n: f64) -> bool {
     if step_number(ctx, s, id, n) {
@@ -1032,8 +1058,11 @@ fn context_menu(s: &Rc<Shared>, id: NodeId, x: f64, y: f64) {
     let (can_undo, can_redo) = control.or(host).filter(|_| is_editable).map_or((false, false), |id| s.edit_steps(id));
     let link = doc.flat_ancestors(id).find_map(|n| {
         let e = doc.element(n).filter(|e| e.is("a") || e.is("area"))?;
-        Some((s.resolve_url(e.attr("href")?.trim()), crate::html::inner_text(&doc, n, None)))
+        Some((s.resolve_url(e.attr("href")?.trim()), n))
     });
+    drop(doc);
+    let link = link.map(|(url, n)| (url, crate::rendered::text(s, n, None)));
+    let doc = s.doc();
     let e = doc.element(id);
     let media_type = ["image", "video", "audio", "canvas"].into_iter().find(|t| e.is_some_and(|e| e.is(if *t == "image" { "img" } else { t })));
     let src = e.filter(|_| media_type.is_some()).and_then(|e| e.attr("src"));

@@ -32,7 +32,8 @@ for (const [name, act] of Object.entries(ACTIONS).filter((_, i) => i % PARTS ===
     const quiet = e => { ok(!/internal error/.test(e.message), e.message); e.preventDefault(); };
     addEventListener('error', quiet);
     for (const type of TYPES) {
-      document.replaceChildren(document.createElement('html'));
+      document.replaceChildren();
+      document.append(document.createElement('html'));
       document.documentElement.append(document.createElement('body'));
       document.body.innerHTML = PAGE;
       let left = 3;

@@ -23,6 +23,14 @@ test('readable', async () => {
   for await (const _ of early) break;
   assert.ok(early.destroyed);
 });
+test('streams of bytes fill the buffers of their reader', async () => {
+  const reader = new Response('hello').body.getReader({ mode: 'byob' });
+  const text = async (n) => { const { value, done } = await reader.read(new Uint8Array(new ArrayBuffer(n + 1), 1)); return [Buffer.from(value).toString(), value.byteOffset, done]; };
+  assert.deepStrictEqual([await text(3), await text(3), await text(3)], [['hel', 1, false], ['lo', 1, false], ['', 1, true]]);
+  const words = new ReadableStream({ type: 'bytes', start(c) { c.enqueue(new Uint8Array([1, 0, 2, 0])); } }).getReader({ mode: 'byob' });
+  const given = new Uint16Array(4), { value } = await words.read(given);
+  assert.deepStrictEqual([value, given.byteLength], [new Uint16Array([1, 2]), 0]);
+});
 test('writable', async () => {
   const log = [];
   const w = new Writable({ highWaterMark: 3, write(c, enc, cb) { log.push(c.toString()); setImmediate(cb); }, final(cb) { log.push('final'); cb(); } });

@@ -68,10 +68,16 @@ pub(crate) const KIND_BITS: u32 = 5;
 
 pub struct StrInner {
     flat: OnceCell<Flat>,
-    rope: Cell<Option<Box<(JsStr, JsStr)>>>,
+    rope: Cell<Option<Box<Rope>>>,
     len: u32,
     /// `KIND_*` bits, which plain strings have none of, and above them the hash once known.
     tag: Cell<u32>,
+}
+
+/// Texts to join: two strings, and the Latin-1 text added to them since.
+struct Rope {
+    pair: [JsStr; 2],
+    tail: Vec<u8>,
 }
 
 /// Reference-counted JS string.
@@ -90,13 +96,13 @@ thread_local! {
 impl Drop for StrInner {
     fn drop(&mut self) {
         // Take ropes apart iteratively: they can be millions of nodes deep.
-        if let Some(pair) = self.rope.take() {
-            let mut stack = Vec::from(<[JsStr; 2]>::from(*pair));
+        if let Some(rope) = self.rope.take() {
+            let mut stack = Vec::from(rope.pair);
             while let Some(s) = stack.pop() {
                 if let Some(inner) = Rc::into_inner(s.0)
-                    && let Some(pair) = inner.rope.take()
+                    && let Some(rope) = inner.rope.take()
                 {
-                    stack.extend(<[JsStr; 2]>::from(*pair));
+                    stack.extend(rope.pair);
                 }
             }
         }
@@ -251,18 +257,22 @@ impl JsStr {
     #[cold]
     fn flatten(&self) -> &Flat {
         let mut stack: Vec<JsStr> = Vec::new();
-        if let Some(pair) = self.0.rope.take() {
-            let (a, b) = *pair;
-            stack.extend([b, a]);
+        let push = |stack: &mut Vec<JsStr>, rope: &Rope| {
+            if !rope.tail.is_empty() {
+                stack.push(JsStr::from_latin1(rope.tail.as_slice()));
+            }
+            stack.extend(rope.pair.iter().rev().cloned());
+        };
+        if let Some(rope) = self.0.rope.take() {
+            push(&mut stack, &rope);
         }
         let mut latin: Vec<u8> = Vec::with_capacity(self.len());
         let mut wide: Option<Vec<u16>> = None;
         while let Some(s) = stack.pop() {
             if s.0.flat.get().is_none() {
-                let kids = s.0.rope.take();
-                if let Some((a, b)) = kids.as_deref().cloned() {
-                    stack.extend([b, a]);
-                    s.0.rope.set(kids);
+                if let Some(rope) = s.0.rope.take() {
+                    push(&mut stack, &rope);
+                    s.0.rope.set(Some(rope));
                     continue;
                 }
             }
@@ -341,7 +351,7 @@ impl JsStr {
         if len >= ROPE_MIN {
             return JsStr(Rc::new(StrInner {
                 flat: OnceCell::new(),
-                rope: Cell::new(Some(Box::new((self.clone(), other.clone())))),
+                rope: Cell::new(Some(Box::new(Rope { pair: [self.clone(), other.clone()], tail: Vec::new() }))),
                 len,
                 tag: Cell::new(0),
             }));
@@ -354,6 +364,19 @@ impl JsStr {
                 v.extend_from_slice(&other.units());
                 JsStr::from_flat(Flat::Utf16(v.into()))
             }
+        }
+    }
+
+    /// Adds to the end, in place if nothing else has this string. The caller checks the length.
+    pub(crate) fn append(&mut self, other: &JsStr) {
+        if let Some(Flat::Latin1(b)) = other.0.flat.get()
+            && let Some(s) = Rc::get_mut(&mut self.0)
+            && let Some(rope) = s.rope.get_mut()
+        {
+            rope.tail.extend_from_slice(b);
+            s.len += other.0.len;
+        } else {
+            *self = self.concat(other);
         }
     }
 

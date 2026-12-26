@@ -144,6 +144,14 @@ test('declarative shadow roots', () => {
   eq(root.innerHTML, '');
   ok('shadowRootMode' in HTMLTemplateElement.prototype);
 });
+test('shadow roots as HTML', () => {
+  const host = mount('<div><b>x</b></div>').firstChild;
+  const root = host.attachShadow({ mode: 'closed', slotAssignment: 'manual', serializable: true });
+  root.innerHTML = '<i>y</i>';
+  eq(host.getHTML(), '<b>x</b>');
+  const all = '<template shadowrootmode="closed" shadowrootslotassignment="manual" shadowrootserializable=""><i>y</i></template><b>x</b>';
+  eq([host.getHTML({ serializableShadowRoots: true }), host.getHTML({ shadowRoots: [root] })], [all, all]);
+});
 test('custom elements in shadow trees', () => {
   const log = [];
   customElements.define('s-inner', class extends HTMLElement {
@@ -184,4 +192,34 @@ test('form-associated custom elements', () => {
   ok(s.matches(':state(busy)'));
   s.i.states.delete('busy');
   ok(!s.matches(':state(busy)'));
+  log.length = 0;
+  const field = s;
+  fs.disabled = true;
+  field.remove();
+  f.append(field);
+  eq(log.join(), 'disabled true,form undefined,disabled false,form f');
+});
+test('elements that never were in the document do not leave it', () => {
+  const log = [];
+  customElements.define('s-loose', class extends HTMLElement {
+    connectedCallback() { log.push('in'); }
+    disconnectedCallback() { log.push('out'); }
+  });
+  const root = document.createElement('div').attachShadow({ mode: 'open' }), e = document.createElement('s-loose');
+  root.append(e);
+  e.remove();
+  eq(log, []);
+  mount('').append(e);
+  e.remove();
+  eq(log, ['in', 'out']);
+});
+test('Custom elements in other documents hear when they come and go', () => {
+  const log = [];
+  customElements.define('in-other', class extends HTMLElement { connectedCallback() { log.push('in') } disconnectedCallback() { log.push('out') } });
+  const other = document.implementation.createHTMLDocument('');
+  const e = document.createElement('in-other');
+  other.body.append(e);
+  e.remove();
+  other.createElement('div').append(e);
+  eq(log, ['in', 'out']);
 });

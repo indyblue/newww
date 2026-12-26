@@ -2,9 +2,9 @@
 const process = require('process');
 const n = native('crypto');
 const { Transform, Writable } = require('stream');
-const keys = require('internal/keys');
-const { X509Certificate } = require('internal/x509');
-const { KeyObject } = keys;
+const lazy = require('internal/lazy');
+// Many programs only want random bytes and hashes.
+const keys = () => require('internal/keys');
 const { codedError, invalidArgType, invalidArgValue, outOfRange, checkFunction, checkInteger, checkObject, checkString } = require('internal/errors');
 const { Buffer } = require('buffer');
 const adopt = (u8) => Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -21,8 +21,8 @@ const algorithm = (a) => { const s = String(a).toLowerCase().replace(/^rsa-/, ''
 
 function toBytes(v, name = 'data', enc = 'utf8') {
   if (typeof v === 'string') return Buffer.from(v, enc === 'buffer' ? 'utf8' : enc ?? 'utf8');
-  if (v instanceof KeyObject) return v.export();
   if (ArrayBuffer.isView(v) || v instanceof ArrayBuffer) return v;
+  if (v instanceof keys().KeyObject) return v.export();
   throw invalidArgType(name, ['string', 'ArrayBuffer', 'Buffer', 'TypedArray', 'DataView'], v);
 }
 
@@ -247,7 +247,7 @@ const createDecipheriv = (alg, key, iv, options) => new Decipheriv(alg, key, iv,
 // ---------------------------------------------------------------- keys and signatures
 
 const adoptAny = (v) => (v instanceof ArrayBuffer ? Buffer.from(v) : Buffer.from(v.buffer, v.byteOffset, v.byteLength));
-const createSecretKey = (key, enc) => keys.createSecretKey(adoptAny(toBytes(key, 'key', enc)));
+const createSecretKey = (key, enc) => keys().createSecretKey(adoptAny(toBytes(key, 'key', enc)));
 /** `sha256` from names such as `RSA-SHA256` or `sha256WithRSAEncryption`. */
 function digestName(name) {
   const m = /sha-?(1|224|256|384|512)(?!\d)/i.exec(name);
@@ -262,7 +262,7 @@ function signOptions(key) {
 function sign(alg, data, key, cb) {
   if (cb !== undefined) checkFunction(cb);
   const digest = alg === null || alg === undefined ? undefined : digestName(alg);
-  const out = keys.sign(keys.privateMaterial(key), digest, toBytes(data), signOptions(key));
+  const out = keys().sign(keys().privateMaterial(key), digest, toBytes(data), signOptions(key));
   if (!cb) return out;
   process.nextTick(cb, null, out);
   return undefined;
@@ -270,7 +270,7 @@ function sign(alg, data, key, cb) {
 function verify(alg, data, key, signature, cb) {
   if (cb !== undefined) checkFunction(cb);
   const digest = alg === null || alg === undefined ? undefined : digestName(alg);
-  const ok = keys.verify(keys.parse(key, false), digest, toBytes(data), toBytes(signature, 'signature'), signOptions(key));
+  const ok = keys().verify(keys().parse(key, false), digest, toBytes(data), toBytes(signature, 'signature'), signOptions(key));
   if (!cb) return ok;
   process.nextTick(cb, null, ok);
   return undefined;
@@ -302,19 +302,19 @@ function pairOptions(type, o = {}) {
     checkInteger(o.modulusLength, 'options.modulusLength', 0);
     return { bits: o.modulusLength, exponent: o.publicExponent };
   }
-  if (type === 'ec') { checkString(o.namedCurve, 'options.namedCurve'); return { curve: keys.curveOf(o.namedCurve) }; }
+  if (type === 'ec') { checkString(o.namedCurve, 'options.namedCurve'); return { curve: keys().curveOf(o.namedCurve) }; }
   if (type !== 'ed25519' && type !== 'x25519') unsupported(`A key pair of type '${type}'`);
   return {};
 }
 function encodePair(k, { publicKeyEncoding: pub, privateKeyEncoding: priv } = {}) {
-  const pair = keys.keyPair(k);
-  return { publicKey: pub ? keys.encode(pair.publicKey, pub) : pair.publicKey, privateKey: priv ? keys.encode(pair.privateKey, priv) : pair.privateKey };
+  const pair = keys().keyPair(k);
+  return { publicKey: pub ? keys().encode(pair.publicKey, pub) : pair.publicKey, privateKey: priv ? keys().encode(pair.privateKey, priv) : pair.privateKey };
 }
-const generateKeyPairSync = (type, options) => encodePair(keys.generate(type, pairOptions(type, options)), options);
+const generateKeyPairSync = (type, options) => encodePair(keys().generate(type, pairOptions(type, options)), options);
 function generateKeyPair(type, options, cb) {
   if (typeof options === 'function') { cb = options; options = undefined; }
   checkFunction(cb);
-  keys.generate(type, pairOptions(type, options), (k) => {
+  keys().generate(type, pairOptions(type, options), (k) => {
     let pair;
     try { pair = encodePair(k, options); } catch (e) { cb(e); return; }
     cb(null, pair.publicKey, pair.privateKey);
@@ -326,7 +326,7 @@ function generateKeySync(type, { length } = {}) {
   if (type !== 'hmac' && type !== 'aes') throw invalidArgValue('type', type, 'must be a supported key type');
   checkInteger(length, 'options.length', 8, 2 ** 31 - 1);
   if (type === 'aes' && ![128, 192, 256].includes(length)) throw invalidArgValue('options.length', length);
-  return keys.createSecretKey(randomBytes(length >> 3));
+  return keys().createSecretKey(randomBytes(length >> 3));
 }
 function generateKey(type, options, cb) {
   checkFunction(cb);
@@ -347,34 +347,34 @@ const ECDH = callable(class ECDH {
   #curve; #key = null;
   constructor(curve) {
     checkString(curve, 'curve');
-    this.#curve = keys.curveOf(curve);
+    this.#curve = keys().curveOf(curve);
   }
-  generateKeys(enc, format) { this.#key = keys.generate('ec', { curve: this.#curve }); return this.getPublicKey(enc, format); }
+  generateKeys(enc, format) { this.#key = keys().generate('ec', { curve: this.#curve }); return this.getPublicKey(enc, format); }
   #own() { if (!this.#key) throw codedError(Error, 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY', 'Failed to get ECDH key: there is none yet'); return this.#key; }
   getPublicKey(enc, format) { return encode(encodePoint(this.#own().pub, format ?? undefined), enc); }
   getPrivateKey(enc) { return encode(Buffer.from(this.#own().priv), enc); }
   setPrivateKey(key, enc) {
-    try { this.#key = keys.ecKey(this.#curve, bufferOr(key, enc)); } catch { throw codedError(Error, 'ERR_CRYPTO_INVALID_KEYTYPE', 'Private key is not valid for specified curve.'); }
+    try { this.#key = keys().ecKey(this.#curve, bufferOr(key, enc)); } catch { throw codedError(Error, 'ERR_CRYPTO_INVALID_KEYTYPE', 'Private key is not valid for specified curve.'); }
   }
   computeSecret(other, enc, outEnc) {
     let k;
-    try { k = keys.ecKey(this.#curve, undefined, bufferOr(other, enc)); } catch { throw codedError(Error, 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY', 'Public key is not valid for specified curve'); }
-    return encode(keys.agree(this.#own(), k), outEnc);
+    try { k = keys().ecKey(this.#curve, undefined, bufferOr(other, enc)); } catch { throw codedError(Error, 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY', 'Public key is not valid for specified curve'); }
+    return encode(keys().agree(this.#own(), k), outEnc);
   }
-  static convertKey(key, curve, enc, outEnc, format) { return encode(encodePoint(keys.ecKey(keys.curveOf(curve), undefined, bufferOr(key, enc)).pub, format), outEnc); }
+  static convertKey(key, curve, enc, outEnc, format) { return encode(encodePoint(keys().ecKey(keys().curveOf(curve), undefined, bufferOr(key, enc)).pub, format), outEnc); }
 });
 const createECDH = (curve) => new ECDH(curve);
 function diffieHellman({ privateKey, publicKey } = {}, cb) {
-  const secret = keys.agree(keys.privateMaterial(privateKey), keys.parse(publicKey, false));
+  const secret = keys().agree(keys().privateMaterial(privateKey), keys().parse(publicKey, false));
   if (!cb) return secret;
   process.nextTick(cb, null, secret);
   return undefined;
 }
 const rsaOptions = (key) => ({ padding: key?.padding, hash: key?.oaepHash && digestName(key.oaepHash), label: key?.oaepLabel && adoptAny(toBytes(key.oaepLabel)) });
-const publicEncrypt = (key, data) => keys.rsaEncrypt(keys.parse(key, false), adoptAny(toBytes(data, 'buffer')), rsaOptions(key));
-const privateDecrypt = (key, data) => Buffer.from(keys.rsaDecrypt(keys.privateMaterial(key), adoptAny(toBytes(data, 'buffer')), rsaOptions(key)));
-const privateEncrypt = (key, data) => keys.rsaEncrypt(keys.privateMaterial(key), adoptAny(toBytes(data, 'buffer')), {}, true);
-const publicDecrypt = (key, data) => Buffer.from(keys.rsaDecrypt(keys.parse(key, false), adoptAny(toBytes(data, 'buffer')), {}, false));
+const publicEncrypt = (key, data) => keys().rsaEncrypt(keys().parse(key, false), adoptAny(toBytes(data, 'buffer')), rsaOptions(key));
+const privateDecrypt = (key, data) => Buffer.from(keys().rsaDecrypt(keys().privateMaterial(key), adoptAny(toBytes(data, 'buffer')), rsaOptions(key)));
+const privateEncrypt = (key, data) => keys().rsaEncrypt(keys().privateMaterial(key), adoptAny(toBytes(data, 'buffer')), {}, true);
+const publicDecrypt = (key, data) => Buffer.from(keys().rsaDecrypt(keys().parse(key, false), adoptAny(toBytes(data, 'buffer')), {}, false));
 
 function getCipherInfo(name, options) {
   if (typeof name !== 'string' && typeof name !== 'number') throw invalidArgType('nameOrNid', ['string', 'number'], name);
@@ -392,19 +392,22 @@ function getCipherInfo(name, options) {
   return info;
 }
 
-const web = globalThis.crypto;
 module.exports = {
-  Hash, Hmac, Cipheriv, Decipheriv, KeyObject, createHash, createHmac, hash, getHashes: () => HASHES.slice(), getCiphers: () => CIPHERS.slice(),
+  Hash, Hmac, Cipheriv, Decipheriv, createHash, createHmac, hash, getHashes: () => HASHES.slice(), getCiphers: () => CIPHERS.slice(),
   randomBytes, pseudoRandomBytes: randomBytes, randomFill, randomFillSync, randomInt, randomUUID: () => n.randomUUID(), timingSafeEqual,
   pbkdf2, pbkdf2Sync, hkdf, hkdfSync, scrypt, scryptSync, createCipheriv, createDecipheriv, createSecretKey,
   getCipherInfo,
-  webcrypto: web, subtle: web.subtle, getRandomValues: (a) => web.getRandomValues(a), getFips: () => 0,
+  getRandomValues: (a) => crypto.getRandomValues(a), getFips: () => 0,
   Sign, Verify, createSign: (alg, options) => new Sign(alg, options), createVerify: (alg, options) => new Verify(alg, options), sign, verify,
-  createPrivateKey: keys.createPrivateKey, createPublicKey: keys.createPublicKey, generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
+  generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
   getCurves: () => ['prime256v1', 'secp384r1'],
-  X509Certificate, ECDH, createECDH, diffieHellman, publicEncrypt, privateDecrypt, privateEncrypt, publicDecrypt,
+  ECDH, createECDH, diffieHellman, publicEncrypt, privateDecrypt, privateEncrypt, publicDecrypt,
   constants: { RSA_PKCS1_PADDING: 1, RSA_NO_PADDING: 3, RSA_PKCS1_OAEP_PADDING: 4, RSA_PKCS1_PSS_PADDING: 6, RSA_PSS_SALTLEN_DIGEST: -1, RSA_PSS_SALTLEN_MAX_SIGN: -2, RSA_PSS_SALTLEN_AUTO: -2 },
 };
+for (const name of ['KeyObject', 'createPrivateKey', 'createPublicKey']) lazy(module.exports, name, () => keys()[name]);
+lazy(module.exports, 'X509Certificate', () => require('internal/x509').X509Certificate);
+lazy(module.exports, 'webcrypto', () => globalThis.crypto);
+lazy(module.exports, 'subtle', () => globalThis.crypto.subtle);
 for (const name of ['createDiffieHellman', 'getDiffieHellman']) {
   module.exports[name] = () => unsupported(`crypto.${name}()`);
 }

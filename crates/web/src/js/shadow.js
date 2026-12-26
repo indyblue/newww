@@ -104,7 +104,6 @@ class ElementInternals {
 }
 for (const name of Object.getOwnPropertyNames(Element.prototype))
   if (name === 'role' || (name.startsWith('aria') && name !== 'ariaNotify')) ElementInternals.prototype[name] = null;
-Object.defineProperty(ElementInternals.prototype, Symbol.toStringTag, { value: 'ElementInternals', configurable: true });
 
 function attachInternals() {
   const form = native.internals(this);

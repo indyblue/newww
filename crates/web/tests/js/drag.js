@@ -52,3 +52,26 @@ test('canceled and plain clicks', async () => {
   await input.mouse('up', 20, 10);
   eq(log.splice(0), ['mouseup b', 'click b']);
 });
+
+test('sliders follow the mouse', async () => {
+  const i = mount('<input type=range min=10 max=20 step=2 style="position:fixed;left:0;top:0;margin:0;width:116px;height:20px">').firstChild, log = [];
+  for (const e of ['input', 'change']) i.addEventListener(e, () => log.push(e[0] + i.value));
+  await input.mouse('move', 28, 10);
+  await input.mouse('down', 28, 10);
+  eq([i.value, document.activeElement === i], ['12', true]);
+  await input.mouse('move', 29, 10);
+  await input.mouse('move', 500, 300);
+  await input.mouse('up', 500, 300);
+  await input.mouse('move', 28, 10);
+  i.dir = 'rtl';
+  await input.mouse('down', 40, 10);
+  await input.mouse('up', 40, 10);
+  eq(log.join(' '), 'i12 i20 c20 i16 c16');
+  i.step = 'any';
+  i.value = 99;
+  eq(i.value, '20');
+  i.disabled = true;
+  await input.mouse('down', 28, 10);
+  await input.mouse('up', 28, 10);
+  eq(i.value, '20');
+});

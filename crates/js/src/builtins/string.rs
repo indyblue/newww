@@ -3,6 +3,7 @@
 use crate::convert::{is_space, trim_range};
 use crate::string::MAX_LEN;
 use crate::*;
+use super::intl::prepare_case;
 use nw_regexp::unicode::{self, Normalization};
 use std::cell::Cell;
 
@@ -46,8 +47,8 @@ pub(crate) fn init(ctx: &mut Context) {
             ("startsWith", 1, starts_with),
             ("substr", 2, substr),
             ("substring", 2, substring),
-            ("toLocaleLowerCase", 0, to_lower_case),
-            ("toLocaleUpperCase", 0, to_upper_case),
+            ("toLocaleLowerCase", 0, to_locale_lower_case),
+            ("toLocaleUpperCase", 0, to_locale_upper_case),
             ("toLowerCase", 0, to_lower_case),
             ("toUpperCase", 0, to_upper_case),
             ("toWellFormed", 0, to_well_formed),
@@ -711,6 +712,17 @@ fn to_upper_case(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value
     Ok(upper(&this_str(ctx, this)?).into())
 }
 
+fn to_locale_lower_case(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
+    let s = this_str(ctx, this)?;
+    let s = if args.at(0).is_undefined() { s } else { prepare_case(ctx, s, args.at(0), false)? };
+    Ok(lower(&s).into())
+}
+fn to_locale_upper_case(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
+    let s = this_str(ctx, this)?;
+    let s = if args.at(0).is_undefined() { s } else { prepare_case(ctx, s, args.at(0), true)? };
+    Ok(upper(&s).into())
+}
+
 fn normalize(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let s = this_str(ctx, this)?;
     let form = match args.at(0) {
@@ -766,15 +778,29 @@ fn iterator(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     Ok(ctx.new_host(StringIter { s, index: Cell::new(0) }, ctx.intr(I::StringIteratorP)).into())
 }
 
+impl StringIter {
+    fn step(&self) -> Option<Value> {
+        let i = self.index.get();
+        if i >= self.s.len() {
+            return None;
+        }
+        let n = self.s.code_point_at(i).1;
+        self.index.set(i + n);
+        Some(self.s.substring(i, i + n).into())
+    }
+}
+
 fn iterator_next(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     let Some(it) = this.as_object().and_then(|o| o.host::<StringIter>()) else {
         return Err(ctx.type_error("next method called on incompatible receiver"));
     };
-    let i = it.index.get();
-    if i >= it.s.len() {
-        return Ok(ctx.iter_result(Value::Undefined, true).into());
-    }
-    let n = it.s.code_point_at(i).1;
-    it.index.set(i + n);
-    Ok(ctx.iter_result(it.s.substring(i, i + n).into(), false).into())
+    let v = it.step();
+    let done = v.is_none();
+    Ok(ctx.iter_result(v.unwrap_or_default(), done).into())
+}
+
+/// Like `collections::fast_step`.
+pub(crate) fn fast_step(iter: &Object, next: &Value) -> Option<Option<Value>> {
+    let it = iter.host::<StringIter>()?;
+    Context::is_native_fn(next, iterator_next).then(|| it.step())
 }

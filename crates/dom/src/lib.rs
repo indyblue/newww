@@ -24,7 +24,7 @@ pub mod stylesheet;
 mod tree;
 pub mod values;
 mod vars;
-mod xml;
+pub mod xml;
 
 pub use animate::{AnimationEngine, AnimationEvent, AnimationEventKind, AnimationTarget, Clock, Running};
 pub use cascade::MetricsFn;

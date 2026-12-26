@@ -246,6 +246,20 @@ test('reflected properties', () => {
   ok(new Image() instanceof HTMLImageElement);
   const td = document.createElement('td');
   eq(td.colSpan, 1);
+  td.setAttribute('colspan', '5000');
+  eq(td.colSpan, 1000);
+  // Keywords: known ones only, with what stands for none and for others.
+  eq([img.crossOrigin, img.loading, img.referrerPolicy], [null, 'eager', '']);
+  img.crossOrigin = 'x';
+  img.loading = 'LAZY';
+  img.referrerPolicy = 'nonsense';
+  eq([img.crossOrigin, img.loading, img.referrerPolicy, img.getAttribute('loading')], ['anonymous', 'lazy', '', 'LAZY']);
+  const input = document.createElement('input');
+  eq([input.maxLength, input.size, input.formAction], [-1, 20, location.href]);
+  throws(() => (input.maxLength = -1), 'IndexSizeError');
+  throws(() => (input.size = 0), 'IndexSizeError');
+  input.maxLength = 7.9;
+  eq(input.getAttribute('maxlength'), '7');
 });
 test('walkers and ranges', () => {
   const root = mount('<p>one<b>two</b></p><i>three</i>');
@@ -277,6 +291,45 @@ test('walkers and ranges', () => {
   eq(s.rangeCount, 1);
   s.removeAllRanges();
   eq(s.rangeCount, 0);
+});
+test('ranges follow changes of text', () => {
+  const root = mount('<p>onetwo</p>'), p = root.firstChild, t = p.firstChild, r = document.createRange();
+  const at = () => [r.startContainer, r.startOffset, r.endContainer, r.endOffset];
+  r.setStart(t, 1);
+  r.setEnd(t, 5);
+  t.insertData(0, '--');
+  eq(at(), [t, 3, t, 7]);
+  t.deleteData(1, 3);
+  eq(at(), [t, 1, t, 4]);
+  const rest = t.splitText(2);
+  eq([at(), rest.data], [[t, 1, rest, 2], 'two']);
+  p.normalize();
+  eq([at(), p.childNodes.length, t.data], [[t, 1, t, 4], 1, '-etwo']);
+  t.data = 'new text';
+  eq(at(), [t, 0, t, 0]);
+  r.setStart(t, 3);
+  r.insertNode(document.createElement('b'));
+  eq([p.innerHTML, r.collapsed, String(r)], ['new<b></b> text', false, '']);
+  r.selectNodeContents(p.lastChild);
+  const i = document.createElement('i');
+  r.surroundContents(i);
+  eq([p.innerHTML, r.startContainer], ['new<b></b><i> text</i>', p]);
+  r.setStart(p.firstChild, 0);
+  r.setEnd(i.firstChild, 1);
+  throws(() => r.surroundContents(document.createElement('u')), 'InvalidStateError');
+});
+test('ranges in other trees', () => {
+  const loose = document.createElement('p'), r = document.createRange(), s = getSelection();
+  loose.append('x');
+  s.removeAllRanges();
+  s.collapse(loose, 0);
+  eq(s.rangeCount, 0);
+  throws(() => s.extend(document.body, 0), 'InvalidStateError');
+  throws(() => r.comparePoint(loose, 0), 'WrongDocumentError');
+  eq([r.isPointInRange(loose, 0), r.intersectsNode(loose), r.intersectsNode(document)], [false, false, true]);
+  throws(() => r.setStart(document.doctype, 0), 'InvalidNodeTypeError');
+  const xml = document.implementation.createDocument(null, 'a');
+  eq([xml.createRange().startContainer, xml.getSelection()], [xml, null]);
 });
 test('XPath', () => {
   mount('<ul id=u><li class=a>one</li><li hx-on:click=x>two <b>2</b></li><li>three</li></ul><p>4</p><p>5.5</p>');

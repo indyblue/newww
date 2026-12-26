@@ -226,3 +226,12 @@ test('rules stay the same objects and can be edited', () => {
   sheet.insertRule('i { color: red }', 0);
   eq([sheet.ownerNode, sheet.cssRules.length, rules.length], [null, 4, 4]);
 });
+test('animation frame callbacks: microtasks in between, cancelling', async () => {
+  const log = [];
+  let last;
+  requestAnimationFrame(() => { log.push(1); Promise.resolve().then(() => log.push('micro')); cancelAnimationFrame(last) });
+  requestAnimationFrame(() => log.push(2));
+  last = requestAnimationFrame(() => log.push(3));
+  await new Promise(r => setTimeout(r, 60));
+  eq(log, [1, 'micro', 2]);
+});

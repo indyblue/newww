@@ -50,6 +50,8 @@ pub struct Modules {
     /// `resolve(name)` and `load(name)` of `mock.module`, once it was used. The first gives the
     /// name of a stand-in, if there is one, and the second its exports.
     mocks: RefCell<Option<(Value, Value)>>,
+    /// Name, source and wrapper of what [`only_esm`] compiled to find out what it is.
+    checked: RefCell<Option<(String, Vec<u8>, Object)>>,
 }
 
 pub fn modules(ctx: &mut Context) -> Rc<Modules> {
@@ -423,7 +425,16 @@ pub fn format(ctx: &mut Context, path: &str, src: &[u8]) -> JsResult<Format> {
 }
 /// Whether source is an ES module, but not CommonJS.
 pub fn only_esm(ctx: &mut Context, src: &[u8], name: &str) -> bool {
-    looks_like_esm(src) && ctx.parse_only(src, true).is_ok() && compile(ctx, src, name).is_err()
+    if !looks_like_esm(src) {
+        return false;
+    }
+    match compile(ctx, src, name) {
+        Ok(f) => {
+            *modules(ctx).checked.borrow_mut() = Some((name.into(), src.into(), f));
+            false
+        }
+        Err(_) => ctx.parse_only(src, true).is_ok(),
+    }
 }
 /// Cheap test that is only wrong in saying yes too often.
 fn looks_like_esm(src: &[u8]) -> bool {
@@ -433,6 +444,9 @@ fn looks_like_esm(src: &[u8]) -> bool {
 
 /// Compiles CommonJS source to its wrapper function.
 fn compile(ctx: &mut Context, src: &[u8], name: &str) -> JsResult<Object> {
+    if let Some((_, _, f)) = modules(ctx).checked.borrow_mut().take_if(|c| c.0 == name && c.1 == src) {
+        return Ok(f);
+    }
     ctx.compile_function(&PARAMS, &without_shebang(src), name)
 }
 const PARAMS: [&str; 5] = ["exports", "require", "module", "__filename", "__dirname"];

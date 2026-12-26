@@ -43,6 +43,8 @@ struct Watch {
     attribute_old: bool,
     data_old: bool,
     filter: Option<Vec<String>>,
+    /// For a tree that was taken out of an observed one: only until the observers have been told.
+    transient: bool,
 }
 struct Record {
     ty: &'static str,
@@ -97,6 +99,7 @@ pub fn queue_mutations(s: &Rc<Shared>, ctx: &mut Context) {
         };
         for o in &observers {
             let m = o.host::<Mutations>().expect("only observers are registered");
+            let mut above = Vec::new();
             let (wanted, old) = {
                 let doc = s.doc();
                 let (mut wanted, mut keep_old) = (false, false);
@@ -105,6 +108,9 @@ pub fn queue_mutations(s: &Rc<Shared>, ctx: &mut Context) {
                     let id = h.id;
                     if !Rc::ptr_eq(&h.s, s) || id != target && !(w.subtree && doc.contains(id, target)) {
                         continue;
+                    }
+                    if w.subtree {
+                        above.push(Watch { transient: true, ..w.clone() });
                     }
                     let (hit, old) = match r {
                         MutationRecord::ChildList { .. } => (w.child_list, false),
@@ -119,11 +125,17 @@ pub fn queue_mutations(s: &Rc<Shared>, ctx: &mut Context) {
                 }
                 (wanted, keep_old)
             };
+            let alive = |id: &NodeId| s.doc().get(*id).is_some();
+            if let MutationRecord::ChildList { removed, .. } = r {
+                for (id, w) in removed.iter().filter(|i| alive(i)).flat_map(|id| above.iter().map(move |w| (*id, w))) {
+                    m.targets.borrow_mut().push((s.wrap(id), w.clone()));
+                    any = true;
+                }
+            }
             if !wanted {
                 continue;
             }
             any = true;
-            let alive = |id: &NodeId| s.doc().get(*id).is_some();
             let wrap = |ids: &[NodeId]| ids.iter().filter(|i| alive(i)).map(|&i| s.wrap(i)).collect::<Vec<_>>();
             let one = |id: &Option<NodeId>| id.filter(alive).map(|i| s.wrap(i));
             let mut record = Record {
@@ -164,6 +176,7 @@ fn deliver(ctx: &mut Context, s: &Rc<Shared>) {
     let observers = s.observers.mutation.borrow().clone();
     for o in observers {
         let m = o.host::<Mutations>().expect("only observers are registered");
+        m.targets.borrow_mut().retain(|t| !t.1.transient);
         let records = take_records(ctx, m);
         if records.array_len() != Some(0)
             && let Err(e) = ctx.call(&m.callback, &(&o).into(), &[records.into(), (&o).into()])
@@ -232,6 +245,9 @@ fn observe_mutations(ctx: &mut Context, v: &Value, args: &[Value]) -> R {
     // Asking for old values or names implies the kind of mutation.
     w.attributes = if attributes.is_undefined() { w.attribute_old || w.filter.is_some() } else { attributes.truthy() };
     w.character_data = if data.is_undefined() { w.data_old } else { data.truthy() };
+    if !w.attributes && (w.attribute_old || w.filter.is_some()) || !w.character_data && w.data_old {
+        return Err(ctx.type_error("The options object may not ask for details of mutations it rules out."));
+    }
     if !w.child_list && !w.attributes && !w.character_data {
         return Err(ctx.type_error("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true."));
     }

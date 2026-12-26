@@ -28,19 +28,27 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/geometry.js"),
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
-    ("highlight", include_str!("js/highlight.js"), "Highlight HighlightRegistry"),
+    ("highlight", include_str!("js/highlight.js"), "Highlight HighlightRegistry StaticRange"),
     (
         "indexeddb",
         include_str!("js/indexeddb.js"),
-        "indexedDB IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList",
+        "indexedDB IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList",
     ),
+    ("media", include_str!("js/media.js"), "Audio MediaError TextTrack TextTrackList TimeRanges"),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
     ("transition", include_str!("js/transition.js"), "ViewTransition"),
-    ("platform", include_str!("js/platform.js"), "PermissionStatus TextTrack TextTrackList TimeRanges"),
+    ("platform", include_str!("js/platform.js"), "PermissionStatus"),
+    ("reader", include_str!("js/reader.js"), "FileReader FileList"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
     // Only for pages that are debugged.
     ("socket", include_str!("js/socket.js"), "WebSocket"),
     ("svg", include_str!("js/svg.js"), "SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGAnimatedTransformList SVGLength SVGTransform SVGTransformList"),
+    #[cfg(feature = "audio")]
+    (
+        "webaudio",
+        include_str!("js/webaudio.js"),
+        "AudioContext webkitAudioContext BaseAudioContext AudioBuffer AudioParam AudioNode AudioDestinationNode AudioScheduledSourceNode AudioBufferSourceNode GainNode OscillatorNode AnalyserNode MediaElementAudioSourceNode",
+    ),
     ("worker", include_str!("js/worker.js"), "Worker"),
     ("worker_scope", include_str!("js/worker_scope.js"), ""),
     ("xpath", include_str!("js/xpath.js"), "XPathEvaluator XPathExpression XPathResult"),
@@ -61,7 +69,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     if let Some(o) = known {
         return Ok(o);
     }
-    let Some((name, src, _)) = PARTS.iter().find(|p| p.0 == name) else { return Err(ctx.type_error("No such part")) };
+    let Some((name, src, classes)) = PARTS.iter().find(|p| p.0 == name) else { return Err(ctx.type_error("No such part")) };
     let strict = [b"'use strict';", src.as_bytes()].concat();
     let f = ctx.compile_function(&["native"], &strict, &format!("newww:{name}"))?;
     let native = ctx.new_object();
@@ -74,12 +82,31 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
         "format" => methods(ctx, &native, crate::rich::NATIVE),
         "highlight" => methods(ctx, &native, &[("set", 1, crate::range::set_highlights)]),
         "indexeddb" => methods(ctx, &native, crate::indexeddb::NATIVE),
+        "media" => {
+            methods(ctx, &native, &[("shadow", 1, crate::shadow::internal)]);
+            #[cfg(feature = "audio")]
+            methods(ctx, &native, crate::audio::MEDIA);
+        }
+        #[cfg(feature = "audio")]
+        "webaudio" => {
+            methods(ctx, &native, crate::audio::MEDIA);
+            methods(ctx, &native, crate::audio::GRAPH);
+        }
         "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
         "transition" => methods(ctx, &native, crate::transition::NATIVE),
         _ => {}
     }
     let exports = ctx.call(&f.into(), &U, &[native.into()])?;
     let Value::Object(o) = exports else { return Err(ctx.type_error("Nothing exported")) };
+    for class in classes.split_whitespace() {
+        let c = ctx.get(&o, class)?;
+        let Some(c) = c.as_object() else { continue };
+        if let Value::Object(proto) = ctx.get(c, "prototype")?
+            && !ctx.has_own(&proto, nw_js::Sym::ToStringTag)?
+        {
+            ctx.def(&proto, nw_js::Sym::ToStringTag, class, CONFIGURABLE);
+        }
+    }
     parts.0.borrow_mut().insert(name, o.clone());
     Ok(o)
 }
@@ -98,6 +125,18 @@ pub fn members(ctx: &mut Context, proto: &Object, part: &str, methods: &str, get
     }
     for name in getters.split_ascii_whitespace() {
         data_accessor(ctx, proto, name, call_part, None, vec![js_str(part), js_str(name)]);
+    }
+}
+
+/// Properties that can be written, too. A part exports `name` to read and `set name` to write.
+pub fn accessors(ctx: &mut Context, proto: &Object, part: &str, names: &str) {
+    for name in names.split_ascii_whitespace() {
+        let data = vec![js_str(part), js_str(name)];
+        let set = |ctx: &mut Context, this: &Value, args: &[Value], d: &[Value]| {
+            let name = format!("set {}", string(ctx, &d[1])?);
+            call_part(ctx, this, args, &[d[0].clone(), js_str(&name)])
+        };
+        data_accessor(ctx, proto, name, call_part, Some(set), data);
     }
 }
 
@@ -225,7 +264,7 @@ fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     for v in ctx.list_from_array_like(args.at(2))? {
         headers.push(string(ctx, &v)?);
     }
-    let headers = headers.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
+    let headers: Vec<_> = headers.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
     let (status, text, headers, url, body) = if crate::loader::is_remote(&url) {
         let Some(url) = nw_node::url::Url::parse(&url, None) else { return Ok(U) };
         let r = Request { method, url, headers, body: nw_node::util::with_bytes(args.at(3), <[u8]>::to_vec), cookies: args.at(4).truthy() };
@@ -251,10 +290,23 @@ fn network<R>(ctx: &mut Context, f: impl FnOnce(&crate::devtools::Network, &mut 
 }
 
 const NATIVE: Methods = &[
+    // What the server at a URL hears about the page: (url, method, referrer policy) -> [name, value, …]
+    ("introduce", 3, |ctx, _, args| {
+        let (url, method, policy) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?, str_arg(ctx, args, 2)?);
+        let client = crate::worker::client(ctx);
+        let headers = client.headers(&url, &policy, !matches!(method.as_str(), "GET" | "HEAD") || client.is_foreign(&url));
+        Ok(ctx.new_array(headers.iter().flat_map(|(k, v)| [js_str(k), js_str(v)]).collect()).into())
+    }),
     // An internal module of nw-node.
     ("require", 1, |ctx, _, args| {
         let name = str_arg(ctx, args, 0)?;
         nw_node::builtin::require(ctx, &name)
+    }),
+    // Gives an object `onclick` and the like for some types of events.
+    ("handlers", 2, |ctx, _, args| {
+        let (Some(o), types) = (args.at(0).as_object().cloned(), str_arg(ctx, args, 1)?) else { return Ok(U) };
+        nw_node::events::define_handlers(ctx, &o, &types.split(' ').collect::<Vec<_>>());
+        Ok(U)
     }),
     ("part", 1, |ctx, _, args| {
         let name = str_arg(ctx, args, 0)?;

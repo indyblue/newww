@@ -184,4 +184,56 @@ runAll({
     server.close();
     server.closeAllConnections();
   },
+
+  /** What websites could do to the user's files. */
+  async 'files are for files'() {
+    const secret = path.join(dir, 'secret.js');
+    fs.writeFileSync(secret, 'globalThis.got = 1; export default 1;');
+    fs.writeFileSync(path.join(dir, 'page.html'), '<title>Local</title>');
+    const at = `file://${secret}`;
+    const reads = `(async () => {
+      const tried = (p) => p.then(() => true, () => false);
+      const loads = (tag, set) => tried(new Promise((yes, no) => document.body.append(Object.assign(document.createElement(tag), { onload: yes, onerror: no, ...set }))));
+      const xhr = () => new Promise((yes, no) => { const x = new XMLHttpRequest(); x.onload = yes; x.onerror = no; x.open('GET', '${at}'); x.send(); });
+      const inWorker = (code, url = URL.createObjectURL(new Blob([code]))) => new Promise((yes, no) => { const w = new Worker(url); w.onmessage = (e) => (e.data ? yes() : no()); w.onerror = no; });
+      const inFrame = (sandbox) => new Promise((yes, no) => {
+        addEventListener('message', (e) => (e.data === 'read' ? yes() : no()), { once: true });
+        const frame = document.createElement('iframe');
+        if (sandbox) frame.sandbox = 'allow-scripts';
+        frame.srcdoc = '<script>fetch("${at}").then(() => parent.postMessage("read", "*"), () => parent.postMessage("no", "*"))</' + 'script>';
+        document.body.append(frame);
+      });
+      return {
+        fetch: await tried(fetch('${at}')), upper: await tried(fetch('FILE://${secret}')), xhr: await tried(xhr()), module: await tried(import('${at}')),
+        script: await loads('script', { src: '${at}', type: 'module' }), worker: await tried(inWorker('fetch("${at}").then(() => postMessage(1), () => postMessage(0))')),
+        nested: await tried(inWorker('import("${at}").then(() => postMessage(1), () => postMessage(0))')),
+        frame: await tried(inFrame(false)), sandboxed: await tried(inFrame(true)),
+      };
+    })()`;
+    const read = async (page, options) => {
+      const win = new BrowserWindow({ show: false, webPreferences: options });
+      await win.loadURL(page);
+      const got = await win.webContents.executeJavaScript(reads);
+      const left = once(win.webContents, 'did-navigate');
+      await win.webContents.executeJavaScript(`location.href = 'file://${dir}/page.html'; 0`);
+      await Promise.race([left, sleep(options ? 4000 : 300)]);
+      got.navigation = win.webContents.getURL().startsWith('file:') && !page.startsWith('file:');
+      win.destroy();
+      return Object.keys(got).filter((k) => got[k]);
+    };
+    const all = ['fetch', 'upper', 'xhr', 'module', 'script', 'worker', 'nested', 'frame', 'sandboxed'];
+    const html = await new Promise((r) => { const s = http.createServer((_q, r) => r.writeHead(200, { 'content-type': 'text/html' }).end('<body>')).listen(0, 'localhost', () => r(s)); });
+    const site = `http://localhost:${html.address().port}/`;
+    assert.deepStrictEqual(await read(site), []);
+    assert.deepStrictEqual(await read('data:text/html,<body>'), []);
+    assert.deepStrictEqual(await read(site, { webSecurity: false }), [...all, 'navigation']);
+    assert.deepStrictEqual(await read(`file://${dir}/page.html`), all);
+    // The app itself may always go from one to the other.
+    const win = new BrowserWindow({ show: false });
+    await win.loadURL(site);
+    await win.loadFile(path.join(dir, 'page.html'));
+    assert.strictEqual(win.getTitle(), 'Local');
+    win.destroy();
+    html.close();
+  },
 }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));

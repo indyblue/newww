@@ -85,6 +85,10 @@ pub(crate) fn init(ctx: &mut Context) {
         ("valueOf", 0, |c, t, _| Ok(this_time(c, t)?.get().into())),
         ("toGMTString", 0, to_utc_string),
     ];
+    ctx.method(&proto, "toTemporalInstant", 0, |c, t, _| {
+        let t = this_time(c, t)?.get();
+        super::temporal::instant_from_ms(c, t)
+    });
     ctx.methods(&proto, &list[..15]);
     // The same function object under its old name.
     if let Some(p) = proto.raw_get(&PropKey::from("toUTCString")) {
@@ -376,7 +380,7 @@ fn to_json(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
 
 fn to_locale(ctx: &mut Context, this: &Value, args: &[Value], date: bool, time: bool) -> JsResult<Value> {
     let t = this_time(ctx, this)?.get();
-    super::intl::date_to_locale_string(ctx, t, args.at(0), args.at(1), date, time)
+    super::intl::date_to_locale_string(ctx, (t, super::intl::Moment::Date), args.at(0), args.at(1), (date, time), None)
 }
 
 fn to_primitive(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {

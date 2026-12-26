@@ -15,3 +15,8 @@ nw-inspect.workspace = true
 nw-layout.workspace = true
 nw-node.workspace = true
 rustc-hash = "2"
+nw-audio = { workspace = true, optional = true }
+
+[features]
+# Sound for media elements, and Web Audio.
+audio = ["dep:nw-audio"]

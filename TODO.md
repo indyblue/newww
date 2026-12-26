@@ -20,6 +20,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] test262 runner: parallel, filter, per-test timeout
 - [x] QuickJS's own tests passing
 - [x] 90% or more of core test262 (excluding `Intl`)
+- [x] `Temporal` with the ISO calendar; `Intl` with CLDR data for 62 locales, made by `crates/js/tools/locales.js`
 
 ## 2. Node-style runtime
 - [x] Event loop, timers, microtasks
@@ -72,11 +73,13 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Automated run with synthetic input and screenshots
 - [x] Running in a real window on the virtual desktop
 - [x] Notes in the todo app: rich text, find, saved when the window closes
+- [x] Todos that repeat every day, week or month (`Temporal`)
 - [x] `examples/browser`: tabs with real websites, history, find, downloads
 - [x] `examples/notebook`: cells of JavaScript in a process of their own, plots, tables, completion
+- [x] `examples/photos`: brightness, color, crop and turn on canvas, histogram from a worker, undo, copy and paste
 
 ## 7. Checkpoint
-- [ ] Clean dev build in 60s or less (105s next to two other builds; time it on an idle machine)
+- [x] Clean dev build in 60s or less (46s; a clean release build takes 71s, both next to light load)
 - [x] Default crate downloads 25 MB or less (21.7 MB)
 - [x] Offline build works after `cargo fetch`
 - [x] README: how to run, limits, test262 results, `unsafe` list, crate list
@@ -84,13 +87,14 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 ## Later
 - [x] TypeScript/JSX via `oxc`, behind an off-by-default feature
 - [x] SQLite, behind an off-by-default feature
+- [x] Sound (`<audio>`, simple Web Audio), behind an off-by-default feature
 - [x] `node:test` with `newww --test`, and a console (`newww` without arguments)
 - [x] Debugger: Chrome DevTools and VS Code attach through `--inspect`
 - [x] Elements panel (`DOM` and `CSS` domains), highlighting and picking elements, screenshots and screencast
 - [x] Network panel (requests, bodies, WebSocket messages), event listeners, local and session storage
 - [x] Type checking (`newww check`)
 - [x] Node's own tests: a runner, and pass rates per module in the README
-- [x] CSS tests of web-platform-tests: a runner, and pass rates per folder in [crates/wpt](crates/wpt/README.md)
+- [x] web-platform-tests for CSS and the DOM: a runner, and pass rates per folder in [crates/wpt](crates/wpt/README.md)
 - [x] Elements and Network panels, and find in page, look into frames
 - [ ] macOS and Windows testing
 

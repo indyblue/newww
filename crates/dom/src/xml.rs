@@ -6,6 +6,7 @@ use html5ever::{LocalName, Namespace, Prefix, QualName, ns};
 use rustc_hash::FxHashMap;
 
 /// Entities may refer to others. Stops the ones that would grow without end.
+const ERROR_NS: &str = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
 const MAX_EXPANSION: usize = 1 << 20;
 
 struct Parser<'a> {
@@ -14,6 +15,8 @@ struct Parser<'a> {
     entities: FxHashMap<String, String>,
     expanded: usize,
 }
+/// Namespaces declared on an element, by prefix.
+type Declared<'a> = Vec<(Option<&'a str>, Namespace)>;
 type Parsed<T> = Result<T, String>;
 
 fn is_name_start(c: char) -> bool {
@@ -217,7 +220,7 @@ impl<'a> Parser<'a> {
             self.until("?>")?;
         }
         // Open elements, each with its name as written and the namespaces declared on it.
-        let mut open: Vec<(NodeId, &str, Vec<(Option<&str>, Namespace)>)> = Vec::new();
+        let mut open: Vec<(NodeId, &str, Declared)> = Vec::new();
         let mut done = false;
         while !self.rest().is_empty() {
             let parent = open.last().map_or(root, |o| o.0);
@@ -331,12 +334,24 @@ impl<'a> Parser<'a> {
     }
 }
 
+pub fn is_name(name: &str) -> bool {
+    name.starts_with(is_name_start) && name.chars().all(is_name_char)
+}
+
 impl Document {
-    /// Parses XML into a new document node. If it is not well-formed the document consists of a
+    /// Parses XML into an empty document node. If it is not well-formed the document consists of a
     /// `<parsererror>`, as in browsers.
-    pub fn parse_xml(&mut self, text: &str) -> NodeId {
+    pub fn parse_xml_into(&mut self, root: NodeId, text: &str) {
+        let Err(why) = self.try_parse_xml(root, text) else { return };
+        let ns = Namespace::from(ERROR_NS);
+        let e = self.create_element_ns(QualName::new(None, ns, LocalName::from("parsererror")));
+        let t = self.create_text(&format!("XML Parsing Error: {why}"));
+        self.append(e, t);
+        self.replace_children(root, Some(e));
+    }
+    /// As [`Self::parse_xml_into`], but leaves it to the caller what to do about errors.
+    pub fn try_parse_xml(&mut self, root: NodeId, text: &str) -> Result<(), String> {
         let recording = std::mem::replace(&mut self.track.record_mutations, false);
-        let root = self.create_document();
         let mut p = Parser { text, at: 0, entities: FxHashMap::default(), expanded: 0 };
         let end = match text.find(|c| !is_char(c)) {
             Some(at) => {
@@ -345,19 +360,13 @@ impl Document {
             }
             None => p.document(self, root),
         };
-        if let Err(why) = end {
+        self.track.record_mutations = recording;
+        end.map_err(|why| {
             let before = &text[..p.at];
             let line = before.matches('\n').count() + 1;
             let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
-            self.replace_children(root, None);
-            let ns = Namespace::from("http://www.mozilla.org/newlayout/xml/parsererror.xml");
-            let e = self.create_element_ns(QualName::new(None, ns, LocalName::from("parsererror")));
-            let t = self.create_text(&format!("XML Parsing Error: error on line {line} at column {column}: {why}"));
-            self.append(e, t);
-            self.append(root, e);
-        }
-        self.track.record_mutations = recording;
-        root
+            format!("error on line {line} at column {column}: {why}")
+        })
     }
 }
 
@@ -367,7 +376,8 @@ mod tests {
 
     fn text(xml: &str) -> String {
         let mut doc = Document::new();
-        let root = doc.parse_xml(xml);
+        let root = doc.create_document();
+        doc.parse_xml_into(root, xml);
         doc.outer_html(root)
     }
 
@@ -376,7 +386,8 @@ mod tests {
         assert_eq!(text("<?xml version='1.0'?>\n<!-- c --><a x='1&lt;2\n'><b/>t&#65;<![CDATA[<c>]]></a>\n"), "<!-- c --><a x=\"1&lt;2 \"><b></b>tA&lt;c&gt;</a>");
         assert_eq!(text("<!DOCTYPE svg PUBLIC 'p' 's' [<!ENTITY ns 'urn:x'> <!ELEMENT a (b, 'c>')>]><p:a xmlns:p='&ns;' p:b=''/>"), "<!DOCTYPE svg><p:a xmlns:p=\"urn:x\" p:b=\"\"></p:a>");
         let mut doc = Document::new();
-        let root = doc.parse_xml("<a xmlns='urn:a'><B xmlns=''/><c/></a>");
+        let root = doc.create_document();
+        doc.parse_xml_into(root, "<a xmlns='urn:a'><B xmlns=''/><c/></a>");
         let ns: Vec<_> = doc.descendants(root).map(|n| doc.element(n).unwrap().name().ns.to_string()).collect();
         assert_eq!(ns, ["urn:a", "", "urn:a"]);
     }
