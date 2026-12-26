@@ -22,8 +22,11 @@ pub struct Parser {
 }
 
 impl Parser {
-    pub fn new(document: NodeId, html: &str) -> Self {
-        let parser = html5ever::parse_document(Sink::new(document, true), options(true));
+    /// `is_modern` pages are in standards mode without a doctype.
+    pub fn new(document: NodeId, html: &str, is_modern: bool) -> Self {
+        let mut options = options(true);
+        options.tree_builder.iframe_srcdoc = is_modern;
+        let parser = html5ever::parse_document(Sink::new(document, true), options);
         let input = BufferQueue::default();
         input.push_back(StrTendril::from(html));
         Self { parser, input: RefCell::new(vec![input]), held: RefCell::default() }

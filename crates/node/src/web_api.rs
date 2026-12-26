@@ -365,7 +365,7 @@ pub fn install(ctx: &mut Context) {
         ("clearInterval", 1, clear_timer),
         ("clearImmediate", 1, clear_immediate),
         ("queueMicrotask", 1, |ctx, _, args| {
-            let f = callback(ctx, args, 1)?;
+            let f = callback(ctx, args, args.len())?;
             ctx.enqueue_job(f);
             Ok(Value::Undefined)
         }),

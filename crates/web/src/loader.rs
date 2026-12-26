@@ -157,8 +157,8 @@ pub struct State {
     inline: RefCell<FxHashMap<NodeId, String>>,
     proceeding: Cell<bool>,
     loaded: Cell<bool>,
-    /// Text from `document.write()` for a document in a frame.
-    pub written: RefCell<Option<String>>,
+    /// Between `document.open()` and `close()`.
+    pub open: Cell<bool>,
     /// When the document became interactive, `DOMContentLoaded` started and ended, the document
     /// was complete, and `load` started and ended.
     pub times: RefCell<Vec<f64>>,
@@ -200,7 +200,7 @@ impl Default for State {
             inline: RefCell::default(),
             proceeding: Cell::new(false),
             loaded: Cell::new(false),
-            written: RefCell::default(),
+            open: Cell::default(),
             times: RefCell::default(),
         }
     }
@@ -263,7 +263,9 @@ impl Shared {
                 self.loading.steps.borrow_mut().insert(1 + i, Step::Script(id));
             }
         } else {
-            self.loading.parser.replace(Some(Rc::new(Parser::new(root, html))));
+            // `srcdoc` and what scripts write need no doctype.
+            let is_modern = self.hooks.outer.is_some() && self.location.url.borrow().scheme == "about";
+            self.loading.parser.replace(Some(Rc::new(Parser::new(root, html, is_modern))));
         }
         self.proceed(ctx);
     }
@@ -290,7 +292,7 @@ impl Shared {
             self.elements_parsed(ctx, &parser.take_elements());
             match script {
                 Some(id) => self.loading.blocking.set(Some(id).filter(|&id| self.is_blocking(id))),
-                None => return true,
+                None => return !self.loading.open.get(),
             }
         }
     }
@@ -298,10 +300,16 @@ impl Shared {
     pub fn write_source(self: &Rc<Self>, ctx: &mut Context, html: &str) -> bool {
         let Some(parser) = self.loading.parser.borrow().clone() else { return false };
         parser.write(html);
-        if parser.is_running_script() && self.loading.blocking.get().is_none() {
+        if self.loading.open.get() || parser.is_running_script() {
             self.parse(ctx);
         }
         true
+    }
+    /// `document.close()`
+    pub fn close_source(self: &Rc<Self>, ctx: &mut Context) {
+        if self.loading.open.take() {
+            self.proceed(ctx);
+        }
     }
     /// Gives new elements of the source what those from scripts get when they are inserted.
     fn elements_parsed(self: &Rc<Self>, ctx: &mut Context, ids: &[NodeId]) {
@@ -390,7 +398,7 @@ impl Shared {
             let Some(step) = self.loading.steps.borrow().front().copied() else { break };
             if match step {
                 Step::Parse => !self.parse(ctx),
-                Step::Script(id) => !self.try_script(ctx, id),
+                Step::Script(id) => self.sheets_block() || !self.try_script(ctx, id),
                 Step::Finish => {
                     self.run_late(ctx);
                     !self.loading.late.borrow().is_empty()

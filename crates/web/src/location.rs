@@ -188,8 +188,9 @@ impl Shared {
         self.runs_scripts() && nw_node::event_loop::enter(ctx, |ctx| {
             let result = ctx.eval(&code, "javascript:")?;
             let Some(html) = result.as_str().filter(|_| self.hooks.outer.is_some()) else { return Ok(false) };
-            crate::frame::write(self, &html.to_string());
-            crate::frame::close(ctx, self);
+            crate::frame::open(ctx, self);
+            self.write_source(ctx, &html.to_string());
+            self.close_source(ctx);
             Ok(true)
         })
     }

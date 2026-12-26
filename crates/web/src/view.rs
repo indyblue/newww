@@ -10,10 +10,11 @@ use nw_dom::{Document, MediaContext, NodeId, PseudoElement, StyleEngine};
 use nw_gfx::{DisplayList, PageBreaks, Rect};
 use nw_layout::PaintOptions;
 use nw_js::{Args, Context, Host, Object, Value};
-use nw_node::event_loop::{EventLoop, report_uncaught};
+use nw_node::event_loop::{EventLoop, enter};
 use nw_node::events::{EventInit, fire, has_listeners};
 pub use nw_layout::Used;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -158,6 +159,8 @@ pub struct State {
     pub screen_position: Cell<(f64, f64)>,
     pub screen_size: Cell<(f64, f64)>,
     callbacks: RefCell<Vec<(u32, Value)>>,
+    /// Those of this frame that are still to run.
+    running: RefCell<VecDeque<(u32, Value)>>,
     next_id: Cell<u32>,
     queries: RefCell<Vec<Object>>,
     /// Nodes that scrolled since the last frame.
@@ -181,6 +184,7 @@ impl State {
             screen_position: Cell::default(),
             screen_size: Cell::new((1920.0, 1080.0)),
             callbacks: RefCell::default(),
+            running: RefCell::default(),
             next_id: Cell::new(1),
             queries: RefCell::default(),
             scrolled: RefCell::default(),
@@ -448,9 +452,26 @@ impl Shared {
 // Frames
 
 impl Shared {
-    /// Everything that happens once per frame before painting. `now` is in milliseconds on the
-    /// clock of `performance.now()`.
-    pub fn frame(self: &Rc<Self>, ctx: &mut Context, now: f64) {
+    /// Everything that happens once per frame before painting.
+    pub fn frame(self: &Rc<Self>, ctx: &mut Context) {
+        let now = nw_node::events::now(ctx);
+        enter(ctx, |ctx| {
+            self.before_callbacks(ctx, now);
+            Ok(())
+        });
+        let g = Value::from(&ctx.global());
+        self.view.running.replace(self.view.callbacks.take().into());
+        loop {
+            let next = self.view.running.borrow_mut().pop_front();
+            let Some((_, f)) = next else { break };
+            enter(ctx, |ctx| ctx.call(&f, &g, &[now.into()]));
+        }
+        enter(ctx, |ctx| {
+            self.after_callbacks(ctx, now);
+            Ok(())
+        });
+    }
+    fn before_callbacks(self: &Rc<Self>, ctx: &mut Context, now: f64) {
         let g = ctx.global();
         if self.view.resized.take() {
             fire(ctx, &g, "UIEvent", "resize", EventInit::default(), &[("view", (&g).into())]);
@@ -472,16 +493,8 @@ impl Shared {
         self.media_changed(ctx);
         self.animation_events(ctx, now);
         self.animate(ctx, now);
-        let callbacks = self.view.callbacks.take();
-        for (_, f) in &callbacks {
-            // `cancelAnimationFrame` may run during the frame.
-            if f.is_undefined() {
-                continue;
-            }
-            if let Err(e) = ctx.call(f, &(&g).into(), &[now.into()]) {
-                report_uncaught(ctx, &e);
-            }
-        }
+    }
+    fn after_callbacks(self: &Rc<Self>, ctx: &mut Context, now: f64) {
         self.update_layout();
         crate::input::rehover(ctx, self);
         self.update_images(ctx);
@@ -567,7 +580,9 @@ fn request_frame(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 }
 fn cancel_frame(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let id = u32_arg(ctx, args, 0)?;
-    shared(ctx).view.callbacks.borrow_mut().retain(|c| c.0 != id);
+    let view = &shared(ctx).view;
+    view.callbacks.borrow_mut().retain(|c| c.0 != id);
+    view.running.borrow_mut().retain(|c| c.0 != id);
     Ok(U)
 }
 

@@ -788,11 +788,7 @@ impl Page {
     pub fn run_frame(&mut self) {
         self.hooks.frame.set(false);
         let s = self.s.clone();
-        enter(&mut self.ctx, |ctx| {
-            let now = nw_node::events::now(ctx);
-            s.frame(ctx, now);
-            Ok(())
-        });
+        s.frame(&mut self.ctx);
         self.after();
         self.run_frames();
     }

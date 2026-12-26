@@ -253,15 +253,17 @@ fn active_element(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(node_value(&h.s, found))
 }
 
-fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+fn write(ctx: &mut Context, this: &Value, args: &[Value], new_line: bool) -> R {
     let h = this_document(ctx, this)?;
     let mut html = String::new();
     for a in args {
         html.push_str(&string(ctx, a)?);
     }
-    if h.s.hooks.outer.is_some() && h.id == h.s.doc().root() && (h.s.loading.is_loaded() || h.s.loading.written.borrow().is_some()) {
-        crate::frame::write(&h.s, &html);
-        return Ok(U);
+    if new_line {
+        html.push('\n');
+    }
+    if h.s.hooks.outer.is_some() && h.id == h.s.doc().root() && h.s.loading.is_loaded() {
+        crate::frame::open(ctx, &h.s);
     }
     if h.id != h.s.doc().root() || h.s.write_source(ctx, &html) {
         return Ok(U);
@@ -581,18 +583,17 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("getElementById", 1, by_id),
             ("getElementsByName", 1, by_name),
             ("hasFocus", 0, |ctx, this, _| Ok(this_document(ctx, this)?.s.view.focused.get().into())),
-            ("write", 0, write),
-            ("writeln", 0, write),
+            ("write", 0, |ctx, this, args| write(ctx, this, args, false)),
+            ("writeln", 0, |ctx, this, args| write(ctx, this, args, true)),
             ("open", 0, |ctx, this, _| {
                 let s = this_document(ctx, this)?.s.clone();
                 if s.hooks.outer.is_some() && s.loading.is_loaded() {
-                    crate::frame::write(&s, "");
+                    crate::frame::open(ctx, &s);
                 }
                 Ok(this.clone())
             }),
             ("close", 0, |ctx, this, _| {
-                let s = this_document(ctx, this)?.s.clone();
-                crate::frame::close(ctx, &s);
+                this_document(ctx, this)?.s.clone().close_source(ctx);
                 Ok(U)
             }),
             ("execCommand", 1, exec_command),

@@ -206,3 +206,12 @@ test('Worker', async () => {
   eq(await new Promise(r => (c.port1.onmessage = e => r(e.data))), [5, 'hi', 'x']);
   eq(await failure, ['Uncaught Error: later', 1]);
 });
+test('animation frame callbacks: microtasks in between, cancelling', async () => {
+  const log = [];
+  let last;
+  requestAnimationFrame(() => { log.push(1); Promise.resolve().then(() => log.push('micro')); cancelAnimationFrame(last) });
+  requestAnimationFrame(() => log.push(2));
+  last = requestAnimationFrame(() => log.push(3));
+  await new Promise(r => setTimeout(r, 60));
+  eq(log, [1, 'micro', 2]);
+});
