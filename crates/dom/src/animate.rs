@@ -241,9 +241,13 @@ pub(crate) struct Update<'a> {
 }
 
 impl AnimationEngine {
-    /// Seconds on the caller's clock, as last given to `tick`.
+    /// Seconds on the caller's clock, as last given to `tick` or `set_now`.
     pub fn now(&self) -> f64 {
         self.now
+    }
+
+    pub(crate) fn set_now(&mut self, now: f64) {
+        self.now = now.max(self.now);
     }
 
     /// Anything that still changes over time.
@@ -258,7 +262,7 @@ impl AnimationEngine {
 
     /// Advance the clock and return the nodes whose animated values changed.
     pub(crate) fn tick(&mut self, now: f64) -> Vec<NodeId> {
-        self.now = now.max(self.now);
+        self.set_now(now);
         let now = self.now;
         let mut dirty = Vec::new();
         let mut events = Vec::new();
@@ -348,8 +352,7 @@ impl AnimationEngine {
         let at = list.partition_point(|e| e.id < id);
         list.insert(at, Effect { id, keyframes: Rc::new(keyframes), easing, linear: TimingFunction::Linear(Rc::new([(0.0, 0.0), (1.0, 1.0)])), progress, timeline: None });
     }
-    /// Moves an effect. Returns whether that changes anything.
-    /// Before easing.
+    /// Moves an effect to a progress before easing. Returns whether that changes anything.
     pub(crate) fn set_progress(&mut self, target: AnimationTarget, id: u32, progress: Option<f32>) -> bool {
         let Some(e) = self.effects.get_mut(&target).and_then(|l| l.iter_mut().find(|e| e.id == id)) else { return false };
         let progress = progress.map(|p| e.easing.as_ref().map_or(p, |f| f.eval(p, false)));

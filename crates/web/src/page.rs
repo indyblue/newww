@@ -276,7 +276,7 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         url,
         origin,
         site,
-        view: crate::view::State::new(layout, media),
+        view: crate::view::State::new(nw_node::events::time_origin(&mut ctx), layout, media),
         local_storage: Store::open(&mut ctx, storage),
         session_storage,
     };

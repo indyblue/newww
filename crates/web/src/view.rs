@@ -14,7 +14,7 @@ use nw_node::event_loop::{EventLoop, report_uncaught};
 use nw_node::events::{EventInit, fire, has_listeners};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Used values of a box in CSS px. Edges are top, right, bottom, left.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -135,6 +135,8 @@ pub enum Align {
 }
 
 pub struct State {
+    /// The zero of `performance.now()`, which styles share.
+    origin: Instant,
     pub layout: RefCell<Box<dyn Layout>>,
     pub media: Cell<MediaContext>,
     /// Geometry must be redone although the document did not change.
@@ -160,8 +162,9 @@ pub struct State {
     pub goal: Cell<Option<(NodeId, u32, f32)>>,
 }
 impl State {
-    pub fn new(layout: Box<dyn Layout>, media: MediaContext) -> State {
+    pub fn new(origin: Instant, layout: Box<dyn Layout>, media: MediaContext) -> State {
         State {
+            origin,
             layout: RefCell::new(layout),
             media: Cell::new(media),
             stale: Cell::new(true),
@@ -200,6 +203,7 @@ impl Shared {
     fn update_styles(&self) {
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
         if styles.needs_update(&doc) {
+            styles.set_now(self.view.origin.elapsed().as_secs_f64());
             styles.update(&mut doc, &self.view.media.get());
         }
     }
@@ -218,6 +222,7 @@ impl Shared {
         if self.view.stale.replace(false) || styles.needs_update(&doc) || doc.needs_relayout() {
             let mut layout = self.view.layout.borrow_mut();
             self.view.epoch.set(self.view.epoch.get() + 1);
+            styles.set_now(self.view.origin.elapsed().as_secs_f64());
             layout.update(&mut doc, &mut styles, &self.view.media.get());
             self.view.laid_out.set(layout.works());
         }
