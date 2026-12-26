@@ -3,33 +3,88 @@
 use crate::bind::*;
 use crate::shared::*;
 use crate::url::{Url, part};
+use nw_node::clone::Message;
 use nw_js::{Args, Context, JsResult, Object, Value};
 use nw_node::events::{EventInit, fire};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-/// One session history entry. All entries belong to the same page.
+/// One session history entry.
 struct Entry {
     url: Url,
-    state: Value,
+    /// Of entries that are not the current one.
+    state: Option<Message>,
+    /// Which loaded document it belongs to.
+    document: u32,
+    scroll: (f32, f32),
+}
+/// The session history of a page, across the documents it shows.
+#[derive(Default)]
+pub struct Session {
+    entries: RefCell<Vec<Entry>>,
+    index: Cell<usize>,
+    /// Counts loaded documents.
+    document: Cell<u32>,
+    /// An entry of another document to go to, for `Page::turn`.
+    pub travel: Cell<Option<usize>>,
+    /// Where `location.replace()` leads.
+    replacing: RefCell<Option<String>>,
+}
+impl Session {
+    pub fn len(&self) -> usize {
+        self.entries.borrow().len()
+    }
+    fn at(&self, delta: i64) -> Option<usize> {
+        usize::try_from(self.index.get() as i64 + delta).ok().filter(|&i| i < self.len())
+    }
+    pub fn can_go(&self, delta: i64) -> bool {
+        self.at(delta).is_some()
+    }
+    pub fn url(&self, i: usize) -> Option<String> {
+        self.entries.borrow().get(i).map(|e| e.url.href())
+    }
+    /// A document was loaded, for a new entry or for the one at `entry`.
+    pub fn loaded(&self, url: &Url, entry: Option<usize>) {
+        let document = self.document.get() + 1;
+        self.document.set(document);
+        let mut all = self.entries.borrow_mut();
+        let i = self.index.get();
+        let replacing = self.replacing.take();
+        if let Some(e) = entry.filter(|&e| e < all.len()) {
+            // Entries that shared the document share the new one.
+            let old = all[e].document;
+            all.iter_mut().filter(|x| x.document == old).for_each(|x| x.document = document);
+            self.index.set(e);
+            return;
+        }
+        let new = Entry { url: url.clone(), state: None, document, scroll: (0.0, 0.0) };
+        match all.get(i) {
+            Some(e) if e.url != *url && e.url.scheme != "about" && replacing.is_none_or(|r| r != url.href()) => {
+                all.truncate(i + 1);
+                all.push(new);
+                self.index.set(i + 1);
+            }
+            Some(_) => all[i] = new,
+            None => all.push(new),
+        }
+    }
 }
 
 pub struct Location {
     pub url: RefCell<Url>,
-    entries: RefCell<Vec<Entry>>,
-    index: Cell<usize>,
+    /// `history.state`
+    state: RefCell<Value>,
 }
 
 impl Location {
     pub fn new(url: Url) -> Location {
-        let entries = RefCell::new(vec![Entry { url: url.clone(), state: Value::Null }]);
-        Location { url: RefCell::new(url), entries, index: Cell::new(0) }
+        Location { url: RefCell::new(url), state: RefCell::default() }
     }
     pub fn href(&self) -> String {
         self.url.borrow().href()
     }
     pub fn clear(&self) {
-        self.entries.borrow_mut().clear();
+        self.state.take();
     }
 }
 
@@ -68,29 +123,59 @@ impl Shared {
         let same_page = page(&new) == page(&old);
         if same_page && (url.contains('#') || new.fragment.is_some()) {
             if new != old {
-                self.push_entry(new, Value::Null, replace);
+                self.push_entry(ctx, new, Value::Null, replace);
                 self.fragment_changed(ctx, &old);
             }
             return Ok(());
         }
+        self.hooks.session.replacing.replace(replace.then(|| absolute.clone()));
         self.hooks.navigate(&crate::Navigation { url: absolute, target: String::new(), post_body: None });
         Ok(())
     }
 
-    fn push_entry(&self, url: Url, state: Value, replace: bool) {
-        *self.location.url.borrow_mut() = url.clone();
-        let mut entries = self.location.entries.borrow_mut();
-        let i = self.location.index.get();
-        let old: Vec<Entry> = if replace {
-            vec![std::mem::replace(&mut entries[i], Entry { url, state })]
-        } else {
-            let gone = entries.drain(i + 1..).collect();
-            entries.push(Entry { url, state });
-            self.location.index.set(i + 1);
-            gone
+    /// Stores what belongs to the current entry before another one becomes current.
+    pub fn leave_entry(&self, ctx: &mut Context) {
+        let state = self.location.state.take();
+        let state = nw_node::clone::serialize(ctx, &state, &[]).ok();
+        let root = self.doc().document_element();
+        let scroll = root.and_then(|r| self.doc().element(r).map(|e| e.scroll())).unwrap_or_default();
+        let session = &self.hooks.session;
+        if let Some(e) = session.entries.borrow_mut().get_mut(session.index.get()) {
+            (e.state, e.scroll) = (state, scroll);
+        }
+    }
+    /// Takes over what was stored for the entry that is current now.
+    pub fn enter_entry(&self, ctx: &mut Context) {
+        let session = &self.hooks.session;
+        let (state, scroll) = match session.entries.borrow_mut().get_mut(session.index.get()) {
+            Some(e) => (e.state.take(), e.scroll),
+            None => return,
         };
-        drop(entries);
+        let state = state.and_then(|m| m.deserialize(ctx).ok()).map_or(Value::Null, |v| v.0);
+        self.location.state.replace(state);
+        if scroll != (0.0, 0.0)
+            && let Some(root) = self.doc().document_element()
+        {
+            self.doc_mut().set_scroll(root, scroll.0, scroll.1);
+        }
+    }
+    fn push_entry(&self, ctx: &mut Context, url: Url, state: Value, replace: bool) {
+        let session = &self.hooks.session;
+        *self.location.url.borrow_mut() = url.clone();
+        if !replace {
+            self.leave_entry(ctx);
+        }
+        let old = self.location.state.replace(state);
         drop(old);
+        let mut entries = session.entries.borrow_mut();
+        let i = session.index.get();
+        if let Some(e) = entries.get_mut(i).filter(|_| replace) {
+            e.url = url;
+            return;
+        }
+        entries.truncate(i + 1);
+        entries.push(Entry { url, state: None, document: session.document.get(), scroll: (0.0, 0.0) });
+        session.index.set(entries.len() - 1);
     }
 
     /// `hashchange`, `:target` and scrolling after a fragment navigation.
@@ -132,11 +217,21 @@ impl Shared {
         }
         let s = self.clone();
         nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| {
-            let i = s.location.index.get() as i64 + delta;
-            let entry = usize::try_from(i).ok().and_then(|i| s.location.entries.borrow().get(i).map(|e| (e.url.clone(), e.state.clone())));
-            let Some((url, state)) = entry else { return Ok(()) };
-            s.location.index.set(i as usize);
+            let session = &s.hooks.session;
+            let Some(i) = session.at(delta) else { return Ok(()) };
+            let (url, same) = {
+                let e = &session.entries.borrow()[i];
+                (e.url.clone(), e.document == session.document.get())
+            };
+            if !same {
+                session.travel.set(Some(i));
+                return Ok(());
+            }
+            s.leave_entry(ctx);
+            session.index.set(i);
             let old = s.location.url.replace(url);
+            s.enter_entry(ctx);
+            let state = s.location.state.borrow().clone();
             let g = ctx.global();
             fire(ctx, &g, "PopStateEvent", "popstate", EventInit::default(), &[("state", state)]);
             s.fragment_changed(ctx, &old);
@@ -163,7 +258,7 @@ fn change_state(ctx: &mut Context, args: &[Value], replace: bool) -> R {
         f if f.is_callable() => ctx.call(&f, &U, &[args.at(0).clone()])?,
         _ => args.at(0).clone(),
     };
-    s.push_entry(url, state, replace);
+    s.push_entry(ctx, url, state, replace);
     Ok(U)
 }
 
@@ -243,11 +338,12 @@ pub fn setup(ctx: &mut Context) {
         ctx,
         &c.1,
         &[
-            ("length", |ctx, _, _| Ok(shared(ctx).location.entries.borrow().len().into())),
+            ("length", |ctx, _, _| Ok(shared(ctx).hooks.session.len().into())),
             ("state", |ctx, _, _| {
-                let s = shared(ctx);
-                let entries = s.location.entries.borrow();
-                Ok(entries.get(s.location.index.get()).map(|e| e.state.clone()).unwrap_or(Value::Null))
+                Ok(match &*shared(ctx).location.state.borrow() {
+                    Value::Undefined => Value::Null,
+                    v => v.clone(),
+                })
             }),
         ],
     );

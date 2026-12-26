@@ -1,6 +1,6 @@
 //! The real layout engine, and the images and fonts it draws.
 
-use crate::loader::fetch;
+use crate::loader::{fetch, is_remote, read_remote};
 use crate::page::Embedder;
 use crate::shared::Shared;
 use crate::url::Url;
@@ -42,14 +42,16 @@ pub struct Resources {
     pub fonts: FontContext,
     /// Owner of the canvases.
     pub page: OnceCell<Weak<Shared>>,
-    event_loop: Rc<EventLoop>,
+    pub event_loop: Rc<EventLoop>,
     base: RefCell<Option<Url>>,
     images: RefCell<FxHashMap<String, Picture>>,
     bad_fonts: RefCell<FxHashSet<String>>,
+    /// Remote fonts that arrived and wait to be picked up.
+    remote_fonts: RefCell<FxHashMap<String, Vec<u8>>>,
 }
 impl Resources {
     pub fn new(hooks: Rc<Embedder>, fonts: FontContext, event_loop: Rc<EventLoop>) -> Resources {
-        Resources { hooks, fonts, page: OnceCell::new(), event_loop, base: RefCell::default(), images: RefCell::default(), bad_fonts: RefCell::default() }
+        Resources { hooks, fonts, page: OnceCell::new(), event_loop, base: RefCell::default(), images: RefCell::default(), bad_fonts: RefCell::default(), remote_fonts: RefCell::default() }
     }
     pub fn set_base(&self, url: &str) {
         *self.base.borrow_mut() = Url::parse(url, None);
@@ -64,10 +66,11 @@ impl Resources {
             return p.clone();
         }
         self.images.borrow_mut().insert(url.to_owned(), Picture::Loading);
-        let bytes = fetch(&self.hooks, url);
-        let url = url.to_owned();
+        let bytes = if is_remote(url) { None } else { Some(fetch(&self.hooks, url)) };
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let u = url.clone();
         self.event_loop.spawn_blocking(
-            move || bytes.and_then(|b| decode(&b)),
+            move || bytes.unwrap_or_else(|| read_remote(&u, &agent).map(|r| r.0)).and_then(|b| decode(&b)),
             move |ctx, r| {
                 let Some(s) = ctx.data::<Shared>() else { return };
                 let p = r.map_or_else(Picture::Failed, Picture::Ready);
@@ -103,10 +106,27 @@ impl nw_layout::Resources for Resources {
         if self.bad_fonts.borrow().contains(url) {
             return None;
         }
-        let bytes = self.absolute(url).and_then(|u| fetch(&self.hooks, &u).ok());
+        if let Some(b) = self.remote_fonts.borrow_mut().remove(url) {
+            return Some(b);
+        }
         // The engine asks again until it gets a font.
         self.bad_fonts.borrow_mut().insert(url.to_owned());
-        bytes
+        let absolute = self.absolute(url)?;
+        if !is_remote(&absolute) {
+            return fetch(&self.hooks, &absolute).ok();
+        }
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        self.event_loop.spawn_blocking(
+            move || read_remote(&absolute, &agent),
+            move |ctx, r| {
+                if let (Some(s), Ok((bytes, _))) = (ctx.data::<Shared>(), r) {
+                    s.resources.remote_fonts.borrow_mut().insert(url.clone(), bytes);
+                    s.resources.bad_fonts.borrow_mut().remove(&url);
+                    s.restyle_soon();
+                }
+            },
+        );
+        None
     }
 }
 

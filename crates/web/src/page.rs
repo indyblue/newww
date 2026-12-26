@@ -1,5 +1,6 @@
 //! A window's page as the shell sees it.
 
+use crate::location::Session;
 use crate::bind::*;
 use crate::desktop::{DragKind, FileRequest, Notification};
 use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
@@ -95,8 +96,29 @@ pub struct Embedder {
     pub shell: Rc<dyn Shell>,
     events: RefCell<Vec<Event>>,
     frame: Cell<bool>,
+    pub user_agent: String,
+    pub session: Session,
+    /// A document that arrived from the network.
+    landed: RefCell<Option<Landing>>,
+}
+struct Landing {
+    /// To notice that the page was sent somewhere else meanwhile.
+    ticket: u32,
+    url: String,
+    entry: Option<usize>,
+    result: Result<(Vec<u8>, String), String>,
 }
 impl Embedder {
+    fn new(options: &Options) -> Embedder {
+        Embedder {
+            shell: options.shell.clone(),
+            events: RefCell::default(),
+            frame: Cell::new(true),
+            user_agent: options.user_agent.clone(),
+            session: Session::default(),
+            landed: RefCell::default(),
+        }
+    }
     pub fn emit(&self, e: Event) {
         self.events.borrow_mut().push(e);
     }
@@ -155,6 +177,7 @@ pub struct Page {
     /// When the caret last moved; it blinks from then on.
     caret_moved: Instant,
     painted: Option<Painted>,
+    ticket: u32,
 }
 /// The last paint, to find out what changed since.
 struct Painted {
@@ -202,36 +225,73 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
 impl Page {
     /// An empty page.
     pub fn new(options: Options) -> Page {
-        let hooks = Rc::new(Embedder { shell: options.shell.clone(), events: RefCell::default(), frame: Cell::new(true) });
+        let hooks = Rc::new(Embedder::new(&options));
         let blank = Url::parse("about:blank", None).expect("valid URL");
         let media = options.media;
+        hooks.session.loaded(&blank, None);
         let (ctx, s) = new_window(&options, &hooks, blank, media);
-        Page { options, hooks, ctx, s, media, focused: true, title: Default::default(), cursor: "default".into(), caret: None, caret_moved: Instant::now(), painted: None }
+        Page { options, hooks, ctx, s, media, focused: true, title: Default::default(), cursor: "default".into(), caret: None, caret_moved: Instant::now(), painted: None, ticket: 0 }
     }
 
     // ------------------------------------------------------------------------------ loading
 
-    /// Replaces the page with the one at `url`.
+    /// Replaces the page with the one at `url`. The old one stays until a remote one is there.
     pub fn load(&mut self, url: &str) {
+        self.load_entry(url, None);
+    }
+    /// Moves in the session history, like the back and forward buttons of a browser.
+    pub fn go(&mut self, delta: i64) {
+        self.task(|ctx, s| s.history_go(ctx, delta));
+    }
+    pub fn can_go(&self, delta: i64) -> bool {
+        self.hooks.session.can_go(delta)
+    }
+    fn load_entry(&mut self, url: &str, entry: Option<usize>) {
+        self.ticket += 1;
+        let ticket = self.ticket;
+        let landing = move |url: String, result| Landing { ticket, url, entry, result };
+        if crate::loader::is_remote(url) {
+            let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent.clone(), self.hooks.clone());
+            let u = url.clone();
+            self.s.resources.event_loop.spawn_blocking(
+                move || crate::loader::read_remote(&u, &agent),
+                move |_, r| {
+                    hooks.landed.replace(Some(landing(url, r)));
+                },
+            );
+            return;
+        }
         let html = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
-        match html {
-            Ok(html) => self.load_html(&crate::loader::decode(&html), url),
-            Err(reason) => self.hooks.emit(Event::LoadFailed { url: url.to_owned(), reason }),
+        self.land(landing(url.to_owned(), html.map(|h| (h, url.to_owned()))));
+    }
+    fn land(&mut self, l: Landing) {
+        match l.result {
+            _ if l.ticket != self.ticket => {}
+            Ok((html, url)) => self.show(&crate::loader::decode(&html), &url, l.entry),
+            Err(reason) => self.hooks.emit(Event::LoadFailed { url: l.url, reason }),
         }
     }
     /// Replaces the page with the given source.
     pub fn load_html(&mut self, html: &str, base_url: &str) {
+        self.ticket += 1;
+        self.show(html, base_url, None);
+    }
+    fn show(&mut self, html: &str, base_url: &str, entry: Option<usize>) {
         let Some(url) = Url::parse(base_url, None) else {
             self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: "invalid URL".into() });
             return;
         };
         self.unload();
+        self.hooks.session.loaded(&url, entry);
         (self.ctx, self.s) = new_window(&self.options, &self.hooks, url, self.media);
         self.s.view.focused.set(self.focused);
         self.title = Default::default();
         self.painted = None;
         let s = self.s.clone();
-        self.guarded(|p| s.load_html(&mut p.ctx, html));
+        self.guarded(|p| {
+            s.load_html(&mut p.ctx, html);
+            s.enter_entry(&mut p.ctx);
+        });
         self.after();
     }
     pub fn reload(&mut self) {
@@ -246,6 +306,7 @@ impl Page {
             fire(ctx, &g, "Event", "unload", EventInit::default(), &[]);
             Ok(())
         });
+        s.leave_entry(&mut self.ctx);
         s.local_storage.save(&mut self.ctx);
         s.dispose();
     }
@@ -262,6 +323,17 @@ impl Page {
     pub fn turn(&mut self) -> Option<Instant> {
         let next = event_loop::turn(&mut self.ctx);
         self.after();
+        let landed = self.hooks.landed.take();
+        if let Some(l) = landed {
+            self.land(l);
+            return Some(Instant::now());
+        }
+        if let Some(i) = self.hooks.session.travel.take()
+            && let Some(url) = self.hooks.session.url(i)
+        {
+            self.load_entry(&url, Some(i));
+            return Some(Instant::now());
+        }
         if self.caret.is_none() || !self.focused {
             return next;
         }
@@ -295,6 +367,9 @@ impl Page {
     }
     fn paint(&mut self, canvas: &mut Canvas, full: bool) -> Vec<IRect> {
         let s = self.s.clone();
+        if s.is_blocked() {
+            return vec![];
+        }
         s.update_layout();
         let doc = s.doc();
         let selection = s.selected_range();
@@ -357,6 +432,7 @@ impl Page {
     /// Tidies up after a task and notices changes the shell should know about.
     fn after(&mut self) {
         event_loop::checkpoint(&mut self.ctx);
+        self.s.fetch_sheets();
         self.s.doc_mut().collect_garbage();
         if self.title.0 != self.s.version.get() {
             let title = crate::document::title_text(&self.s.doc());

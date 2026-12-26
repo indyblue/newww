@@ -12,6 +12,7 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/geometry.js"),
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
+    ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
     ("svg", include_str!("js/svg.js"), "SVGLength SVGTransform SVGTransformList"),
     ("xpath", include_str!("js/xpath.js"), "XPathEvaluator XPathExpression XPathResult"),
 ];
@@ -160,7 +161,47 @@ fn outline(s: &Shared, id: nw_dom::NodeId) -> Option<Path> {
     nw_gfx::svg::parse_path(&d)
 }
 
+/// A synchronous request: (method, url, [name, value, …], body) -> [status, text, headers, url, bytes]
+fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    use nw_node::http_client::{Cancel, Redirect, Request, send};
+    let (method, url) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?);
+    let mut headers: Vec<String> = Vec::new();
+    for v in ctx.list_from_array_like(args.at(2))? {
+        headers.push(string(ctx, &v)?);
+    }
+    let headers = headers.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
+    let hooks = shared(ctx).hooks.clone();
+    let (status, text, headers, url, body) = if crate::loader::is_remote(&url) {
+        let Some(url) = nw_node::url::Url::parse(&url, None) else { return Ok(U) };
+        let r = Request { method, url, headers, body: nw_node::util::with_bytes(args.at(3), <[u8]>::to_vec) };
+        let Ok(mut r) = send(r, Redirect::Follow, &Cancel::default()) else { return Ok(U) };
+        let mut body = Vec::new();
+        if std::io::Read::read_to_end(&mut r.body, &mut body).is_err() {
+            return Ok(U);
+        }
+        (r.head.status, r.head.reason, r.head.headers, r.url.href(), body)
+    } else {
+        let Ok(body) = crate::loader::fetch(&hooks, &url) else { return Ok(U) };
+        (200, "OK".to_owned(), vec![], url, body)
+    };
+    let headers = headers.iter().flat_map(|(k, v)| [js_str(k), js_str(v)]).collect();
+    let headers = ctx.new_array(headers).into();
+    let bytes = nw_node::util::uint8_array(ctx, body);
+    Ok(ctx.new_array(vec![(status as i32).into(), js_str(&text), headers, js_str(&url), bytes]).into())
+}
+
 const NATIVE: Methods = &[
+    // An internal module of nw-node.
+    ("require", 1, |ctx, _, args| {
+        let name = str_arg(ctx, args, 0)?;
+        nw_node::builtin::require(ctx, &name)
+    }),
+    ("load", 1, |ctx, _, args| {
+        let url = str_arg(ctx, args, 0)?;
+        let bytes = crate::loader::fetch(&shared(ctx).hooks, &url).map_err(|e| ctx.error(&e))?;
+        Ok(nw_node::util::uint8_array(ctx, bytes))
+    }),
+    ("request", 4, request),
     // (element, to the screen instead of the svg)
     ("matrix", 2, |ctx, _, args| {
         let h = this_element(ctx, args.at(0))?;

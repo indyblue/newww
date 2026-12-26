@@ -12,18 +12,42 @@ use nw_node::event_loop::{EventLoop, enter, report_uncaught};
 use nw_node::events::{EventInit, fire};
 use nw_node::modules::find_file;
 use nw_node::url::{file_url_to_path, path_to_file_url};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Reads a resource: `data:` here, everything else through the embedder.
-pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
-    if url.starts_with("data:") {
-        return decode_data_url(url).map(|d| d.1).ok_or_else(|| "invalid data URL".to_owned());
+pub fn is_remote(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+/// Reads over HTTP, following redirects. Returns the final URL too. Blocks, so this is for pool
+/// threads.
+pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), String> {
+    use nw_node::http_client::{Cancel, Redirect, Request, send};
+    let request = Request {
+        method: "GET".into(),
+        url: nw_node::url::Url::parse(url, None).ok_or("invalid URL")?,
+        headers: vec![("user-agent".into(), user_agent.into())],
+        body: None,
+    };
+    let mut r = send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())?;
+    if !(200..300).contains(&r.head.status) {
+        return Err(format!("{} {}", r.head.status, r.head.reason));
     }
-    hooks.shell.load(url)
+    let mut body = Vec::new();
+    std::io::Read::read_to_end(&mut r.body, &mut body).map_err(|e| e.to_string())?;
+    Ok((body, r.url.href()))
+}
+/// Reads a resource right away: from its URL, over HTTP, or through the embedder.
+pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
+    match url.split(':').next() {
+        Some("data") => decode_data_url(url).map(|d| d.1).ok_or_else(|| "invalid data URL".to_owned()),
+        Some("blob") => nw_node::blob_urls::get(url).map(|b| b.0.to_vec()).ok_or_else(|| "unknown blob URL".to_owned()),
+        Some("http" | "https") => read_remote(url, &hooks.user_agent).map(|r| r.0),
+        _ => hooks.shell.load(url),
+    }
 }
 /// UTF-8 text without its byte order mark.
 pub fn decode(bytes: &[u8]) -> String {
@@ -47,6 +71,18 @@ pub struct State {
     modules: Cell<u32>,
     /// `<img>` elements whose `load` or `error` is still to come, and their URLs.
     waiting: RefCell<Vec<(NodeId, String)>>,
+    /// Remote scripts by URL: on their way, or there and not used yet.
+    remote: RefCell<FxHashMap<String, Option<Result<Vec<u8>, String>>>>,
+    /// Remote style sheets on their way, and `<link>`s whose events wait for them.
+    sheets: RefCell<FxHashSet<String>>,
+    links: RefCell<Vec<(NodeId, String)>>,
+    /// What is left to do for the initial document.
+    steps: RefCell<VecDeque<Step>>,
+    /// Scripts inserted later that wait for their code.
+    late: RefCell<Vec<NodeId>>,
+    /// Names of inline modules.
+    inline: RefCell<FxHashMap<NodeId, String>>,
+    proceeding: Cell<bool>,
     loaded: Cell<bool>,
 }
 impl Default for State {
@@ -58,9 +94,32 @@ impl Default for State {
             import_map: RefCell::default(),
             modules: Cell::new(0),
             waiting: RefCell::default(),
+            remote: RefCell::default(),
+            sheets: RefCell::default(),
+            links: RefCell::default(),
+            steps: RefCell::default(),
+            late: RefCell::default(),
+            inline: RefCell::default(),
+            proceeding: Cell::new(false),
             loaded: Cell::new(false),
         }
     }
+}
+
+/// Loading a page, in order. Each step waits until what it needs has arrived.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    /// Scripts and painting wait for style sheets.
+    Sheets,
+    Script(NodeId),
+    Interactive,
+    ContentLoaded,
+    Finish,
+}
+enum Ready {
+    Yes,
+    No,
+    Failed(Value),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -102,6 +161,7 @@ impl Shared {
             let doc = self.doc();
             doc.descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script"))).collect()
         };
+        let mut steps = VecDeque::from([Step::Sheets]);
         let mut deferred = Vec::new();
         let mut asynchronous = Vec::new();
         for id in scripts {
@@ -116,22 +176,67 @@ impl Shared {
                 Some(Kind::Classic) if external && is_async => asynchronous.push(id),
                 Some(Kind::Module) => deferred.push(id),
                 Some(Kind::Classic) if external && defer => deferred.push(id),
-                Some(_) if !(self.is_nomodule(id) && kind == Some(Kind::Classic)) => self.run_script(ctx, id),
+                Some(_) if !(self.is_nomodule(id) && kind == Some(Kind::Classic)) => steps.push_back(Step::Script(id)),
                 _ => {}
             }
         }
-        self.set_ready_state(ctx, "interactive");
-        for id in deferred {
-            self.run_script(ctx, id);
+        steps.push_back(Step::Interactive);
+        steps.extend(deferred.into_iter().map(Step::Script));
+        steps.push_back(Step::ContentLoaded);
+        steps.extend(asynchronous.into_iter().map(Step::Script));
+        steps.push_back(Step::Finish);
+        // Everything can be on its way before the first of them is needed.
+        for step in &steps {
+            if let Step::Script(id) = step
+                && let Some(url) = self.classic_url(*id)
+            {
+                self.arrived(&url);
+            }
         }
+        self.loading.steps.replace(steps);
+        self.styles.borrow_mut().sync_sheets(&mut self.doc_mut());
+        self.fetch_sheets();
+        self.proceed(ctx);
+    }
+
+    /// Whether painting should wait, so that the page does not flash without its styles.
+    pub fn is_blocked(&self) -> bool {
+        self.loading.steps.borrow().front() == Some(&Step::Sheets)
+    }
+    /// Runs what was waiting for something from the network.
+    fn proceed(self: &Rc<Self>, ctx: &mut Context) {
+        let late = self.loading.late.take();
+        for id in late {
+            self.run_when_ready(ctx, id);
+        }
+        loop {
+            let Some(step) = self.loading.steps.borrow().front().copied() else { break };
+            if match step {
+                Step::Sheets => !self.loading.sheets.borrow().is_empty(),
+                Step::Script(id) => !self.try_script(ctx, id),
+                _ => false,
+            } {
+                return;
+            }
+            self.loading.steps.borrow_mut().pop_front();
+            match step {
+                Step::Interactive => self.set_ready_state(ctx, "interactive"),
+                Step::ContentLoaded => self.content_loaded(ctx),
+                Step::Finish => self.finish_document(ctx),
+                Step::Sheets => self.hooks.request_frame(),
+                Step::Script(_) => {}
+            }
+        }
+    }
+    fn content_loaded(self: &Rc<Self>, ctx: &mut Context) {
         let document = self.document();
         enter(ctx, |ctx| {
             fire(ctx, &document, "Event", "DOMContentLoaded", EventInit { bubbles: true, ..Default::default() }, &[]);
             Ok(())
         });
-        for id in asynchronous {
-            self.run_script(ctx, id);
-        }
+    }
+    fn finish_document(self: &Rc<Self>, ctx: &mut Context) {
+        let root = self.doc().root();
         enter(ctx, |ctx| {
             let resources: Vec<_> = {
                 let doc = self.doc();
@@ -171,7 +276,8 @@ impl Shared {
     }
     /// Fires `load` once no image of the page is left to wait for.
     fn finish_load(self: &Rc<Self>, ctx: &mut Context) {
-        if self.loading.loaded.get() || !self.loading.waiting.borrow().is_empty() {
+        let l = &self.loading;
+        if l.loaded.get() || !l.steps.borrow().is_empty() || !l.waiting.borrow().is_empty() || !l.sheets.borrow().is_empty() {
             return;
         }
         self.loading.loaded.set(true);
@@ -191,7 +297,142 @@ impl Shared {
         self.resources.set_base(&base);
     }
 
+    // ------------------------------------------------------------------------------- network
+
+    /// Whether a script is here or can be read without waiting. Starts loading it otherwise.
+    fn arrived(self: &Rc<Self>, url: &str) -> bool {
+        if !is_remote(url) {
+            return true;
+        }
+        if let Some(r) = self.loading.remote.borrow().get(url) {
+            return r.is_some();
+        }
+        self.loading.remote.borrow_mut().insert(url.to_owned(), None);
+        self.read_later(url, |s, _, url, r| {
+            s.loading.remote.borrow_mut().insert(url.to_owned(), Some(r));
+        });
+        false
+    }
+    /// Content of something that `arrived`.
+    fn take(&self, url: &str) -> Result<Vec<u8>, String> {
+        match self.loading.remote.borrow_mut().remove(url).flatten() {
+            Some(r) => r,
+            None => fetch(&self.hooks, url),
+        }
+    }
+    /// Reads on the thread pool. Everything that waits continues afterwards.
+    fn read_later(&self, url: &str, done: impl FnOnce(&Rc<Shared>, &mut Context, &str, Result<Vec<u8>, String>) + 'static) {
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let u = url.clone();
+        self.resources.event_loop.spawn_blocking(
+            move || read_remote(&u, &agent).map(|r| r.0),
+            move |ctx, r| {
+                let Some(s) = ctx.data::<Shared>() else { return };
+                done(&s, ctx, &url, r);
+                // Once for all that arrives together.
+                if !s.loading.proceeding.replace(true) {
+                    EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
+                        s.loading.proceeding.set(false);
+                        ctx.resume_modules();
+                        s.proceed(ctx);
+                        Ok(())
+                    });
+                }
+            },
+        );
+    }
+    /// Starts loading remote style sheets that the styles miss.
+    pub fn fetch_sheets(&self) {
+        let missing = self.styles.borrow_mut().take_missing_sheets();
+        for url in missing.into_iter().filter(|u| is_remote(u)) {
+            self.loading.sheets.borrow_mut().insert(url.clone());
+            self.read_later(&url, |s, ctx, url, r| {
+                s.loading.sheets.borrow_mut().remove(url);
+                let ty = if r.is_ok() { "load" } else { "error" };
+                match r {
+                    Ok(css) => s.styles.borrow_mut().provide_sheet(url, &decode(&css)),
+                    Err(e) => s.failed(ctx, url, &e),
+                }
+                // For its imports.
+                s.styles.borrow_mut().sync_sheets(&mut s.doc_mut());
+                s.fetch_sheets();
+                s.restyle_soon();
+                let links: Vec<_> = s.loading.links.borrow_mut().extract_if(.., |l| l.1 == url).collect();
+                for (id, _) in links {
+                    fire_later(ctx, s, id, ty);
+                }
+                s.finish_load(ctx);
+            });
+        }
+    }
+
     // ------------------------------------------------------------------------------- scripts
+
+    /// Address of an external classic script.
+    fn classic_url(&self, id: NodeId) -> Option<String> {
+        let src = {
+            let doc = self.doc();
+            let e = doc.element(id)?;
+            e.attr("src").filter(|_| script_kind(e.attr("type")) == Some(Kind::Classic))?.to_owned()
+        };
+        Some(self.resolve_url(&src))
+    }
+    /// Whether all code of a script is here.
+    fn script_ready(self: &Rc<Self>, ctx: &mut Context, id: NodeId) -> Ready {
+        if self.loading.started.borrow().contains(&id) {
+            return Ready::Yes;
+        }
+        if let Some(url) = self.classic_url(id) {
+            return if self.arrived(&url) { Ready::Yes } else { Ready::No };
+        }
+        let (src, text) = {
+            let doc = self.doc();
+            let Some(e) = doc.element(id).filter(|e| script_kind(e.attr("type")) == Some(Kind::Module)) else { return Ready::Yes };
+            (e.attr("src").map(str::to_owned), doc.text_content(id))
+        };
+        let page = self.location.href();
+        let known = self.loading.inline.borrow().get(&id).cloned();
+        let ready = match (src, known) {
+            (Some(src), _) => ctx.module_ready(&self.resolve_url(&src), &page),
+            (None, Some(name)) => ctx.module_ready(&name, &page),
+            (None, None) if text.is_empty() => return Ready::Yes,
+            (None, None) => {
+                let n = self.loading.modules.replace(self.loading.modules.get() + 1);
+                let name = if n == 0 { page.clone() } else { format!("{page}#{n}") };
+                self.loading.inline.borrow_mut().insert(id, name.clone());
+                ctx.add_module(text.as_bytes(), &name).and_then(|_| ctx.module_ready(&name, &page))
+            }
+        };
+        match ready {
+            Ok(true) => Ready::Yes,
+            Ok(false) => Ready::No,
+            Err(e) => Ready::Failed(e),
+        }
+    }
+    /// Runs a script if its code is here. False if it has to wait.
+    fn try_script(self: &Rc<Self>, ctx: &mut Context, id: NodeId) -> bool {
+        let mut ready = Ready::Yes;
+        enter(ctx, |ctx| {
+            ready = self.script_ready(ctx, id);
+            Ok(())
+        });
+        match ready {
+            Ready::Yes => self.run_script(ctx, id),
+            Ready::No => return false,
+            Ready::Failed(e) => {
+                self.loading.started.borrow_mut().insert(id);
+                enter(ctx, |_| Err::<(), _>(e));
+                fire_later(ctx, self, id, "error");
+            }
+        }
+        true
+    }
+    fn run_when_ready(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        if !self.try_script(ctx, id) {
+            self.wrap(id);
+            self.loading.late.borrow_mut().push(id);
+        }
+    }
 
     /// Prepares nodes made by an HTML fragment parser: their scripts never run, and handler
     /// attributes need compiling.
@@ -222,7 +463,7 @@ impl Shared {
                 if kind == Kind::Module {
                     (url, None)
                 } else {
-                    match fetch(&self.hooks, &url) {
+                    match self.take(&url) {
                         Ok(b) => (url, Some(b)),
                         Err(e) => {
                             self.failed(ctx, &url, &e);
@@ -244,13 +485,8 @@ impl Shared {
                 r.map(drop)
             }
             (_, code) => {
-                let done = match code {
-                    Some(code) => {
-                        let n = self.loading.modules.replace(self.loading.modules.get() + 1);
-                        ctx.eval_module(&code, &if n == 0 { url } else { format!("{url}#{n}") })?
-                    }
-                    None => ctx.import_module(&url, &page)?,
-                };
+                let name = if code.is_some() { self.loading.inline.borrow_mut().remove(&id) } else { None };
+                let done = ctx.import_module(&name.unwrap_or(url), &page)?;
                 let failed = ctx.new_closure("", 1, |ctx, _, args| {
                     report_uncaught(ctx, args.at(0));
                     Ok(U)
@@ -291,7 +527,7 @@ impl Shared {
                     let o = self.wrap(id);
                     EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
                         let _alive = &o;
-                        s.run_script(ctx, id);
+                        s.run_when_ready(ctx, id);
                         Ok(())
                     });
                 }
@@ -299,9 +535,16 @@ impl Shared {
             },
             "link" if connected => {
                 let is_sheet = self.attr(id, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet")));
-                if is_sheet && self.attr(id, "href").is_some() {
+                if let Some(href) = self.attr(id, "href").filter(|_| is_sheet) {
                     self.set_location_base();
                     self.styles.borrow_mut().sync_sheets(&mut self.doc_mut());
+                    self.fetch_sheets();
+                    let url = self.resolve_url(&href);
+                    if self.loading.sheets.borrow().contains(&url) {
+                        self.wrap(id);
+                        self.loading.links.borrow_mut().push((id, url));
+                        return;
+                    }
                     let found = self.styles.borrow().sheet_of(id).is_some();
                     fire_later(ctx, self, id, if found { "load" } else { "error" });
                 }
@@ -502,7 +745,10 @@ impl ModuleLoader for Modules {
                 _ => {}
             }
         }
-        let bytes = match fetch(&s.hooks, name) {
+        if !s.arrived(name) {
+            return Ok(ModuleSource::Pending);
+        }
+        let bytes = match s.take(name) {
             Ok(b) => b,
             Err(e) => return Err(ctx.type_error(&format!("Failed to fetch module {name}: {e}"))),
         };
@@ -512,7 +758,7 @@ impl ModuleLoader for Modules {
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let hooks = s.hooks.clone();
-    s.styles.borrow_mut().set_loader(Box::new(move |url| fetch(&hooks, url).ok().map(|b| decode(&b))));
+    s.styles.borrow_mut().set_loader(Box::new(move |url| if is_remote(url) { None } else { fetch(&hooks, url).ok().map(|b| decode(&b)) }));
     let fallback = ctx.loader.take().unwrap_or_else(nw_node::modules::loader);
     nw_node::modules::modules(ctx).conditions.borrow_mut().push("browser".into());
     ctx.loader = Some(Rc::new(Modules { s: Rc::downgrade(s), fallback }));

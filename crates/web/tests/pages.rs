@@ -407,6 +407,139 @@ const n = new Notification('Hi', { body: 'there', tag: 't', data: 5 }); for (con
 }
 
 /// Files, events for the shell, navigation, storage and input methods.
+/// Serves files over HTTP on this machine, each a little late.
+fn serve(files: &'static [(&'static str, &'static str)]) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(stream);
+                loop {
+                    let mut lines = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        lines.push(line.trim().to_owned());
+                    }
+                    let length = lines.iter().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                    let mut body = vec![0; length.unwrap_or(0)];
+                    r.read_exact(&mut body).unwrap();
+                    std::thread::sleep(Duration::from_millis(if lines[0].contains(".svg") { 1200 } else { 30 }));
+                    let path = lines[0].split(' ').nth(1).unwrap().to_owned();
+                    let (status, text) = match files.iter().find(|f| f.0 == path) {
+                        _ if path == "/echo" => ("200 OK", format!("{} {}", lines[0], String::from_utf8_lossy(&body))),
+                        Some(f) => ("200 OK", f.1.to_owned()),
+                        None => ("404 Not Found", "nothing".to_owned()),
+                    };
+                    let head = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\nx-test: yes\r\ncontent-length: {}\r\n\r\n", text.len());
+                    r.get_mut().write_all((head + &text).as_bytes()).unwrap();
+                }
+            });
+        }
+    });
+    base
+}
+
+#[test]
+fn network() {
+    let base = serve(&[
+        ("/", r#"<!DOCTYPE html><title>net</title><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>window.log = [getComputedStyle(document.documentElement).color]</script>
+<script src=one.js></script><script>log.push('inline')</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
+<script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
+        ("/a.css", "@import 'b.css';"),
+        ("/b.css", ":root { color: rgb(1, 2, 3) }"),
+        ("/one.js", "log.push('one ' + document.readyState)"),
+        ("/async.js", "log.push('async')"),
+        ("/m/a.js", "import './b.js'; import { y } from '/m/c.js'; export const x = 'module ' + y;"),
+        ("/m/b.js", "log.push('b')"),
+        ("/m/c.js", "import './b.js'; export const y = 'c';"),
+        ("/m/late.js", "import './late2.js'; export default 'late'"),
+        ("/m/late2.js", "log.push('late2')"),
+        ("/pic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#),
+        ("/two", "<title>two</title>"),
+    ]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    let (start, mut slowest) = (Instant::now(), Duration::ZERO);
+    let mut events = Vec::new();
+    while !events.iter().any(|e| matches!(e, Event::Loaded { .. })) {
+        assert!(start.elapsed() < Duration::from_secs(20), "{events:?}");
+        let t = Instant::now();
+        page.turn();
+        slowest = slowest.max(t.elapsed());
+        events.extend(page.take_events());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Late imports do not hold up the load event.
+    while string(&mut page, "log.includes('late')") != "true" {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        page.turn();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let log = string(&mut page, "log.join()");
+    let mut parts: Vec<_> = log.split(',').collect();
+    // These may come at any time.
+    for free in ["async", "css", "TypeError"] {
+        assert!(parts.contains(&free), "{log}");
+        parts.retain(|p| *p != free);
+    }
+    assert_eq!(parts.join(","), "rgb(1, 2, 3),one loading,inline,missing,b,module c,load 30,late2,late", "{log}");
+    assert!(slowest < Duration::from_millis(1000), "the page was stuck for {slowest:?}");
+
+    page.eval(r#"out = null; (async () => {
+        const x = new XMLHttpRequest(), log = [];
+        for (const t of ['readystatechange', 'loadstart', 'load', 'loadend', 'error']) x.addEventListener(t, () => log.push(t[0] + x.readyState));
+        x.open('POST', 'echo'); x.setRequestHeader('X-A', 'b'); x.send('body');
+        await new Promise(r => (x.onloadend = r));
+        log.push(x.status, x.responseText, x.getResponseHeader('X-Test'));
+        const s = new XMLHttpRequest(); s.open('GET', 'm/b.js', false); s.send(); log.push(s.responseText.length);
+        const j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', 'data:application/json,{"a":1}'); j.send(); await new Promise(r => (j.onload = r)); log.push(j.response.a);
+        log.push((await fetch('nothing')).status, await (await fetch('/one.js')).text().then(t => t.length));
+        const u = URL.createObjectURL(new Blob(['log.push("blob")'], { type: 'text/javascript' })); await import(u); log.push(window.log.at(-1));
+        out = log.join(' ');
+    })().catch(e => (out = e.stack))"#).ok().unwrap();
+    for _ in 0..200 {
+        settle(&mut page);
+        if string(&mut page, "String(out)") != "null" {
+            break;
+        }
+    }
+    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 404 38 blob");
+
+    // Back and forward across documents.
+    let title = |page: &mut Page, want: &str| {
+        let start = Instant::now();
+        while page.title() != want {
+            assert!(start.elapsed() < Duration::from_secs(10), "{} instead of {want}", page.title());
+            page.turn();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        settle(page);
+    };
+    page.eval("history.pushState({ a: [1] }, '', '#one')").ok().unwrap();
+    assert!(page.can_go(-1) && !page.can_go(1));
+    page.load(&format!("{base}/two"));
+    title(&mut page, "two");
+    assert_eq!(string(&mut page, "history.length + ' ' + history.state"), "3 null");
+    page.eval("history.back()").ok().unwrap();
+    title(&mut page, "net");
+    assert_eq!(string(&mut page, "location.hash + JSON.stringify(history.state)"), r##"#one{"a":[1]}"##);
+    page.eval("onpopstate = e => (window.popped = String(e.state))").ok().unwrap();
+    page.go(-1);
+    settle(&mut page);
+    assert_eq!(string(&mut page, "location.hash + popped + history.length"), "null3");
+    page.go(2);
+    title(&mut page, "two");
+    assert!(!page.can_go(1));
+}
+
 #[test]
 fn site() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("site");

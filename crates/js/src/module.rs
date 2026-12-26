@@ -12,6 +12,7 @@ use crate::string::JsStr;
 use crate::value::{JsResult, Value};
 use nw_syntax::ast::{ImportName, ModuleInfo, ProgramKind};
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 /// What a loader returns for a module name.
@@ -24,6 +25,8 @@ pub enum ModuleSource {
     Text(Vec<u8>),
     /// Fixed exports, for modules implemented natively or by CommonJS.
     Synthetic(Vec<(JsStr, Value)>),
+    /// Not there yet. The import waits until the host calls [`Context::resume_modules`].
+    Pending,
 }
 
 /// Finds and reads modules for `import`.
@@ -57,6 +60,8 @@ pub struct Module {
     cells: Vec<CellRef>,
     synthetic: Vec<(JsStr, CellRef)>,
     requests: RefCell<Vec<Rc<Module>>>,
+    /// Everything it imports is loaded, directly or not.
+    loaded: Cell<bool>,
     status: Cell<Status>,
     dfs: Cell<(u32, u32)>,
     func: RefCell<Option<Object>>,
@@ -70,6 +75,14 @@ pub struct Module {
     pending: Cell<u32>,
     async_parents: RefCell<Vec<Rc<Module>>>,
     promise: RefCell<Option<Object>>,
+}
+
+/// An `import()` whose modules are not all there yet.
+pub(crate) struct Waiting {
+    spec: JsStr,
+    referrer: String,
+    attrs: Vec<(JsStr, JsStr)>,
+    promise: Object,
 }
 
 enum Export {
@@ -93,6 +106,7 @@ impl Module {
             cells,
             synthetic,
             requests: RefCell::default(),
+            loaded: Cell::new(false),
             status: Cell::new(Status::Unlinked),
             dfs: Cell::new((0, 0)),
             func: RefCell::default(),
@@ -194,10 +208,34 @@ impl Context {
 
     /// Evaluates a module given as source. Returns the promise of its evaluation.
     pub fn eval_module(&mut self, src: &[u8], name: &str) -> JsResult<Object> {
+        let m = self.add_module(src, name)?;
+        if !self.load_requests(&m)? {
+            return Err(self.type_error("An imported module is still loading"));
+        }
+        self.run_module(&m)
+    }
+    /// Makes a module known by `name` without running it.
+    pub fn add_module(&mut self, src: &[u8], name: &str) -> JsResult<Rc<Module>> {
         let m = self.compile_module(src, name)?;
         self.realm.modules.borrow_mut().insert(JsStr::from(name), m.clone());
-        self.load_requests(&m)?;
-        self.run_module(&m)
+        Ok(m)
+    }
+    /// Loads a module and all it imports. False while the host is still fetching some of it.
+    pub fn module_ready(&mut self, specifier: &str, referrer: &str) -> JsResult<bool> {
+        match self.load_module(&JsStr::from(specifier), referrer, &[])? {
+            Some(m) => self.load_requests(&m),
+            None => Ok(false),
+        }
+    }
+    /// Continues imports that waited for the host.
+    pub fn resume_modules(&mut self) {
+        let all = self.realm.waiting.take();
+        for w in all {
+            let p = w.promise.clone();
+            if let Err(e) = self.continue_import(w) {
+                self.reject_promise(&p, e);
+            }
+        }
     }
     /// Imports a module through the loader. Returns the promise of its namespace.
     pub fn import_module(&mut self, specifier: &str, referrer: &str) -> JsResult<Object> {
@@ -225,10 +263,17 @@ impl Context {
         let m = Module::base(name, Some(Rc::new(code)), info, program.has_top_level_await, cells, Vec::new());
         Ok(Rc::new(m))
     }
-    fn load_requests(&mut self, m: &Rc<Module>) -> JsResult<()> {
+    /// False if something is pending.
+    fn load_requests(&mut self, m: &Rc<Module>) -> JsResult<bool> {
         let mut work = vec![m.clone()];
+        let mut seen = HashMap::new();
+        let mut complete = true;
         while let Some(m) = work.pop() {
+            if m.loaded.get() || seen.insert(Rc::as_ptr(&m), m.clone()).is_some() {
+                continue;
+            }
             if m.requests.borrow().len() == m.info.requests.len() {
+                work.extend(m.requests.borrow().iter().cloned());
                 continue;
             }
             let mut loaded = Vec::new();
@@ -239,22 +284,30 @@ impl Context {
                 }
                 let attrs: Vec<_> =
                     r.attributes.iter().map(|(k, v)| (JsStr::from_utf16(k), JsStr::from_utf16(v))).collect();
-                let dep = self.load_module(&JsStr::from_utf16(&r.specifier), &m.name, &attrs)?;
-                work.push(dep.clone());
-                loaded.push(dep);
+                if let Some(dep) = self.load_module(&JsStr::from_utf16(&r.specifier), &m.name, &attrs)? {
+                    work.push(dep.clone());
+                    loaded.push(dep);
+                }
             }
-            *m.requests.borrow_mut() = loaded;
+            if loaded.len() == m.info.requests.len() {
+                *m.requests.borrow_mut() = loaded;
+            } else {
+                complete = false;
+            }
         }
-        Ok(())
+        if complete {
+            seen.values().for_each(|m| m.loaded.set(true));
+        }
+        Ok(complete)
     }
-    fn load_module(&mut self, spec: &JsStr, referrer: &str, attrs: &[(JsStr, JsStr)]) -> JsResult<Rc<Module>> {
+    fn load_module(&mut self, spec: &JsStr, referrer: &str, attrs: &[(JsStr, JsStr)]) -> JsResult<Option<Rc<Module>>> {
         for (k, _) in attrs {
             if !k.eq_str("type") {
                 return Err(self.type_error(&format!("Import attribute '{k}' is not supported")));
             }
         }
         if let Some(m) = self.realm.modules.borrow().get(spec) {
-            return Ok(m.clone());
+            return Ok(Some(m.clone()));
         }
         let Some(loader) = self.loader.clone() else {
             return Err(self.type_error(&format!("Cannot import '{spec}': no module loader")));
@@ -266,7 +319,7 @@ impl Context {
             key = key.concat(&JsStr::from("#type=")).concat(t);
         }
         if let Some(m) = self.realm.modules.borrow().get(&key) {
-            return Ok(m.clone());
+            return Ok(Some(m.clone()));
         }
         let m = match loader.load(self, &name, attrs)? {
             ModuleSource::Js(src) => self.compile_module(&src, &name)?,
@@ -278,9 +331,10 @@ impl Context {
                 Module::synthetic(&name, vec![(JsStr::from("default"), JsStr::from_wtf8(&src).into())])
             }
             ModuleSource::Synthetic(e) => Module::synthetic(&name, e),
+            ModuleSource::Pending => return Ok(None),
         };
         self.realm.modules.borrow_mut().insert(key, m.clone());
-        Ok(m)
+        Ok(Some(m))
     }
 
     // ------------------------------------------------------------ linking
@@ -563,13 +617,22 @@ impl Context {
     // ------------------------------------------------------------ dynamic import
 
     pub(crate) fn import_dynamic(&mut self, spec: &JsStr, referrer: &str, attrs: &[(JsStr, JsStr)]) -> JsResult<Object> {
-        let m = self.load_module(spec, referrer, attrs)?;
-        self.load_requests(&m)?;
         let p = self.new_promise();
+        self.continue_import(Waiting { spec: spec.clone(), referrer: referrer.into(), attrs: attrs.to_vec(), promise: p.clone() })?;
+        Ok(p)
+    }
+    fn continue_import(&mut self, w: Waiting) -> JsResult<()> {
+        let m = match self.load_module(&w.spec, &w.referrer, &w.attrs)? {
+            Some(m) if self.load_requests(&m)? => m,
+            _ => {
+                self.realm.waiting.borrow_mut().push(w);
+                return Ok(());
+            }
+        };
+        let out = w.promise;
         // Evaluation waits for a job, so it never runs in the middle of another module.
         let loaded = self.new_promise();
         self.resolve_promise(&loaded, Value::Undefined);
-        let out = p.clone();
         let run = self.new_closure("", 0, move |ctx, _, _| {
             if let Err(e) = ctx.link(&m) {
                 ctx.reject_promise(&out, e);
@@ -579,7 +642,7 @@ impl Context {
             Ok(Value::Undefined)
         });
         self.promise_then(&loaded, Some(run), None);
-        Ok(p)
+        Ok(())
     }
     fn finish_import(&mut self, m: &Rc<Module>, p: &Object) {
         let done = self.evaluate_module(m);
