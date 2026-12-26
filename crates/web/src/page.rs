@@ -911,6 +911,8 @@ impl Page {
     }
     /// The paper `@page { size }` asks for, or the given one.
     pub fn css_page_size(&self, (width, height): (f32, f32)) -> (f32, f32) {
+        // Takes in new style sheets.
+        self.s.update_layout();
         self.s.css_page_size((width, height))
     }
     /// The page on paper, as a PDF file. The title is the document's. Margins in `@page` rules win

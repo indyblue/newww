@@ -271,9 +271,13 @@ impl Window {
                 let num = |k: &str| o.get(k).num().unwrap_or(1.0) as f32;
                 let margin = |i: usize| o.get("margins").at(i).num().unwrap_or(0.0) as f32;
                 let page = |r: &Data, i: usize| r.at(i).num().unwrap_or(1.0) as usize;
+                let mut paper = (num("width"), num("height"));
+                if o.get("css").bool() == Some(true) {
+                    paper = self.page.css_page_size(paper);
+                }
                 let options = nw_gfx::PdfOptions {
-                    width: num("width"),
-                    height: num("height"),
+                    width: paper.0,
+                    height: paper.1,
                     margins: std::array::from_fn(margin),
                     scale: num("scale"),
                     pages: o.get("pages").list().iter().map(|r| (page(r, 0), page(r, 1))).collect(),
