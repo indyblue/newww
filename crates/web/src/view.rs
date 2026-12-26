@@ -260,6 +260,10 @@ pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>,
     let Some(u) = used else { return value };
     let px = |v: f32| format!("{}px", nw_js::convert::number_to_string((v as f64 * 1000.0).round() / 1000.0));
     if let Some(i) = edge {
+        // Layout also puts what is left of a line into the right margin, which is not wanted here.
+        if value.ends_with("px") {
+            return value;
+        }
         return px(if name.starts_with("margin") { u.margin[i] } else { u.padding[i] });
     }
     if matches!(name, "width" | "height") && nw_dom::get_property_value(&style, "display") != "inline" {

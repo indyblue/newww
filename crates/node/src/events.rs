@@ -346,15 +346,13 @@ pub fn dispatch(ctx: &mut Context, target: &Object, event: &Object) -> bool {
     }
     let old = ev.path.replace(path.clone());
     drop(old);
-    // Skip targets without listeners early; most of the path usually has none.
-    let stores: Vec<_> = path.iter().map(|o| storage(&st, o)).collect();
     for i in (0..path.len()).rev() {
         let phase = if i == 0 { Phase::AtTarget } else { Phase::Capturing };
-        invoke(ctx, ev, event, &path[i], &stores[i], phase, true);
+        invoke(ctx, ev, event, &path[i], storage(&st, &path[i]), phase, true);
     }
     for i in 0..if ev.bubbles.get() { path.len() } else { 1 } {
         let phase = if i == 0 { Phase::AtTarget } else { Phase::Bubbling };
-        invoke(ctx, ev, event, &path[i], &stores[i], phase, false);
+        invoke(ctx, ev, event, &path[i], storage(&st, &path[i]), phase, false);
     }
     ev.phase.set(Phase::None);
     set(&ev.current_target, None);
@@ -374,13 +372,13 @@ fn set(cell: &RefCell<Option<Object>>, v: Option<Object>) {
     drop(old);
 }
 
-fn invoke(ctx: &mut Context, ev: &Event, event: &Object, target: &Object, store: &Option<Object>, phase: Phase, capture: bool) {
+fn invoke(ctx: &mut Context, ev: &Event, event: &Object, target: &Object, store: Option<Object>, phase: Phase, capture: bool) {
     let Some(store) = store else { return };
     if ev.stopped.get() {
         return;
     }
     let ty = ev.ty.borrow().clone();
-    let list: Vec<_> = with_listeners(store, |l| {
+    let list: Vec<_> = with_listeners(&store, |l| {
         l.iter().filter(|l| l.capture == capture && l.ty == ty).cloned().collect()
     })
     .unwrap_or_default();
