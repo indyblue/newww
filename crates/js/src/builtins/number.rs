@@ -75,7 +75,7 @@ fn number_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsResu
 fn this_number(ctx: &mut Context, this: &Value) -> JsResult<f64> {
     match this {
         Value::Int(i) => Ok(*i as f64),
-        Value::Float(f) => Ok(*f),
+        Value::Float(f) => Ok(f.get()),
         Value::Object(o) if let Kind::Number(n) = o.kind() => Ok(*n),
         _ => Err(ctx.type_error("Number.prototype method called on incompatible receiver")),
     }

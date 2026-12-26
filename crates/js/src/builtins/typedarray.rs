@@ -178,7 +178,7 @@ fn buffer_byte_length<const SHARED: bool>(ctx: &mut Context, this: &Value, _: &[
 fn buffer_max_byte_length<const SHARED: bool>(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     let b = receiver(ctx, this, SHARED, "maxByteLength")?;
     if b.detached.get() {
-        return Ok(Value::Int(0));
+        return Ok(Value::int(0));
     }
     Ok(b.max.unwrap_or_else(|| b.len()).into())
 }
@@ -727,22 +727,22 @@ fn includes(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> 
 fn index_of(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (t, len) = validate(ctx, this, false)?;
     if len == 0 {
-        return Ok(Value::Int(-1));
+        return Ok(Value::int(-1));
     }
     let from = ctx.to_relative(args.at(1), len as f64, 0.0)? as usize;
-    Ok(search(t, args.at(0), from..len, false, false).map_or(Value::Int(-1), Value::from))
+    Ok(search(t, args.at(0), from..len, false, false).map_or(Value::int(-1), Value::from))
 }
 fn last_index_of(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (t, len) = validate(ctx, this, false)?;
     if len == 0 {
-        return Ok(Value::Int(-1));
+        return Ok(Value::int(-1));
     }
     let n = if args.len() > 1 { ctx.to_integer(args.at(1))? } else { len as f64 - 1.0 };
     let last = if n < 0.0 { len as f64 + n } else { n.min(len as f64 - 1.0) };
     if last < 0.0 {
-        return Ok(Value::Int(-1));
+        return Ok(Value::int(-1));
     }
-    Ok(search(t, args.at(0), 0..last as usize + 1, true, false).map_or(Value::Int(-1), Value::from))
+    Ok(search(t, args.at(0), 0..last as usize + 1, true, false).map_or(Value::int(-1), Value::from))
 }
 
 fn join(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -885,7 +885,7 @@ fn with(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         return Err(ctx.type_error("Cannot convert undefined to a BigInt"));
     }
     b.truncate(len * s);
-    let gap = t.ty.write(&Value::Float(f64::NAN));
+    let gap = t.ty.write(&Value::float(f64::NAN));
     while b.len() < len * s {
         b.extend_from_slice(&gap[..s]);
     }
@@ -951,7 +951,7 @@ fn find<const BACK: bool>(ctx: &mut Context, this: &Value, args: &[Value]) -> Js
 }
 fn find_index<const BACK: bool>(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let r = each(ctx, this, args, BACK, |i, _, r| r.truthy().then_some(i))?;
-    Ok(r.map_or(Value::Int(-1), Value::from))
+    Ok(r.map_or(Value::int(-1), Value::from))
 }
 fn filter(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let mut kept = Vec::new();
@@ -1023,7 +1023,7 @@ fn sort_bytes(b: &mut [u8], ty: ElemType) {
                 if f.is_nan() { f64::NAN } else { f }
             },
             f64::total_cmp,
-            |f| ty.write(&Value::Float(f)),
+            |f| ty.write(&Value::float(f)),
         ),
         ElemType::I8 | ElemType::I16 | ElemType::I32 | ElemType::I64 => {
             let shift = 64 - 8 * s as u32;

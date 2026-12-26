@@ -146,7 +146,7 @@ fn alloc(source: &JsStr, flags: &JsStr, program: Rc<Regex>, legacy: Option<Rc<Re
         Kind::RegExp(Box::new(data)),
         Some(proto),
         SHAPE.with(|s| s.clone()),
-        vec![Slot::Value(Value::Int(0))],
+        vec![Slot::Value(Value::int(0))],
         Vec::new(),
     )
 }
@@ -557,7 +557,7 @@ fn search(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let r = this_object(ctx, this)?;
     let s = ctx.to_string(args.at(0))?;
     let previous = ctx.get(r, K::lastIndex)?;
-    if !previous.same_value(&Value::Int(0)) {
+    if !previous.same_value(&Value::int(0)) {
         ctx.put(r, K::lastIndex, 0)?;
     }
     let m = exec_lazy(ctx, r, &s)?;
@@ -566,7 +566,7 @@ fn search(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         ctx.put(r, K::lastIndex, previous)?;
     }
     match m {
-        None => Ok(Value::Int(-1)),
+        None => Ok(Value::int(-1)),
         Some(Found::Raw(m)) => {
             let i = whole(&m).0;
             record(ctx, &s, m);

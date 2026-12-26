@@ -426,7 +426,7 @@ impl Context {
             Kind::Ordinary,
             Some(self.intr(I::ObjectP)),
             SHAPE.with(|s| s.clone()),
-            vec![Slot::Value(value), Slot::Value(Value::Bool(done))],
+            vec![Slot::Value(value), Slot::Value(Value::bool(done))],
             Vec::new(),
         )
     }

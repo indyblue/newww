@@ -77,12 +77,12 @@ impl Context {
             Op::Div => Value::num(x / y),
             Op::Mod => Value::num(x % y),
             Op::Exp => Value::num(crate::builtins::pow(x, y)),
-            Op::Shl => Value::Int(i.wrapping_shl(j as u32)),
-            Op::Shr => Value::Int(i.wrapping_shr(j as u32)),
+            Op::Shl => Value::int(i.wrapping_shl(j as u32)),
+            Op::Shr => Value::int(i.wrapping_shr(j as u32)),
             Op::UShr => Value::from((i as u32).wrapping_shr(j as u32)),
-            Op::BitAnd => Value::Int(i & j),
-            Op::BitOr => Value::Int(i | j),
-            _ => Value::Int(i ^ j),
+            Op::BitAnd => Value::int(i & j),
+            Op::BitOr => Value::int(i | j),
+            _ => Value::int(i ^ j),
         })
     }
     fn bigint_op(&mut self, op: Op, x: &BigInt, y: &BigInt) -> JsResult<BigInt> {
@@ -351,7 +351,7 @@ impl Context {
         if !r && strict {
             return Err(self.type_error(&format!("Cannot delete property '{key:?}' of object")));
         }
-        Ok(Value::Bool(r))
+        Ok(Value::bool(r))
     }
 
     pub(crate) fn super_get(&mut self, this: &Value, base: &Value, key: &Value) -> JsResult<Value> {

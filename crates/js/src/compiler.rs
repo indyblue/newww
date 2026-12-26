@@ -312,7 +312,7 @@ impl Compiler<'_> {
     }
     fn number(&mut self, n: f64) {
         match Value::num(n) {
-            Value::Int(i) => self.emit(Op::Int(i)),
+            Value::Int(i) => self.emit(Op::Int(i as i32)),
             v => self.push_const(ConstKey::Num(n.to_bits()), || v),
         }
     }
