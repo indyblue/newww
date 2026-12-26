@@ -153,6 +153,64 @@ runAll({
     assert.ok(!fs.existsSync(path.join(dir, 'Local Storage/IndexedDB')));
     await session.defaultSession.clearCache();
   },
+  async 'partitions and storage clearing'() {
+    const a = session.fromPartition('a'), b = session.fromPartition('persist:b');
+    assert.strictEqual(session.fromPartition(''), session.defaultSession);
+    assert.strictEqual(session.fromPath(b.storagePath), b);
+    assert.strictEqual(a.storagePath, null);
+    assert.ok(b.isPersistent() && !a.isPersistent());
+    await a.cookies.set({ url, name: 'account', value: 'a' });
+    await b.cookies.set({ url, name: 'account', value: 'b', expirationDate: 4e9 });
+    await b.cookies.flushStore();
+    assert.match(fs.readFileSync(path.join(b.storagePath, 'cookies.txt'), 'utf8'), /account\tb/);
+    a.setUserAgent('private');
+    await a.fetch(url).then(r => r.text());
+    assert.strictEqual(last().headers.cookie, 'account=a');
+    assert.strictEqual(last().headers['user-agent'], 'private');
+    assert.deepStrictEqual(await names({}), []);
+    const open = webPreferences => new BrowserWindow({ show: false, webPreferences });
+    const first = open({ partition: 'a' }), second = open({ session: b }), other = open({ session: a });
+    const read = w => w.webContents.executeJavaScript('[document.cookie, localStorage.getItem("key1")]');
+    try {
+      assert.strictEqual(first.webContents.session, a);
+      await first.loadURL(url);
+      assert.strictEqual(last().headers.cookie, 'account=a');
+      await first.webContents.executeJavaScript('localStorage.key1 = "a"');
+      await other.loadURL(url);
+      assert.deepStrictEqual(await read(other), ['account=a', 'a']);
+      await second.loadURL(url);
+      assert.deepStrictEqual(await read(second), ['account=b', null]);
+      await second.webContents.executeJavaScript('localStorage.key1 = "b"');
+      a.webRequest.onBeforeRequest((_, done) => done({ cancel: true }));
+      await assert.rejects(first.webContents.executeJavaScript('fetch("/blocked")'));
+      await second.webContents.executeJavaScript('fetch("/allowed").then(r => r.text())');
+      assert.strictEqual(last().headers.cookie, 'account=b');
+      await first.webContents.executeJavaScript("new Promise(done => indexedDB.open('a').onsuccess = () => done())");
+      const databases = w => w.webContents.executeJavaScript('indexedDB.databases().then(list => list.map(db => db.name))');
+      assert.deepStrictEqual(await databases(other), ['a']);
+      assert.deepStrictEqual(await databases(second), []);
+      await a.clearStorageData({ origin: url, storages: ['localstorage'] });
+      assert.deepStrictEqual(await databases(first), ['a']);
+      await a.clearData({ origins: [url], dataTypes: ['indexedDB'] });
+      assert.deepStrictEqual(await databases(other), []);
+      assert.deepStrictEqual(await read(first), ['account=a', null]);
+      assert.deepStrictEqual(await read(second), ['account=b', 'b']);
+      await second.loadFile(path.join(dir, 'page.html'));
+      await second.webContents.executeJavaScript('localStorage.key1 = "local"');
+      await b.clearData({ origins: [url], dataTypes: ['localStorage'] });
+      assert.deepStrictEqual(await read(second), ['', 'local']);
+      await second.loadURL(url);
+      assert.deepStrictEqual(await read(second), ['account=b', null]);
+      await second.webContents.executeJavaScript('localStorage.key1 = "again"');
+      await second.loadFile(path.join(dir, 'page.html'));
+      await b.clearStorageData();
+      await second.loadURL(url);
+      assert.deepStrictEqual(await read(second), ['', null]);
+      assert.deepStrictEqual(await read(first), ['account=a', null]);
+    } finally {
+      for (const w of [first, second, other]) w.destroy();
+    }
+  },
   async 'modules that only say so'() {
     const { crashReporter, autoUpdater, systemPreferences, desktopCapturer, netLog, contentTracing } = require('electron');
     crashReporter.start({ uploadToServer: false, extra: { a: '1' } });

@@ -150,10 +150,10 @@ function nameOf(url, headers, wanted) {
 }
 
 /** `content` is a `[bytes, type]` pair if the page had it already. */
-async function download(contents, url, { filename, headers, content } = {}) {
-  const { app, dialog, net, session } = require('newww');
+async function download(contents, url, { filename, headers, content } = {}, session = contents.session) {
+  const { app, dialog } = require('newww');
   const abort = new AbortController();
-  const get = () => (content ? new Response(content[0], { headers: { 'content-type': content[1], 'content-length': String(content[0].length) } }) : net.fetch(url, { headers, signal: abort.signal }));
+  const get = () => (content ? new Response(content[0], { headers: { 'content-type': content[1], 'content-length': String(content[0].length) } }) : session.fetch(url, { headers, signal: abort.signal }));
   let response;
   try {
     response = await get();
@@ -163,10 +163,10 @@ async function download(contents, url, { filename, headers, content } = {}) {
   }
   const item = new DownloadItem(url, nameOf(url, response.headers, filename), response.headers, abort);
   let prevented = false;
-  session.defaultSession.emit('will-download', { preventDefault: () => (prevented = true) }, item, contents);
+  session.emit('will-download', { preventDefault: () => (prevented = true) }, item, contents);
   if (prevented) return item.cancel();
   if (!item.savePath) {
-    const defaultPath = path.join(contents?.session.downloadPath ?? app.getPath('downloads'), item.getFilename());
+    const defaultPath = path.join(session.downloadPath ?? app.getPath('downloads'), item.getFilename());
     const { filePath } = await dialog.showSaveDialog(contents?.getOwnerBrowserWindow(), { defaultPath, ...item.getSaveDialogOptions() });
     if (!filePath) return item.cancel();
     item.savePath = filePath;

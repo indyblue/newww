@@ -213,10 +213,40 @@ impl Context {
     /// Evaluates a module given as source. Returns the promise of its evaluation.
     pub fn eval_module(&mut self, src: &[u8], name: &str) -> JsResult<Object> {
         let m = self.add_module(src, name)?;
-        if !self.load_requests(&m)? {
+        self.link_module(&m)?;
+        Ok(self.evaluate_module(&m))
+    }
+    /// Resolve and link the graph without running any module bodies.
+    pub fn link_module(&mut self, m: &Rc<Module>) -> JsResult<()> {
+        if !self.load_requests(m)? {
             return Err(self.type_error("An imported module is still loading"));
         }
-        self.run_module(&m)
+        self.link(m)
+    }
+    /// Synchronous hosts cannot wait for a fetch or top-level await. Check the
+    /// graph before executing it, without servicing unrelated promise jobs.
+    pub fn import_module_sync(&mut self, specifier: &str, referrer: &str) -> JsResult<Option<Object>> {
+        let Some(m) = self.load_module(&JsStr::from(specifier), referrer, &[])? else { return Ok(None) };
+        if !self.load_requests(&m)? {
+            return Ok(None);
+        }
+        self.link(&m)?;
+        let mut work = vec![m.clone()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(dep) = work.pop() {
+            if dep.has_tla {
+                return Ok(None);
+            }
+            if seen.insert(Rc::as_ptr(&dep)) {
+                work.extend(dep.requests.borrow().iter().cloned());
+            }
+        }
+        let p = self.evaluate_module(&m);
+        if let Some((crate::promise::PromiseState::Rejected, e)) = self.promise_state(&p) {
+            self.promise_then(&p, None, None);
+            return Err(e);
+        }
+        Ok(Some(self.namespace_of(&m)))
     }
     /// Makes a module known by `name` without running it.
     pub fn add_module(&mut self, src: &[u8], name: &str) -> JsResult<Rc<Module>> {
@@ -460,10 +490,6 @@ impl Context {
 
     // ------------------------------------------------------------ evaluation
 
-    fn run_module(&mut self, m: &Rc<Module>) -> JsResult<Object> {
-        self.link(m)?;
-        Ok(self.evaluate_module(m))
-    }
     fn evaluate_module(&mut self, m: &Rc<Module>) -> Object {
         let root = match m.status.get() {
             Status::EvaluatingAsync | Status::Evaluated => {

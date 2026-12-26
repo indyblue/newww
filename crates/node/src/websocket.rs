@@ -88,7 +88,7 @@ fn random<const N: usize>() -> [u8; N] {
 }
 
 /// Opens the connection. Returns it with anything the server sent early, and the protocol.
-fn handshake(url: &Url, protocols: &str, cookies: bool, cancel: &Cancel) -> io::Result<(Duplex, Vec<u8>, String)> {
+fn handshake(url: &Url, protocols: &str, cookies: Option<u32>, cancel: &Cancel) -> io::Result<(Duplex, Vec<u8>, String)> {
     let host = url.host.clone().unwrap_or_default();
     let mut s = Stream::open(&host, url.port_or_default(), url.scheme == "wss", cancel)?;
     let key = crate::encoding::base64_encode(&random::<16>(), false);
@@ -104,8 +104,8 @@ fn handshake(url: &Url, protocols: &str, cookies: bool, cancel: &Cancel) -> io::
     http::write_request(&mut s, &Request { method: "GET".into(), url: url.clone(), headers, body: None, cookies })?;
     let mut r = BufReader::new(s);
     let head = http::read_head(&mut r)?;
-    if cookies {
-        crate::cookies::store(url, &head.headers);
+    if let Some(id) = cookies {
+        crate::cookies::store(id, url, &head.headers);
     }
     let want = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes());
     let accept = http::header(&head.headers, "sec-websocket-accept");
@@ -235,7 +235,7 @@ fn connect(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     id.set(tx.id());
     let (out, rx) = mpsc::channel();
     let cancel = Cancel::default();
-    let cookies = ctx.data::<crate::fetch::Policy>().is_some();
+    let cookies = ctx.data::<crate::fetch::Policy>().map(|_| crate::cookies::partition(ctx));
     let sock = Socket { out: out.clone(), cancel: cancel.clone() };
     std::thread::spawn(move || {
         let (d, early, protocol) = match handshake(&url, &protocols, cookies, &cancel) {

@@ -329,7 +329,7 @@ fn install_broadcast(ctx: &mut Context) {
         let g = ctx.global();
         let origin = ctx.get(&g, "origin")?;
         let origin = if origin.is_undefined() { String::new() } else { ctx.to_string(&origin)?.to_string() };
-        let group = format!("{origin}\n{name}");
+        let group = format!("{} {origin}\n{name}", crate::cookies::partition(ctx));
         let core = PortCore { mine: Side::default(), peer: Side::default() };
         let mut all = CHANNELS.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, side)| side.strong_count() > 0);

@@ -1,4 +1,4 @@
-//! The cookies of an app (RFC 6265), shared by all of its contexts. Requests use them when asked to.
+//! Cookies (RFC 6265), shared by the contexts of each session. Requests use them when asked to.
 //!
 //! `SameSite` is kept but not enforced, and there is no list of public suffixes: only domains
 //! without a dot are refused.
@@ -7,9 +7,10 @@ use crate::event_loop::{EventLoop, LoopHandle};
 use crate::url::Url;
 use crate::util::{functions, string_arg};
 use nw_js::{ALL, Args, Context, JsResult, Object, Value};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -34,12 +35,19 @@ struct Jar {
     list: Vec<Cookie>,
     file: Option<PathBuf>,
     dirty: bool,
-    listener: Option<LoopHandle>,
+    listener: Option<(u32, LoopHandle)>,
 }
-static JAR: Mutex<Jar> = Mutex::new(Jar { list: Vec::new(), file: None, dirty: false, listener: None });
+/// The session a page or worker belongs to. Zero is the default.
+#[derive(Clone, Copy, Default)]
+pub struct Partition(pub u32);
 
-fn jar() -> MutexGuard<'static, Jar> {
-    JAR.lock().unwrap_or_else(PoisonError::into_inner)
+pub fn partition(ctx: &Context) -> u32 {
+    ctx.data::<Partition>().map_or(0, |p| p.0)
+}
+
+fn jars() -> MutexGuard<'static, HashMap<u32, Jar>> {
+    static JARS: LazyLock<Mutex<HashMap<u32, Jar>>> = LazyLock::new(Default::default);
+    JARS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64()
@@ -281,10 +289,11 @@ impl Jar {
                 flush();
             });
         }
-        if let Some(l) = &self.listener {
+        if let Some((id, l)) = &self.listener {
+            let id = *id;
             let c = c.clone();
             l.post(move |ctx| {
-                let Some(Listener(f)) = ctx.data::<Listener>().as_deref().cloned() else { return };
+                let Some(f) = ctx.data::<Listeners>().and_then(|l| l.0.borrow().get(&id).cloned()) else { return };
                 let c = c.to_js(ctx);
                 if let Err(e) = ctx.call(&f.into(), &Value::Undefined, &[c, cause.into(), removed.into()]) {
                     crate::event_loop::report_uncaught(ctx, &e);
@@ -314,9 +323,10 @@ impl Jar {
 }
 
 /// Reads the cookies in `file`, and keeps them there from now on.
-pub fn open(file: &Path) {
+fn open(id: u32, file: &Path) {
     let text = std::fs::read_to_string(file).unwrap_or_default();
-    let mut jar = jar();
+    let mut jars = jars();
+    let jar = jars.entry(id).or_default();
     jar.file = Some(file.to_owned());
     for c in text.lines().filter_map(Cookie::from_line).filter(|c| !c.expired()) {
         if !jar.list.iter().any(|o| o.is_same(&c)) {
@@ -326,8 +336,10 @@ pub fn open(file: &Path) {
 }
 /// Writes changes to disk.
 pub fn flush() {
-    if let Err(e) = jar().save() {
-        eprintln!("The cookies were not saved: {e}");
+    for jar in jars().values_mut() {
+        if let Err(e) = jar.save() {
+            eprintln!("The cookies were not saved: {e}");
+        }
     }
 }
 fn joined<'a>(l: impl Iterator<Item = &'a Cookie>) -> String {
@@ -335,33 +347,39 @@ fn joined<'a>(l: impl Iterator<Item = &'a Cookie>) -> String {
     l.map(pair).collect::<Vec<_>>().join("; ")
 }
 /// Value of the `Cookie` header for `url`.
-pub fn header(url: &Url) -> Option<String> {
-    let l = jar().matching(url);
+pub fn header(id: u32, url: &Url) -> Option<String> {
+    let l = jars().entry(id).or_default().matching(url);
     (!l.is_empty()).then(|| joined(l.iter()))
 }
 /// `document.cookie` of a page at `url`: those not hidden from scripts.
-pub fn for_script(url: &Url) -> String {
-    joined(jar().matching(url).iter().filter(|c| !c.http_only))
+pub fn for_script(id: u32, url: &Url) -> String {
+    joined(jars().entry(id).or_default().matching(url).iter().filter(|c| !c.http_only))
 }
 /// Takes what a page at `url` assigned to `document.cookie`.
-pub fn set_by_script(url: &Url, text: &str) {
-    let (c, mut jar) = (Cookie::parse(text, url), jar());
+pub fn set_by_script(id: u32, url: &Url, text: &str) {
+    let c = Cookie::parse(text, url);
+    let mut jars = jars();
+    let jar = jars.entry(id).or_default();
     if !c.http_only && c.check(url).is_ok() && !jar.list.iter().any(|o| o.http_only && o.is_same(&c)) {
         jar.put(c);
     }
 }
 /// Takes the cookies of a response.
-pub fn store(url: &Url, headers: &crate::http_client::Headers) {
+pub fn store(id: u32, url: &Url, headers: &crate::http_client::Headers) {
     for (_, v) in headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie")) {
         let c = Cookie::parse(v, url);
         if c.check(url).is_ok() {
-            jar().put(c);
+            jars().entry(id).or_default().put(c);
         }
     }
 }
 
-#[derive(Clone)]
-struct Listener(Object);
+#[derive(Default)]
+struct Listeners(std::cell::RefCell<HashMap<u32, Object>>);
+
+fn session(ctx: &Context, arg: &Value) -> u32 {
+    arg.as_f64().map_or_else(|| partition(ctx), |n| n as u32)
+}
 
 fn url_arg(ctx: &mut Context, v: &Value) -> JsResult<Url> {
     let s = string_arg(ctx, v)?;
@@ -372,7 +390,7 @@ fn url_arg(ctx: &mut Context, v: &Value) -> JsResult<Url> {
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
     Ok(functions(ctx, &[
         ("open", 1, |ctx, _, args| {
-            open(string_arg(ctx, args.at(0))?.as_ref());
+            open(session(ctx, args.at(1)), string_arg(ctx, args.at(0))?.as_ref());
             Ok(Value::Undefined)
         }),
         ("flush", 0, |_, _, _| {
@@ -381,29 +399,36 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         }),
         ("onChange", 1, |ctx, _, args| {
             let Some(f) = args.at(0).as_object() else { return Ok(Value::Undefined) };
-            ctx.set_data(std::rc::Rc::new(Listener(f.clone())));
-            jar().listener = Some(EventLoop::of(ctx).handle());
+            let id = session(ctx, args.at(1));
+            let listeners = ctx.data::<Listeners>().unwrap_or_default();
+            listeners.0.borrow_mut().insert(id, f.clone());
+            ctx.set_data(listeners);
+            let handle = EventLoop::of(ctx).handle();
+            jars().entry(id).or_default().listener = Some((id, handle));
             Ok(Value::Undefined)
         }),
         // All cookies, or those a request to the URL gets.
         ("list", 1, |ctx, _, args| {
+            let id = session(ctx, args.at(1));
             let l = if args.at(0).is_nullish() {
-                let mut jar = jar();
+                let mut jars = jars();
+                let jar = jars.entry(id).or_default();
                 jar.remove("expired", Cookie::expired);
                 jar.list.clone()
             } else {
                 let url = url_arg(ctx, args.at(0))?;
-                jar().matching(&url)
+                jars().entry(id).or_default().matching(&url)
             };
             let l = l.iter().map(|c| c.to_js(ctx)).collect();
             Ok(ctx.new_array(l).into())
         }),
         ("header", 1, |ctx, _, args| {
             let url = url_arg(ctx, args.at(0))?;
-            Ok(header(&url).map_or(Value::Null, |s| s.into()))
+            Ok(header(session(ctx, args.at(1)), &url).map_or(Value::Null, |s| s.into()))
         }),
         // (url, name, value, domain, path, secure, httpOnly, expirationDate, sameSite)
         ("set", 9, |ctx, _, args| {
+            let id = session(ctx, args.at(9));
             let url = url_arg(ctx, args.at(0))?;
             let mut c = Cookie::parse("", &url);
             c.name = string_arg(ctx, args.at(1))?;
@@ -423,18 +448,20 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             if let Err(why) = c.check(&url) {
                 return Err(ctx.error(&format!("Failed to set cookie: {why}")));
             }
-            jar().put(c);
+            jars().entry(id).or_default().put(c);
             Ok(Value::Undefined)
         }),
         ("remove", 2, |ctx, _, args| {
+            let id = session(ctx, args.at(2));
             let (url, name) = (url_arg(ctx, args.at(0))?, string_arg(ctx, args.at(1))?);
-            jar().remove("explicit", |c| c.name == name && c.matches(&url));
+            jars().entry(id).or_default().remove("explicit", |c| c.name == name && c.matches(&url));
             Ok(Value::Undefined)
         }),
         // Those of a host, or all.
         ("clear", 1, |ctx, _, args| {
+            let id = session(ctx, args.at(1));
             let host = if args.at(0).is_nullish() { None } else { Some(host_of(&url_arg(ctx, args.at(0))?)) };
-            jar().remove("explicit", |c| host.as_ref().is_none_or(|h| domain_matches(h, &c.domain)));
+            jars().entry(id).or_default().remove("explicit", |c| host.as_ref().is_none_or(|h| domain_matches(h, &c.domain)));
             Ok(Value::Undefined)
         }),
     ]))
@@ -458,13 +485,13 @@ mod tests {
     #[test]
     fn scripts() {
         let page = url("http://scripts.example.com/a/b");
-        store(&page, &vec![("set-cookie".into(), "hidden=1; HttpOnly".into())]);
+        store(0, &page, &vec![("set-cookie".into(), "hidden=1; HttpOnly".into())]);
         for text in ["a=1; path=/", "b", "hidden=2", "more=1; HttpOnly", "gone=1; Domain=other.com", "c=3", "c=; Max-Age=0"] {
-            set_by_script(&page, text);
+            set_by_script(0, &page, text);
         }
-        assert_eq!(for_script(&page), "b; a=1");
-        assert_eq!(header(&page).unwrap(), "hidden=1; b; a=1");
-        assert_eq!(for_script(&url("http://scripts.example.com/")), "a=1");
+        assert_eq!(for_script(0, &page), "b; a=1");
+        assert_eq!(header(0, &page).unwrap(), "hidden=1; b; a=1");
+        assert_eq!(for_script(0, &url("http://scripts.example.com/")), "a=1");
     }
     #[test]
     fn where_cookies_go() {

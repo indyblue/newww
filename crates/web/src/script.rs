@@ -267,7 +267,7 @@ fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let headers: Vec<_> = headers.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
     let (status, text, headers, url, body) = if crate::loader::is_remote(&url) {
         let Some(url) = nw_node::url::Url::parse(&url, None) else { return Ok(U) };
-        let r = Request { method, url, headers, body: nw_node::util::with_bytes(args.at(3), <[u8]>::to_vec), cookies: args.at(4).truthy() };
+        let r = Request { method, url, headers, body: nw_node::util::with_bytes(args.at(3), <[u8]>::to_vec), cookies: args.at(4).truthy().then(|| nw_node::cookies::partition(ctx)) };
         let Ok(mut r) = send(r, Redirect::Follow, &Cancel::default()) else { return Ok(U) };
         let mut body = Vec::new();
         if std::io::Read::read_to_end(&mut r.body, &mut body).is_err() {

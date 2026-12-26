@@ -56,6 +56,7 @@ mod xml;
 pub use nw_audio;
 pub use desktop::{DragKind, FileRequest, Notification};
 pub use find::Found;
+pub use storage::clear_storage;
 pub use location::Position as HistoryPosition;
 pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 pub use page::{ConsoleLevel, Event, MenuTarget, Navigation, Options, Page, Post, SelectOption, Shell};

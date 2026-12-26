@@ -43,6 +43,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     // A page may take the URL back as soon as the worker is made.
     let blob = nw_node::blob_urls::get(&url);
     let thread = Thread::spawn(&title, move |ctx| {
+        ctx.set_data(Rc::new(nw_node::cookies::Partition(own.client.partition)));
         web_api::install(ctx);
         EventLoop::of(ctx).report_rejections_later();
         nw_node::events::install_global(ctx);

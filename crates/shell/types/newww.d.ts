@@ -63,6 +63,9 @@ declare module 'newww' {
   export const app: App;
 
   export interface WebPreferences {
+    session?: Session;
+    /** Named sessions are in memory unless the name starts with persist:. */
+    partition?: string;
     /** Script that runs before the page's own, with access to `require`. */
     preload?: string;
     /** Gives the page itself `require` and `process`. Only for pages you wrote. */
@@ -448,6 +451,8 @@ declare module 'newww' {
     isOnline(): boolean;
   };
   export interface ClientRequestOptions {
+    session?: Session;
+    partition?: string;
     url?: string;
     method?: string;
     headers?: Record<string, string | string[]>;
@@ -568,11 +573,12 @@ declare module 'newww' {
     readonly webRequest: WebRequest;
     protocol: typeof protocol;
     fetch: (typeof net)['fetch'];
-    readonly storagePath: string;
+    readonly storagePath: string | null;
+    getStoragePath(): string | null;
     getUserAgent(): string;
     /** For `net` and windows opened from now on. */
     setUserAgent(userAgent: string): void;
-    /** Cookies and `localStorage`; with an `origin` only cookies. */
+    /** Clear cookies, localStorage and IndexedDB, optionally for one origin. */
     clearStorageData(options?: { origin?: string; storages?: string[] }): Promise<void>;
     clearData(options?: { origins?: string[]; dataTypes?: string[] }): Promise<void>;
     /** Nothing is cached, so this only answers. */
@@ -588,8 +594,7 @@ declare module 'newww' {
     getPreloadScripts(): { type: 'frame'; id: string; filePath: string }[];
     isPersistent(): boolean;
   }
-  /** There is only one session. */
-  export const session: { defaultSession: Session; fromPartition(partition: string): Session };
+  export const session: { defaultSession: Session; fromPartition(partition: string): Session; fromPath(path: string): Session };
   /** On X11 these work in all programs, elsewhere only in the app's own windows. */
   export const globalShortcut: {
     /** False if another program has the keys. */

@@ -35,7 +35,7 @@ pub fn request(url: &str, client: &Client, accept: &str, post: Option<crate::Pos
         url: nw_node::url::Url::parse(url, None).ok_or("invalid URL")?,
         headers,
         body: post.map(|p| p.body),
-        cookies: true,
+        cookies: Some(client.partition),
     };
     send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())
 }

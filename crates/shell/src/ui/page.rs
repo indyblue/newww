@@ -21,6 +21,8 @@ pub struct PageOptions {
     pub web_security: bool,
     /// Folder for `localStorage`.
     pub storage: Option<PathBuf>,
+    pub partition: u32,
+    pub user_agent: String,
     pub background: Color,
     pub dark: bool,
     /// Packages get `production` as `NODE_ENV`.
@@ -79,6 +81,7 @@ struct Bridge {
 
 /// Immediate answers for the page.
 struct Shell {
+    partition: u32,
     headless: bool,
     bridge: Rc<Bridge>,
 }
@@ -96,7 +99,7 @@ impl Shell {
 }
 impl nw_web::Shell for Shell {
     fn load(&self, url: &str) -> Result<Vec<u8>, String> {
-        if !crate::session::asks_for_files()
+        if !crate::session::asks_for_files(self.partition)
             && let Some(path) = nw_node::url::file_url_to_path(url)
         {
             return std::fs::read(path).map_err(|e| e.to_string());
@@ -186,11 +189,12 @@ impl Page {
         let target = debug.clone();
         let (frame_bridge, frame_target) = (bridge.clone(), debug.clone());
         let options = nw_web::Options {
-            shell: Rc::new(Shell { headless: o.headless, bridge: bridge.clone() }),
+            shell: Rc::new(Shell { partition: o.partition, headless: o.headless, bridge: bridge.clone() }),
             fonts: o.fonts,
             media: nw_dom::MediaContext { dark: o.dark, ..Default::default() },
             background: o.background,
-            user_agent: crate::session::user_agent(),
+            user_agent: o.user_agent,
+            partition: o.partition,
             web_security: o.web_security,
             storage: o.storage.map(|d| d.join("localStorage.json")),
             inspect: debug.get().is_some(),

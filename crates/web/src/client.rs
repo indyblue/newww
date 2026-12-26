@@ -7,13 +7,14 @@ use crate::url::Url;
 #[derive(Clone, Default)]
 pub struct Client {
     pub user_agent: String,
+    pub partition: u32,
     /// Its address if it is from a server, and its referrer policy.
     page: Option<(Url, String)>,
 }
 
 impl Client {
-    pub fn new(user_agent: String, s: Option<&Shared>) -> Client {
-        Client { user_agent, page: s.and_then(page_of) }
+    pub fn new(user_agent: String, partition: u32, s: Option<&Shared>) -> Client {
+        Client { user_agent, partition, page: s.and_then(page_of) }
     }
 
     /// `Referer` for a request: the whole address for our own server, just the origin for others,

@@ -6,7 +6,7 @@ use nw_js::{ALL, Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
 use nw_node::event_loop::{EventLoop, LoopHandle};
 use nw_node::events::{EventInit, fire};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -23,6 +23,67 @@ pub struct Store {
 }
 static STORES: Mutex<Vec<Weak<Store>>> = Mutex::new(Vec::new());
 
+// A private partition lasts for the session, including gaps between windows.
+static MEMORY: Mutex<BTreeMap<(u32, String), Arc<Store>>> = Mutex::new(BTreeMap::new());
+
+pub fn origin_name(origin: &str) -> String {
+    if origin == "null" { "file".into() } else { origin.replace("://", "-").replace(':', "-") }
+}
+pub fn local_path(base: &Path, origin: &str) -> PathBuf {
+    if origin == "null" { base.to_owned() } else { base.with_file_name(format!("localStorage-{}.json", origin_name(origin))) }
+}
+pub fn database_root(folder: Option<&Path>, partition: u32) -> PathBuf {
+    folder.map_or_else(|| PathBuf::from(format!("session-{partition}")), |p| p.join("IndexedDB"))
+}
+
+/// Clear live stores (including frames), pending saves and the files of closed pages.
+pub fn clear_storage(folder: Option<&Path>, partition: u32, origin: Option<&str>, local: bool, databases: bool) -> std::io::Result<()> {
+    // Only an origin can select a subdirectory, never an arbitrary path.
+    if let Some(o) = origin
+        && o != "null"
+        && !nw_node::url::Url::parse(o, None).is_some_and(|url| url.origin() == o)
+    {
+        return Err(std::io::Error::other("invalid storage origin"));
+    }
+    if databases {
+        crate::indexeddb::clear(&database_root(folder, partition), origin.map(origin_name))?;
+    }
+    if !local {
+        return Ok(());
+    }
+    let Some(folder) = folder else {
+        for ((id, site), store) in lock(&MEMORY).iter() {
+            if *id == partition && origin.is_none_or(|o| o == site) {
+                lock(&store.map).clear();
+            }
+        }
+        return Ok(());
+    };
+    let target = origin.map(|o| local_path(&folder.join("localStorage.json"), o));
+    let matches = |p: &Path| p.parent() == Some(folder) && target.as_ref().is_none_or(|t| p == t);
+    let stores = lock(&STORES);
+    for store in stores.iter().filter_map(Weak::upgrade) {
+        if store.path.as_deref().is_some_and(matches) {
+            let mut map = lock(&store.map);
+            map.clear();
+            store.dirty.store(false, Relaxed);
+        }
+    }
+    let files = match std::fs::read_dir(folder) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        r => r?,
+    };
+    for entry in files {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if (name == "localStorage.json" || (name.starts_with("localStorage-") && name.ends_with(".json"))) && matches(&entry.path()) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -31,6 +92,9 @@ impl Store {
     /// Tells a page about changes that others make.
     pub fn join(&self, ctx: &mut Context) {
         lock(&self.pages).push(EventLoop::of(ctx).handle());
+    }
+    pub fn memory(partition: u32, origin: &str) -> Arc<Store> {
+        lock(&MEMORY).entry((partition, origin.into())).or_default().clone()
     }
     pub fn open(ctx: &mut Context, path: PathBuf) -> Arc<Store> {
         let mut stores = lock(&STORES);
@@ -88,14 +152,20 @@ impl Store {
     /// Writes changes to disk.
     pub fn save(&self, ctx: &mut Context) {
         let Some(path) = &self.path else { return };
-        if !self.dirty.swap(false, Relaxed) {
+        if !self.dirty.load(Relaxed) {
             return;
         }
         let o = ctx.new_object();
-        for (k, v) in lock(&self.map).clone() {
-            ctx.def(&o, k.as_str(), js_str(&v), ALL);
+        let snapshot = self.entries();
+        for (k, v) in &snapshot {
+            ctx.def(&o, k.as_str(), js_str(v), ALL);
         }
-        let text = json(ctx, "stringify", &o.into()).and_then(|t| string(ctx, &t)).unwrap_or_default();
+        let Ok(text) = json(ctx, "stringify", &o.into()).and_then(|t| string(ctx, &t)) else { return };
+        // A session clear may have cancelled this save during serialization.
+        let stores = lock(&STORES);
+        if !self.is(&snapshot) || !self.dirty.swap(false, Relaxed) {
+            return;
+        }
         // Replaced in one step, so that a crash cannot leave half a file.
         let temporary = path.with_extension("tmp");
         if let Some(dir) = path.parent() {
@@ -103,6 +173,7 @@ impl Store {
         }
         let written = std::fs::write(&temporary, text).and_then(|_| std::fs::rename(&temporary, path));
         if let Err(e) = written {
+            drop(stores);
             nw_node::web_api::console_write(ctx, nw_node::web_api::ConsoleLevel::Error, &format!("localStorage was not saved: {e}"));
         }
     }

@@ -289,7 +289,7 @@ async function fetchWith(policy, input, init) {
     await hooks.before(sent);
     signal.throwIfAborted();
   }
-  const response = transfer(req, sent, body, cookies);
+  const response = transfer(req, sent, body, cookies && (policy.partition ?? true));
   return hooks ? response.then((r) => hooks.received(r, Response), (e) => { hooks.failed(e); throw e; }) : response;
 }
 function transfer(req, sent, body, cookies) {

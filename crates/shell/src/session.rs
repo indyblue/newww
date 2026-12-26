@@ -2,21 +2,20 @@
 //! `webRequest` there are.
 
 use nw_js::{Args, Context, JsResult, Value};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
 
 static USER_AGENT: Mutex<Option<String>> = Mutex::new(None);
 /// One bit for each of the events in `js/request.js`, so that windows need not ask without need.
-static HANDLERS: AtomicU32 = AtomicU32::new(0);
+static HANDLERS: Mutex<BTreeMap<u32, u32>> = Mutex::new(BTreeMap::new());
+static FILES: Mutex<BTreeMap<u32, bool>> = Mutex::new(BTreeMap::new());
 
-/// Whether the app has a handler for `file:` URLs.
-static FILES: AtomicBool = AtomicBool::new(false);
-
-pub fn asks_for_files() -> bool {
-    FILES.load(Ordering::Relaxed)
+pub fn asks_for_files(id: u32) -> bool {
+    FILES.lock().unwrap_or_else(PoisonError::into_inner).get(&id).copied().unwrap_or(false)
 }
-pub fn set_asks_for_files(_: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
-    FILES.store(args.at(0).truthy(), Ordering::Relaxed);
+pub fn set_asks_for_files(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
+    let id = ctx.to_u32(args.at(1))?;
+    FILES.lock().unwrap_or_else(PoisonError::into_inner).insert(id, args.at(0).truthy());
     Ok(Value::Undefined)
 }
 
@@ -34,10 +33,23 @@ pub fn set_user_agent(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<
     *USER_AGENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(s);
     Ok(Value::Undefined)
 }
-pub fn get_handlers(_: &mut Context, _: &Value, _: &[Value]) -> JsResult<Value> {
-    Ok((HANDLERS.load(Ordering::Relaxed) as i32).into())
+pub fn get_handlers(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
+    let id = args.at(0).as_f64().map_or_else(|| nw_node::cookies::partition(ctx), |n| n as u32);
+    let bits = HANDLERS.lock().unwrap_or_else(PoisonError::into_inner).get(&id).copied().unwrap_or(0);
+    Ok((bits as i32).into())
 }
 pub fn set_handlers(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
-    HANDLERS.store(ctx.to_u32(args.at(0))?, Ordering::Relaxed);
+    let bits = ctx.to_u32(args.at(0))?;
+    let id = ctx.to_u32(args.at(1))?;
+    HANDLERS.lock().unwrap_or_else(PoisonError::into_inner).insert(id, bits);
+    Ok(Value::Undefined)
+}
+
+pub fn clear_storage(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
+    let folder = args.at(0).as_str().map(|s| std::path::PathBuf::from(s.to_string()));
+    let id = ctx.to_u32(args.at(1))?;
+    let origin = args.at(2).as_str().map(|s| s.to_string());
+    nw_web::clear_storage(folder.as_deref(), id, origin.as_deref(), args.at(3).truthy(), args.at(4).truthy())
+        .map_err(|e| ctx.error(&e.to_string()))?;
     Ok(Value::Undefined)
 }

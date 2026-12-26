@@ -280,8 +280,8 @@ pub struct Request {
     pub url: Url,
     pub headers: Headers,
     pub body: Option<Vec<u8>>,
-    /// Whether it takes part in the app's cookies. A `cookie` among the headers goes first.
-    pub cookies: bool,
+    /// Cookie partition, if credentials are enabled. A `cookie` among the headers goes first.
+    pub cookies: Option<u32>,
 }
 pub struct Response {
     pub head: Head,
@@ -311,8 +311,9 @@ pub fn write_request(out: &mut impl Write, r: &Request) -> io::Result<()> {
     for (k, v) in &r.headers {
         add(k, v);
     }
-    if r.cookies && header(&r.headers, "cookie").is_none()
-        && let Some(v) = crate::cookies::header(&r.url)
+    if let Some(id) = r.cookies
+        && header(&r.headers, "cookie").is_none()
+        && let Some(v) = crate::cookies::header(id, &r.url)
     {
         add("cookie", &v);
     }
@@ -380,8 +381,8 @@ pub fn send(mut r: Request, redirect: Redirect, cancel: &Cancel) -> io::Result<R
             return Err(tls::invalid(format!("unknown scheme '{}:'", r.url.scheme)));
         }
         let (head, conn) = exchange(&r, cancel)?;
-        if r.cookies {
-            crate::cookies::store(&r.url, &head.headers);
+        if let Some(id) = r.cookies {
+            crate::cookies::store(id, &r.url, &head.headers);
         }
         let mut body = raw_body(&r, &head, conn, cancel.clone());
         let to = header(&head.headers, "location").filter(|_| matches!(head.status, 301 | 302 | 303 | 307 | 308));

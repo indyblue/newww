@@ -481,6 +481,32 @@ static ALL: Mutex<Vec<Database>> = Mutex::new(Vec::new());
 fn all() -> MutexGuard<'static, Vec<Database>> {
     ALL.lock().unwrap_or_else(PoisonError::into_inner)
 }
+/// Remove the session's live databases and files under the same lock as transaction commits.
+pub fn clear(root: &Path, name: Option<String>) -> std::io::Result<()> {
+    let mut dbs = all();
+    let target = name.as_ref().map_or_else(|| root.to_owned(), |n| root.join(n));
+    if root.is_absolute()
+        && let Err(e) = std::fs::remove_dir_all(&target)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
+    dbs.retain(|db| {
+        let place = Path::new(&db.place);
+        if place.parent() != Some(root) || (name.is_some() && place != target) {
+            return true;
+        }
+        for (id, party) in &db.connections {
+            party.tell("close", *id, [0.0; 2]);
+        }
+        for (id, party) in &db.queue {
+            party.tell("cancel", *id, [0.0; 2]);
+        }
+        false
+    });
+    Ok(())
+}
+
 fn new_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Relaxed)

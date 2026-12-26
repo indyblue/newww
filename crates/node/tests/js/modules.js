@@ -12,6 +12,21 @@ test('wrapper variables', () => {
   assert.strictEqual(module.exports, exports);
   assert.ok(module.paths[0].endsWith('node_modules'));
 });
+test('require leaves promise jobs queued and refuses async dependencies before evaluation', async () => {
+  write({
+    'sync.mjs': 'export const value = 3',
+    'async-dep.mjs': 'globalThis.started = true; await 1',
+    'async-parent.mjs': 'import "./async-dep.mjs"',
+  });
+  let ran = false;
+  Promise.resolve().then(() => { ran = true; });
+  assert.strictEqual(here('./sync.mjs').value, 3);
+  assert.throws(() => here('./async-parent.mjs'), { code: 'ERR_REQUIRE_ASYNC_MODULE' });
+  assert.strictEqual(globalThis.started, undefined);
+  assert.strictEqual(ran, false);
+  await Promise.resolve();
+  assert.strictEqual(ran, true);
+});
 test('files, directories, json and the cache', () => {
   write({ 'a/index.js': 'exports.n = (exports.n || 0) + 1; exports.up = require("../b.json")', 'b.json': '{"v":[1]}', 'c.cjs': 'module.exports = __filename', 'pkg/package.json': '{"main":"lib/x"}', 'pkg/lib/x.js': 'module.exports="x"' });
   assert.strictEqual(here('./a').n, 1);

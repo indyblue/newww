@@ -992,6 +992,8 @@ impl Windows {
             preloads: o.get("preloads").list().iter().filter_map(|p| p.str().map(Into::into)).collect(),
             node: o.get("nodeIntegration").bool() == Some(true),
             web_security: o.get("webSecurity").bool() != Some(false),
+            partition: num("partition", 0.0) as u32,
+            user_agent: o.get("userAgent").str().unwrap_or_default().into(),
             storage: o.get("storage").str().map(Into::into),
             background: o.get("backgroundColor").str().map_or(Color::WHITE, color),
             dark: self.dark,

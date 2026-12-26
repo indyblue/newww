@@ -7,7 +7,14 @@ const inactive = () => fail('TransactionInactiveError', 'The transaction is not 
 
 const requests = new Map(), connections = new Map(), transactions = new Map();
 const usable = native.listen((what, id, a, b) => {
-  if (what === 'versionchange') {
+  if (what === 'close') {
+    const db = connections.get(id);
+    if (!db) return;
+    db.close();
+    for (const tx of db[S].live) if (!tx[S].over) abort(tx, fail('AbortError', 'The database was cleared.'));
+    db.dispatchEvent(new Event('close'));
+  } else if (what === 'cancel') requests.get(id)?.cancel();
+  else if (what === 'versionchange') {
     const db = connections.get(id);
     if (db && !db[S].closing) db.dispatchEvent(new IDBVersionChangeEvent(what, { oldVersion: a, newVersion: b || null }));
     native.answer(id);
@@ -607,6 +614,11 @@ function line(name, turn) {
   const request = new IDBOpenDBRequest(secret, null, null), id = native.enter(name), wait = {};
   const leave = () => {
     if (requests.delete(id)) native.leave(name, id);
+  };
+  wait.cancel = () => {
+    if (request[S].tx) return; // Its abort completes the request.
+    requests.delete(id);
+    settle(request, null, fail('AbortError', 'The database was cleared.'));
   };
   wait.turn = () => {
     wait.turn = null;

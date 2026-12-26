@@ -632,29 +632,19 @@ pub fn install(ctx: &mut Context) {
     ctx.loader = Some(loader());
 }
 
-/// Imports a module for `require`. Runs microtasks to find out how it went; fails when the
-/// module waits for anything else, that is, uses top-level await.
+/// Imports a synchronous module graph for `require`.
 ///
 /// In a page, another loader goes by URLs. The modules of a preload script are none of the
 /// page's: they have paths for names, by which that loader knows them.
 fn import_sync(ctx: &mut Context, path: &str, preload: bool, mixed: bool) -> JsResult<Object> {
-    use nw_js::promise::PromiseState;
     let mut name = if preload { path.to_owned() } else { path_to_file_url(path) };
     if mixed {
         name += MIXED;
     }
-    let p = ctx.import_module(&name, &name)?;
-    // The outcome is reported here, so a rejection counts as handled.
-    ctx.promise_then(&p, None, None);
-    ctx.run_jobs()?;
-    match ctx.promise_state(&p) {
-        Some((PromiseState::Rejected, e)) => Err(e),
-        Some((PromiseState::Fulfilled, Value::Object(ns))) => Ok(ns),
-        _ => {
-            let msg = "require() cannot be used on an ESM graph with top-level await. Use import() instead.";
-            Err(coded_error(ctx, "ERR_REQUIRE_ASYNC_MODULE", msg))
-        }
-    }
+    ctx.import_module_sync(&name, &name)?.ok_or_else(|| {
+        let msg = "require() cannot be used on an ESM graph with top-level await. Use import() instead.";
+        coded_error(ctx, "ERR_REQUIRE_ASYNC_MODULE", msg)
+    })
 }
 
 /// Runs a file as the main module. Errors before the first `await` are returned.

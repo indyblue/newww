@@ -7,7 +7,7 @@ const EventEmitter = require('events');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const { protocol, net, load, preloads } = require('newww/net');
+const { protocol, net } = require('newww/net');
 process._become('browser');
 
 // ---------------------------------------------------------------- app
@@ -59,8 +59,9 @@ class App extends EventEmitter {
         return home;
       case 'appData':
         return xdg('XDG_CONFIG_HOME', '.config');
-      case 'userData':
-      case 'sessionData': {
+      case 'sessionData':
+        return this.getPath('userData');
+      case 'userData': {
         const dir = path.join(this.getPath('appData'), this.name);
         fs.mkdirSync(dir, { recursive: true });
         return dir;
@@ -251,8 +252,10 @@ class WebContents extends EventEmitter {
   #notifications = new Map();
   #loads = [];
   ipc = new IpcMain();
-  constructor(win) {
+  #session;
+  constructor(win, session) {
     super();
+    this.#session = session;
     this.#win = win;
     this.id = win.id;
     // The window waits for these listeners at every key, so it only does if there are any.
@@ -421,7 +424,7 @@ class WebContents extends EventEmitter {
     require('newww/downloads').download(this, url, options);
   }
   get session() {
-    return require('newww/session').session.defaultSession;
+    return this.#session;
   }
   getURL() {
     return this.#url;
@@ -570,7 +573,8 @@ class WebContents extends EventEmitter {
         if (/^(https?|mailto):/.test(url) && !load) shell.openExternal(url);
         else {
           const options = answer.overrideBrowserWindowOptions ?? {};
-          const win = new BrowserWindow(options);
+          const prefs = options.webPreferences ?? {};
+          const win = new BrowserWindow({ ...options, webPreferences: prefs.partition === undefined ? { session: this.session, ...prefs } : prefs });
           this.emit('did-create-window', win, { url, frameName, options, postBody, disposition: 'new-window' });
           win.loadURL(url, load).catch(() => {});
         }
@@ -632,7 +636,8 @@ class BrowserWindow extends EventEmitter {
       maximized: false,
       fullscreen: !!options.fullscreen,
     };
-    this.webContents = new WebContents(this);
+    const session = web.session ?? require('newww/session').session.fromPartition(web.partition);
+    this.webContents = new WebContents(this, session);
     windows.set(this.id, this);
     ui.op(this.id, 'create', {
       ...options,
@@ -641,11 +646,13 @@ class BrowserWindow extends EventEmitter {
       parent: options.parent?.id,
       frame,
       icon: imageFile(options.icon),
-      preloads: [...preloads.map((p) => p.filePath), ...(web.preload ? [path.resolve(info.path, web.preload)] : [])],
+      preloads: [...session.getPreloads(), ...(web.preload ? [path.resolve(info.path, web.preload)] : [])],
       nodeIntegration: !!web.nodeIntegration,
       webSecurity: web.webSecurity !== false,
       zoomFactor: web.zoomFactor,
-      storage: path.join(app.getPath('userData'), 'Local Storage'),
+      storage: session._folder,
+      partition: session._id,
+      userAgent: session.getUserAgent(),
       webPreferences: undefined,
     });
     // Dialogs are windows too, but apps do not count them as theirs.
@@ -1101,8 +1108,11 @@ ui.onEvent((id, name, ...args) => {
     }
     return;
   }
-  if (name === 'load') return load(args[0]).then((answer) => ui.answerSync(args[1], answer));
   const win = windows.get(id);
+  if (name === 'load') {
+    if (!win) return ui.answerSync(args[1], 'window closed');
+    return win.webContents.session._network.load(args[0]).then((answer) => ui.answerSync(args[1], answer));
+  }
   // Whoever waits must get an answer.
   if (!win) return name === 'ipc-sync' ? ui.answerSync(args[2], ui.pack(null)) : name === 'before-input' ? ui.answerSync(args[1], false) : name === 'leave-anyway' && ui.answerSync(args[0], true);
   if (name === 'ipc-sync') onIpcSync(win, args[0], ui.unpack(args[1]), args[2]);

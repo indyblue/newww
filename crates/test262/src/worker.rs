@@ -5,7 +5,7 @@ use crate::meta::Meta;
 use crate::{Options, Outcome};
 use nw_js::promise::PromiseState;
 use nw_js::debug::{Debugger, Go, PauseOn, Stop};
-use nw_js::{Context, JsResult, Source, Value};
+use nw_js::{Context, Source, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -193,8 +193,8 @@ fn run_test(shared: &Shared, path: &str, slot: &Slot) -> Outcome {
             Some((_, start)) => *start = Instant::now(),
             None => break,
         }
-        let test = Test { shared, file: &file, src: &src, meta: &meta, includes: &includes, mode };
-        let r = catch_unwind(AssertUnwindSafe(|| test.run()))
+        let test = Test { file: &file, src: &src, meta: &meta, includes: &includes, mode };
+        let r = catch_unwind(AssertUnwindSafe(|| test.run(&shared.o)))
             .unwrap_or_else(|_| Err(format!("panic: {}", PANIC.with_borrow(|p| p.clone()))));
         if let Err(e) = r {
             fails.push((mode, e));
@@ -209,7 +209,6 @@ fn run_test(shared: &Shared, path: &str, slot: &Slot) -> Outcome {
 }
 
 struct Test<'a> {
-    shared: &'a Shared,
     file: &'a PathBuf,
     src: &'a [u8],
     meta: &'a Meta,
@@ -264,15 +263,15 @@ impl Debugger for NeverStops {
 }
 
 impl Test<'_> {
-    fn run(&self) -> Result<(), String> {
+    fn run(&self, options: &Options) -> Result<(), String> {
         let hub = Arc::new(host::Hub::default());
         // Agent threads stop when the test is over, however it ends.
         let _guard = host::StopOnDrop(hub.clone());
-        let mut ctx = new_context(Instant::now() + self.shared.o.timeout, hub.clone());
+        let mut ctx = new_context(Instant::now() + options.timeout, hub.clone());
         ctx.can_block = !self.meta.flag("CanBlockIsFalse");
-        ctx.set_data(Rc::new(host::State::new(hub, None, self.shared.o.show_output)));
+        ctx.set_data(Rc::new(host::State::new(hub, None, options.show_output)));
         ctx.loader = Some(Rc::new(Loader));
-        if self.shared.o.debugger {
+        if options.debugger {
             let d = ctx.attach_debugger(Rc::new(NeverStops::default()), Arc::default());
             d.enabled.set(true);
             d.exceptions.set(PauseOn::All);
@@ -294,21 +293,42 @@ impl Test<'_> {
         } else {
             self.src
         };
-        if let Some((phase, want)) = &self.meta.negative
-            && phase == "parse"
-        {
-            return match ctx.parse_only(src, module) {
-                Ok(_) => Err(format!("expected {want} while parsing")),
-                Err(e) => self.expect(ctx, want, &e),
-            };
+        let name = self.file.to_string_lossy();
+        if let Some((phase, want)) = &self.meta.negative {
+            match ctx.parse_only(src, module) {
+                Err(e) if phase == "parse" => return self.expect(ctx, want, &e),
+                Err(e) => return Err(format!("unexpected parse error: {}", ctx.describe_error(&e))),
+                Ok(_) if phase == "parse" => return Err(format!("expected {want} while parsing")),
+                Ok(_) => {}
+            }
+            if phase == "resolution" && module {
+                let m = ctx.add_module(src, &name).map_err(|e| ctx.describe_error(&e))?;
+                return match ctx.link_module(&m) {
+                    Err(e) => self.expect(ctx, want, &e),
+                    Ok(()) => Err(format!("expected {want} during resolution")),
+                };
+            }
+            if phase != "runtime" {
+                return Err(format!("unsupported negative phase: {phase}"));
+            }
         }
         for (name, f) in self.includes {
             if let Err(e) = ctx.eval(f, name) {
                 return Err(format!("in harness/{name}: {}", ctx.describe_error(&e)));
             }
         }
-        let name = self.file.to_string_lossy();
-        let r = self.eval(ctx, src, &name, module);
+        let r = if module {
+            // Loading and linking throw synchronously. Only evaluation rejects the promise.
+            let p = ctx.eval_module(src, &name).map_err(|e| format!("before evaluation: {}", ctx.describe_error(&e)))?;
+            host::run_loop(ctx, || false).map_err(|e| ctx.describe_error(&e))?;
+            match ctx.promise_state(&p) {
+                Some((PromiseState::Rejected, e)) => Err(e),
+                Some((PromiseState::Fulfilled, _)) => Ok(()),
+                _ => return Err("module evaluation never finished".into()),
+            }
+        } else {
+            ctx.eval(src, &name).map(drop)
+        };
         match (&self.meta.negative, r) {
             (None, Ok(())) => {}
             (None, Err(e)) => return Err(ctx.describe_error(&e)),
@@ -326,24 +346,28 @@ impl Test<'_> {
         Ok(())
     }
 
-    fn eval(&self, ctx: &mut Context, src: &[u8], name: &str, module: bool) -> JsResult<()> {
-        if !module {
-            return ctx.eval(src, name).map(drop);
-        }
-        let p = ctx.eval_module(src, name)?;
-        host::run_loop(ctx, || false)?;
-        match ctx.promise_state(&p) {
-            Some((PromiseState::Rejected, e)) => Err(e),
-            Some((PromiseState::Fulfilled, _)) => Ok(()),
-            _ => Err(ctx.error("module evaluation never finished")),
-        }
-    }
-
     fn expect(&self, ctx: &mut Context, want: &str, e: &Value) -> Result<(), String> {
         let got = error_name(ctx, e);
         if got == want {
             return Ok(());
         }
         Err(format!("expected {want}, got {}", ctx.describe_error(e)))
+    }
+}
+
+#[test]
+fn negative_phase() {
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("case.js");
+    let check = |phase: &str, src: &[u8]| {
+        let meta = Meta { negative: Some((phase.into(), "TypeError".into())), ..Default::default() };
+        let test = Test { file: &file, src, meta: &meta, includes: &[], mode: "module" };
+        let mut ctx = Context::new();
+        ctx.loader = Some(Rc::new(Loader));
+        ctx.set_data(Rc::new(host::State::new(Arc::default(), None, false)));
+        test.run_in(&mut ctx).is_ok()
+    };
+    for phase in ["runtime", "resolution"] {
+        assert_eq!(check(phase, b"throw new TypeError()"), phase == "runtime");
+        assert_eq!(check(phase, b"import './missing.js'"), phase == "resolution");
     }
 }

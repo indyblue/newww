@@ -1,42 +1,10 @@
 # newww
 
-Clean-sheet JS engine, Node-style runtime and HTML/CSS renderer in Rust, for Electron-like apps. The plan is in `TODO.md`; tick items off as they land.
+Rust JS engine, Node-style runtime and HTML/CSS renderer for desktop apps. Track milestones in `TODO.md`.
 
-## Speed
-
-Waiting is waste. Match the size of the check to the size of the change.
-
-- Before a merge: `scripts/check.sh`, with `--engine` if `crates/js`, `regexp` or `syntax` changed. Nothing in it needs a second run by hand.
-- Clean builds, start-up counts and the long stress test only before a release, in the background.
-- Parallel workers each set `CARGO_TARGET_DIR=target-<worker>`.
-- If edit-to-result exceeds 10s twice in a row, fix the loop before continuing.
-
-## Safety
-
-- Scripts start with `set -euo pipefail`.
-- `rm -r`, `cp -r` and `kill` only take literal or just checked paths in your own worktree, and PIDs you started.
-- Apps and packages from elsewhere run in `bwrap`, without the user's files. Read nothing in `/tmp` that you did not make.
-- At most 6 GB of build output per worker.
-
-## Budgets (default Linux build, recorded at checkpoints)
-
-- Clean dev build: 60s. Clean release build: 90s. Crate downloads: 25 MB.
-- Start-up in million instructions, at most 5% above what `crates/shell/tests/startup.rs` records: `cargo test --release -p newww --test startup -- --ignored --nocapture`. Record new numbers when they improve.
-
-## Dependencies
-
-- Any crate is fine if it is worth its compile time and download size.
-- Never: other JS engines, browser engines (including Servo, Blitz, Stylo), GPL code.
-- Avoid: tokio, GPU stacks.
-- Required dependencies must not bundle C/C++, except `ring` for TLS. Optional off-by-default features may (e.g. SQLite).
-- Regex is our own port of QuickJS `libregexp`, because matches must be interruptible (`regress` has no way to do that).
-- Keep QuickJS's MIT notice with any code ported from it.
-- No Node, npm or Python, even for tooling. Use Rust or our own engine.
-
-## Code
-
-- The JS engine and the renderer must not depend on each other.
-- Clean code first. If something needs a convoluted solution, propose it with its gain and cost instead of merging it.
-- Avoid `unsafe`. Where unavoidable, comment why and list it in the README.
-- `refs/` is gitignored reference material. The build must not need it.
-- Commit only paths you own. Never push.
+- Keep the JS engine and renderer independent. Apps run from source without a bundler. Use Rust or our own JS engine, including for tooling. Builds must work without `refs/`.
+- No other JS or browser engines, GPL code, or required bundled C/C++ except ring. Keep QuickJS notices and regex interruption. Document any unavoidable unsafe code in place and in the README.
+- Waiting is waste. Code changes authorize focused regression tests and the builds needed to run them. Match checks to the change. Before merging run `scripts/check.sh`, adding `--engine` for js, syntax or regexp changes.
+- Reserve clean builds, startup counts and long stress tests for releases or explicit requests. Linux targets are 60s dev, 90s release, 25 MB downloads and within 5% of `crates/shell/tests/startup.rs`. Parallel workers use separate target dirs, up to 6 GB each.
+- Run external apps and packages in `bwrap` without personal files. Only read your own files in `/tmp`. Use `set -euo pipefail` in scripts. Restrict recursive copies and deletes to verified paths in your worktree and stop only processes you started.
+- Commit only your own changes. Never push.

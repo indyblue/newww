@@ -22,12 +22,13 @@ let nextId = 1;
  * `handlers()` are the bits of the events somebody handles, `ask(event, details)` gives a promise
  * of what the handler answers.
  */
-function policy({ userAgent, cookies, handlers, ask }) {
+function policy({ userAgent, cookies, handlers, ask, partition }) {
   return {
     get userAgent() {
       return userAgent();
     },
     cookies,
+    partition,
     hooks(request, body, hasCookies) {
       if (!handlers()) return null;
       const base = { id: nextId++, url: request.url, method: request.method, resourceType: 'xhr', referrer: '', timestamp: Date.now() };
@@ -44,7 +45,7 @@ function policy({ userAgent, cookies, handlers, ask }) {
           let answer = await tell('onBeforeRequest', body && { uploadData: [{ type: 'rawData', bytes: body }] });
           if (answer?.cancel) blocked();
           if (answer?.redirectURL) base.url = sent.url = new URL(answer.redirectURL, sent.url).href;
-          const line = hasCookies && native('cookies').header(sent.url);
+          const line = hasCookies && native('cookies').header(sent.url, partition);
           if (line) sent.headers.push(['cookie', line]);
           const requestHeaders = Object.fromEntries(sent.headers.map(([k, v]) => [canonical(k), v]));
           answer = await tell('onBeforeSendHeaders', { requestHeaders });

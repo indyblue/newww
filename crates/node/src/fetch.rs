@@ -62,7 +62,8 @@ fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         "manual" => Redirect::Manual,
         _ => Redirect::Follow,
     };
-    let cookies = args.at(5).truthy();
+    // A page uses its own session. The main process can select one explicitly, including zero.
+    let cookies = args.at(5).as_f64().map(|n| n as u32).or_else(|| args.at(5).truthy().then(|| crate::cookies::partition(ctx)));
     let cb = args.at(6).clone();
     let t = Transfer::default();
     let (cancel, slot) = (t.cancel.clone(), t.body.clone());

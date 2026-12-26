@@ -502,7 +502,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
                 |ctx, this, _| {
                     let h = this_document(ctx, this)?;
                     Ok(js_str(&match h.s.cookie_url() {
-                        Some(url) => nw_node::cookies::for_script(&url),
+                        Some(url) => nw_node::cookies::for_script(h.s.hooks.partition, &url),
                         None => h.s.cookies.borrow().join("; "),
                     }))
                 },
@@ -510,7 +510,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
                     let v = string(ctx, args.at(0))?;
                     let h = this_document(ctx, this)?;
                     if let Some(url) = h.s.cookie_url() {
-                        nw_node::cookies::set_by_script(&url, &v);
+                        nw_node::cookies::set_by_script(h.s.hooks.partition, &url, &v);
                         return Ok(U);
                     }
                     // Elsewhere name and value only, for the life of the page.

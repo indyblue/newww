@@ -73,7 +73,8 @@ class ClientRequest extends Writable {
     let body = this.#parts.length ? Buffer.concat(this.#parts) : undefined;
     for (;;) {
       const manual = redirect === 'manual';
-      const response = await require('newww').net.fetch(url, { method, headers, body, credentials, redirect, signal: this.#abort.signal });
+      const session = this.#options.session ?? require('newww').session.fromPartition(this.#options.partition);
+      const response = await session.fetch(url, { method, headers, body, credentials, redirect, signal: this.#abort.signal });
       const to = manual && [301, 302, 303, 307, 308].includes(response.status) && response.headers.get('location');
       if (!to) {
         const message = new IncomingMessage(response);

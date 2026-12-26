@@ -324,7 +324,7 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
       return this.id;
     },
     getUserAgent() {
-      return this._userAgent ?? ui.userAgent();
+      return this._userAgent ?? this.session.getUserAgent();
     },
     setUserAgent(value) {
       this._userAgent = String(value);

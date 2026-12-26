@@ -148,6 +148,7 @@ pub struct Embedder {
     frame: Cell<bool>,
     user_agent: RefCell<String>,
     pub session: Session,
+    pub partition: u32,
     /// `sessionStorage` and `localStorage` that are not saved, by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
     storage: Option<PathBuf>,
@@ -184,14 +185,14 @@ impl Embedder {
     }
     /// Who the requests of the page are from.
     pub fn client(&self) -> Client {
-        Client::new(self.user_agent(), self.shown.borrow().upgrade().as_deref())
+        Client::new(self.user_agent(), self.partition, self.shown.borrow().upgrade().as_deref())
     }
     /// Who asks for the next page: this one if it wanted to go there, the one around a frame, or just the user.
     fn client_leaving(&self, url: &str) -> Client {
         if self.leaving.take() == url {
             return self.client();
         }
-        Client::new(self.user_agent(), self.outer.as_ref().and_then(|o| o.s.upgrade()).as_deref())
+        Client::new(self.user_agent(), self.partition, self.outer.as_ref().and_then(|o| o.s.upgrade()).as_deref())
     }
     fn new(options: &Options, outer: Option<(Outer, &Embedder)>) -> Embedder {
         Embedder {
@@ -200,6 +201,7 @@ impl Embedder {
             frame: Cell::new(true),
             user_agent: options.user_agent.clone().into(),
             session: Session::default(),
+            partition: options.partition,
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
             web_security: options.web_security,
@@ -254,6 +256,8 @@ pub struct Options {
     pub headless: bool,
     /// Size, scale and color scheme of the window.
     pub media: MediaContext,
+    /// Session shared with other windows and inherited by frames and workers.
+    pub partition: u32,
     /// File for `localStorage`.
     pub storage: Option<PathBuf>,
     pub user_agent: String,
@@ -276,6 +280,7 @@ impl Default for Options {
             background: Color::WHITE,
             headless: false,
             media: MediaContext::default(),
+            partition: 0,
             storage: None,
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
             web_security: true,
@@ -327,6 +332,7 @@ const BLINK: Duration = Duration::from_millis(500);
 
 /// Creates a context whose global object is a window with an empty document.
 fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaContext) -> (Context, Rc<Shared>) {
+    ctx.set_data(Rc::new(nw_node::cookies::Partition(options.partition)));
     nw_node::web_api::install(&mut ctx);
     event_loop::EventLoop::of(&mut ctx).report_rejections_later();
     let console = hooks.clone();
@@ -337,23 +343,25 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
     let (origin, site) = crate::frame::identity(&url, hooks.outer.as_ref());
     let local = !hooks.web_security || crate::frame::is_local(&url, hooks.outer.as_ref());
     // Remote pages do not see what the app stores, and pages without an origin store nothing.
-    let storage = options.storage.as_ref().filter(|_| !site.starts_with("opaque:")).map(|p| match origin.split_once("://") {
-        Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
-        None => p.clone(),
-    });
-    let databases = (!site.starts_with("opaque:")).then(|| {
-        let name = if origin == "null" { "file".to_owned() } else { origin.replace("://", "-").replace(':', "-") };
-        match &options.storage {
-            Some(p) => p.with_file_name("IndexedDB").join(name).to_string_lossy().into_owned(),
-            // Only for this page and its frames.
-            None => format!("{:p} {name}", Rc::as_ptr(&hooks.session_storage)),
-        }
-    });
-    ctx.set_data(Rc::new(crate::indexeddb::Place(databases)));
-    let who = if site.starts_with("opaque:") { &site } else { &origin };
+    let opaque = site.starts_with("opaque:");
+    let who = if opaque { &site } else { &origin };
     let unsaved = |kind: &str| hooks.session_storage.borrow_mut().entry(format!("{kind} {who}")).or_default().clone();
     let session_storage = unsaved("session");
-    let local_storage = storage.map_or_else(|| unsaved("local"), |path| Store::open(&mut ctx, path));
+    let folder = options.storage.as_deref().and_then(std::path::Path::parent);
+    let local_storage = match &options.storage {
+        Some(p) if !opaque => Store::open(&mut ctx, crate::storage::local_path(p, &origin)),
+        None if !opaque && options.partition != 0 => Store::memory(options.partition, &origin),
+        _ => unsaved("local"),
+    };
+    let databases = (!opaque).then(|| {
+        let root = if folder.is_none() && options.partition == 0 {
+            PathBuf::from(format!("{:p}", Rc::as_ptr(&hooks.session_storage)))
+        } else {
+            crate::storage::database_root(folder, options.partition)
+        };
+        root.join(crate::storage::origin_name(&origin)).to_string_lossy().into_owned()
+    });
+    ctx.set_data(Rc::new(crate::indexeddb::Place(databases)));
     session_storage.join(&mut ctx);
     local_storage.join(&mut ctx);
     let setup = Setup {
@@ -404,6 +412,7 @@ impl Page {
             background: Color::TRANSPARENT,
             headless: s.view.layout.borrow().is_none(),
             media,
+            partition: s.hooks.partition,
             storage: s.hooks.storage.clone(),
             user_agent: s.hooks.user_agent(),
             web_security: s.hooks.web_security,

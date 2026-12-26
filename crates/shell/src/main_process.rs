@@ -277,11 +277,12 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
             }),
             ("debuggerSend", 2, crate::debugger::send),
             ("debuggerDetach", 1, crate::debugger::detach),
-            ("askForFiles", 1, crate::session::set_asks_for_files),
+            ("clearStorage", 5, crate::session::clear_storage),
+            ("askForFiles", 2, crate::session::set_asks_for_files),
             ("userAgent", 0, crate::session::get_user_agent),
             ("setUserAgent", 1, crate::session::set_user_agent),
             ("requestHandlers", 0, crate::session::get_handlers),
-            ("setRequestHandlers", 1, crate::session::set_handlers),
+            ("setRequestHandlers", 2, crate::session::set_handlers),
             ("quit", 0, |ctx, _, _| {
                 bridge(ctx)?.ui.quit();
                 Ok(Value::Undefined)
