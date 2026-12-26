@@ -274,9 +274,13 @@ impl Document {
     /// Whether `child` may go under `parent` without a `HierarchyRequestError`
     /// (the document-specific "one element, one doctype" rules included).
     pub fn can_insert(&self, parent: NodeId, child: NodeId, before: Option<NodeId>) -> bool {
-        if before.is_some_and(|b| self.node(b).parent != Some(parent)) {
-            return false;
-        }
+        before.is_none_or(|b| self.node(b).parent == Some(parent)) && self.fits(parent, child, before, None)
+    }
+    /// As [`Self::can_insert`], for a child that takes the place of `old`.
+    pub fn can_replace(&self, child: NodeId, old: NodeId) -> bool {
+        self.node(old).parent.is_some_and(|parent| self.fits(parent, child, Some(old), Some(old)))
+    }
+    fn fits(&self, parent: NodeId, child: NodeId, at: Option<NodeId>, replaced: Option<NodeId>) -> bool {
         let mut n = Some(parent);
         while let Some(id) = n {
             if id == child {
@@ -292,15 +296,19 @@ impl Document {
             NodeKind::Fragment { .. } | NodeKind::Shadow(_) | NodeKind::Element(_) => false,
             _ => return false,
         };
-        let has_element = || self.children(parent).any(|c| c != child && self.node(c).is_element());
+        let is_doctype = |c: NodeId| matches!(self.node(c).kind, NodeKind::Doctype(_));
+        // A document has one element, and before that one doctype.
+        let others = || self.children(parent).filter(|&c| c != child && Some(c) != replaced);
+        let follows = |c: NodeId| at.is_some_and(|at| self.compare_order(at, c) != Some(Ordering::Greater));
+        let takes_element = || !others().any(|c| self.node(c).is_element() || is_doctype(c) && follows(c));
         match &self.node(child).kind {
             NodeKind::Document | NodeKind::Shadow(_) => false,
-            NodeKind::Doctype(_) => is_document && !self.children(parent).any(|c| c != child && matches!(self.node(c).kind, NodeKind::Doctype(_))),
+            NodeKind::Doctype(_) => is_document && !others().any(|c| is_doctype(c) || self.node(c).is_element() && !follows(c)),
             NodeKind::Text(_) => !is_document,
-            NodeKind::Element(_) => !is_document || !has_element(),
+            NodeKind::Element(_) => !is_document || takes_element(),
             NodeKind::Fragment { .. } if is_document => {
                 let elements = self.child_elements(child).count();
-                !self.children(child).any(|c| self.node(c).is_text()) && (elements == 0 || elements == 1 && !has_element())
+                !self.children(child).any(|c| self.node(c).is_text()) && (elements == 0 || elements == 1 && takes_element())
             }
             _ => true,
         }
@@ -320,10 +328,17 @@ impl Document {
         if before == Some(child) {
             before = self.node(child).next_sibling;
         }
+        let (added, previous_sibling) = self.attach(parent, child, before);
+        if !added.is_empty() {
+            self.record(|| MutationRecord::ChildList { target: parent, added, removed: vec![], previous_sibling, next_sibling: before });
+        }
+    }
+    /// Links a child, or those of a fragment, without a record of their new place. Returns them and what is before them.
+    fn attach(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) -> (Vec<NodeId>, Option<NodeId>) {
         let added = if matches!(self.node(child).kind, NodeKind::Fragment { .. }) {
             let children: Vec<_> = self.children(child).collect();
             if children.is_empty() {
-                return;
+                return (children, None);
             }
             for &c in &children {
                 self.unlink(c);
@@ -347,7 +362,21 @@ impl Document {
         for &c in &added {
             self.link(parent, c, before);
         }
-        self.record(|| MutationRecord::ChildList { target: parent, added, removed: vec![], previous_sibling, next_sibling: before });
+        (added, previous_sibling)
+    }
+
+    /// `moveBefore()`: as removing and inserting, but the node keeps focus and the like.
+    pub fn move_before(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
+        let before = if before == Some(child) { self.node(child).next_sibling } else { before };
+        let (hovered, active, focused) = (self.hovered, self.active, self.focused);
+        let visible = focused.and_then(|f| self.element(f)).is_some_and(|e| e.state().contains(ElementState::FOCUS_VISIBLE));
+        self.set_hovered(None);
+        self.set_active(None);
+        self.set_focused(None, false);
+        self.insert_before(parent, child, before);
+        self.set_hovered(hovered);
+        self.set_active(active);
+        self.set_focused(focused, visible);
     }
 
     /// Detach from the parent. The node stays valid until `collect_garbage`.
@@ -370,8 +399,11 @@ impl Document {
         if before == Some(new) {
             before = self.node(new).next_sibling;
         }
-        self.remove(old);
-        self.insert_before(parent, new, before);
+        let previous_sibling = self.node(old).prev_sibling;
+        self.unlink(old);
+        self.track.garbage.push(old);
+        let (added, _) = self.attach(parent, new, before);
+        self.record(|| MutationRecord::ChildList { target: parent, added, removed: vec![old], previous_sibling, next_sibling: before });
     }
 
     /// Remove all children, then insert `node` if given (`replaceChildren`, `innerHTML`).
@@ -381,11 +413,9 @@ impl Document {
             self.unlink(c);
             self.track.garbage.push(c);
         }
-        if !removed.is_empty() {
-            self.record(|| MutationRecord::ChildList { target: parent, added: vec![], removed, previous_sibling: None, next_sibling: None });
-        }
-        if let Some(node) = node {
-            self.append(parent, node);
+        let added = node.map_or_else(Vec::new, |n| self.attach(parent, n, None).0);
+        if !removed.is_empty() || !added.is_empty() {
+            self.record(|| MutationRecord::ChildList { target: parent, added, removed, previous_sibling: None, next_sibling: None });
         }
     }
 
@@ -846,7 +876,10 @@ impl Document {
     /// `getElementsByTagName` below `scope`; `*` matches all.
     pub fn get_elements_by_tag_name(&self, scope: NodeId, name: &str) -> Vec<NodeId> {
         let lower = name.to_ascii_lowercase();
-        self.elements_below(scope, |e| name == "*" || **e.local_name() == *(if e.is_html() { lower.as_str() } else { name }))
+        self.elements_below(scope, |e| {
+            let name = if e.is_html() { lower.as_str() } else { name };
+            name == "*" || if e.prefix().is_some() { crate::html::qualified(e.name()) == name } else { **e.local_name() == *name }
+        })
     }
 
     /// `getElementsByClassName`: elements having all the space-separated classes.
