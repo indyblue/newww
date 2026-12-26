@@ -176,6 +176,8 @@ pub(crate) const SUBPIXEL: f32 = 4.0;
 pub(crate) const MAX_CACHED_PPEM: f32 = 200.0;
 /// Hinting blurs less at low resolution and is pointless above this size.
 const MAX_HINT_PPEM: f32 = 40.0;
+/// Tiny text is mush either way, and the autohinter overflows on it.
+const MIN_HINT_PPEM: f32 = 6.0;
 
 impl Font {
     fn font_ref(&self) -> FontRef<'_> {
@@ -231,7 +233,7 @@ impl Font {
     }
 
     fn hint(&self, ppem: f32) -> Option<Arc<HintingInstance>> {
-        if ppem > MAX_HINT_PPEM || self.skew != 0.0 {
+        if !(MIN_HINT_PPEM..=MAX_HINT_PPEM).contains(&ppem) || self.skew != 0.0 {
             return None;
         }
         let mut cache = self.hinting.lock().unwrap();

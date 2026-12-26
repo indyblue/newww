@@ -2,12 +2,15 @@
 
 use crate::boxes::*;
 use crate::controls::{ACCENT, Control, Icon, fraction};
+use crate::background::Frame;
 use crate::convert;
-use crate::geometry::inset;
+use crate::geometry::{inset, rounded};
 use crate::paint::Painter;
+use nw_dom::style::ComputedStyle;
 use nw_dom::values::*;
 use nw_dom::{ElementState, PseudoElement};
 use nw_gfx::{Border, BorderStyle as BS, Brush, Cmd, Color, LineCap, LineJoin, Path, PathBuilder, RRect, Rect, Stroke};
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Colors of natively drawn controls.
@@ -130,6 +133,11 @@ impl Painter<'_> {
             Control::Range => {
                 let f = fraction(self.doc, b.node).unwrap_or(0.5);
                 let f = if b.style.text.direction == Direction::Rtl { 1.0 - f } else { f };
+                let part = |p| self.styles.pseudo_style(b.node, p);
+                let (track, knob) = (part(PseudoElement::SliderTrack), part(PseudoElement::SliderThumb));
+                if track.is_some() || knob.is_some() {
+                    return self.slider(content, f, track, knob, native, &th);
+                }
                 let thumb = 16f32.min(content.h.max(12.0));
                 let cx = content.x + thumb / 2.0 + (content.w - thumb).max(0.0) * f;
                 let cy = content.y + content.h / 2.0;
@@ -141,6 +149,20 @@ impl Painter<'_> {
                     self.list.fill_rrect(RRect::uniform(fill, 4.0), th.accent);
                 }
                 self.list.fill_rrect(RRect::uniform(Rect { x: cx - thumb / 2.0, y: cy - thumb / 2.0, w: thumb, h: thumb }, thumb), th.accent);
+            }
+            Control::Progress if self.styles.pseudo_style(b.node, PseudoElement::ProgressBar).is_some() || self.styles.pseudo_style(b.node, PseudoElement::ProgressValue).is_some() => {
+                let part = |p| self.styles.pseudo_style(b.node, p);
+                let (bar, value) = (part(PseudoElement::ProgressBar), part(PseudoElement::ProgressValue));
+                match &bar {
+                    Some(s) => self.part_box(s, content),
+                    None if native => self.list.fill_rect(content, th.track),
+                    None => {}
+                }
+                let fill = Rect { w: content.w * fraction(self.doc, b.node).unwrap_or(0.0), ..content };
+                match &value {
+                    Some(s) => self.part_box(s, fill),
+                    None => self.list.fill_rect(fill, th.accent),
+                }
             }
             Control::Progress | Control::Meter if native => {
                 let f = fraction(self.doc, b.node);
@@ -209,6 +231,47 @@ impl Painter<'_> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Shadows, background and border of a control's part that the page styled.
+    fn part_box(&mut self, style: &ComputedStyle, rect: Rect) {
+        if rect.is_empty() {
+            return;
+        }
+        let shape = nw_gfx::RRect::from(rect);
+        let shape = RRect { radii: rounded(style, shape.rect).radii, ..shape };
+        let w = &style.border.width;
+        let f = Frame { rect, border: Edges { top: w.top, right: w.right, bottom: w.bottom, left: w.left }, padding: Edges::default() };
+        self.shadows(style, &shape, false);
+        self.background(style, &f);
+        self.shadows(style, &shape.inset(w.top, w.right, w.bottom, w.left), true);
+        self.border(style, &f, 15);
+    }
+
+    fn slider(&mut self, content: Rect, f: f32, track: Option<Rc<ComputedStyle>>, knob: Option<Rc<ComputedStyle>>, native: bool, th: &Theme) {
+        // Parts are `border-box` by default.
+        let size = |v: &Size, basis: f32| v.length().map(|l| l.resolve(basis));
+        let styled = knob.as_ref().filter(|s| s.misc.appearance == Appearance::None);
+        let (tw, thh) = styled.map_or((16.0, 16.0), |s| (size(&s.layout.width, content.w).unwrap_or(16.0), size(&s.layout.height, content.h).unwrap_or(16.0)));
+        let bar_h = track.as_ref().and_then(|s| size(&s.layout.height, content.h)).unwrap_or(thh);
+        let bar = Rect { x: content.x, y: content.y + (content.h - bar_h) / 2.0, w: content.w, h: bar_h };
+        match &track {
+            Some(s) => self.part_box(s, bar),
+            None if native => {
+                let q = Rect { y: bar.y + bar.h / 2.0 - 4.0, h: 8.0, ..bar };
+                self.list.fill_rrect(RRect::uniform(q, 4.0), th.track);
+                self.list.fill_rrect(RRect::uniform(Rect { w: tw / 2.0 + (bar.w - tw) * f, ..q }, 4.0), th.accent);
+            }
+            None => {}
+        }
+        // The thumb starts at the top of the track; pages center it with a negative margin.
+        let dy = knob.as_ref().and_then(|s| s.layout.margin.top.resolve(content.w)).unwrap_or(0.0);
+        let top = if track.is_some() { bar.y + track.as_ref().map_or(0.0, |s| s.border.width.top) } else { content.y + (content.h - thh) / 2.0 };
+        let q = Rect { x: bar.x + (bar.w - tw).max(0.0) * f, y: top + dy, w: tw, h: thh };
+        match styled {
+            Some(s) => self.part_box(s, q),
+            None => self.list.fill_rrect(RRect::uniform(q, 8.0), th.accent),
         }
     }
 

@@ -1,7 +1,11 @@
 //! Gaussian-like blurs and color filters on whole buffers.
 
+/// Larger blurs all look alike but cost ever more. NaN counts as none.
+pub const MAX_SIGMA: f32 = 150.0;
+
 /// How far a blur of this sigma spreads, in pixels.
 pub fn extent(sigma: f32) -> i32 {
+    let sigma = sigma.min(MAX_SIGMA);
     if sigma <= 0.0 { 0 } else { (sigma * 3.0).ceil() as i32 + 1 }
 }
 
@@ -165,11 +169,12 @@ fn blur<P: Px>(buf: &mut Vec<P>, w: usize, sigma: f32, edge: bool) {
 }
 
 pub fn blur_mask(buf: &mut Vec<u8>, w: usize, sigma: f32) {
-    blur(buf, w, sigma, false);
+    blur(buf, w, sigma.min(MAX_SIGMA), false);
 }
 
 /// Blurs premultiplied pixels. `edge` repeats border pixels instead of fading to transparent.
 pub fn blur_rgba(buf: &mut Vec<u32>, w: usize, sigma: f32, edge: bool) {
+    let sigma = sigma.min(MAX_SIGMA);
     if sigma <= 0.0 || w == 0 || buf.is_empty() {
         return;
     }
