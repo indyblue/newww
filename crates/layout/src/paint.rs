@@ -924,7 +924,7 @@ impl<'a> Painter<'a> {
             Replaced::Node => self.res.node_image(b.node).map(|image| Picture::Bitmap { image, density: 1.0 }),
             Replaced::Svg => {
                 self.state(g.inner);
-                let (svg, base, _) = crate::svgdom::build(self.doc, self.styles, b.node, &b.style);
+                let (svg, base, _) = crate::svgdom::build(self.doc, self.styles, self.res, b.node, &b.style);
                 svg.draw(&mut self.list, content, &base, self.fonts);
                 return;
             }

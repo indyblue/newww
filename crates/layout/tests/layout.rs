@@ -49,7 +49,10 @@ impl Page {
         e.id().map_or(e.local_name().to_string(), |i| i.to_string())
     }
     fn draw(&self, opts: &PaintOptions) -> Canvas {
-        let list = self.engine.borrow().paint(&self.doc, &self.styles, &(), opts);
+        self.draw_with(&(), opts)
+    }
+    fn draw_with(&self, res: &dyn nw_layout::Resources, opts: &PaintOptions) -> Canvas {
+        let list = self.engine.borrow().paint(&self.doc, &self.styles, res, opts);
         let mut c = Canvas::new(self.media.width as u32, self.media.height as u32);
         render(&list, &mut c, 1.0, None);
         c
@@ -628,4 +631,23 @@ fn masks_apply_to_backdrop_filters() {
     let c = p.draw(&PaintOptions::default());
     let at = |x: u32, y: u32| c.data[(y * c.w + x) as usize] & 0xffffff;
     assert_eq!([at(10, 10), at(10, 90), at(110, 10)], [0, 0xffffff, 0xffffff]);
+}
+
+#[test]
+fn svg_parts_of_other_files() {
+    struct Sprites;
+    impl nw_layout::Resources for Sprites {
+        fn image(&self, url: &str) -> Option<nw_layout::Picture> {
+            let file = r##"<svg xmlns="http://www.w3.org/2000/svg" id="all" viewBox="0 0 20 20"><defs><linearGradient id="g"><stop stop-color="lime"/></linearGradient></defs>
+                <symbol id="a" viewBox="0 0 2 2"><path fill="var(--c, #00f)" d="M0 0h2v2H0z"/></symbol><rect id="b" width="20" height="20" fill="url(#g)"/><g id="c"><use href="#a"/></g></svg>"##;
+            (url == "s.svg").then(|| nw_layout::Picture::Svg(std::sync::Arc::new(nw_gfx::Svg::parse(file.as_bytes()).unwrap())))
+        }
+    }
+    let uses = ["s.svg#a", "s.svg#b", "s.svg#c", "s.svg", "s.svg#none", "none.svg#a", "#s.svg"].map(|u| format!("<svg width=20 height=20><use href='{u}'/></svg>")).concat();
+    let p = Page::new(&format!("<style>svg{{display:block;float:left}}</style>{uses}<svg width=20 height=20 style='--c:red'><use href='s.svg#a'/></svg>"));
+    let c = p.draw_with(&Sprites, &PaintOptions::default());
+    let colors: Vec<_> = (0..8).map(|i| c.data[(10 * c.w + i * 20 + 10) as usize] & 0xffffff).collect();
+    let blank = c.data[(200 * c.w + 200) as usize] & 0xffffff;
+    // Pixels are BGR.
+    assert_eq!(colors, [0xff0000, 0x00ff00, 0xff0000, 0xff0000, blank, blank, blank, 0x0000ff]);
 }
