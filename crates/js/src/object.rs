@@ -484,6 +484,25 @@ impl Object {
         out
     }
 
+    /// Whether plain objects all the way up the prototype chain have no enumerable properties,
+    /// like the built-in prototypes. False when unsure.
+    pub(crate) fn nothing_enumerable(&self) -> bool {
+        let mut o = Some(self.clone());
+        while let Some(this) = o {
+            let d = this.0.d.borrow();
+            let plain = matches!(this.0.kind, Kind::Ordinary | Kind::Array(_));
+            let empty = match &d.elems {
+                Elems::Dense(v) => v.is_empty(),
+                Elems::Sparse(m) => m.is_empty(),
+            };
+            if !plain || !empty || d.shape.props.iter().flatten().any(|(a, f)| f & ENUMERABLE != 0 && a.is_string()) {
+                return false;
+            }
+            o = d.proto.clone();
+        }
+        true
+    }
+
     /// Length of a genuine array.
     #[inline]
     pub fn array_len(&self) -> Option<u32> {
