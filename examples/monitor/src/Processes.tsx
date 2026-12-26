@@ -26,10 +26,10 @@ export function Processes({ list }: { list: Process[] }) {
       .sort((a, b) => (sort.down ? order(b, a) : order(a, b)) || a.pid - b.pid);
   }, [list, sort, search]);
 
+  const target = list.find((p) => p.pid === selected);
   const end = async () => {
-    const p = list.find((p) => p.pid === selected);
-    if (!p || !confirm(`End ${p.name} (${p.pid})? Unsaved work may be lost.`)) return;
-    await system.end(p.pid).catch((e: Error) => alert(e.message));
+    if (!target || !confirm(`End ${target.name} (${target.pid})? Unsaved work may be lost.`)) return;
+    await system.end(target.pid).catch((e: Error) => alert(e.message));
   };
 
   return (
@@ -39,7 +39,7 @@ export function Processes({ list }: { list: Process[] }) {
           Processes <small>{rows.length}</small>
         </h2>
         <input type="search" placeholder="Filter" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <button disabled={!selected} onClick={end}>
+        <button disabled={!target} onClick={end}>
           End Process
         </button>
       </div>
