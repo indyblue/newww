@@ -19,6 +19,7 @@ let customPaths = {};
 let readyResolve;
 const readyPromise = new Promise((r) => (readyResolve = r));
 
+const printing = () => require('newww/print');
 const xdg = (name, fallback) => process.env[name] || path.join(os.homedir(), fallback);
 
 class App extends EventEmitter {
@@ -284,7 +285,22 @@ class WebContents extends EventEmitter {
     return ui.unpack(await this.#ask('eval', String(code)));
   }
   async insertCSS(css) {
-    await this.#ask('insert-css', String(css));
+    return String(await this.#ask('insert-css', String(css)));
+  }
+  async removeInsertedCSS(key) {
+    await this.#ask('remove-css', +key);
+  }
+  async printToPDF(options) {
+    return Buffer.from(await this.#ask('pdf', printing().layout(options)));
+  }
+  /** Without `silent`, asks whether to print or to save a PDF. */
+  print(options = {}, done = () => {}) {
+    const { send, choose } = printing();
+    const work = options.silent ? this.printToPDF(options).then((pdf) => send(pdf, options)).then(() => true) : choose(this.#win, options);
+    work.then((ok) => done(ok, ok ? '' : 'cancelled'), (e) => done(false, e.message));
+  }
+  getPrintersAsync() {
+    return printing().printers();
   }
   sendInputEvent(event) {
     this.#op('input', event);
@@ -401,6 +417,9 @@ class WebContents extends EventEmitter {
         }
         break;
       }
+      case 'print':
+        this.print();
+        break;
       case 'title':
         this.#title = args[0];
         if (emitCancelable(this.#win, 'page-title-updated', args[0])) this.#win.setTitle(args[0]);
@@ -440,7 +459,7 @@ class WebContents extends EventEmitter {
 const NOTHING = 'setVisibleOnAllWorkspaces setSkipTaskbar setProgressBar setOpacity setMovable setMinimizable setMaximizable setClosable setFocusable setFullScreenable setHasShadow setContentProtection setOverlayIcon setAspectRatio setVibrancy setBackgroundMaterial setTitleBarOverlay setWindowButtonVisibility setAutoHideCursor';
 const YES = 'isMovable isMinimizable isMaximizable isClosable isFocusable isFullScreenable hasShadow';
 
-for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: 'cut', copy: 'copy', paste: 'paste', delete: 'delete', selectAll: 'selectall' })) {
+for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: 'cut', copy: 'copy', paste: 'paste', pasteAndMatchStyle: 'pasteandmatchstyle', delete: 'delete', selectAll: 'selectall' })) {
   WebContents.prototype[method] = function () {
     ui.op(this.id, 'edit', role);
   };
@@ -1096,11 +1115,7 @@ Object.defineProperty(nativeTheme, 'themeSource', {
   },
 });
 
-const clipboard = {
-  readText: () => ui.clipboardRead(),
-  writeText: (text) => ui.clipboardWrite(String(text)),
-  clear: () => ui.clipboardWrite(''),
-};
+const clipboard = require('newww/clipboard')(ui, nativeImage);
 
 const shortcuts = new Map();
 /** On X11 these work in all programs, elsewhere only in the app's own windows. */

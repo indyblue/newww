@@ -111,6 +111,16 @@ function toggleMini() {
 
 const send = (command) => () => win?.webContents.send('command', command);
 
+/** As a list for word processors and mail, and as Markdown for everything else. */
+function copyTodos() {
+  const { todos } = load();
+  const esc = (s) => s.replace(/[&<>]/g, (c) => `&#${c.charCodeAt(0)};`);
+  clipboard.write({
+    text: todos.map((t) => `- [${t.done ? 'x' : ' '}] ${t.text}`).join('\n'),
+    html: `<ul>${todos.map((t) => `<li>${t.done ? `<s>${esc(t.text)}</s>` : esc(t.text)}</li>`).join('')}</ul>`,
+  });
+}
+
 async function exportTodos() {
   const { canceled, filePath } = await dialog.showSaveDialog(win, {
     title: 'Export Todos',
@@ -143,6 +153,9 @@ Menu.setApplicationMenu(
         { type: 'separator' },
         { label: 'Import…', accelerator: 'CmdOrCtrl+O', click: importTodos },
         { label: 'Export…', accelerator: 'CmdOrCtrl+S', click: exportTodos },
+        { label: 'Copy List', accelerator: 'CmdOrCtrl+Shift+C', click: copyTodos },
+        // Asks for a printer or a PDF file. How it looks is up to `@media print` in style.css.
+        { label: 'Print…', accelerator: 'CmdOrCtrl+P', click: () => win.webContents.print({ pageSize: 'A4' }) },
         { label: 'Share on Network…', click: toggleSharing },
         { type: 'separator' },
         { role: 'quit' },

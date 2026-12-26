@@ -79,5 +79,44 @@ test('commands, plain text', async () => {
   e.contentEditable = 'plaintext-only';
   await input.key('Enter');
   await input.type('q');
-  eq(e.innerHTML, 'xyz<br>q');
+  eq(e.innerHTML, 'x<b>y</b>z<br>q');
+});
+const rejects = async (promise, name) => eq(await promise.then(() => 'nothing', (e) => e.name), name);
+test('rich clipboard', async () => {
+  edit('one <b>two</b> three');
+  document.execCommand('selectAll');
+  await input.key('Control+c');
+  const [item] = await navigator.clipboard.read();
+  eq(item.types, ['text/plain', 'text/html']);
+  eq(await (await item.getType('text/html')).text(), 'one <b>two</b> three');
+  await rejects(item.getType('image/png'), 'NotFoundError');
+
+  // Pasted HTML loses what could run.
+  await navigator.clipboard.write([new ClipboardItem({
+    'text/plain': 'plain', 'text/html': Promise.resolve('<!--StartFragment--><style>p{}</style><i onclick="x()">rich</i> <a href="javascript:x()">a</a><script>1</script>'),
+  })]);
+  await input.key('Control+v');
+  eq(e.innerHTML, '<i>rich</i> <a>a</a>');
+  document.execCommand('selectAll');
+  await input.key('Control+Shift+v');
+  eq(e.innerHTML.replace(/<\/?i>/g, ''), 'plain');
+
+  // Pictures arrive as files, and pages can take over.
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }) })]);
+  const seen = [];
+  e.onpaste = (ev) => {
+    const d = ev.clipboardData;
+    seen.push(...d.types, d.files.length, d.files.item(0).name, d.items[0].kind, d.items[0].type, d.items[0].getAsFile().size);
+    ev.preventDefault();
+  };
+  await input.key('Control+v');
+  eq(seen, ['Files', 1, 'image.png', 'file', 'image/png', 3]);
+  e.oncopy = (ev) => (ev.clipboardData.setData('text/html', '<u>own</u>'), ev.clipboardData.setData('application/x-own', 'data'), ev.preventDefault());
+  await input.key('Control+c');
+  e.onpaste = (ev) => ev.clipboardData.items[1].getAsString((v) => seen.push(v, ev.clipboardData.getData('application/x-own')));
+  await input.key('Control+v');
+  await sleep(1);
+  eq(seen.slice(6), ['data', 'data']);
+  e.onpaste = e.oncopy = null;
+  await rejects(navigator.clipboard.write([new ClipboardItem({ 'image/gif': '' })]), 'NotAllowedError');
 });

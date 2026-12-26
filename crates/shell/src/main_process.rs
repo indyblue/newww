@@ -98,6 +98,7 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
     // Always on here.
     nw_node::builtin::register_module(ctx, "@electron/remote/main", "module.exports = { initialize() {}, enable() {}, isInitialized: () => true };");
     nw_node::builtin::register_module(ctx, "newww/dialog", include_str!("../js/dialog.js"));
+    nw_node::builtin::register_module(ctx, "newww/print", include_str!("../js/print.js"));
     nw_node::builtin::register_module(ctx, "newww/watch", include_str!("../js/watch.js"));
     nw_node::builtin::register_module(ctx, "newww/dbus", include_str!("../js/dbus.js"));
     nw_node::builtin::register_module(ctx, "newww/notifier", include_str!("../js/notifier.js"));
@@ -223,13 +224,9 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 bridge(ctx)?.ui.quit();
                 Ok(Value::Undefined)
             }),
-            ("clipboardRead", 0, |_, _, _| Ok(crate::clipboard::read().as_str().into())),
-            ("clipboardWrite", 1, |ctx, _, args| {
-                crate::clipboard::write(&ctx.to_string(args.at(0))?.to_string());
-                Ok(Value::Undefined)
-            }),
         ],
     );
+    crate::clipboard::install(ctx, &o);
     Ok(o)
 }
 

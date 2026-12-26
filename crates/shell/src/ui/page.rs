@@ -43,6 +43,7 @@ pub enum PageEvent {
     /// Channel, arguments, and the id of the call when an answer is expected.
     Message(String, Message, Option<u64>),
     Close,
+    Print,
     Cursor(String),
     Zoom(f32),
     Caret(Rect),
@@ -116,11 +117,14 @@ impl nw_web::Shell for Shell {
     fn close_notification(&self, id: u32) {
         self.bridge.events.borrow_mut().push(PageEvent::CloseNotification(id));
     }
-    fn clipboard_read(&self) -> String {
-        crate::clipboard::read()
+    fn clipboard_formats(&self) -> Vec<String> {
+        crate::clipboard::formats()
     }
-    fn clipboard_write(&self, text: &str) {
-        crate::clipboard::write(text);
+    fn clipboard_get(&self, mime: &str) -> Option<Vec<u8>> {
+        crate::clipboard::get(mime)
+    }
+    fn clipboard_set(&self, contents: Vec<(String, Vec<u8>)>) {
+        crate::clipboard::set(contents);
     }
 }
 
@@ -130,6 +134,8 @@ pub struct Page {
     pub headless: bool,
     size: (f32, f32, f32),
     loaded: bool,
+    /// Style sheets from the main process that are still in the page.
+    sheets: Vec<Option<nw_dom::SheetId>>,
     deadline: Option<Instant>,
     /// The open `<select>`.
     select: Option<nw_dom::NodeId>,
@@ -198,6 +204,7 @@ impl Page {
             headless: o.headless,
             size: (0.0, 0.0, 1.0),
             loaded: false,
+            sheets: vec![],
             deadline: None,
             select: None,
             debug,
@@ -206,20 +213,34 @@ impl Page {
 
     // ------------------------------------------------------------ documents
 
-    pub fn load(&mut self, url: &str) {
+    fn leave(&mut self) {
         self.loaded = false;
+        self.sheets.iter_mut().for_each(|s| *s = None);
+    }
+    pub fn load(&mut self, url: &str) {
+        self.leave();
         self.page.load(url);
     }
     pub fn load_html(&mut self, html: &str, base: &str) {
-        self.loaded = false;
+        self.leave();
         self.page.load_html(html, base);
     }
     pub fn reload(&mut self) {
-        self.loaded = false;
+        self.leave();
         self.page.reload();
     }
-    pub fn insert_css(&mut self, css: &str) {
-        self.page.insert_css(css);
+    /// Returns a number for [`PageView::remove_css`].
+    pub fn insert_css(&mut self, css: &str) -> usize {
+        self.sheets.push(Some(self.page.insert_css(css)));
+        self.sheets.len() - 1
+    }
+    pub fn remove_css(&mut self, key: usize) {
+        if let Some(id) = self.sheets.get_mut(key).and_then(Option::take) {
+            self.page.remove_css(id);
+        }
+    }
+    pub fn pdf(&mut self, options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
+        self.page.pdf(options, backgrounds)
     }
     /// Runs a script; `done` gets the result, awaited if it is a promise, as a [`Message`].
     pub fn eval(&mut self, code: &str, done: Reply) {
@@ -360,6 +381,7 @@ impl Page {
                 Event::Navigate(n) => PageEvent::Navigate(n.url),
                 Event::Open { url, target, .. } => PageEvent::Open(url, target),
                 Event::Close => PageEvent::Close,
+                Event::Print => PageEvent::Print,
                 Event::Cursor(c) => PageEvent::Cursor(c),
                 Event::Caret(Some(r)) => PageEvent::Caret(r),
                 Event::Caret(None) | Event::Invalid { .. } => continue,
@@ -450,12 +472,8 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 bridge(ctx)?.events.borrow_mut().push(PageEvent::Zoom(z));
                 Ok(Value::Undefined)
             }),
-            ("clipboardRead", 0, |_, _, _| Ok(JsStr::from(crate::clipboard::read().as_str()).into())),
-            ("clipboardWrite", 1, |ctx, _, args| {
-                crate::clipboard::write(&ctx.to_string(args.at(0))?.to_string());
-                Ok(Value::Undefined)
-            }),
         ],
     );
+    crate::clipboard::install(ctx, &o);
     Ok(o)
 }

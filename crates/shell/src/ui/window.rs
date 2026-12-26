@@ -209,8 +209,28 @@ impl Window {
             }
             "eval" => self.page.eval(&text, Box::new(|r| respond(answer, r))),
             "insert-css" => {
-                self.page.insert_css(&text);
+                let key = self.page.insert_css(&text);
+                respond(answer, Ok((key as f64).into()));
+            }
+            "remove-css" => {
+                self.page.remove_css(pair.0 as usize);
                 respond(answer, Ok(Data::Null));
+            }
+            "pdf" => {
+                let o = a.at(0);
+                let num = |k: &str| o.get(k).num().unwrap_or(1.0) as f32;
+                let margin = |i: usize| o.get("margins").at(i).num().unwrap_or(0.0) as f32;
+                let page = |r: &Data, i: usize| r.at(i).num().unwrap_or(1.0) as usize;
+                let options = nw_gfx::PdfOptions {
+                    width: num("width"),
+                    height: num("height"),
+                    margins: std::array::from_fn(margin),
+                    scale: num("scale"),
+                    title: String::new(),
+                    pages: o.get("pages").list().iter().map(|r| (page(r, 0), page(r, 1))).collect(),
+                };
+                let pdf = self.page.pdf(options, o.get("printBackground").bool() == Some(true));
+                respond(answer, Ok(Data::Bytes(pdf)));
             }
             "insert-text" => {
                 self.page.text(&text);
@@ -585,6 +605,7 @@ impl Window {
                 }
                 PageEvent::CloseNotification(id) => self.emit("close-notification", vec![(id as f64).into()]),
                 PageEvent::Close => self.close_requested(),
+                PageEvent::Print => self.emit("print", vec![]),
                 PageEvent::Cursor(name) => self.host.cursor(&name),
                 PageEvent::Zoom(z) => self.op("zoom", Data::List(vec![(z as f64).into()]), None),
                 PageEvent::Caret(r) => self.host.ime_area(self.to_window(r)),

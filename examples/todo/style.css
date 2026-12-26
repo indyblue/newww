@@ -392,3 +392,43 @@ footer button:hover:enabled {
     transform: translate(-50%, 14px);
   }
 }
+
+/* File › Print…: only the list, in light colors and as long as it needs to be. */
+@media print {
+  :root,
+  :root[data-theme='dark'] {
+    --bg: #fff;
+    --card: #fff;
+    --text: #1d2129;
+    --soft: #6a7280;
+    --line: #d5d9e0;
+    --accent: #5b5bd6;
+    --accent-soft: #ececfb;
+    --danger: #d13b3b;
+    --shadow: none;
+    color-scheme: light;
+  }
+  body,
+  #app {
+    height: auto;
+    max-width: none;
+    padding: 0;
+  }
+  .list {
+    margin: 0;
+    padding: 0;
+    overflow: visible;
+  }
+  .todo {
+    border-bottom: 1px solid var(--line);
+    border-radius: 0;
+  }
+  .composer,
+  .tools,
+  .grip,
+  .icon,
+  .toast,
+  footer button {
+    display: none;
+  }
+}

@@ -4,7 +4,7 @@ use crate::bind::*;
 use crate::page::Event;
 use crate::shared::*;
 use nw_js::{ALL, Args, Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
-use nw_node::events;
+use nw_node::{builtin, events};
 use std::rc::{Rc, Weak};
 
 /// Events only windows have.
@@ -138,20 +138,26 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
         &c.1,
         &[
             ("readText", 0, |ctx, _, _| {
-                let text = shared(ctx).hooks.shell.clipboard_read();
+                let text = shared(ctx).hooks.shell.clipboard_get("text/plain").unwrap_or_default();
                 let p = ctx.new_promise();
-                ctx.resolve_promise(&p, js_str(&text));
+                ctx.resolve_promise(&p, js_str(&String::from_utf8_lossy(&text)));
                 Ok(p.into())
             }),
             ("writeText", 1, |ctx, _, args| {
                 let text = str_arg(ctx, args, 0)?;
-                shared(ctx).hooks.shell.clipboard_write(&text);
+                shared(ctx).hooks.shell.clipboard_set(vec![("text/plain".into(), text.into())]);
                 let p = ctx.new_promise();
                 ctx.resolve_promise(&p, U);
                 Ok(p.into())
             }),
         ],
     );
+    let g = ctx.global();
+    builtin::register_native(ctx, "web/clipboard", crate::editing::clipboard_native);
+    builtin::register_module(ctx, "web/clipboard", include_str!("../js/clipboard.js"));
+    builtin::lazy_property(ctx, &g, "ClipboardItem", "web/clipboard", false);
+    builtin::lazy_property(ctx, &c.1, "read", "web/clipboard", false);
+    builtin::lazy_property(ctx, &c.1, "write", "web/clipboard", false);
     let clipboard = ctx.new_object_with_proto(Some(c.1));
     ctx.def(&o, "clipboard", clipboard, ALL);
     ctx.def(&ctx.global(), "navigator", o, ALL);
@@ -240,7 +246,10 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
             }),
             ("focus", 0, |_, _, _| Ok(U)),
             ("blur", 0, |_, _, _| Ok(U)),
-            ("print", 0, |_, _, _| Ok(U)),
+            ("print", 0, |ctx, _, _| {
+                shared(ctx).hooks.emit(Event::Print);
+                Ok(U)
+            }),
             ("stop", 0, |_, _, _| Ok(U)),
         ],
     );

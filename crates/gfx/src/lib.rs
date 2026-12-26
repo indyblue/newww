@@ -6,6 +6,7 @@ pub mod font;
 pub mod geom;
 pub mod image;
 pub mod paint;
+pub mod pdf;
 pub mod pixel;
 pub mod raster;
 pub mod render;
@@ -20,6 +21,7 @@ pub use font::{Font, FontContext, FontDesc, FontSet, FontStyle, Metrics, WebFont
 pub use geom::{Affine, Color, IRect, Point, RRect, Radii, Rect, pt};
 pub use image::{Frames, Image};
 pub use paint::{Brush, Extend, Gradient, GradientKind, Pattern, PatternSource, Stop};
+pub use pdf::{PdfOptions, to_pdf};
 pub use pixel::BlendMode;
 pub use raster::FillRule;
 pub use render::{Canvas, render};

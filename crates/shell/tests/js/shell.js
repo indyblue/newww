@@ -195,6 +195,61 @@ const tests = {
     assert.deepStrictEqual(nativeImage.createFromDataURL(part.toDataURL()).getSize(), part.getSize());
     assert.ok(nativeImage.createFromPath('/does/not/exist').isEmpty());
   },
+  async 'paper'() {
+    const win = await open(`<style>body { margin: 0; transition: color 1s } p { height: 100px; margin: 0 }
+      @media print { .screen { display: none } p { color: #0000ff } }</style>
+      <a href="https://example.com/a">link</a><p class=screen>hidden</p>` + '<p>Words</p>'.repeat(20) + `<script>
+      var told = []; onbeforeprint = () => told.push('before'); onafterprint = () => told.push('after'); onresize = () => told.push('resize');</script>`);
+    await win.js(`document.title = 'Zwölf'`);
+    const { inflateSync } = require('zlib');
+    const read = (pdf) => {
+      const raw = pdf.toString('latin1');
+      const streams = [...raw.matchAll(/FlateDecode\/Length (\d+)>>stream\n/g)].map((m) => inflateSync(pdf.subarray(m.index + m[0].length, m.index + m[0].length + +m[1])).toString('latin1'));
+      return { raw, streams, pages: +/\/Count (\d+)/.exec(raw)[1] };
+    };
+    const all = read(await win.webContents.printToPDF({ pageSize: 'A4' }));
+    assert.strictEqual(all.pages, 2);
+    assert.match(all.raw, /MediaBox\[0 0 595\.\d+ 841\.\d+\]/);
+    assert.match(all.raw, /\/URI\(https:\/\/example\.com\/a\)/);
+    assert.ok(all.raw.includes(`feff${Buffer.from('Zwölf', 'utf16le').swap16().toString('hex')}`));
+    assert.strictEqual(all.streams.filter((s) => s.includes('0 0 1 rg')).length, 2);
+    assert.strictEqual(all.streams.join().match(/<0057>/g).length, 1, 'W can be found as text');
+    assert.strictEqual(read(await win.webContents.printToPDF({ pageSize: 'A4', pageRanges: '2' })).pages, 1);
+    await assert.rejects(win.webContents.printToPDF({ pageSize: 'B9' }), /pageSize/);
+    await win.webContents.settle();
+    assert.deepStrictEqual(await win.js('told'), ['before', 'after', 'before', 'after']);
+    assert.strictEqual(await win.js(`getComputedStyle(document.querySelector('p')).display + getComputedStyle(document.querySelector('p:last-of-type')).color`), 'blockrgb(0, 0, 0)');
+    const key = await win.webContents.insertCSS('p { color: red }');
+    assert.strictEqual(await win.js(`getComputedStyle(document.querySelector('p')).color`), 'rgb(255, 0, 0)');
+    await win.webContents.removeInsertedCSS(key);
+    assert.strictEqual(await win.js(`getComputedStyle(document.querySelector('p')).color`), 'rgb(0, 0, 0)');
+  },
+  async 'clipboard'() {
+    const { clipboard } = require('electron');
+    const red = await (await open('<style>html { background: #f00 }</style>')).capturePage({ x: 0, y: 0, width: 4, height: 2 });
+    clipboard.write({ text: 'plain', html: '<b>rich</b>', image: red });
+    assert.deepStrictEqual(clipboard.availableFormats(), ['text/plain', 'text/html', 'image/png']);
+    assert.deepStrictEqual([clipboard.readText(), clipboard.readHTML(), clipboard.readImage().getSize()], ['plain', '<b>rich</b>', { width: 4, height: 2 }]);
+    const win = await open(
+      `<div id=e contenteditable></div><script>var got; e.addEventListener('paste', (ev) => got = [...ev.clipboardData.types])</script>`,
+      {},
+      `const { clipboard } = require('electron'); globalThis.board = clipboard;`,
+    );
+    await win.js('e.focus()');
+    win.webContents.paste();
+    await win.webContents.settle();
+    assert.deepStrictEqual(await win.js('[got, e.innerHTML, board.readHTML()]'), [['text/plain', 'text/html', 'Files'], '<b>rich</b>', '<b>rich</b>']);
+    win.webContents.pasteAndMatchStyle();
+    await win.webContents.settle();
+    assert.strictEqual(await win.js('e.textContent'), 'richplain');
+    clipboard.writeBuffer('application/x-mine', Buffer.from([1, 2]));
+    assert.ok(clipboard.has('application/x-mine') && !clipboard.has('text/plain'));
+    assert.deepStrictEqual([...clipboard.readBuffer('application/x-mine')], [1, 2]);
+    clipboard.writeBookmark('Title', 'https://example.com/');
+    assert.deepStrictEqual(clipboard.readBookmark(), { title: 'Title', url: 'https://example.com/' });
+    clipboard.clear();
+    assert.deepStrictEqual([clipboard.readText(), clipboard.readImage().isEmpty(), clipboard.availableFormats()], ['', true, []]);
+  },
   async 'dropped files'() {
     const win = await open(`<div id=zone style="height:200px"></div><script>
       var names = [];

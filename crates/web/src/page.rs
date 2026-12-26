@@ -36,10 +36,15 @@ pub trait Shell {
     fn prompt(&self, _text: &str, _default: &str) -> Option<String> {
         None
     }
-    fn clipboard_read(&self) -> String {
-        String::new()
+    /// What the clipboard has, as MIME types.
+    fn clipboard_formats(&self) -> Vec<String> {
+        vec![]
     }
-    fn clipboard_write(&self, _text: &str) {}
+    fn clipboard_get(&self, _mime: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// Replaces the clipboard with several forms of the same thing.
+    fn clipboard_set(&self, _contents: Vec<(String, Vec<u8>)>) {}
     /// Tell clicks and closing with [`Page::notification`].
     fn notify(&self, _n: &Notification) {}
     fn close_notification(&self, _id: u32) {}
@@ -78,6 +83,8 @@ pub enum Event {
     Navigate(Navigation),
     Open { url: String, target: String, features: String },
     Close,
+    /// `window.print()`
+    Print,
     /// CSS cursor name.
     Cursor(String),
     /// Where text is being edited, for input methods.
@@ -506,10 +513,46 @@ impl Page {
     pub fn node(&self, v: &Value) -> Option<NodeId> {
         node_of(v).map(|h| h.id)
     }
+    /// The page on paper, as a PDF file. The title is the document's.
+    pub fn pdf(&mut self, mut options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
+        self.task(|ctx, _| {
+            let window = ctx.global();
+            fire(ctx, &window, "Event", "beforeprint", EventInit::default(), &[]);
+        });
+        let (width, height) = options.content_size();
+        let media = MediaContext { width, height, print: true, dark: false, ..self.media };
+        let mut css = "*,::before,::after{transition:none!important}".to_owned();
+        if !backgrounds {
+            css += "*,::before,::after{background:none!important}";
+        }
+        options.title = crate::document::title_text(&self.s.doc());
+        let s = self.s.clone();
+        let pdf = s.with_media(media, &css, |l, doc| {
+            let paint = PaintOptions { caret_visible: false, scrollbars: false, ..Default::default() };
+            let (list, size) = l.paint_whole(doc, &s.styles.borrow(), &paint);
+            let (x, y) = doc.document_element().map_or((0.0, 0.0), |r| l.scroll_offset(doc, r));
+            let mut links = Vec::new();
+            for a in doc.get_elements_by_tag_name(doc.root(), "a") {
+                let Some(url) = doc.attr(a, "href").map(|h| s.resolve_url(h)).filter(|u| u.starts_with("http") || u.starts_with("mailto:")) else { continue };
+                links.extend(l.client_rects(doc, a).into_iter().map(|r| (r.translate(x, y), url.clone())));
+            }
+            nw_gfx::to_pdf(&list, size, &links, &options)
+        });
+        self.task(|ctx, _| {
+            let window = ctx.global();
+            fire(ctx, &window, "Event", "afterprint", EventInit::default(), &[]);
+        });
+        pdf
+    }
     /// Adds a style sheet that no element owns.
-    pub fn insert_css(&mut self, css: &str) {
+    pub fn insert_css(&mut self, css: &str) -> nw_dom::SheetId {
         let sheet = nw_dom::stylesheet::StyleSheet::parse(css, nw_dom::stylesheet::Origin::Author);
-        self.s.styles.borrow_mut().add_sheet(sheet);
+        let id = self.s.styles.borrow_mut().add_sheet(sheet);
+        self.s.restyle_soon();
+        id
+    }
+    pub fn remove_css(&mut self, id: nw_dom::SheetId) {
+        self.s.styles.borrow_mut().remove_sheet(id);
         self.s.restyle_soon();
     }
     /// The page's JS context. Calls into it belong in [`Page::enter`]. It is replaced by every

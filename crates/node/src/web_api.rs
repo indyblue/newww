@@ -319,6 +319,9 @@ pub fn install(ctx: &mut Context) {
         }
     }
     lazy_property(ctx, &g, "console", "internal/console", true);
+    if cfg!(feature = "wasm") {
+        lazy_property(ctx, &g, "WebAssembly", "internal/wasm", true);
+    }
     ctx.methods(&g, &[
         ("setTimeout", 2, |ctx, _, args| set_timer(ctx, args, false)),
         ("setInterval", 2, |ctx, _, args| set_timer(ctx, args, true)),

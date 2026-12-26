@@ -134,6 +134,9 @@ impl Layout for PageLayout {
     fn paint(&self, doc: &Document, styles: &StyleEngine, options: &PaintOptions) -> DisplayList {
         self.engine.paint(doc, styles, &*self.resources, options)
     }
+    fn paint_whole(&self, doc: &Document, styles: &StyleEngine, options: &PaintOptions) -> (DisplayList, (f32, f32)) {
+        self.engine.paint_whole(doc, styles, &*self.resources, options)
+    }
     fn hit_test(&self, doc: &Document, styles: &StyleEngine, x: f32, y: f32) -> Option<Hit> {
         let h = self.engine.hit_test(doc, styles, x, y)?;
         let scrollbar = h.scrollbar.map(|b| Scrollbar { vertical: b.vertical, at: b.at, thumb: b.thumb, track: b.track });

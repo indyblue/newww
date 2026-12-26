@@ -136,6 +136,18 @@ test('upgrade and CONNECT', () => {
     assert.equal(head + await text(s), 'to example.org:80');
   }, server);
 });
+test('an unread request ends after its answer', () => {
+  const log = [];
+  return serve((req, res) => {
+    req.on('end', () => log.push('end')).on('close', () => log.push('close'));
+    setTimeout(() => { log.push('answer'); res.end('x'); }, 20);
+  }, async (base) => {
+    await (await fetch(base)).text();
+    while (log.length < 3) await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(log, ['answer', 'end', 'close']);
+  });
+});
+
 test('fetch', () => serve(async (req, res) => {
   if (req.url === '/gzip') { res.setHeader('content-encoding', 'gzip'); res.end(zlib.gzipSync('packed')); return; }
   if (req.url === '/redirect') { res.writeHead(302, { location: '/echo' }); res.end(); return; }

@@ -16,7 +16,7 @@ struct Driver {
 }
 
 #[derive(Default)]
-struct TestShell(RefCell<String>);
+struct TestShell(RefCell<Vec<(String, Vec<u8>)>>);
 impl Shell for TestShell {
     fn confirm(&self, text: &str) -> bool {
         text == "yes?"
@@ -24,11 +24,14 @@ impl Shell for TestShell {
     fn prompt(&self, _: &str, default: &str) -> Option<String> {
         Some(format!("{default}!"))
     }
-    fn clipboard_read(&self) -> String {
-        self.0.borrow().clone()
+    fn clipboard_formats(&self) -> Vec<String> {
+        self.0.borrow().iter().map(|c| c.0.clone()).collect()
     }
-    fn clipboard_write(&self, text: &str) {
-        *self.0.borrow_mut() = text.to_owned();
+    fn clipboard_get(&self, mime: &str) -> Option<Vec<u8>> {
+        self.0.borrow().iter().find(|c| c.0 == mime).map(|c| c.1.clone())
+    }
+    fn clipboard_set(&self, contents: Vec<(String, Vec<u8>)>) {
+        *self.0.borrow_mut() = contents;
     }
 }
 
