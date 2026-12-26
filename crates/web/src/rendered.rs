@@ -15,10 +15,9 @@ pub fn text(s: &Shared, id: NodeId, part: Option<(Point, Point)>) -> String {
         return doc.text_content(id);
     }
     let mut w = Writer { doc: &doc, styles: &styles, part, out: String::new(), breaks: 0, skips_space: true, ends_in_space: false };
-    if doc.element(id).is_some_and(|e| is_replaced(e.local_name())) {
-        return doc.text_content(id);
+    if !doc.element(id).is_some_and(|e| is_replaced(e.local_name())) {
+        w.children(id);
     }
-    w.children(id);
     w.break_lines(0);
     w.out
 }
@@ -95,7 +94,11 @@ impl Writer<'_> {
     }
     fn children(&mut self, parent: NodeId) {
         let styles = self.styles;
+        let is_closed = self.doc.element(parent).is_some_and(|e| e.is("details") && !e.has_attr("open"));
         for id in self.doc.children(parent) {
+            if is_closed && !self.doc.element(id).is_some_and(|e| e.is("summary")) {
+                continue;
+            }
             let clipped = self.part.map(|(a, b)| crate::range::clip(self.doc, id, a, b));
             if clipped == Some(None) {
                 continue;
@@ -107,6 +110,9 @@ impl Writer<'_> {
                     }
                 }
                 NodeKind::Element(e) => {
+                    if e.is_svg() && matches!(&**e.local_name(), "defs" | "pattern" | "mask" | "clipPath" | "marker" | "symbol" | "title" | "desc" | "stop") {
+                        continue;
+                    }
                     if let Some(style) = styles.style_of(id).filter(|s| !s.layout.display.is_none()) {
                         self.element(id, e.local_name(), style);
                     }

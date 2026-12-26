@@ -2,7 +2,7 @@
 
 use crate::bind::*;
 use crate::shared::*;
-use nw_dom::{ElementState, NodeId, QualName};
+use nw_dom::{Document, ElementState, NodeId, NodeKind, QualName};
 use nw_js::{Args, Context, JsResult, K, Object, Value};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -97,6 +97,10 @@ fn callback(ctx: &mut Context, f: &Option<Object>, this: &Object, args: &[Value]
     }
 }
 
+/// Whether a node is in some document, not only that of the page.
+fn in_document(doc: &Document, id: NodeId) -> bool {
+    doc.composed_ancestors(id).last().is_some_and(|n| matches!(doc.node(n).kind, NodeKind::Document))
+}
 impl Shared {
     /// Creates an element, running its class constructor if it is a custom one. `is` names a class for an ordinary tag.
     pub fn create_element(self: &Rc<Self>, ctx: &mut Context, name: QualName, is: Option<&str>) -> Object {
@@ -173,7 +177,7 @@ impl Shared {
     pub fn inserted(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
         let all: Vec<_> = {
             let doc = self.doc();
-            let roots = nodes.iter().copied().filter(|&n| doc.is_connected(n));
+            let roots = nodes.iter().copied().filter(|&n| doc.is_connected(n) || !self.custom.is_empty() && in_document(&doc, n));
             roots.flat_map(|root| std::iter::once(root).chain(doc.composed_descendants(root))).collect()
         };
         self.elements_inserted(ctx, &all, true);
@@ -186,7 +190,8 @@ impl Shared {
             let doc = self.doc();
             let custom = !self.custom.is_empty();
             for (id, e) in nodes.iter().filter_map(|&n| Some((n, doc.element(n)?))) {
-                if scripts && e.is("script") || ["img", "link", "style", "iframe", "audio", "video", "source"].iter().any(|t| e.is(t)) {
+                let is_resource = scripts && e.is("script") || ["img", "link", "style", "iframe", "audio", "video", "source"].iter().any(|t| e.is(t));
+                if is_resource && doc.is_connected(id) {
                     resources.push(id);
                 }
                 if custom && (e.local_name().contains('-') || e.has_attr("is")) {
@@ -198,11 +203,12 @@ impl Shared {
             self.resource_inserted(ctx, id);
         }
         // A script may have taken some away.
-        customs.retain(|&id| self.doc().get(id).is_some_and(|_| self.doc().is_connected(id)));
+        customs.retain(|&id| self.doc().get(id).is_some_and(|_| in_document(&self.doc(), id)));
         for id in customs {
             match self.custom_of(id) {
                 Some((o, def)) => self.connected(ctx, &o, &def),
-                None => self.upgrade(ctx, id),
+                None if self.doc().is_connected(id) => self.upgrade(ctx, id),
+                None => {}
             }
             crate::shadow::update_form_state(ctx, self, id);
         }
