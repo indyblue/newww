@@ -106,6 +106,10 @@ impl Resources {
     fn absolute(&self, url: &str) -> Option<String> {
         Url::parse(url, self.base.borrow().as_ref()).map(|u| u.href())
     }
+    /// Whether pictures are on their way, also those of style sheets.
+    pub fn is_loading(&self) -> bool {
+        self.images.borrow().values().any(|p| matches!(p, Picture::Loading))
+    }
     pub fn is_ready(&self, url: &str) -> bool {
         matches!(self.images.borrow().get(url), Some(Picture::Ready(_)))
     }

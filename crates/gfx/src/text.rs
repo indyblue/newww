@@ -182,16 +182,16 @@ fn joins(c: char) -> bool {
     matches!(c, '\u{600}'..='\u{8ff}' | '\u{200c}' | '\u{200d}')
 }
 
-/// Shapes `text[range]` in one direction. Runs come back in logical order.
-pub fn shape(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, rtl: bool, ligatures: bool) -> Vec<ShapedRun> {
+/// Shapes `text[range]` in one direction. Letters may join with others in `around`. Runs come back in logical order.
+pub fn shape(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, around: Range<usize>, rtl: bool, ligatures: bool) -> Vec<ShapedRun> {
     let part = &text[range.clone()];
-    if part.len() > CACHED_LEN || text[..range.start].ends_with(joins) || text[range.end..].starts_with(joins) {
-        return shape_new(ctx, set, text, range, rtl, ligatures);
+    if part.len() > CACHED_LEN || text[around.start..range.start].ends_with(joins) || text[range.end..around.end].starts_with(joins) {
+        return shape_new(ctx, set, text, range, around, rtl, ligatures);
     }
     let key = (set.id, rtl, ligatures);
     let known = CACHE.with_borrow(|c| c.map.get(&key)?.get(part).cloned());
     let mut runs = known.unwrap_or_else(|| {
-        let runs = shape_new(ctx, set, part, 0..part.len(), rtl, ligatures);
+        let runs = shape_new(ctx, set, part, 0..part.len(), 0..part.len(), rtl, ligatures);
         CACHE.with_borrow_mut(|c| {
             if c.len >= CACHED {
                 *c = Cache::default();
@@ -208,7 +208,7 @@ pub fn shape(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, 
     runs
 }
 
-fn shape_new(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, rtl: bool, ligatures: bool) -> Vec<ShapedRun> {
+fn shape_new(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, around: Range<usize>, rtl: bool, ligatures: bool) -> Vec<ShapedRun> {
     let size = set.desc.size;
     let mut features: Vec<Feature> = Vec::new();
     if !ligatures {
@@ -228,8 +228,8 @@ fn shape_new(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, 
             for (i, c) in text[it.range.clone()].char_indices() {
                 buf.push(c as u32, (it.range.start + i) as u32);
             }
-            buf.set_pre_context(&text[..it.range.start]);
-            buf.set_post_context(&text[it.range.end..]);
+            buf.set_pre_context(&text[around.start..it.range.start]);
+            buf.set_post_context(&text[it.range.end..around.end]);
             buf.set_direction(direction);
             buf.set_script(script);
             buf.set_language(lang.clone());
@@ -268,7 +268,7 @@ pub fn shape_line(ctx: &FontContext, set: &FontSet, text: &str, rtl: Option<bool
     let mut out = Vec::new();
     for r in runs {
         let rtl = levels[r.start].is_rtl();
-        let mut shaped = shape(ctx, set, text, r, rtl, true);
+        let mut shaped = shape(ctx, set, text, r, 0..text.len(), rtl, true);
         if rtl {
             shaped.reverse();
         }

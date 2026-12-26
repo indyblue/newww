@@ -280,7 +280,7 @@ impl LayoutEngine {
     pub fn fonts_for(&self, style: &nw_dom::ComputedStyle, text: &str) -> Vec<(std::sync::Arc<nw_gfx::Font>, usize)> {
         let set = self.fonts.resolve(&crate::convert::font_desc(&style.font, ""));
         let mut out: Vec<(std::sync::Arc<nw_gfx::Font>, usize)> = Vec::new();
-        for run in nw_gfx::shape(&self.fonts, &set, text, 0..text.len(), false, true) {
+        for run in nw_gfx::shape(&self.fonts, &set, text, 0..text.len(), 0..text.len(), false, true) {
             match out.iter_mut().find(|f| f.0.id == run.font.id) {
                 Some(f) => f.1 += run.glyphs.len(),
                 None => out.push((run.font, run.glyphs.len())),

@@ -653,6 +653,10 @@ impl Page {
     pub fn take_events(&mut self) -> Vec<Event> {
         self.hooks.events.take()
     }
+    /// Whether pictures that were painted or asked for are on their way.
+    pub fn loads_pictures(&self) -> bool {
+        self.s.resources.is_loading()
+    }
     /// Whether [`Page::frame`] has anything to do.
     pub fn wants_frame(&self) -> bool {
         self.hooks.frame.get() || self.frames_want_frame()

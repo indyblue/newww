@@ -511,6 +511,9 @@ impl Layouter<'_> {
             }
         }
 
+        // Letters do not join across the edges of inline boxes that have a width.
+        let edges = items.iter().filter(|i| levels.is_some() && matches!(i.kind, ItemKind::Open | ItemKind::Close));
+        let edges: Vec<usize> = edges.filter(|i| self.edge_width(boxes[i.bx as usize], i.kind == ItemKind::Open, None) != 0.0).map(|i| i.start as usize).collect();
         // Shape each text item, split where the direction changes.
         let mut adv = vec![0f32; text.len() + 1];
         let mut runs: Vec<ShapedRun> = Vec::new();
@@ -519,6 +522,7 @@ impl Layouter<'_> {
             let set = fonts[it.bx as usize].as_ref().unwrap();
             let (ls, ws) = (style.font.letter_spacing, style.font.word_spacing);
             let (mut s, end) = (it.start as usize, it.end as usize);
+            let around = edges.iter().rfind(|e| **e <= s).map_or(0, |e| *e)..edges.iter().find(|e| **e >= end).map_or(text.len(), |e| *e);
             while s < end {
                 let (e, r) = match &levels {
                     None => (end, false),
@@ -528,7 +532,7 @@ impl Layouter<'_> {
                         (e, lv.is_rtl())
                     }
                 };
-                for mut run in nw_gfx::shape(self.fonts, set, &text, s..e, r, ls == 0.0) {
+                for mut run in nw_gfx::shape(self.fonts, set, &text, s..e, around.clone(), r, ls == 0.0) {
                     if ls != 0.0 || ws != 0.0 {
                         let n = run.glyphs.len();
                         for i in 0..n {

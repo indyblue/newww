@@ -193,12 +193,17 @@ impl Browser {
     }
 
     fn picture(&self, url: &str) -> Result<(Page, Rc<Canvas>), String> {
-        let (mut page, finished, errors) = self.open(url, |p| p.eval(READY).is_ok_and(|v| v.truthy()));
+        let mut canvas = Canvas::new(SIZE.0, SIZE.1);
+        let (page, finished, errors) = self.open(url, |p| {
+            // Painting finds out which pictures the style needs.
+            p.eval(READY).is_ok_and(|v| v.truthy()) && {
+                p.frame(&mut canvas, true);
+                !p.loads_pictures()
+            }
+        });
         if !finished {
             return Err(format!("not ready: {url}\n{errors}"));
         }
-        let mut canvas = Canvas::new(SIZE.0, SIZE.1);
-        page.frame(&mut canvas, true);
         Ok((page, Rc::new(canvas)))
     }
 
