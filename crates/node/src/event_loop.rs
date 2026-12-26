@@ -126,7 +126,7 @@ impl Pending {
         self.0.set(new);
         if refed { l.add_ref() } else { l.drop_ref() }
     }
-    fn finish(&self, l: &EventLoop) {
+    pub(crate) fn finish(&self, l: &EventLoop) {
         if self.0.replace(PendingState::Finished) == PendingState::Refed {
             l.drop_ref();
         }

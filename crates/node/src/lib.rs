@@ -10,8 +10,10 @@ pub mod event_loop;
 pub mod events;
 mod fetch;
 mod fs;
+mod http;
 pub mod http_client;
 pub mod modules;
+mod net;
 pub mod npm;
 mod os;
 mod pipe;
@@ -37,8 +39,10 @@ fn native_init(name: &str) -> Option<builtin::NativeInit> {
         "events" => web_api::events_native,
         "fetch" => fetch::native,
         "fs" => fs::native,
+        "http" => http::native,
         "inspect" => web_api::inspect_native,
         "modules" => modules::native,
+        "net" => net::native,
         "os" => os::native,
         "pipe" => pipe::native,
         "process" => process::native,
