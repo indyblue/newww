@@ -1,12 +1,14 @@
 //! SVG: a small element tree, built from `.svg` files here or from a DOM elsewhere, and its
 //! translation into display list commands.
 
+use crate::blur::Filter;
 use crate::canvas::path_contains;
 use crate::display::{ClipShape, Cmd, DisplayList, Layer};
 use crate::font::{FontContext, FontDesc, FontStyle};
 use crate::geom::{Affine, Color, RRect, Radii, Rect, pt};
 use crate::paint::{Brush, Extend, Gradient, GradientKind, Stop};
 use crate::raster::FillRule;
+use crate::svgfilter::FilterGraph;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -53,6 +55,10 @@ pub struct SvgStyle {
     pub transform: Affine,
     pub clip_path: String,
     pub mask: String,
+    /// The id of a `<filter>`
+    pub filter: String,
+    /// Other CSS filters, which come first
+    pub filters: Vec<Filter>,
     pub stop_color: SvgPaint,
     pub stop_opacity: f32,
     pub non_scaling: bool,
@@ -85,6 +91,8 @@ impl Default for SvgStyle {
             transform: Affine::IDENTITY,
             clip_path: String::new(),
             mask: String::new(),
+            filter: String::new(),
+            filters: Vec::new(),
             stop_color: SvgPaint::Color(Color::BLACK),
             stop_opacity: 1.0,
             non_scaling: false,
@@ -102,6 +110,8 @@ impl SvgStyle {
             transform: d.transform,
             clip_path: d.clip_path,
             mask: d.mask,
+            filter: d.filter,
+            filters: d.filters,
             stop_color: d.stop_color,
             stop_opacity: d.stop_opacity,
             non_scaling: d.non_scaling,
@@ -155,6 +165,7 @@ impl SvgStyle {
             "transform" => self.transform = parse_transform(v),
             "clip-path" => self.clip_path = url_id(v).unwrap_or_default(),
             "mask" => self.mask = url_id(v).unwrap_or_default(),
+            "filter" => self.filter = url_id(v).unwrap_or_default(),
             "marker-start" => self.markers[0] = url_id(v).unwrap_or_default(),
             "marker-mid" => self.markers[1] = url_id(v).unwrap_or_default(),
             "marker-end" => self.markers[2] = url_id(v).unwrap_or_default(),
@@ -818,7 +829,7 @@ impl Svg {
     pub fn clip_path(&self, (w, h): (f32, f32), fonts: &FontContext) -> Option<(Arc<Path>, FillRule)> {
         let mut list = DisplayList::default();
         let d = Drawer::new(self.ids(), &mut list, fonts, (w, h), 0);
-        d.clip(&self.root, || Some(Rect { x: 0.0, y: 0.0, w, h }), false)
+        d.clip(&self.root, Some(Rect { x: 0.0, y: 0.0, w, h }))
     }
 
     fn ids(&self) -> HashMap<&str, &SvgNode> {
@@ -981,16 +992,30 @@ impl<'a, 'l> Drawer<'a, 'l> {
             self.list.push(Cmd::PushTransform(s.transform));
             pops.push(Cmd::PopTransform);
         }
-        for (id, is_mask) in [(&s.clip_path, false), (&s.mask, true)] {
-            if let Some(c) = self.ids.get(id.as_str()).copied()
-                && let Some((p, rule)) = self.clip(c, || self.shape(n, s.font.size).map(|p| bounds(&p)), is_mask)
-            {
-                self.list.push(Cmd::PushClip(ClipShape::Path(p, rule)));
+        let find = |d: &Self, id: &str| d.ids.get(id).copied();
+        let target = self.shape(n, s.font.size).map(|p| bounds(&p));
+        if let Some(c) = find(self, &s.clip_path)
+            && let Some((p, rule)) = self.clip(c, target)
+        {
+            self.list.push(Cmd::PushClip(ClipShape::Path(p, rule)));
+            pops.push(Cmd::PopClip);
+        }
+        let mask = find(self, &s.mask).filter(|m| m.tag == "mask");
+        if s.opacity < 1.0 || mask.is_some() {
+            self.list.push(Cmd::PushLayer(Box::new(Layer { opacity: s.opacity, ..Layer::default() })));
+            pops.push(Cmd::PopLayer);
+        }
+        let masked = pops.len();
+        let mut filters = s.filters.clone();
+        if let Some(f) = find(self, &s.filter).filter(|f| f.tag == "filter") {
+            filters.push(Filter::Graph(Arc::new(FilterGraph::parse(f))));
+            if target.is_some() || f.attr("filterUnits") == Some("userSpaceOnUse") {
+                self.list.push(Cmd::PushClip(ClipShape::Rect(FilterGraph::region(f, target.unwrap_or_default()))));
                 pops.push(Cmd::PopClip);
             }
         }
-        if s.opacity < 1.0 {
-            self.list.push(Cmd::PushLayer(Box::new(Layer { opacity: s.opacity, ..Layer::default() })));
+        if !filters.is_empty() {
+            self.list.push(Cmd::PushLayer(Box::new(Layer { filters, ..Layer::default() })));
             pops.push(Cmd::PopLayer);
         }
         let body = self.list.cmds.len();
@@ -998,6 +1023,10 @@ impl<'a, 'l> Drawer<'a, 'l> {
         if self.list.cmds.len() == body {
             self.list.cmds.truncate(start);
         } else {
+            if let Some(m) = mask {
+                pops.drain(masked..).rev().for_each(|c| self.list.push(c));
+                self.mask(m, target);
+            }
             pops.into_iter().rev().for_each(|c| self.list.push(c));
         }
         self.depth -= 1;
@@ -1007,7 +1036,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
         self.within(s.transform, |d| {
             let clips = d.clips.len();
             if let Some(c) = d.ids.get(s.clip_path.as_str()).copied()
-                && let Some((p, rule)) = d.clip(c, || d.shape(n, s.font.size).map(|p| bounds(&p)), false)
+                && let Some((p, rule)) = d.clip(c, d.shape(n, s.font.size).map(|p| bounds(&p)))
             {
                 d.clips.push((d.ctm, p, rule));
             }
@@ -1285,14 +1314,41 @@ impl<'a, 'l> Drawer<'a, 'l> {
     }
 
     /// Outline of a `<clipPath>`. Masks are approximated by the outline of their light shapes.
-    fn clip(&self, c: &SvgNode, target: impl Fn() -> Option<Rect>, mask: bool) -> Option<(Arc<Path>, FillRule)> {
+    /// Keeps of the layer below what a mask lets through.
+    fn mask(&mut self, m: &'a SvgNode, target: Option<Rect>) {
+        let alpha = crate::svgfilter::attr(m, "mask-type") == Some("alpha");
+        let filters = if alpha { vec![] } else { vec![Filter::Luminance] };
+        self.list.push(Cmd::PushLayer(Box::new(Layer { blend: crate::BlendMode::DestinationIn, filters, ..Layer::default() })));
+        let relative = |k: &str, or: &str| m.attr(k).unwrap_or(or) == "objectBoundingBox";
+        let region = m.attr("x").is_some() || m.attr("width").is_some();
+        let clip = region.then(|| if relative("maskUnits", "objectBoundingBox") { target.map(|t| (t, 1.0)) } else { Some((Rect::default(), 0.0)) }).flatten();
+        if let Some((t, k)) = clip {
+            let at = |name: &str, or: f32, origin: f32, size: f32| {
+                let v = m.attr(name).and_then(|v| length(v, if k > 0.0 { 1.0 } else { size }, 16.0)).unwrap_or(or);
+                if k > 0.0 { origin + v * size } else { v }
+            };
+            let r = Rect { x: at("x", -0.1, t.x, t.w), y: at("y", -0.1, t.y, t.h), w: at("width", 1.2, 0.0, t.w), h: at("height", 1.2, 0.0, t.h) };
+            self.list.push(Cmd::PushClip(ClipShape::Rect(r)));
+        }
+        let units = target.filter(|_| relative("maskContentUnits", "")).map(|r| Affine { a: r.w, b: 0.0, c: 0.0, d: r.h, e: r.x, f: r.y });
+        self.within(units.unwrap_or(Affine::IDENTITY), |d| {
+            for k in &m.children {
+                d.node(k, &SvgStyle::default(), true);
+            }
+        });
+        if clip.is_some() {
+            self.list.push(Cmd::PopClip);
+        }
+        self.list.push(Cmd::PopLayer);
+    }
+
+    fn clip(&self, c: &SvgNode, target: Option<Rect>) -> Option<(Arc<Path>, FillRule)> {
         let base = SvgStyle::default();
         let mut b = PathBuilder::new();
         let mut rule = FillRule::NonZero;
         let mut m = Affine::IDENTITY;
-        let units = c.attr(if mask { "maskContentUnits" } else { "clipPathUnits" });
-        if units == Some("objectBoundingBox") {
-            let r = target()?;
+        if c.attr("clipPathUnits") == Some("objectBoundingBox") {
+            let r = target?;
             m = Affine { a: r.w, b: 0.0, c: 0.0, d: r.h, e: r.x, f: r.y };
         }
         m = m.then(&c.attr("transform").map_or(Affine::IDENTITY, parse_transform));
@@ -1311,11 +1367,8 @@ impl<'a, 'l> Drawer<'a, 'l> {
                     }
                 }
                 _ => {
-                    if mask && matches!(st.fill, SvgPaint::None) || mask && matches!(st.fill, SvgPaint::Color(c) if c.luminance() < 0.5) {
-                        continue;
-                    }
                     if let Some(p) = self.shape(n, 16.0) {
-                        if st.clip_rule == FillRule::EvenOdd || mask && st.fill_rule == FillRule::EvenOdd {
+                        if st.clip_rule == FillRule::EvenOdd {
                             rule = FillRule::EvenOdd;
                         }
                         if let Some(p) = (*p).clone().transform(to_transform(&m)) {
@@ -1327,8 +1380,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
         }
         match b.finish() {
             Some(p) => Some((Arc::new(p), rule)),
-            // An empty clip hides everything; an unsupported mask should not.
-            None if mask => None,
+            // An empty clip hides everything.
             None => {
                 let mut b = PathBuilder::new();
                 b.move_to(-1e6, -1e6);
@@ -1673,6 +1725,33 @@ mod tests {
         assert_eq!((c.pixel(2, 5).a, c.pixel(7, 9)), (0, Color::rgb(0, 255, 0)));
     }
 
+    fn colors(svg: &str, at: &[(u32, u32)]) -> Vec<[u8; 4]> {
+        let svg = Svg::parse(svg.as_bytes()).unwrap();
+        let mut list = DisplayList::new();
+        svg.draw(&mut list, Rect { x: 0.0, y: 0.0, w: 40.0, h: 40.0 }, &SvgStyle::default(), &FontContext::empty());
+        let mut c = crate::Canvas::new(40, 40);
+        crate::render(&list, &mut c, 1.0, None);
+        at.iter().map(|(x, y)| crate::pixel::unpremul(c.data[(y * 40 + x) as usize])).collect()
+    }
+    #[test]
+    fn masks_and_filters() {
+        let svg = |defs: &str, body: &str| format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'><defs>{defs}</defs>{body}</svg>");
+        // Half gray lets half through, black nothing; only the opacity counts for the other kind.
+        let mask = "<mask id='m' ATTR maskUnits='userSpaceOnUse' x='0' y='0' width='40' height='30'><rect width='40' height='40' fill='#fff'/><rect width='20' height='20' fill='#000'/></mask>";
+        let body = "<g mask='url(#m)'><rect width='40' height='40' fill='red'/></g>";
+        let at = [(10, 10), (30, 10), (30, 35)];
+        assert_eq!(colors(&svg(&mask.replace("ATTR", ""), body), &at).iter().map(|c| c[3]).collect::<Vec<_>>(), [0, 255, 0]);
+        assert_eq!(colors(&svg(&mask.replace("ATTR", "style='mask-type:alpha'"), body), &at).iter().map(|c| c[3]).collect::<Vec<_>>(), [255, 255, 0]);
+        // A shadow as drawing programs write it
+        let shadow = "<filter id='f' x='0' y='0' width='40' height='40' filterUnits='userSpaceOnUse' color-interpolation-filters='sRGB'><feFlood flood-opacity='0' result='bg'/>
+            <feColorMatrix in='SourceAlpha' values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 127 0' result='hard'/><feOffset dy='20'/><feComposite in2='hard' operator='out'/>
+            <feColorMatrix values='0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 1 0'/><feBlend in2='bg' result='shadow'/><feBlend in='SourceGraphic' in2='shadow'/></filter>";
+        let c = colors(&svg(shadow, "<g filter='url(#f)'><rect width='40' height='10' fill='red'/></g>"), &[(20, 5), (20, 15), (20, 25)]);
+        assert_eq!(c, [[255, 0, 0, 255], [0, 0, 0, 0], [0, 0, 255, 255]]);
+        let blur = "<filter id='f'><feGaussianBlur stdDeviation='3'/></filter>";
+        let c = colors(&svg(blur, "<rect x='10' y='10' width='20' height='20' filter='url(#f)'/>"), &[(20, 20), (10, 20), (6, 20)]);
+        assert!(c[0][3] > 250 && c[1][3].abs_diff(140) < 20 && c[2][3] == 0, "{c:?}");
+    }
     #[test]
     fn sprites() {
         let src = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><style>svg>[id]{display:none}svg > [id]:target, g .x{display:inline}</style>

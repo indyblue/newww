@@ -444,8 +444,11 @@ impl<'a> Painter<'a> {
         let b = &self.t[id];
         let e = &b.style.effects;
         let blend = blend_mode(e.mix_blend_mode);
-        let filters = self.filters(&b.style, &e.filter);
-        let backdrop = self.filters(&b.style, &e.backdrop_filter);
+        let by_id = |u: &str| {
+            let n = self.doc.get_element_by_id(u).filter(|&n| self.doc.element(n).is_some_and(|e| e.is_svg() && e.local_name() == "filter"))?;
+            Some(gfx::Filter::Graph(Arc::new(gfx::svgfilter::FilterGraph::parse(&crate::svgdom::plain(self.doc, n)))))
+        };
+        let (filters, backdrop) = (filters(&b.style, &e.filter, by_id), filters(&b.style, &e.backdrop_filter, by_id));
         let r = self.rect(id);
         let mask = if e.mask_layers().next().is_some() { self.mask(&b.style, &Frame::of(b, r)) } else { vec![] };
         // An isolated group only matters to blend modes inside it.
@@ -456,28 +459,6 @@ impl<'a> Painter<'a> {
         }
         // A box without descendants to overlap could skip the group, but text over background is common.
         Some(gfx::Layer { opacity: e.opacity, blend, filters, backdrop, backdrop_shape: rounded(&b.style, r), mask })
-    }
-
-    fn filters(&self, style: &ComputedStyle, f: &[FilterOp]) -> Vec<gfx::Filter> {
-        use gfx::Filter as F;
-        f.iter()
-            .filter_map(|f| {
-                Some(match f {
-                    FilterOp::Blur(r) if *r <= 0.0 => return None,
-                    FilterOp::Blur(r) => F::Blur(*r),
-                    FilterOp::Brightness(v) => F::Brightness(*v),
-                    FilterOp::Contrast(v) => F::Contrast(*v),
-                    FilterOp::Grayscale(v) => F::Grayscale(*v),
-                    FilterOp::HueRotate(d) => F::HueRotate(d.to_radians()),
-                    FilterOp::Invert(v) => F::Invert(*v),
-                    FilterOp::Opacity(v) => F::Opacity(*v),
-                    FilterOp::Saturate(v) => F::Saturate(*v),
-                    FilterOp::Sepia(v) => F::Sepia(*v),
-                    FilterOp::DropShadow(s) => F::DropShadow { dx: s.x, dy: s.y, sigma: s.blur, color: convert::color(style, s.color) },
-                    FilterOp::Url(_) => return None,
-                })
-            })
-            .collect()
     }
 
     /// Children that take part in the parent's phases instead of being painted as a unit.
@@ -1516,6 +1497,29 @@ impl<'a> Painter<'a> {
 /// The DOM node that positions inside a text box refer to.
 pub(crate) fn text_node(b: &LBox) -> Option<NodeId> {
     matches!(b.part, Part::Main | Part::Value).then_some(b.node)
+}
+
+/// `find` looks for `url(#…)`.
+pub(crate) fn filters(style: &ComputedStyle, f: &[FilterOp], find: impl Fn(&str) -> Option<gfx::Filter>) -> Vec<gfx::Filter> {
+    use gfx::Filter as F;
+    f.iter()
+        .filter_map(|f| {
+            Some(match f {
+                FilterOp::Blur(r) if *r <= 0.0 => return None,
+                FilterOp::Blur(r) => F::Blur(*r),
+                FilterOp::Brightness(v) => F::Brightness(*v),
+                FilterOp::Contrast(v) => F::Contrast(*v),
+                FilterOp::Grayscale(v) => F::Grayscale(*v),
+                FilterOp::HueRotate(d) => F::HueRotate(d.to_radians()),
+                FilterOp::Invert(v) => F::Invert(*v),
+                FilterOp::Opacity(v) => F::Opacity(*v),
+                FilterOp::Saturate(v) => F::Saturate(*v),
+                FilterOp::Sepia(v) => F::Sepia(*v),
+                FilterOp::DropShadow(s) => F::DropShadow { dx: s.x, dy: s.y, sigma: s.blur, color: convert::color(style, s.color) },
+                FilterOp::Url(u) => find(u.trim_start_matches('#'))?,
+            })
+        })
+        .collect()
 }
 
 fn controls_native(p: &Painter, id: BoxId) -> bool {

@@ -263,6 +263,16 @@ fn clipped_and_isolated() {
 }
 
 #[test]
+fn svg_filters_on_boxes() {
+    let p = Page::new(
+        "<body style='margin:0;background:#fff'><svg width=0 height=0 style='position:absolute'><filter id=f color-interpolation-filters=sRGB><feColorMatrix values='0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 1 0'/></filter></svg>
+        <div style='width:20px;height:20px;background:#f00;filter:url(#f)'></div><svg style='display:block' width=20 height=20><g filter='url(#f)'><rect width=20 height=20 /></g></svg>",
+    );
+    let c = p.draw(&Default::default());
+    assert_eq!([10, 30].map(|y| c.data[y * c.w as usize + 10] & 0xffffff), [0x00ff00; 2]);
+}
+
+#[test]
 fn text_positions() {
     let p = Page::new("<div id=t style='width:200px'>Hello <b>big</b> world, this wraps over lines</div>");
     let e = p.engine.borrow();
