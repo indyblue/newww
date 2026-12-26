@@ -103,30 +103,29 @@ impl Context {
         if regs.len() < code.frame_size as usize {
             regs.resize(code.frame_size as usize, Value::Undefined);
         }
-        let mut state = State::default();
-        self.begin(code, &mut regs, argc, &mut state);
+        let state = self.begin(code, &mut regs, argc);
         regs.truncate(code.frame_size as usize);
         Box::new(Frame { code: code.clone(), regs: regs.into(), state })
     }
     /// Prepares the registers of a new activation, which start with `this`, `new.target` and
     /// `argc` arguments.
     #[inline(always)]
-    fn begin(&mut self, code: &FunctionCode, regs: &mut [Value], argc: usize, state: &mut State) {
-        if code.uses_args {
-            state.args = regs[ARGS..ARGS + argc].to_vec();
-        }
+    fn fill_registers(&mut self, code: &FunctionCode, regs: &mut [Value], argc: usize) {
         let given = ARGS + argc.min(code.nparams as usize);
         let end = (ARGS + argc).max(code.first_temp as usize);
         for r in &mut regs[given..end] {
             r.store(Value::Undefined);
         }
-        if code.uses_this && !code.strict && !regs[0].is_object() {
+        if code.coerces_this && !regs[0].is_object() {
             let this = std::mem::take(&mut regs[0]);
             regs[0] = self.coerce_this(this);
         }
-        if code.ncells > 0 {
-            state.cells = (0..code.ncells).map(|_| VarCell::new(Value::Undefined)).collect();
-        }
+    }
+    fn begin(&mut self, code: &FunctionCode, regs: &mut [Value], argc: usize) -> State {
+        let args = if code.uses_args { regs[ARGS..ARGS + argc].to_vec() } else { Vec::new() };
+        self.fill_registers(code, regs, argc);
+        let cells = (0..code.ncells).map(|_| VarCell::new(Value::Undefined)).collect();
+        State { cells, args, ..State::default() }
     }
     fn coerce_this(&mut self, this: Value) -> Value {
         match this {
@@ -186,52 +185,70 @@ impl Context {
 
     /// Calls a bytecode function whose registers start with `this`, `new.target` and `argc`
     /// arguments. Those are cleared.
-    #[inline]
+    #[inline(always)]
     fn enter(&mut self, o: &Object, c: &Closure, regs: &mut [Value], argc: usize) -> End {
-        let ready = self.check_stack().and_then(|()| self.count_interrupt());
-        if let Err(e) = ready {
-            regs[..ARGS + argc].iter_mut().for_each(Value::release);
-            return self.throw(e);
-        }
         let code = &*c.code;
-        if code.is_generator || code.is_async || regs.len() < code.frame_size as usize || !Rc::ptr_eq(&self.realm, &c.realm) {
-            return self.enter_special(o, c, regs, argc);
+        if !code.is_simple
+            || regs.len() < code.frame_size as usize
+            || self.interrupt_count == 0
+            || self.stack_low()
+            || !Rc::ptr_eq(&self.realm, &c.realm)
+        {
+            return self.enter_other(o, c, regs, argc);
         }
+        self.interrupt_count -= 1;
+        self.fill_registers(code, regs, argc);
         let mut state = State::default();
-        self.begin(code, regs, argc, &mut state);
-        self.activations.push(Activation { code: c.code.clone(), caller_pc: self.pc });
-        let r = self.run_loop(&Callee { func: o, closure: c, code }, regs, &mut state);
-        if let Some(a) = self.activations.pop() {
-            self.pc = a.caller_pc;
-        }
-        regs[..code.first_temp as usize].iter_mut().for_each(Value::release);
+        let r = self.run_frame(o, c, regs, &mut state);
+        // Nothing to drop: simple functions have no cells or saved arguments.
+        std::mem::forget(state);
         r
     }
     /// The rarer cases.
     #[inline(never)]
-    fn enter_special(&mut self, o: &Object, c: &Closure, regs: &mut [Value], argc: usize) -> End {
+    fn enter_other(&mut self, o: &Object, c: &Closure, regs: &mut [Value], argc: usize) -> End {
         if !Rc::ptr_eq(&self.realm, &c.realm) {
-            return self.with_realm(&c.realm, |ctx| ctx.enter_special(o, c, regs, argc));
+            return self.with_realm(&c.realm, |ctx| ctx.enter_other(o, c, regs, argc));
         }
+        let short = regs.len() < c.code.frame_size as usize;
         let given = &mut regs[..ARGS + argc];
+        if let Err(e) = self.check_stack().and_then(|()| self.count_interrupt()) {
+            given.iter_mut().for_each(Value::release);
+            return self.throw(e);
+        }
         if c.code.is_generator || c.code.is_async {
             let args = given[ARGS..].iter_mut().map(std::mem::take).collect();
             let frame = self.new_frame(&c.code, std::mem::take(&mut given[0]), args);
             let r = self.start_suspendable(o, c, frame);
             return self.result(r);
         }
-        self.with_registers(given.len().max(c.code.frame_size as usize), |ctx, regs| {
-            for (to, from) in regs.iter_mut().zip(given) {
-                *to = std::mem::take(from);
-            }
-            ctx.enter(o, c, regs, argc)
-        })
+        if short {
+            return self.with_registers(given.len().max(c.code.frame_size as usize), |ctx, new| {
+                for (to, from) in new.iter_mut().zip(given) {
+                    to.store(std::mem::take(from));
+                }
+                ctx.enter_other(o, c, new, argc)
+            });
+        }
+        let mut state = self.begin(&c.code, regs, argc);
+        self.run_frame(o, c, regs, &mut state)
+    }
+    #[inline(always)]
+    fn run_frame(&mut self, o: &Object, c: &Closure, regs: &mut [Value], state: &mut State) -> End {
+        let code = &*c.code;
+        self.activations.push(Activation { code: c.code.clone(), caller_pc: self.pc });
+        let r = self.run_loop(&Callee { func: o, closure: c, code }, regs, state);
+        if let Some(a) = self.activations.pop() {
+            self.pc = a.caller_pc;
+        }
+        regs[..code.first_temp as usize].iter_mut().for_each(Value::release);
+        r
     }
     /// Calls with arguments that are not in registers yet.
-    fn enter_args(&mut self, o: &Object, c: &Closure, args: &[Value], this: Value) -> JsResult<Value> {
+    fn enter_args(&mut self, o: &Object, c: &Closure, args: &[Value], this: &Value) -> JsResult<Value> {
         self.with_registers(ARGS + args.len().max(c.code.frame_size as usize), |ctx, regs| {
-            regs[0] = this;
-            regs[ARGS..].iter_mut().zip(args).for_each(|(r, a)| *r = a.clone());
+            regs[0].store(this.clone());
+            regs[ARGS..].iter_mut().zip(args).for_each(|(r, a)| r.store(a.clone()));
             let r = ctx.enter(o, c, regs, args.len());
             ctx.finish_call(r)
         })
@@ -298,7 +315,7 @@ impl Context {
         let Value::Object(o) = f else { return Err(self.not_callable(f)) };
         match o.kind() {
             Kind::Function(c) if !c.code.is_class => {
-                self.enter_args(o, c, args, this.clone())
+                self.enter_args(o, c, args, this)
             }
             Kind::Function(c) => self.in_realm(&c.realm, |ctx| Err(ctx.class_call_error(c))),
             Kind::Native(n) => {
@@ -386,7 +403,7 @@ impl Context {
         }
         if c.code.is_derived {
             regs[0] = Value::Uninit;
-            return match self.enter(f, c, regs, argc) {
+            return match self.enter_other(f, c, regs, argc) {
                 End::Return(Value::Uninit) => {
                     let e = self.reference_error(
                         "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",

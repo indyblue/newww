@@ -7,6 +7,7 @@ use crate::convert::Hint;
 use crate::heap::{CellRef, Tracer};
 use crate::interp::{MAX_STRING, Resume};
 use crate::iter::{ArrayIter, IterRecord};
+use crate::ic::Ic;
 use crate::object::*;
 use crate::shape::*;
 use crate::string::JsStr;
@@ -34,6 +35,15 @@ impl Host for ForIn {
     fn clear(&self) {
         drop(self.cur.take());
     }
+}
+
+/// Whether neither `o` nor its prototypes have anything for `for-in`.
+fn nothing_enumerable(o: &Object) -> bool {
+    let d = o.0.d.borrow();
+    !o.has_flag(NAMED_EXOTIC | INDEX_EXOTIC)
+        && matches!(&d.elems, Elems::Dense(v) if v.is_empty())
+        && d.shape.props.iter().flatten().all(|p| p.1 & ENUMERABLE == 0 || !p.0.is_string())
+        && d.proto.as_ref().is_none_or(nothing_enumerable)
 }
 
 fn private_key(name: &Value) -> PropKey {
@@ -144,105 +154,6 @@ impl Context {
 
     // ------------------------------------------------------------ properties
 
-    #[inline]
-    pub(crate) fn ic_get(v: &Value, ic: &Ic) -> Option<Value> {
-        let Value::Object(o) = v else { return None };
-        let d = o.0.d.borrow();
-        if d.shape.id.get() != ic.shape.get() || o.has_flag(NAMED_EXOTIC) {
-            return None;
-        }
-        let slot = ic.slot.get() as usize;
-        let hit = |d: &ObjData| match d.slots.get(slot) {
-            Some(Slot::Value(v)) if !v.is_uninit() => Some(v.clone()),
-            _ => None,
-        };
-        if ic.holder.get() == 0 {
-            return hit(&d);
-        }
-        let p = d.proto.as_ref()?.0.d.borrow();
-        if p.shape.id.get() == ic.holder.get() { hit(&p) } else { None }
-    }
-    #[inline(never)]
-    pub(crate) fn get_field(&mut self, v: &Value, ic: &Ic) -> JsResult<Value> {
-        if let Value::Object(o) = v
-            && !o.has_flag(NAMED_EXOTIC)
-        {
-            let d = o.0.d.borrow();
-            let lookup = |d: &ObjData| {
-                d.shape.find(&ic.atom).map(|i| (i, matches!(&d.slots[i], Slot::Value(v) if !v.is_uninit())))
-            };
-            match (lookup(&d), &d.proto) {
-                (Some((i, true)), _) => {
-                    ic.shape.set(d.shape.id.get());
-                    ic.holder.set(0);
-                    ic.slot.set(i as u32);
-                }
-                (None, Some(p)) if !p.has_flag(NAMED_EXOTIC) => {
-                    let pd = p.0.d.borrow();
-                    if let Some((i, true)) = lookup(&pd) {
-                        ic.shape.set(d.shape.id.get());
-                        ic.holder.set(pd.shape.id.get());
-                        ic.slot.set(i as u32);
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.get_value(v, &PropKey::Atom(ic.atom.clone()))
-    }
-    /// Returns the value back when the cache does not apply.
-    #[inline]
-    pub(crate) fn ic_put(o: &Value, ic: &Ic, v: Value) -> Option<Value> {
-        let Value::Object(o) = o else { return Some(v) };
-        let mut d = o.0.d.borrow_mut();
-        if d.shape.id.get() != ic.shape.get() || o.has_flag(NAMED_EXOTIC) {
-            return Some(v);
-        }
-        match d.slots.get_mut(ic.slot.get() as usize) {
-            Some(Slot::Value(old)) => {
-                let old = std::mem::replace(old, v);
-                drop(d);
-                drop(old);
-                None
-            }
-            _ => Some(v),
-        }
-    }
-    #[inline(never)]
-    pub(crate) fn put_field(&mut self, target: &Value, ic: &Ic, v: Value, strict: bool) -> JsResult<()> {
-        let key = PropKey::Atom(ic.atom.clone());
-        if let Value::Object(o) = target
-            && !o.has_flag(NAMED_EXOTIC | NOT_EXTENSIBLE)
-            && !(o.is_array() && ic.atom.ptr_eq(self.atom(K::length)))
-        {
-            let d = o.0.d.borrow();
-            match d.shape.find(&ic.atom) {
-                Some(i) => {
-                    if d.shape.flags(i) & WRITABLE != 0 && matches!(d.slots[i], Slot::Value(_)) {
-                        ic.shape.set(d.shape.id.get());
-                        ic.slot.set(i as u32);
-                    }
-                }
-                None => {
-                    // A new property, unless a prototype has a say in it.
-                    let mut p = d.proto.clone();
-                    drop(d);
-                    let plain = loop {
-                        let Some(q) = p else { break true };
-                        if q.has_flag(NAMED_EXOTIC) || q.0.d.borrow().shape.find(&ic.atom).is_some() {
-                            break false;
-                        }
-                        p = q.raw_proto();
-                    };
-                    if plain {
-                        o.raw_put(&key, Slot::Value(v), ALL);
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        self.put_value(target, &key, v, strict)
-    }
     /// `target[key] = v` for any value.
     pub(crate) fn put_value(&mut self, target: &Value, key: &PropKey, v: Value, strict: bool) -> JsResult<()> {
         let done = match target {
@@ -612,23 +523,36 @@ impl Context {
             let key = s.keys.borrow().get(i).cloned();
             let Some(key) = key else {
                 let next = self.get_proto(&cur)?;
+                if next.as_ref().is_none_or(nothing_enumerable) {
+                    *s.cur.borrow_mut() = None;
+                    return Ok(None);
+                }
                 let keys = match &next {
                     Some(o) => self.own_keys(o)?,
                     None => Vec::new(),
                 };
                 *s.cur.borrow_mut() = next;
-                *s.keys.borrow_mut() = keys;
+                // Deleted properties were removed from the list.
+                s.seen.borrow_mut().extend(s.keys.replace(keys));
                 s.pos.set(0);
                 continue;
             };
-            s.pos.set(i + 1);
             if key.is_symbol() || s.seen.borrow().contains(&key) {
+                s.pos.set(i + 1);
                 continue;
             }
             // Deleted meanwhile?
-            let Some(p) = self.get_own(&cur, &key)? else { continue };
-            s.seen.borrow_mut().insert(key.clone());
-            if p.enumerable() {
+            let flags = if cur.has_flag(NAMED_EXOTIC | INDEX_EXOTIC) || cur.is_array() {
+                self.get_own(&cur, &key)?.map(|p| p.flags)
+            } else {
+                cur.raw_flags(&key)
+            };
+            let Some(flags) = flags else {
+                s.keys.borrow_mut().remove(i);
+                continue;
+            };
+            s.pos.set(i + 1);
+            if flags & ENUMERABLE != 0 {
                 return Ok(Some(key.to_js_str().into()));
             }
         }

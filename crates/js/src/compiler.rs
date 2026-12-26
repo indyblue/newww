@@ -6,11 +6,12 @@
 
 use crate::atom::Atom;
 use crate::bytecode::*;
+use crate::ic::Ic;
 use crate::lower::target_mut;
 use crate::string::JsStr;
 use crate::value::Value;
 use nw_syntax::ast::*;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -1237,22 +1238,19 @@ impl Compiler<'_> {
             Box::new([]) as Box<[_]>
         };
         let uses_args = out.iter().any(|o| matches!(o, Op::Arguments | Op::MappedArguments | Op::Rest(_)));
-        let uses_this = out.contains(&Op::This);
+        let coerces_this = !f.strict && out.contains(&Op::This);
         let uses_new_target = out.contains(&Op::PushNewTarget);
         let code = FunctionCode {
             uses_args,
-            uses_this,
+            coerces_this,
+            is_simple: !uses_args && ncells == 0 && !f.is_async && !f.is_generator,
             uses_new_target,
             ops: lowered.ops.into(),
             info: lowered.info.into(),
             handlers: lowered.handlers.into(),
             consts: f.consts.into(),
             atoms: f.atoms.into(),
-            ics: f
-                .ics
-                .into_iter()
-                .map(|atom| Ic { atom, shape: Cell::new(0), holder: Cell::new(0), slot: Cell::new(0) })
-                .collect(),
+            ics: f.ics.into_iter().map(Ic::new).collect(),
             children: f.children.into_iter().map(Rc::new).collect(),
             captures: f.ups.iter().map(|u| u.capture).collect(),
             literals: f.literals.into(),

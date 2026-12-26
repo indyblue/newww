@@ -362,8 +362,12 @@ impl Context {
         stack_pointer().saturating_sub(self.stack_limit)
     }
     #[inline]
+    pub(crate) fn stack_low(&self) -> bool {
+        stack_pointer() < self.stack_limit
+    }
+    #[inline]
     pub(crate) fn check_stack(&mut self) -> JsResult<()> {
-        if stack_pointer() < self.stack_limit {
+        if self.stack_low() {
             return Err(self.stack_overflow());
         }
         Ok(())

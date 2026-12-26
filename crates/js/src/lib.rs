@@ -16,6 +16,7 @@ mod eval;
 pub mod function;
 mod generator;
 pub mod heap;
+mod ic;
 mod interp;
 pub mod iter;
 mod lower;

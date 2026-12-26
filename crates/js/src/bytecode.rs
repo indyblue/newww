@@ -2,11 +2,12 @@
 //! instructions; `lower` then turns the common ones into register instructions.
 
 use crate::atom::Atom;
+use crate::ic::Ic;
 use crate::shape::Shape;
 use crate::string::JsStr;
 use crate::value::Value;
 use nw_syntax::ast::Span;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 /// Stack effects are written `[before -> after]`, top of stack last. While compiling, `Bind`
@@ -490,16 +491,6 @@ pub(crate) enum Prim {
 /// First register of the parameters, after `this` and `new.target`.
 pub(crate) const FIRST_PARAM: u32 = 2;
 
-/// Inline cache for one property access site.
-pub(crate) struct Ic {
-    pub atom: Atom,
-    /// Layout of the receiver the cache is valid for; 0 is empty.
-    pub shape: Cell<u64>,
-    /// Layout of the prototype holding the property; 0 when the receiver holds it.
-    pub holder: Cell<u64>,
-    pub slot: Cell<u32>,
-}
-
 /// Where a closure finds a captured variable when it is created.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Capture {
@@ -645,8 +636,10 @@ pub struct FunctionCode {
     pub(crate) length: u32,
     /// Uses `arguments` or a rest parameter.
     pub(crate) uses_args: bool,
-    /// Uses `this`, which sloppy code coerces to an object.
-    pub(crate) uses_this: bool,
+    /// Sloppy code using `this`, which must be an object then.
+    pub(crate) coerces_this: bool,
+    /// Runs to the end in registers alone: no generator, no captured variables, no `arguments`.
+    pub(crate) is_simple: bool,
     pub(crate) uses_new_target: bool,
     pub(crate) strict: bool,
     pub(crate) is_async: bool,
