@@ -440,7 +440,7 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, k: &Key) -> bool {
         "PageDown" => (0..10).fold(caret, |c, _| (line_end(&u, c) + 1).min(u.len())),
         "Backspace" => return delete(ctx, s, id, true, word),
         "Delete" => return delete(ctx, s, id, false, word),
-        "Enter" if multiline => {
+        "Enter" if multiline && !command => {
             edit(ctx, s, id, start, end, "\n", "insertLineBreak");
             return true;
         }
