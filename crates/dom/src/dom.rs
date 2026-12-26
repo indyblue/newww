@@ -1160,9 +1160,9 @@ impl Document {
         }
         let old = self.value(id);
         let form = self.element_mut(id).form.get_or_insert_default();
-        form.dirty = true;
-        if old != value || form.value != value {
-            form.value = value.to_owned();
+        (form.dirty, form.edited) = (true, false);
+        form.value = value.to_owned();
+        if old != value {
             let end = value.encode_utf16().count() as u32;
             (form.selection_start, form.selection_end) = (end, end);
             form.selection_direction = SelectionDirection::None;
@@ -1173,6 +1173,14 @@ impl Document {
             }
             self.mark_boxes_dirty(id);
             self.auto_dir_changed(id);
+        }
+    }
+
+    /// [`Self::set_value`] for what the user typed.
+    pub fn edit_value(&mut self, id: NodeId, value: &str) {
+        self.set_value(id, value);
+        if let Some(f) = &mut self.element_mut(id).form {
+            f.edited = true;
         }
     }
 

@@ -156,6 +156,8 @@ pub struct FormControl {
     pub value: String,
     /// The value no longer follows the `value` attribute / text content.
     pub dirty: bool,
+    /// The user changed it last.
+    pub edited: bool,
     pub selection_start: u32,
     pub selection_end: u32,
     pub selection_direction: SelectionDirection,

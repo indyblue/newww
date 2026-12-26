@@ -561,7 +561,7 @@ document.fonts.ready.then(f => log.push('ready ' + width('a') + ' ' + width('b')
 #[test]
 fn servers_hear_who_asks() {
     let base = serve(&[
-        ("/", "<!DOCTYPE html><iframe src=/inner></iframe><script>window.log = []; const get = (...a) => fetch(...a).then(r => r.text()).then(t => log.push(t));</script>"),
+        ("/?a", "<!DOCTYPE html><iframe src=/inner></iframe><script>window.log = []; const get = (...a) => fetch(...a).then(r => r.text()).then(t => log.push(t));</script>"),
         ("/inner", "<p>frame"),
         ("/quiet", "<meta name=referrer content=no-referrer><script>window.log = []; fetch('/who').then(r => r.text()).then(t => log.push(document.referrer, t))</script>"),
     ]);

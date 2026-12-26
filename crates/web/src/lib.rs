@@ -15,6 +15,7 @@ mod editing;
 mod element;
 mod events;
 mod files;
+mod fields;
 mod find;
 mod fonts;
 mod forms;

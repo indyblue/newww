@@ -252,7 +252,7 @@ fn edit(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, start: u32, end: u32, tex
     let caret = start + utf16_len(&text) as u32;
     remember(s, id, kind, (start, end), &text, || snapshot(s, id));
     let mut doc = s.doc_mut();
-    doc.set_value(id, &value);
+    doc.edit_value(id, &value);
     doc.set_selection(id, caret, caret, SelectionDirection::None);
     drop(doc);
     after_input(ctx, s, id, kind, data);
@@ -329,7 +329,7 @@ fn undo(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, redo: bool) -> bool {
     if let Some(step) = step {
         if s.doc().element(id).is_some_and(is_text_control) {
             let mut doc = s.doc_mut();
-            doc.set_value(id, &step.value);
+            doc.edit_value(id, &step.value);
             doc.set_selection(id, step.selection.0, step.selection.1, step.selection.2);
         } else {
             crate::rich::restore(ctx, s, id, &step);
