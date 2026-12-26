@@ -469,6 +469,40 @@ declare module 'newww' {
     readonly port2: MessagePortMain;
   }
 
+  /** A script of the app in a process of its own, with all of Node. */
+  export class UtilityProcess extends EventEmitter {
+    /** Undefined before `spawn` and after `exit`. */
+    readonly pid: number | undefined;
+    /** With `stdio: 'pipe'`. */
+    readonly stdout: import('stream').Readable | null;
+    readonly stderr: import('stream').Readable | null;
+    postMessage(message: any, transfer?: MessagePortMain[]): void;
+    /** With SIGTERM. */
+    kill(): boolean;
+    on(event: 'spawn', listener: () => void): this;
+    on(event: 'message', listener: (message: any) => void): this;
+    on(event: 'exit', listener: (code: number) => void): this;
+  }
+  export const utilityProcess: {
+    /** After `ready`. The script talks through `process.parentPort`. */
+    fork(
+      modulePath: string,
+      args?: string[],
+      options?: {
+        env?: Record<string, string | undefined>;
+        execArgv?: string[];
+        cwd?: string;
+        stdio?: 'pipe' | 'ignore' | 'inherit' | ('pipe' | 'ignore' | 'inherit')[];
+        serviceName?: string;
+      },
+    ): UtilityProcess;
+  };
+  /** `process.parentPort` in a script of `utilityProcess.fork`. */
+  export interface ParentPort extends EventEmitter {
+    postMessage(message: any, transfer?: MessagePortMain[]): void;
+    on(event: 'message', listener: (event: { data: any; ports: MessagePortMain[] }) => void): this;
+  }
+
   /** Encryption with a key kept by the desktop's keyring (Secret Service). Calls may wait for the user to unlock it. */
   export const safeStorage: {
     /** False before `ready` and where there is no keyring. */

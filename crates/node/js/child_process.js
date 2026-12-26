@@ -30,7 +30,7 @@ function normalize(file, args, options) {
   if (typeof stdio === 'string') stdio = [stdio, stdio, stdio];
   else if (!Array.isArray(stdio)) throw invalidArgValue('stdio', stdio);
   const ipc = stdio.includes('ipc');
-  if (ipc && o.serialization === 'advanced') throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', "serialization: 'advanced' is not supported");
+  if (![undefined, 'json', 'advanced'].includes(o.serialization)) throw invalidArgValue('options.serialization', o.serialization);
   stdio = [0, 1, 2].map((i) => {
     const s = stdio[i];
     if (s == null || s === 'pipe' || s === 'overlapped') return 'pipe';
@@ -53,7 +53,7 @@ class ChildProcess extends EventEmitter {
     this.spawnfile = opt.file;
     this.spawnargs = [opt.argv0 ?? opt.file, ...opt.args];
     let open = 1;
-    const afterMessages = o.ipc ? require('internal/ipc').parent(this, opt.env) : (f) => f();
+    const afterMessages = o.ipc ? require('internal/ipc').parent(this, opt.env, o.serialization === 'advanced') : (f) => f();
     const closed = () => { if (--open === 0) this.emit('close', this.exitCode, this.signalCode); };
     try {
       this._handle = n.spawn(opt, (code, signal) => {
@@ -221,6 +221,8 @@ function fork(file, args, options) {
   if (typeof stdio === 'string') stdio = [stdio, stdio, stdio, 'ipc'];
   else if (!stdio.includes('ipc')) throw codedError(Error, 'ERR_CHILD_PROCESS_IPC_REQUIRED', "Forked processes must have an IPC channel, missing value 'ipc' in options.stdio");
   if (file instanceof URL) file = require('url').fileURLToPath(file);
+  // In an app our own program would start the app again.
+  if (process.versions.electron) o.env = { ...(o.env ?? process.env), ELECTRON_RUN_AS_NODE: '1' };
   return spawn(o.execPath ?? process.execPath, [...(o.execArgv ?? process.execArgv), String(file), ...(args ?? [])], { ...o, shell: false, stdio });
 }
 module.exports = { ChildProcess, spawn, exec, execFile, spawnSync, execSync, execFileSync, fork, _forkChild() {} };

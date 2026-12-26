@@ -105,12 +105,26 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         ("newww/safe-storage", include_str!("../js/safe_storage.js")),
         ("newww/power", include_str!("../js/power.js")),
         ("newww/ports", include_str!("../js/ports.js")),
+        ("newww/port-bridge", include_str!("../js/port_bridge.js")),
+        ("newww/utility", include_str!("../js/utility.js")),
     ] {
         nw_node::builtin::register_module(ctx, name, source);
     }
     nw_node::builtin::register_native(ctx, "tray", crate::tray::native);
     nw_node::builtin::register_native(ctx, "bus", crate::bus::native);
     nw_node::builtin::register_native(ctx, "ui", native);
+}
+
+/// Gives a child of `utilityProcess.fork` its `process.parentPort`.
+pub fn install_utility(ctx: &mut Context) {
+    for (name, source) in [
+        ("newww/ports", include_str!("../js/ports.js")),
+        ("newww/port-bridge", include_str!("../js/port_bridge.js")),
+        ("newww/utility-child", include_str!("../js/utility_child.js")),
+    ] {
+        nw_node::builtin::register_module(ctx, name, source);
+    }
+    enter(ctx, |ctx| nw_node::builtin::require(ctx, "newww/utility-child"));
 }
 
 fn bridge(ctx: &mut Context) -> JsResult<Rc<Bridge>> {

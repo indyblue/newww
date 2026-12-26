@@ -1,5 +1,5 @@
 // The shell's own features, each as one test. Run by tests/js.rs.
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut, shell, MessageChannelMain, MessagePortMain } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut, shell, MessageChannelMain, MessagePortMain, utilityProcess } = require('electron');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const assert = require('assert');
@@ -88,6 +88,43 @@ const tests = {
     const closed = next(port2, 'close');
     win.destroy();
     await closed;
+  },
+  async 'utility processes'() {
+    const script = write('helper.js', `
+      const { parentPort } = process;
+      parentPort.on('message', ({ data, ports: [port] }) => {
+        if (data === 'leave') process.exit(3);
+        if (!port) return parentPort.postMessage([data, process.argv.slice(2), process.env.A, process.type, typeof process.send]);
+        port.on('message', (e) => { port.postMessage([data, e.data, e.ports.length]); e.ports[0]?.postMessage('nested'); });
+        port.start();
+      });`);
+    const child = utilityProcess.fork(script, ['x'], { env: { A: '1' }, serviceName: 'helper' });
+    child.postMessage(new Set([1n]));
+    await within(once(child, 'spawn'), 'the start');
+    assert.ok(child.pid > 0);
+    assert.deepStrictEqual((await within(once(child, 'message'), 'an answer'))[0], [new Set([1n]), ['x'], '1', 'utility', 'undefined']);
+
+    // A window talks with the process directly.
+    const { port1, port2 } = new MessageChannelMain();
+    const win = await open('', {}, `require('electron').ipcRenderer.on('port', (e) => {
+      const { port1, port2 } = new MessageChannel();
+      window.got = []; port1.onmessage = (m) => got.push(m.data);
+      e.ports[0].onmessage = (m) => got.push(m.data);
+      e.ports[0].postMessage('from the page', [port2]);
+    });`);
+    child.postMessage('hello', [port1]);
+    win.webContents.postMessage('port', null, [port2]);
+    for (let i = 0; i < 100 && (await win.js('window.got?.length ?? 0')) < 2; i++) await sleep(10);
+    assert.deepStrictEqual(await win.js('got'), [['hello', 'from the page', 1], 'nested']);
+
+    const gone = once(app, 'child-process-gone');
+    child.postMessage('leave');
+    assert.deepStrictEqual(await within(once(child, 'exit'), 'the end'), [3]);
+    assert.strictEqual((await gone)[1].name, 'helper');
+    assert.strictEqual(child.pid, undefined);
+    // Our own program as Node.
+    const node = require('child_process').fork(write('plain.js', 'process.send([process.argv.length, process.type])'), { serialization: 'advanced' });
+    assert.deepStrictEqual((await within(once(node, 'message'), 'fork'))[0], [2, undefined]);
   },
   async 'remote'() {
     globalThis.shared = { list: [1, 2], later: async (x) => x * 2, fail() { throw new RangeError('no'); } };
