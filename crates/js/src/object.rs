@@ -362,6 +362,14 @@ impl Object {
         }
     }
 
+    /// Whether this is an ordinary object without properties.
+    pub(crate) fn is_blank(&self) -> bool {
+        let d = self.0.d.borrow();
+        matches!(self.0.kind, Kind::Ordinary)
+            && d.shape.props.is_empty()
+            && !d.shape.is_dict()
+            && matches!(&d.elems, Elems::Dense(v) if v.is_empty())
+    }
     /// Flags of an own property in ordinary storage.
     pub(crate) fn raw_flags(&self, key: &PropKey) -> Option<u8> {
         let d = self.0.d.borrow();

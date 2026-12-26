@@ -37,6 +37,46 @@ impl Host for ForIn {
     }
 }
 
+/// Copies the enumerable properties of an ordinary object without getters, where no JS code can
+/// run. False if `src` is not one. `target` is a literal under construction.
+fn copy_plain(target: &Object, src: &Object, excluded: &[PropKey]) -> bool {
+    if src.has_flag(NAMED_EXOTIC | INDEX_EXOTIC) || src == target {
+        return false;
+    }
+    let s = src.0.d.borrow();
+    let Elems::Dense(elems) = &s.elems else { return false };
+    if s.slots.iter().any(|s| !matches!(s, Slot::Value(v) if !v.is_uninit())) {
+        return false;
+    }
+    let all = excluded.is_empty() && !s.shape.is_dict() && s.shape.props.iter().flatten().all(|p| p.1 == ALL && !p.0.is_private());
+    if all && target.is_blank() {
+        let mut t = target.0.d.borrow_mut();
+        t.shape = s.shape.clone();
+        t.slots = s.slots.clone();
+        t.elems = Elems::Dense(elems.clone());
+        return true;
+    }
+    for (i, v) in elems.iter().enumerate().filter(|(_, v)| !v.is_uninit()) {
+        let key = PropKey::Index(i as u32);
+        if !excluded.contains(&key) {
+            target.raw_put(&key, Slot::Value(v.clone()), ALL);
+        }
+    }
+    for symbols in [false, true] {
+        for (p, v) in s.shape.props.iter().zip(&s.slots) {
+            if let Some((a, flags)) = p
+                && flags & ENUMERABLE != 0
+                && !a.is_private()
+                && a.is_symbol() == symbols
+                && !excluded.iter().any(|k| k.as_atom() == Some(a))
+            {
+                target.raw_put(&PropKey::Atom(a.clone()), v.clone(), ALL);
+            }
+        }
+    }
+    true
+}
+
 /// Whether neither `o` nor its prototypes have anything for `for-in`.
 fn nothing_enumerable(o: &Object) -> bool {
     let d = o.0.d.borrow();
@@ -376,6 +416,9 @@ impl Context {
         }
         let excluded = excluded.iter().map(|k| self.to_key(k)).collect::<JsResult<Vec<_>>>()?;
         let src = self.to_object(src)?;
+        if copy_plain(target, &src, &excluded) {
+            return Ok(());
+        }
         for key in self.own_keys(&src)? {
             if excluded.contains(&key) {
                 continue;

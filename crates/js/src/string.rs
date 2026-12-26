@@ -8,9 +8,54 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::rc::Rc;
 
+/// Latin-1 text. Short text needs no allocation of its own.
+pub struct Latin1(Repr);
+enum Repr {
+    Short(u8, [u8; SHORT_MAX]),
+    Long(Box<[u8]>),
+}
+const SHORT_MAX: usize = 22;
+
+impl Latin1 {
+    fn new(b: impl AsRef<[u8]> + Into<Box<[u8]>>) -> Latin1 {
+        let bytes = b.as_ref();
+        if bytes.len() > SHORT_MAX {
+            return Latin1(Repr::Long(b.into()));
+        }
+        let mut short = [0; SHORT_MAX];
+        short[..bytes.len()].copy_from_slice(bytes);
+        Latin1(Repr::Short(bytes.len() as u8, short))
+    }
+    fn join(a: &[u8], b: &[u8]) -> Latin1 {
+        let len = a.len() + b.len();
+        if len > SHORT_MAX {
+            return Latin1(Repr::Long([a, b].concat().into()));
+        }
+        let mut short = [0; SHORT_MAX];
+        short[..a.len()].copy_from_slice(a);
+        short[a.len()..len].copy_from_slice(b);
+        Latin1(Repr::Short(len as u8, short))
+    }
+}
+impl std::ops::Deref for Latin1 {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Repr::Short(n, b) => &b[..*n as usize],
+            Repr::Long(b) => b,
+        }
+    }
+}
+impl fmt::Debug for Latin1 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 #[derive(Debug)]
 pub enum Flat {
-    Latin1(Box<[u8]>),
+    Latin1(Latin1),
     Utf16(Box<[u16]>),
 }
 
@@ -39,7 +84,7 @@ const ROPE_MIN: u32 = 256;
 
 thread_local! {
     static CHARS: [OnceCell<JsStr>; 256] = const { [const { OnceCell::new() }; 256] };
-    static EMPTY: JsStr = JsStr::from_flat(Flat::Latin1(Box::new([])));
+    static EMPTY: JsStr = JsStr::from_latin1([]);
 }
 
 impl Drop for StrInner {
@@ -80,8 +125,8 @@ impl JsStr {
         EMPTY.with(|e| e.clone())
     }
 
-    pub fn from_latin1(bytes: impl Into<Box<[u8]>>) -> JsStr {
-        JsStr::from_flat(Flat::Latin1(bytes.into()))
+    pub fn from_latin1(bytes: impl AsRef<[u8]> + Into<Box<[u8]>>) -> JsStr {
+        JsStr::from_flat(Flat::Latin1(Latin1::new(bytes)))
     }
 
     pub fn from_utf16(units: &[u16]) -> JsStr {
@@ -239,7 +284,7 @@ impl JsStr {
         }
         self.0.flat.get_or_init(|| match wide {
             Some(w) => Flat::Utf16(w.into()),
-            None => Flat::Latin1(latin.into()),
+            None => Flat::Latin1(Latin1::new(latin)),
         })
     }
 
@@ -306,12 +351,7 @@ impl JsStr {
             }));
         }
         match (self.flat(), other.flat()) {
-            (Flat::Latin1(a), Flat::Latin1(b)) => {
-                let mut v = Vec::with_capacity(len as usize);
-                v.extend_from_slice(a);
-                v.extend_from_slice(b);
-                JsStr::from_latin1(v)
-            }
+            (Flat::Latin1(a), Flat::Latin1(b)) => JsStr::from_flat(Flat::Latin1(Latin1::join(a, b))),
             _ => {
                 let mut v = Vec::with_capacity(len as usize);
                 v.extend_from_slice(&self.units());
@@ -366,7 +406,7 @@ impl JsStr {
         match (self.flat(), needle.flat()) {
             (Flat::Latin1(h), Flat::Latin1(n)) => h[at..end] == **n,
             (Flat::Utf16(h), Flat::Utf16(n)) => h[at..end] == **n,
-            (Flat::Utf16(h), Flat::Latin1(n)) => h[at..end].iter().zip(n).all(|(&a, &b)| a == b as u16),
+            (Flat::Utf16(h), Flat::Latin1(n)) => h[at..end].iter().zip(n.iter()).all(|(&a, &b)| a == b as u16),
             (Flat::Latin1(_), Flat::Utf16(_)) => false,
         }
     }
@@ -441,11 +481,12 @@ impl PartialEq for JsStr {
         if Rc::ptr_eq(&self.0, &o.0) {
             return true;
         }
-        if self.0.len != o.0.len {
+        // Different atoms are different strings.
+        if self.0.len != o.0.len || (self.0.kind.get() == KIND_STRING_ATOM && o.0.kind.get() == KIND_STRING_ATOM) {
             return false;
         }
         match (self.flat(), o.flat()) {
-            (Flat::Latin1(a), Flat::Latin1(b)) => a == b,
+            (Flat::Latin1(a), Flat::Latin1(b)) => **a == **b,
             (Flat::Utf16(a), Flat::Utf16(b)) => a == b,
             _ => false,
         }
@@ -466,7 +507,7 @@ impl PartialOrd for JsStr {
 impl Ord for JsStr {
     fn cmp(&self, o: &JsStr) -> std::cmp::Ordering {
         match (self.flat(), o.flat()) {
-            (Flat::Latin1(a), Flat::Latin1(b)) => a.cmp(b),
+            (Flat::Latin1(a), Flat::Latin1(b)) => (**a).cmp(&**b),
             (Flat::Utf16(a), Flat::Utf16(b)) => a.cmp(b),
             _ => self.units().cmp(&o.units()),
         }
@@ -491,6 +532,26 @@ impl From<String> for JsStr {
         } else {
             JsStr::from(s.as_str())
         }
+    }
+}
+impl From<i32> for JsStr {
+    fn from(i: i32) -> JsStr {
+        if let 0..=9 = i {
+            return JsStr::from_unit(48 + i as u16);
+        }
+        // Digits from the end; no number is longer than `i32::MIN`.
+        let mut buf = [0; 11];
+        let (mut at, mut n) = (buf.len(), i.unsigned_abs());
+        while n > 0 {
+            at -= 1;
+            buf[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        if i < 0 {
+            at -= 1;
+            buf[at] = b'-';
+        }
+        JsStr::from_latin1(&buf[at..])
     }
 }
 impl From<&String> for JsStr {

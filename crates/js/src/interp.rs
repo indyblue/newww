@@ -15,6 +15,7 @@ use crate::function::*;
 use crate::generator::GeneratorData;
 use crate::heap::{CellRef, Tracer, VarCell};
 use crate::object::*;
+use crate::string::JsStr;
 use crate::value::{JsResult, Value};
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -1004,6 +1005,7 @@ impl Context {
     fn arith_registers(&mut self, op: Op, regs: &mut [Value], [d, a, b]: [u16; 3], first_temp: u16) -> JsResult<()> {
         let v = match (op, &regs[a as usize], &regs[b as usize]) {
             (Op::Add, Value::String(s), Value::String(t)) if s.len() + t.len() <= MAX_STRING => Value::String(s.concat(t)),
+            (Op::Add, Value::String(s), Value::Int(i)) if s.len() < 1 << 20 => Value::String(s.concat(&JsStr::from(*i as i32))),
             (Op::Add, x, y) => self.add(x, y)?,
             (_, x, y) => self.arith(op, x, y)?,
         };

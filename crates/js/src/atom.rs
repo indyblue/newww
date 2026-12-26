@@ -178,7 +178,7 @@ impl PropKey {
     /// String form of a string or index key; description for symbols.
     pub fn to_js_str(&self) -> JsStr {
         match self {
-            PropKey::Index(i) => JsStr::from(i.to_string()),
+            PropKey::Index(i) => i32::try_from(*i).map_or_else(|_| i.to_string().into(), JsStr::from),
             PropKey::Atom(a) => a.0.clone(),
         }
     }
