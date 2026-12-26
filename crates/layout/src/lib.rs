@@ -18,7 +18,7 @@ mod table;
 mod widgets;
 
 pub use controls::{is_list_box, option_label, placeholder};
-pub use paint::{Hit, Mark, PaintOptions, Position, ScrollbarHit, TextRange};
+pub use paint::{Hit, Mark, PaintOptions, Position, ScrollbarHit, TextRange, parse_filter};
 pub use query::{SvgBox, Used};
 
 use nw_dom::values::{ContainerType, Overflow};

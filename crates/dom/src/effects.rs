@@ -511,6 +511,12 @@ impl Grammar for Filter {
     }
 }
 
+/// A value for `filter` without an element, whose font has the size `em`.
+pub fn parse_filter(css: &str, em: f32) -> Option<Rc<[FilterOp]>> {
+    let cx = Cx::new(Env { em, ..Env::default() });
+    parse_all(css, |p| Filter::parse(p, &cx)).ok()
+}
+
 fn filter_function(name: &str, p: &mut Parser, cx: &Cx) -> Res<FilterOp> {
     use FilterOp::*;
     let empty = p.is_exhausted();

@@ -1556,6 +1556,10 @@ pub(crate) fn text_node(b: &LBox) -> Option<NodeId> {
     matches!(b.part, Part::Main | Part::Value).then_some(b.node)
 }
 
+/// The filters of a canvas, whose font has the size `em`. `url(#…)` finds nothing.
+pub fn parse_filter(css: &str, em: f32) -> Option<Vec<gfx::Filter>> {
+    Some(filters(&ComputedStyle::initial(), &nw_dom::effects::parse_filter(css, em)?, |_| None))
+}
 /// `find` looks for `url(#…)`.
 pub(crate) fn filters(style: &ComputedStyle, f: &[FilterOp], find: impl Fn(&str) -> Option<gfx::Filter>) -> Vec<gfx::Filter> {
     use gfx::Filter as F;

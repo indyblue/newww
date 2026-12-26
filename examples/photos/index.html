@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Photos</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <div id="frame">
+        <canvas id="picture"></canvas>
+        <div id="crop" hidden></div>
+      </div>
+    </main>
+    <aside>
+      <canvas id="histogram" width="256" height="90" role="img" aria-label="Histogram"></canvas>
+      <form id="sliders"></form>
+      <div class="row">
+        <button data-do="improve">Improve</button>
+        <button data-do="reset">Reset</button>
+        <button id="before">Before</button>
+      </div>
+      <div class="row">
+        <button data-do="left" title="Turn left (Ctrl+Left)">⟲</button>
+        <button data-do="right" title="Turn right (Ctrl+Right)">⟳</button>
+        <button data-do="mirror" title="Mirror (Ctrl+M)">⇋</button>
+      </div>
+      <p id="info" role="status"></p>
+      <p class="hint">Drag over the picture to crop it.</p>
+    </aside>
+    <script type="module" src="photos.js"></script>
+  </body>
+</html>
