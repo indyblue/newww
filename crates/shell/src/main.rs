@@ -5,6 +5,7 @@ mod clipboard;
 mod data;
 mod main_process;
 mod package;
+mod tray;
 mod ui;
 
 fn main() {
