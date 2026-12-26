@@ -28,6 +28,43 @@ test('an empty frame is there at once', async () => {
   await sleep(1);
   eq(w.eval('[3, 4]').map(x => x + 1).join(), '4,5', 'what was taken out of it still works');
 });
+test('methods of one window on nodes of another', () => {
+  const f = document.createElement('iframe');
+  mount().append(f);
+  const d = f.contentDocument, proto = Node.prototype, before = document.documentElement.outerHTML.length;
+  for (let i = 0; i < 40; i++) proto.appendChild.call(d.body, d.createElement('i'));
+  eq(d.body.childNodes.length, 40);
+  for (const n of [...d.body.childNodes, d.head, d.body, ...d.childNodes]) {
+    eq(proto.contains.call(d, n), true);
+    proto.removeChild.call(n.parentNode, n);
+  }
+  eq([d.childNodes.length, document.documentElement.outerHTML.length], [0, before]);
+});
+test('reading nodes of another window leaves them there', async () => {
+  const f = document.createElement('iframe'), root = mount('<p>text</p>'), p = root.firstChild, seen = [];
+  root.append(f);
+  const w = f.contentWindow, d = f.contentDocument;
+  const o = new w.MutationObserver(l => seen.push(l[0].target === p, l[0].addedNodes[0] === p.lastChild));
+  o.observe(document.documentElement, { childList: true, subtree: true });
+  p.append('more');
+  await sleep(5);
+  eq(seen, [true, true]);
+  o.disconnect();
+  p.append('more');
+  await sleep(5);
+  eq(seen.length, 2);
+  eq([d.contains(p), d.body.isEqualNode(p), d.compareDocumentPosition(p) & 1], [false, false, 1]);
+  eq(d.createTreeWalker(root).nextNode(), p);
+  eq([d.importNode(p, true).textContent, p.parentNode === root], ['textmoremore', true]);
+  try { d.createRange().selectNode(p); ok(false); } catch (e) { eq(e.name, 'NotFoundError'); }
+  eq(p.parentNode, root);
+  d.body.append(p);
+  eq([d.body.textContent, p.parentNode], ['textmoremore', null]);
+});
+test('frameborder', () => {
+  const root = mount('<iframe></iframe><iframe frameborder=0></iframe><iframe frameborder=NO></iframe><iframe frameborder=1></iframe>');
+  eq([...root.children].map(f => getComputedStyle(f).borderTopWidth), ['2px', '0px', '0px', '2px']);
+});
 test('srcdoc', async () => {
   window.seen = [];
   const f = await open({ srcdoc: `<base><title>t</title><script>parent.seen.push(document.readyState, location.href, origin === parent.origin)</` + `script><b id=b>x</b>` });

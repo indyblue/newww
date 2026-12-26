@@ -236,17 +236,19 @@ impl Layouter<'_> {
             (w, w)
         } else if let Kind::Replaced(_) = self.t[id].kind {
             let w = self.replaced_size(id, None, None, None).0;
-            (if shrinks_away(l) { 0.0 } else { w }, w)
+            (w, w)
         } else {
             let mm = self.min_max(id);
             match (&l.width, &l.height, convert::ratio(&self.t[id])) {
-                _ if matches!(self.t[id].kind, Kind::Control(_)) && shrinks_away(l) => (0.0, mm.1),
                 (Size::MinContent, ..) => (mm.0, mm.0),
                 (Size::MaxContent, ..) => (mm.1, mm.1),
                 (Size::Auto, Size::Length(LengthPercentage::Px(h)), Some(r)) => (h * r, h * r),
                 _ => mm,
             }
         };
+        if matches!(self.t[id].kind, Kind::Replaced(_) | Kind::Control(_)) && shrinks_away(l) {
+            min = 0.0;
+        }
         if let Some(v) = px(&l.max_width) {
             (min, max) = (min.min(v), max.min(v));
         }
@@ -408,16 +410,20 @@ impl Layouter<'_> {
     fn compute_uncached(&mut self, id: BoxId, mut i: LayoutInput, bfc: Option<(&mut Bfc, f32, f32)>) -> LayoutOutput {
         let perform = i.run_mode == RunMode::PerformLayout;
         let saved = self.content_offset;
-        if let (Kind::Flex | Kind::Grid, None, AvailableSpace::Definite(a), SizingMode::InherentSize) =
-            (&self.t[id].kind, i.known_dimensions.width, i.available_space.width, i.sizing_mode)
-        {
+        if let (Kind::Flex | Kind::Grid, None, AvailableSpace::Definite(a)) = (&self.t[id].kind, i.known_dimensions.width, i.available_space.width) {
             // Taffy would take the width of the content even if there is less room.
-            i.known_dimensions.width = Some(self.used_width(id, i.parent_size.width.unwrap_or(a), i.parent_size.height, a, false));
+            i.known_dimensions.width = Some(if i.sizing_mode == SizingMode::InherentSize {
+                self.used_width(id, i.parent_size.width.unwrap_or(a), i.parent_size.height, a, false)
+            } else {
+                let (min, max) = self.min_max(id);
+                clamp(a, min, max)
+            });
         }
         if matches!(self.t[id].kind, Kind::Flex | Kind::Grid) {
             self.limit_items(id);
         }
         let mut out = match self.t[id].kind {
+            Kind::Flex if i.known_dimensions.width.is_none() && i.available_space.width == AvailableSpace::MinContent => self.smallest_flex(id, i),
             Kind::Flex => taffy::compute_flexbox_layout(self, taffy::NodeId::from(id.ix()), i),
             Kind::Grid => taffy::compute_grid_layout(self, taffy::NodeId::from(id.ix()), i),
             _ => self.compute_block(id, i, bfc),
@@ -453,6 +459,21 @@ impl Layouter<'_> {
                 }
             }
             self.place_marker(id);
+        }
+        out
+    }
+
+    /// Taffy would let lines get as long as `max-width` allows even for the smallest size.
+    fn smallest_flex(&mut self, id: BoxId, i: LayoutInput) -> LayoutOutput {
+        let n = taffy::NodeId::from(id.ix());
+        let auto = taffy::style::LengthPercentageAuto::auto();
+        self.style(n);
+        let swap = |me: &mut Self, v| std::mem::replace(&mut me.t[id].taffy.get_mut().unwrap().max_size.width, v);
+        let limit = swap(self, auto);
+        let mut out = taffy::compute_flexbox_layout(self, n, i);
+        swap(self, limit);
+        if let (SizingMode::InherentSize, Some(max)) = (i.sizing_mode, taffy::MaybeResolve::maybe_resolve(limit, None, |_, _| 0.0)) {
+            out.size.width = out.size.width.min(max);
         }
         out
     }
@@ -1152,6 +1173,10 @@ impl Layouter<'_> {
             let grid = matches!(b.kind, Kind::Replaced(_)) && self.t[b.parent].kind == Kind::Grid;
             if grid && !l.min_height.is_auto() && !l.width.is_auto() && !matches!(l.height, Size::Length(LengthPercentage::Px(_))) {
                 s.aspect_ratio = None;
+            }
+            // Its own width does not hold columns open either. We know it when asked for the size.
+            if grid && !l.width.is_auto() && l.max_width.length().is_some_and(|v| v.has_percent()) {
+                s.size.width = taffy::style_helpers::auto();
             }
             s
         })

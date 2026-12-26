@@ -49,7 +49,7 @@ impl LayoutEngine {
             return v.clone();
         }
         let b = &self.tree[id];
-        let (svg, base, keys) = crate::svgdom::build(doc, styles, b.node, &b.style);
+        let (svg, base, keys) = crate::svgdom::build(doc, styles, &(), b.node, &b.style);
         let shapes = svg.shapes(self.svg_content(s, id), &base, &self.fonts);
         let v = Rc::new(shapes.into_iter().map(|x| (keys[x.key as usize - 1], x)).collect::<Vec<_>>());
         s.svg.borrow_mut().insert(id, v.clone());

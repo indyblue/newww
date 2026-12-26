@@ -572,6 +572,9 @@ fn insert_adjacent(ctx: &mut Context, this: &Value, args: &[Value], make: fn(&mu
     Ok(args[1].clone())
 }
 fn insert_adjacent_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, insert_adjacent_html) {
+        return r;
+    }
     insert_adjacent(ctx, this, args, |ctx, h, parent, v| {
         let html = string(ctx, v)?;
         Ok(h.s.fragment(ctx, parent, &html, false))
@@ -579,6 +582,9 @@ fn insert_adjacent_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 fn insert_adjacent_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, insert_adjacent_text) {
+        return r;
+    }
     insert_adjacent(ctx, this, args, |ctx, h, _, v| {
         let text = string(ctx, v)?;
         Ok(h.s.doc_mut().create_text(&text))
@@ -586,7 +592,13 @@ fn insert_adjacent_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 fn insert_adjacent_element(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
-    insert_adjacent(ctx, this, args, |ctx, _, _, v| Ok(this_element(ctx, v)?.id))
+    if let Some(r) = elsewhere(ctx, this, args, insert_adjacent_element) {
+        return r;
+    }
+    insert_adjacent(ctx, this, args, |ctx, _, _, v| {
+        let h = this_element(ctx, v)?;
+        Ok(adopted(ctx, h))
+    })
 }
 
 fn by_tag(ctx: &mut Context, this: &Value, args: &[Value]) -> R {

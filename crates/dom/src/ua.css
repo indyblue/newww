@@ -64,6 +64,7 @@ hr { color: gray; border: 1px inset #eee; margin: 0.5em auto; overflow: hidden; 
 fieldset { margin-inline: 2px; border: 2px groove ThreeDFace; padding: 0.35em 0.75em 0.625em; min-inline-size: min-content; }
 legend { padding-inline: 2px; }
 iframe { border: 2px inset; }
+iframe:is([frameborder="0"], [frameborder="no" i]) { border-width: 0; }
 img, video, canvas, iframe, object, embed { overflow: clip; }
 video { object-fit: contain; }
 svg:not(:root), symbol, marker, pattern { overflow: hidden; }

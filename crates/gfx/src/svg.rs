@@ -122,6 +122,8 @@ impl SvgStyle {
     /// Apply one presentation attribute or CSS declaration.
     pub fn set(&mut self, name: &str, v: &str) {
         let v = v.trim().trim_end_matches("!important").trim();
+        let plain = fallback(v);
+        let v = plain.as_deref().unwrap_or(v);
         if v == "inherit" {
             return;
         }
@@ -266,6 +268,24 @@ pub struct Svg {
     pub external: HashMap<String, SvgNode>,
 }
 
+/// `#id` of the same document, or all of a reference to another one.
+fn target_of(href: &str) -> &str {
+    href.strip_prefix('#').unwrap_or(href)
+}
+
+/// Without custom properties only the fallback of `var(--name, fallback)` counts.
+fn fallback(v: &str) -> Option<String> {
+    let (before, rest) = v.split_once("var(")?;
+    let mut depth = 0;
+    let end = rest.find(|c| {
+        depth += (c == '(') as i32 - (c == ')') as i32;
+        depth < 0
+    })?;
+    let value = rest[..end].split_once(',').map_or("", |f| f.1.trim());
+    let all = format!("{before}{value}{}", &rest[end + 1..]);
+    Some(fallback(&all).unwrap_or(all))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Values
 
@@ -309,7 +329,7 @@ pub fn length(s: &str, basis: f32, em: f32) -> Option<f32> {
 fn url_id(v: &str) -> Option<String> {
     let v = v.strip_prefix("url(")?;
     let v = &v[..v.find(')')?];
-    Some(v.trim().trim_matches(['"', '\'']).strip_prefix('#')?.to_string())
+    Some(target_of(v.trim().trim_matches(['"', '\''])).to_string())
 }
 
 fn parse_paint(v: &str) -> Option<SvgPaint> {
@@ -755,6 +775,13 @@ fn declarations(s: &str) -> Vec<(String, String)> {
 }
 
 impl Svg {
+    /// The element with an id, or the root without one.
+    pub fn find(&self, id: Option<&str>) -> Option<&SvgNode> {
+        fn find<'a>(n: &'a SvgNode, id: &str) -> Option<&'a SvgNode> {
+            if n.attr("id") == Some(id) { Some(n) } else { n.children.iter().find_map(|c| find(c, id)) }
+        }
+        id.map_or(Some(&self.root), |id| find(&self.root, id))
+    }
     pub fn parse(src: &[u8]) -> Result<Svg, String> {
         Svg::parse_at(src, None)
     }
@@ -1064,7 +1091,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
                 self.viewport(n, s, Rect { x: n.len("x", vw, em), y: n.len("y", vh, em), w, h }, fresh);
             }
             "use" => {
-                let Some(id) = n.attr("href").or_else(|| n.attr("xlink:href")).and_then(|h| h.strip_prefix('#')) else { return };
+                let Some(id) = n.attr("href").or_else(|| n.attr("xlink:href")).map(target_of) else { return };
                 let Some(t) = self.ids.get(id).copied() else { return };
                 let (x, y) = (n.len("x", vw, em), n.len("y", vh, em));
                 self.within(Affine::translate(x, y), |d| {
@@ -1208,7 +1235,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
         if self.depth > 8 || bbox.w <= 0.0 || bbox.h <= 0.0 {
             return None;
         }
-        let href = g.attr("href").or_else(|| g.attr("xlink:href")).and_then(|h| self.ids.get(h.strip_prefix('#')?).copied());
+        let href = g.attr("href").or_else(|| g.attr("xlink:href")).and_then(|h| self.ids.get(target_of(h)).copied());
         let attr = |a: &str| g.attr(a).or_else(|| href?.attr(a));
         let user = attr("patternUnits") == Some("userSpaceOnUse");
         let (bw, bh) = if user { self.view } else { (1.0, 1.0) };
@@ -1359,7 +1386,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
             match n.tag.as_str() {
                 "g" => stack.extend(n.children.iter().rev().map(|k| (k, m, st.clone()))),
                 "use" => {
-                    if let Some(t) = n.attr("href").or_else(|| n.attr("xlink:href")).and_then(|h| self.ids.get(h.strip_prefix('#')?))
+                    if let Some(t) = n.attr("href").or_else(|| n.attr("xlink:href")).and_then(|h| self.ids.get(target_of(h)))
                         && stack.len() < 64
                     {
                         let m = m.then(&Affine::translate(n.len("x", self.view.0, 16.0), n.len("y", self.view.1, 16.0)));

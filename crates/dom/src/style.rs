@@ -778,6 +778,11 @@ impl ComputedStyle {
         self.own_vars.get(name).or_else(|| self.vars.get(name))
     }
 
+    /// `css` with every `var()` replaced, if all of them have a value.
+    pub fn substitute(&self, css: &str) -> Option<String> {
+        crate::vars::substitute(css, &mut |name| self.var(name).cloned())
+    }
+
     /// The element's own `color`.
     pub fn color(&self) -> AbsoluteColor {
         self.text.color.resolve(AbsoluteColor::BLACK)

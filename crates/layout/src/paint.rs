@@ -824,7 +824,7 @@ impl<'a> Painter<'a> {
                 let (a, z) = (info.cols[from], info.cols[end - 1]);
                 let (a, z) = if a.0 <= z.0 { (a, z) } else { (z, a) };
                 let rect = Rect { x: r.x + a.0, y, w: z.0 + z.1 - a.0, h };
-                me.background(&t[c].style, &Frame { rect, border: Edges::default(), padding: Edges::default() });
+                me.background(&t[c].style, &Frame { rect, border: Edges::default(), padding: Edges::default(), joined: None });
             }
         };
         for &c in &t[id].children {
@@ -924,7 +924,7 @@ impl<'a> Painter<'a> {
             Replaced::Node => self.res.node_image(b.node).map(|image| Picture::Bitmap { image, density: 1.0 }),
             Replaced::Svg => {
                 self.state(g.inner);
-                let (svg, base, _) = crate::svgdom::build(self.doc, self.styles, b.node, &b.style);
+                let (svg, base, _) = crate::svgdom::build(self.doc, self.styles, self.res, b.node, &b.style);
                 svg.draw(&mut self.list, content, &base, self.fonts);
                 return;
             }
@@ -1045,7 +1045,7 @@ impl<'a> Painter<'a> {
                 if y1 > y0 {
                     self.state(g.inner);
                     let rect = Rect { x: ox + l.x0, y: oy + y0, w: l.x1 - l.x0, h: y1 - y0 };
-                    self.background(s, &Frame { rect, border: Edges::default(), padding: Edges::default() });
+                    self.background(s, &Frame { rect, border: Edges::default(), padding: Edges::default(), joined: None });
                 }
             }
             let mut group: Option<BoxId> = None;
@@ -1076,7 +1076,14 @@ impl<'a> Painter<'a> {
                     }
                     FragKind::Box { first, last } => {
                         let r = Rect { x, y, w: f.w, h: f.h };
-                        self.inline_decor(bx, r, *first, *last, g.inner);
+                        let mut joined = None;
+                        if !(*first && *last) && fb.style.background.layers().next().is_some() {
+                            let part = |o: &&Frag| o.bx == f.bx && matches!(o.kind, FragKind::Box { .. });
+                            let parts = || lines.lines.iter().flat_map(|l| lines.frags(l)).filter(part);
+                            let before: f32 = parts().take_while(|o| !std::ptr::eq(*o, f)).map(|o| o.w).sum();
+                            joined = Some((x - before, parts().map(|o| o.w).sum()));
+                        }
+                        self.inline_decor(bx, r, *first, *last, joined, g.inner);
                     }
                     FragKind::Around => {}
                     FragKind::Text { start, end, run, .. } => {
@@ -1171,7 +1178,7 @@ impl<'a> Painter<'a> {
         Some((Rect { w: 1.0, ..r }, convert::abs_color(c)))
     }
 
-    fn inline_decor(&mut self, id: BoxId, r: Rect, first: bool, last: bool, state: u32) {
+    fn inline_decor(&mut self, id: BoxId, r: Rect, first: bool, last: bool, joined: Option<(f32, f32)>, state: u32) {
         let t = self.t;
         let b = &t[id];
         let style = &b.style;
@@ -1187,6 +1194,12 @@ impl<'a> Painter<'a> {
         let ltr = style.text.direction == Direction::Ltr;
         let (left, right) = if ltr { (first, last) } else { (last, first) };
         let mut f = Frame::of(b, r);
+        // Without the border and padding at the real ends.
+        f.joined = joined.map(|(x, w)| match style.background.layers().next().map(|l| l.origin) {
+            Some(GeometryBox::PaddingBox) => (x + f.border.left, w - f.border.w()),
+            Some(GeometryBox::ContentBox) => (x + f.border.left + f.padding.left, w - f.border.w() - f.padding.w()),
+            _ => (x, w),
+        });
         if !left {
             (f.border.left, f.padding.left) = (0.0, 0.0);
         }

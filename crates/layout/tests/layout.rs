@@ -49,7 +49,10 @@ impl Page {
         e.id().map_or(e.local_name().to_string(), |i| i.to_string())
     }
     fn draw(&self, opts: &PaintOptions) -> Canvas {
-        let list = self.engine.borrow().paint(&self.doc, &self.styles, &(), opts);
+        self.draw_with(&(), opts)
+    }
+    fn draw_with(&self, res: &dyn nw_layout::Resources, opts: &PaintOptions) -> Canvas {
+        let list = self.engine.borrow().paint(&self.doc, &self.styles, res, opts);
         let mut c = Canvas::new(self.media.width as u32, self.media.height as u32);
         render(&list, &mut c, 1.0, None);
         c
@@ -611,4 +614,79 @@ fn grid_items_with_auto_margins_fit_their_area() {
     let text = "some words ".repeat(20);
     let p = Page::new(&format!("<div style='display:grid;grid-template-columns:repeat(2,1fr)'><i>x</i><div id=a style='margin:0 auto;display:grid;grid-template-columns:repeat(2,1fr)'><p>{text}<p>{text}</div><i>x</i><div id=b style='margin:0 auto'>{text}</div><i>x</i><div id=c style='margin:0 auto;display:flex'><p>{text}<p>{text}</div></div>"));
     assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2], [200.0; 3]);
+}
+
+#[test]
+fn flex_items_are_no_wider_than_their_column() {
+    let text = "some words ".repeat(40);
+    let boxes = ["flex", "grid"].map(|d| format!("<div id={d} style='display:{d}'><p>{text}</p></div>")).concat();
+    let p = Page::new(&format!("<div style='display:flex;flex-direction:column;align-items:center;width:300px'>{boxes}<div id=c style='display:flex'>x</div></div>"));
+    assert_eq!([p.rect("flex").2, p.rect("grid").2], [300.0; 2]);
+    assert!(p.rect("c").2 < 30.0);
+}
+
+#[test]
+fn masks_apply_to_backdrop_filters() {
+    let p = Page::new("<body style='margin:0'><div style='position:absolute;inset:0;background:#fff'></div><div style='position:absolute;width:100px;height:100px;backdrop-filter:invert(1);mask-image:linear-gradient(#000 50%,transparent 50%)'></div>");
+    let c = p.draw(&PaintOptions::default());
+    let at = |x: u32, y: u32| c.data[(y * c.w + x) as usize] & 0xffffff;
+    assert_eq!([at(10, 10), at(10, 90), at(110, 10)], [0, 0xffffff, 0xffffff]);
+    let p = Page::new("<body style='margin:0;background:#fff'><div style='height:50px;background:#000'></div><div style='position:absolute;top:50px;width:100px;height:50px;backdrop-filter:blur(8px)'></div>");
+    let c = p.draw(&PaintOptions::default());
+    assert_eq!(c.data[(51 * c.w + 50) as usize] & 0xffffff, 0xffffff, "only what is behind the element");
+}
+
+#[test]
+fn svg_parts_of_other_files() {
+    struct Sprites;
+    impl nw_layout::Resources for Sprites {
+        fn image(&self, url: &str) -> Option<nw_layout::Picture> {
+            let file = r##"<svg xmlns="http://www.w3.org/2000/svg" id="all" viewBox="0 0 20 20"><defs><linearGradient id="g"><stop stop-color="lime"/></linearGradient></defs>
+                <symbol id="a" viewBox="0 0 2 2"><path fill="var(--c, #00f)" d="M0 0h2v2H0z"/></symbol><rect id="b" width="20" height="20" fill="url(#g)"/><g id="c"><use href="#a"/></g></svg>"##;
+            (url == "s.svg").then(|| nw_layout::Picture::Svg(std::sync::Arc::new(nw_gfx::Svg::parse(file.as_bytes()).unwrap())))
+        }
+    }
+    let uses = ["s.svg#a", "s.svg#b", "s.svg#c", "s.svg", "s.svg#none", "none.svg#a", "#s.svg"].map(|u| format!("<svg width=20 height=20><use href='{u}'/></svg>")).concat();
+    let p = Page::new(&format!("<style>svg{{display:block;float:left}}</style>{uses}<svg width=20 height=20 style='--c:red'><use href='s.svg#a'/></svg>"));
+    let c = p.draw_with(&Sprites, &PaintOptions::default());
+    let colors: Vec<_> = (0..8).map(|i| c.data[(10 * c.w + i * 20 + 10) as usize] & 0xffffff).collect();
+    let blank = c.data[(200 * c.w + 200) as usize] & 0xffffff;
+    // Pixels are BGR.
+    assert_eq!(colors, [0xff0000, 0x00ff00, 0xff0000, 0xff0000, blank, blank, blank, 0x0000ff]);
+}
+
+#[test]
+fn pictures_limited_in_percent_do_not_hold_columns_open() {
+    let img = "<img width=300 height=30 style='max-width:100%;height:auto'>";
+    let p = Page::new(&format!(
+        "<style>.g{{display:grid;grid-template-columns:1fr 1fr;width:200px}} .f{{display:flex;width:200px}}</style>
+        <div class=g><i></i><div id=a>{img}</div></div><div class=g><i></i>{}</div>
+        <div class=f><b style='flex:0 0 100px'></b><div id=c>{img}</div></div><div style='width:max-content'><div id=d>{img}</div></div>",
+        img.replace("<img", "<img id=b"),
+    ));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2, p.rect("d").2], [100.0, 100.0, 100.0, 300.0]);
+    let id = |i: &str| img.replace("<img", &format!("<img id={i}"));
+    let p = Page::new(&format!(
+        "<div style='display:grid;grid-template-columns:1fr 1fr;width:200px'><div id=a style='display:grid;grid-template-columns:repeat(4,1fr)'>{}</div></div>
+        <div style='display:grid;grid-template-columns:1fr 1fr;width:800px'>{}</div><div style='display:grid;width:200px'>{}</div>",
+        id("b").replace("style='", "style='grid-column:1/4;"), id("c"), id("d"),
+    ));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2, p.rect("d").2], [100.0, 75.0, 300.0, 200.0]);
+}
+
+#[test]
+fn wrapping_flex_boxes_with_max_width_shrink() {
+    let items = "<b style='width:50px'>x</b>".repeat(9);
+    let p = Page::new(&format!("<div style='display:flex;width:300px'><i style='flex:none;width:100px'></i><div id=a style='width:100%;max-width:350px;display:flex;flex-wrap:wrap'>{items}</div></div>"));
+    assert_eq!(p.rect("a").2, 200.0);
+}
+
+#[test]
+fn wrapped_inline_boxes_share_their_pictures() {
+    let p = Page::new("<body style='background:#fff'><div style='width:60px'><span id=s style='color:transparent;background:linear-gradient(#000,#000) left/4px 4px no-repeat,linear-gradient(#000,#000) right/4px 4px no-repeat'>aaaa bbbb cccc</span></div>");
+    let c = p.draw(&PaintOptions::default());
+    let dark = |y: u32| (0..100).filter(|x| (y * 20..y * 20 + 20).any(|y| c.data[(y * c.w + x) as usize] & 0xffffff == 0)).collect::<Vec<_>>();
+    assert_eq!(dark(0), [0, 1, 2, 3]);
+    assert!(dark(1).is_empty());
+    assert!(dark(2).len() == 4 && dark(2)[0] > 20);
 }

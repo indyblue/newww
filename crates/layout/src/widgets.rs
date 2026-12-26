@@ -246,7 +246,7 @@ impl Painter<'_> {
         let shape = nw_gfx::RRect::from(rect);
         let shape = RRect { radii: rounded(style, shape.rect).radii, ..shape };
         let w = &style.border.width;
-        let f = Frame { rect, border: Edges { top: w.top, right: w.right, bottom: w.bottom, left: w.left }, padding: Edges::default() };
+        let f = Frame { rect, border: Edges { top: w.top, right: w.right, bottom: w.bottom, left: w.left }, padding: Edges::default(), joined: None };
         self.shadows(style, &shape, false);
         self.background(style, &f);
         self.shadows(style, &shape.inset(w.top, w.right, w.bottom, w.left), true);
@@ -391,12 +391,12 @@ impl Painter<'_> {
                 continue;
             }
             if let Some(s) = &track {
-                let f = crate::background::Frame { rect: tr, border: convert::border_edges(s), padding: Edges::default() };
+                let f = crate::background::Frame { rect: tr, border: convert::border_edges(s), padding: Edges::default(), joined: None };
                 self.background(s, &f);
             }
             match &thumb {
                 Some(s) => {
-                    let f = crate::background::Frame { rect: th, border: convert::border_edges(s), padding: Edges::default() };
+                    let f = crate::background::Frame { rect: th, border: convert::border_edges(s), padding: Edges::default(), joined: None };
                     self.background(s, &f);
                     self.border(s, &f, 15);
                 }

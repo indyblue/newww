@@ -527,7 +527,7 @@ impl selectors::Element for El<'_> {
             PseudoClass::Valid => self.is_valid() == Some(true),
             PseudoClass::Invalid => self.is_valid() == Some(false),
             PseudoClass::Open => matches!(&*e.name.local, "details" | "dialog") && e.has_attr("open"),
-            PseudoClass::Defined => true,
+            PseudoClass::Defined => !e.is_html() || !e.name.local.contains('-') || e.state.contains(ElementState::DEFINED),
             PseudoClass::Lang(ranges) => {
                 let lang = self.doc.composed_ancestors(self.id).find_map(|n| self.doc.attr(n, "lang")).unwrap_or("").to_ascii_lowercase();
                 ranges.iter().any(|r| {
