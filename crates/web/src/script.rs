@@ -11,6 +11,11 @@ use nw_js::{Args, CONFIGURABLE, Context, Desc, HIDDEN, JsResult, Object, PropKey
 /// Name, source, and the globals it exports.
 const PARTS: &[(&str, &str, &str)] = &[
     (
+        "animate",
+        include_str!("js/animate.js"),
+        "Animation AnimationEffect KeyframeEffect DocumentTimeline AnimationPlaybackEvent CSSTransition CSSAnimation",
+    ),
+    (
         "geometry",
         include_str!("js/geometry.js"),
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
@@ -39,8 +44,10 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     let f = ctx.compile_function(&["native"], &strict, &format!("newww:{name}"))?;
     let native = ctx.new_object();
     methods(ctx, &native, NATIVE);
-    if name == &"shadow" {
-        methods(ctx, &native, crate::shadow::NATIVE);
+    match *name {
+        "animate" => methods(ctx, &native, crate::animate::NATIVE),
+        "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
+        _ => {}
     }
     let exports = ctx.call(&f.into(), &U, &[native.into()])?;
     let Value::Object(o) = exports else { return Err(ctx.type_error("Nothing exported")) };
@@ -267,4 +274,5 @@ const NATIVE: Methods = &[
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     globals(ctx, &[]);
     members(ctx, &s.proto("Document"), "xpath", "createExpression createNSResolver evaluate", "");
+    members(ctx, &s.proto("Document"), "animate", "getAnimations", "timeline");
 }

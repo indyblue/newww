@@ -33,6 +33,15 @@ opt-level = 1
 opt-level = 2
 [profile.dev.package.nw-gfx]
 opt-level = 2
+# These four take most of the time to a page's first frame.
+[profile.dev.package.nw-syntax]
+opt-level = 1
+[profile.dev.package.nw-dom]
+opt-level = 1
+[profile.dev.package.nw-layout]
+opt-level = 1
+[profile.dev.package.harfrust]
+opt-level = 1
 
 [profile.release]
 strip = true

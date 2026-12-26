@@ -150,6 +150,8 @@ pub struct State {
     /// Nodes that scrolled since the last frame.
     scrolled: RefCell<Vec<NodeId>>,
     resized: Cell<bool>,
+    /// Scripted animations are running.
+    pub animating: Cell<bool>,
     /// Column to keep while moving the caret up and down: control, caret, x.
     pub goal: Cell<Option<(NodeId, u32, f32)>>,
 }
@@ -171,6 +173,7 @@ impl State {
             queries: RefCell::default(),
             scrolled: RefCell::default(),
             resized: Cell::new(false),
+            animating: Cell::new(false),
             goal: Cell::default(),
         }
     }
@@ -438,6 +441,7 @@ impl Shared {
         }
         self.media_changed(ctx);
         self.animation_events(ctx, now);
+        self.animate(ctx, now);
         let callbacks = self.view.callbacks.take();
         for (_, f) in &callbacks {
             // `cancelAnimationFrame` may run during the frame.
@@ -939,6 +943,9 @@ impl Shared {
     }
     /// CSS cursor under the pointer.
     pub fn cursor(&self) -> String {
+        if let Some(c) = self.drag_cursor() {
+            return c.into();
+        }
         let doc = self.doc();
         let Some(id) = doc.hovered() else { return "default".into() };
         let styles = self.styles.borrow();

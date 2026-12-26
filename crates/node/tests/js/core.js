@@ -164,3 +164,13 @@ test('Error.prepareStackTrace, console.Console and modules that are only stubs',
   assert.equal(require('node:http2').constants.HTTP2_HEADER_PATH, ':path');
   for (const m of ['cluster', 'dgram', 'inspector', 'trace_events', 'console']) assert.ok(require(`node:${m}`));
 });
+
+test('Intl.Segmenter', () => {
+  const cut = (s, granularity) => [...new Intl.Segmenter('en', { granularity }).segment(s)];
+  assert.deepEqual(cut('ae\u0301👨‍👩‍👧🇸🇪z').map((x) => [x.segment, x.index]), [['a', 0], ['e\u0301', 1], ['👨‍👩‍👧', 3], ['🇸🇪', 11], ['z', 15]]);
+  assert.deepEqual(cut('Hello, big 3.5 a_b', 'word').filter((x) => x.isWordLike).map((x) => x.segment), ['Hello', 'big', '3.5', 'a_b']);
+  assert.deepEqual(cut('One. Two? Three', 'sentence').map((x) => x.segment), ['One. ', 'Two? ', 'Three']);
+  const s = new Intl.Segmenter().segment('ae\u0301b');
+  assert.deepEqual(s.containing(2), { segment: 'e\u0301', index: 1, input: 'ae\u0301b' });
+  assert.equal(s.containing(4), undefined);
+});

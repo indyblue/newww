@@ -4,6 +4,7 @@ use crate::font::{Font, FontContext, FontSet, is_emoji};
 use crate::geom::Rect;
 use harfrust::{Buffer, Direction, Feature, Script, ShapeOptions, ShapePlan, ShapePlanKey, ShaperFont, Tag};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use unicode_script::UnicodeScript;
@@ -70,6 +71,7 @@ impl GlyphRun {
 
 thread_local! {
     static BUFFER: RefCell<Buffer> = RefCell::new(Buffer::new());
+    static CACHE: RefCell<Cache> = RefCell::default();
 }
 
 fn script_of(c: char) -> Option<unicode_script::Script> {
@@ -160,8 +162,45 @@ fn plan(font: &Font, direction: Direction, script: Option<Script>, lang: Option<
     p
 }
 
+/// Shaped short strings per font set and direction. Pages repeat labels, numbers and names a lot.
+#[derive(Default)]
+struct Cache {
+    map: HashMap<(u32, bool, bool), Known>,
+    len: usize,
+}
+
+type Known = HashMap<Box<str>, Vec<ShapedRun>>;
+
+const CACHED_LEN: usize = 48;
+const CACHED: usize = 4096;
+
 /// Shapes `text[range]` in one direction. Runs come back in logical order.
 pub fn shape(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, rtl: bool, ligatures: bool) -> Vec<ShapedRun> {
+    let part = &text[range.clone()];
+    if part.len() > CACHED_LEN {
+        return shape_new(ctx, set, text, range, rtl, ligatures);
+    }
+    let key = (set.id, rtl, ligatures);
+    let known = CACHE.with_borrow(|c| c.map.get(&key)?.get(part).cloned());
+    let mut runs = known.unwrap_or_else(|| {
+        let runs = shape_new(ctx, set, part, 0..part.len(), rtl, ligatures);
+        CACHE.with_borrow_mut(|c| {
+            if c.len >= CACHED {
+                *c = Cache::default();
+            }
+            c.len += 1;
+            c.map.entry(key).or_default().insert(part.into(), runs.clone());
+        });
+        runs
+    });
+    for r in &mut runs {
+        r.range = r.range.start + range.start..r.range.end + range.start;
+        r.glyphs.iter_mut().for_each(|g| g.cluster += range.start as u32);
+    }
+    runs
+}
+
+fn shape_new(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, rtl: bool, ligatures: bool) -> Vec<ShapedRun> {
     let size = set.desc.size;
     let mut features: Vec<Feature> = Vec::new();
     if !ligatures {

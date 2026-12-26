@@ -1,6 +1,7 @@
 //! The DOM and other browser APIs for JavaScript. This is where the DOM tree, the JS engine and
 //! layout meet. A shell creates one [`Page`] per window.
 
+mod animate;
 mod bind;
 mod canvas;
 mod collection;
@@ -8,6 +9,7 @@ mod cssom;
 mod custom;
 mod desktop;
 mod document;
+mod drag;
 mod editing;
 mod element;
 mod events;

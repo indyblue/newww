@@ -62,7 +62,7 @@ const PLAIN: EventInit = EventInit { bubbles: false, cancelable: false, composed
 
 #[derive(Default)]
 pub struct State {
-    pos: Cell<(f64, f64)>,
+    pub pos: Cell<(f64, f64)>,
     buttons: Cell<u32>,
     modifiers: Cell<Modifiers>,
     /// Where the button went down.
@@ -316,6 +316,39 @@ fn mouse_target(s: &Shared, hit: Option<NodeId>) -> Option<NodeId> {
     if outside { doc.document_element() } else { Some(id) }
 }
 
+/// Whether a drag inside the page used the event.
+fn dragged(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, hit: Option<NodeId>) -> bool {
+    let running = s.is_dragging();
+    if !running && (kind != MouseKind::Move || s.input.buttons.get() & 1 == 0) {
+        return false;
+    }
+    let fields = mouse_fields(ctx, s, 0, 0);
+    match kind {
+        MouseKind::Up if button == MouseButton::Left => s.end_drag(ctx, true, &fields),
+        MouseKind::Down | MouseKind::Up => return true,
+        MouseKind::Move | MouseKind::Leave => {
+            if !s.drag_moved(ctx, x, y, hit, &fields) {
+                return false;
+            }
+            if running {
+                return true;
+            }
+            // From here on the page gets drag events instead.
+            if let Some(p) = s.input.capture.take().or(s.input.pressed.get()).filter(|&p| s.doc().get(p).is_some()) {
+                let init = EventInit { cancelable: false, ..COMPOSED };
+                fire(ctx, &s.wrap(p), "PointerEvent", "pointercancel", init, &pointer_fields(&fields, false));
+            }
+        }
+    }
+    s.input.pressed.set(None);
+    if kind == MouseKind::Up {
+        s.input.buttons.set(s.input.buttons.get() & !1);
+    }
+    s.input.page_anchor.set(None);
+    s.doc_mut().set_active(None);
+    true
+}
+
 /// Mouse input with the target already known. See `Window::dispatch_mouse`.
 #[allow(clippy::too_many_arguments)]
 pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers, hit: Option<Hit>) {
@@ -327,6 +360,9 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
     let text = hit.as_ref().and_then(|h| h.text);
     s.input.over_text.set(text.is_some());
     let hit = if kind == MouseKind::Leave { None } else { mouse_target(s, hit.map(|h| h.node)) };
+    if dragged(ctx, s, kind, x, y, button, hit) {
+        return;
+    }
     let captured = s.input.capture.get().filter(|&c| s.doc().get(c).is_some());
     let target = captured.or(hit);
     let (number, bit) = button_number(button);
@@ -392,6 +428,10 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
         MouseKind::Up => {
             s.input.buttons.set(s.input.buttons.get() & !bit);
             s.input.selecting.set(None);
+            if button == MouseButton::Left && s.take_drag() {
+                // It was only a click, which ends a selection.
+                select_text(ctx, s, id, x, y, 1, Modifiers::default());
+            }
             s.input.page_anchor.set(None);
             let count = s.input.last_press.get().3.max(1);
             let f = mouse_fields(ctx, s, number, count);
@@ -490,7 +530,7 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
             let doc = s.doc();
             doc.flat_ancestors(id).any(|n| doc.element(n).is_some_and(|e| e.is("button") || e.is("input")))
         };
-        if !in_control {
+        if !s.may_drag(id, x, y) && !in_control {
             select_text(ctx, s, id, x, y, count, m);
         }
         return;
@@ -659,6 +699,11 @@ fn key_target(s: &Rc<Shared>) -> Option<(NodeId, Object)> {
 /// Key input. Returns whether the page or a default action used it.
 pub fn key(ctx: &mut Context, s: &Rc<Shared>, down: bool, k: &Key) -> bool {
     s.input.modifiers.set(k.modifiers);
+    if down && k.key == "Escape" && s.is_dragging() {
+        let fields = mouse_fields(ctx, s, 0, 0);
+        s.end_drag(ctx, false, &fields);
+        return true;
+    }
     let Some((_, target)) = key_target(s) else { return false };
     let m = k.modifiers;
     let location = if k.code.starts_with("Numpad") {

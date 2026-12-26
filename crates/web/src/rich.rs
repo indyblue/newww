@@ -112,16 +112,43 @@ pub fn insert(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, text: &str, kind:
         range::insert_text(ctx, s, at, text)
     })
 }
-/// `execCommand('insertHTML')`
-pub fn insert_html(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, html: &str) -> bool {
-    change(ctx, s, host, "insertHTML", html, |ctx, (start, end)| {
+/// `execCommand('insertHTML')`, or pasting, which leaves out what could run or change the page.
+pub fn insert_html(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, html: &str, pasted: bool) -> bool {
+    change(ctx, s, host, if pasted { "insertFromPaste" } else { "insertHTML" }, html, |ctx, (start, end)| {
         let at = clear(ctx, s, host, start, end)?;
         let f = s.fragment(ctx, host, html, false);
+        if pasted {
+            clean(&mut s.doc_mut(), f);
+        }
         let Some(last) = s.doc().node(f).last_child() else { return Ok(at) };
         range::insert_at(ctx, s, at, f)?;
         let doc = s.doc();
         Ok(if doc.text(last).is_some() { (last, range::length(&doc, last)) } else { after(&doc, last) })
     })
+}
+/// Removes scripts, styles, comments and handlers.
+fn clean(doc: &mut Document, root: NodeId) {
+    let all: Vec<NodeId> = doc.descendants(root).collect();
+    for n in all {
+        if doc.get(n).is_none() {
+            continue;
+        }
+        let Some(e) = doc.element(n) else {
+            if !doc.node(n).is_text() {
+                doc.remove(n);
+            }
+            continue;
+        };
+        if ["script", "style", "meta", "link", "title", "base", "iframe", "object", "embed", "template"].iter().any(|t| e.is(t)) {
+            doc.remove(n);
+            continue;
+        }
+        let bad = |name: &str, v: &str| name.starts_with("on") || matches!(name, "href" | "src" | "action" | "formaction") && v.trim_start().to_ascii_lowercase().starts_with("javascript:");
+        let names: Vec<String> = e.attributes().iter().filter(|a| bad(&a.name.local, &a.value)).map(|a| a.name.local.to_string()).collect();
+        for name in names {
+            doc.remove_attribute(n, &name);
+        }
+    }
 }
 fn after(doc: &Document, id: NodeId) -> Point {
     doc.parent(id).map_or((id, 0), |p| (p, doc.child_index(id) as u32 + 1))
@@ -174,9 +201,14 @@ fn join(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, a: NodeId, b: NodeId) -
     }
 }
 
+/// Whether only text can be put in.
+pub fn is_plain(s: &Shared, host: NodeId) -> bool {
+    s.attr(host, "contenteditable").is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"))
+}
+
 /// Enter: splits the block, or breaks the line where there is none.
 fn split(ctx: &mut Context, s: &Rc<Shared>, host: NodeId) -> bool {
-    let plain = s.attr(host, "contenteditable").is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"));
+    let plain = is_plain(s, host);
     let block = {
         let doc = s.doc();
         selected(s, host).and_then(|(a, _)| block_of(&doc, host, a.0)).filter(|&b| !doc.element(b).is_some_and(|e| e.is("pre")))

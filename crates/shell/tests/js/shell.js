@@ -224,6 +224,32 @@ const tests = {
     await win.webContents.removeInsertedCSS(key);
     assert.strictEqual(await win.js(`getComputedStyle(document.querySelector('p')).color`), 'rgb(0, 0, 0)');
   },
+  async 'clipboard'() {
+    const { clipboard } = require('electron');
+    const red = await (await open('<style>html { background: #f00 }</style>')).capturePage({ x: 0, y: 0, width: 4, height: 2 });
+    clipboard.write({ text: 'plain', html: '<b>rich</b>', image: red });
+    assert.deepStrictEqual(clipboard.availableFormats(), ['text/plain', 'text/html', 'image/png']);
+    assert.deepStrictEqual([clipboard.readText(), clipboard.readHTML(), clipboard.readImage().getSize()], ['plain', '<b>rich</b>', { width: 4, height: 2 }]);
+    const win = await open(
+      `<div id=e contenteditable></div><script>var got; e.addEventListener('paste', (ev) => got = [...ev.clipboardData.types])</script>`,
+      {},
+      `const { clipboard } = require('electron'); globalThis.board = clipboard;`,
+    );
+    await win.js('e.focus()');
+    win.webContents.paste();
+    await win.webContents.settle();
+    assert.deepStrictEqual(await win.js('[got, e.innerHTML, board.readHTML()]'), [['text/plain', 'text/html', 'Files'], '<b>rich</b>', '<b>rich</b>']);
+    win.webContents.pasteAndMatchStyle();
+    await win.webContents.settle();
+    assert.strictEqual(await win.js('e.textContent'), 'richplain');
+    clipboard.writeBuffer('application/x-mine', Buffer.from([1, 2]));
+    assert.ok(clipboard.has('application/x-mine') && !clipboard.has('text/plain'));
+    assert.deepStrictEqual([...clipboard.readBuffer('application/x-mine')], [1, 2]);
+    clipboard.writeBookmark('Title', 'https://example.com/');
+    assert.deepStrictEqual(clipboard.readBookmark(), { title: 'Title', url: 'https://example.com/' });
+    clipboard.clear();
+    assert.deepStrictEqual([clipboard.readText(), clipboard.readImage().isEmpty(), clipboard.availableFormats()], ['', true, []]);
+  },
   async 'dropped files'() {
     const win = await open(`<div id=zone style="height:200px"></div><script>
       var names = [];

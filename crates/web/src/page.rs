@@ -39,10 +39,15 @@ pub trait Shell {
     fn prompt(&self, _text: &str, _default: &str) -> Option<String> {
         None
     }
-    fn clipboard_read(&self) -> String {
-        String::new()
+    /// What the clipboard has, as MIME types.
+    fn clipboard_formats(&self) -> Vec<String> {
+        vec![]
     }
-    fn clipboard_write(&self, _text: &str) {}
+    fn clipboard_get(&self, _mime: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// Replaces the clipboard with several forms of the same thing.
+    fn clipboard_set(&self, _contents: Vec<(String, Vec<u8>)>) {}
     /// Tell clicks and closing with [`Page::notification`].
     fn notify(&self, _n: &Notification) {}
     fn close_notification(&self, _id: u32) {}
@@ -209,8 +214,8 @@ pub struct Page {
 /// The last paint, to find out what changed since.
 struct Painted {
     list: DisplayList,
-    /// DOM version, layout count and options it was made from.
-    from: (u64, u64, Paint),
+    /// DOM version, layout count, options and place of a dragged element it was made from.
+    from: (u64, u64, Paint, Option<(f64, f64)>),
 }
 #[derive(Clone, PartialEq)]
 struct Paint {
@@ -415,7 +420,8 @@ impl Page {
             caret_visible: self.focused && self.caret_phase().is_multiple_of(2),
             background: self.options.background,
         };
-        let from = (doc.version(), s.view.epoch.get(), options);
+        let drag = s.is_dragging().then(|| s.input.pos.get());
+        let from = (doc.version(), s.view.epoch.get(), options, drag);
         let scale = self.media.scale;
         let old = self.painted.take();
         if let Some(p) = old.as_ref().filter(|p| !full && p.from == from) {
@@ -432,7 +438,10 @@ impl Page {
             base: o.background,
             dark: self.media.dark,
         };
-        let list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
+        let mut list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
+        if let Some((x, y)) = drag {
+            s.paint_drag(&mut list, (x as f32, y as f32));
+        }
         let all = canvas.rect();
         let damage = match &old {
             Some(old) if !full => list.damage(&old.list, scale).into_iter().map(|r| r.intersect(&all)).filter(|r| !r.is_empty()).collect(),

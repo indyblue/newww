@@ -3,6 +3,7 @@
 use crate::object::{Kind, Object};
 use crate::value::Value;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Memory of a SharedArrayBuffer, usable from other threads. Every access takes the lock, so
@@ -25,9 +26,17 @@ impl SharedMem {
     }
 }
 
+/// Memory that somebody else owns, such as a WebAssembly memory. Its length must not change
+/// while a buffer shows it.
+pub trait ExternalMem {
+    fn with(&self, f: &mut dyn FnMut(&mut [u8]));
+}
+
 enum Mem {
     Local(RefCell<Vec<u8>>),
     Shared(Arc<SharedMem>),
+    /// None once detached.
+    External(RefCell<Option<Rc<dyn ExternalMem>>>),
 }
 
 pub struct BufferData {
@@ -60,11 +69,18 @@ impl BufferData {
             shared: true,
         }
     }
+    pub fn new_external(mem: Rc<dyn ExternalMem>) -> BufferData {
+        BufferData { mem: Mem::External(RefCell::new(Some(mem))), ..BufferData::new(Vec::new(), None) }
+    }
     pub fn shared_mem(&self) -> Option<&Arc<SharedMem>> {
         match &self.mem {
             Mem::Shared(m) => Some(m),
-            Mem::Local(_) => None,
+            _ => None,
         }
+    }
+    /// Only the owner may detach external memory.
+    pub fn is_external(&self) -> bool {
+        matches!(self.mem, Mem::External(_))
     }
     /// Runs `f` on the bytes, which are empty once detached. `f` must not touch other buffers.
     #[inline]
@@ -72,13 +88,23 @@ impl BufferData {
         match &self.mem {
             Mem::Local(d) => f(&d.borrow()),
             Mem::Shared(m) => m.with(|d| f(d)),
+            Mem::External(m) => with_external(m, |d| f(d)),
         }
     }
     #[inline]
-    pub fn with_mut<R>(&self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut [u8]) -> R) -> R {
+        match &self.mem {
+            Mem::Local(d) => f(&mut d.borrow_mut()),
+            Mem::Shared(m) => m.with(|d| f(d)),
+            Mem::External(m) => with_external(m, f),
+        }
+    }
+    /// For changing the length. External memory looks empty here.
+    pub(crate) fn with_vec<R>(&self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         match &self.mem {
             Mem::Local(d) => f(&mut d.borrow_mut()),
             Mem::Shared(m) => m.with(f),
+            Mem::External(_) => f(&mut Vec::new()),
         }
     }
     #[inline]
@@ -91,8 +117,21 @@ impl BufferData {
     /// Takes the contents out and marks the buffer detached.
     pub fn detach(&self) -> Vec<u8> {
         self.detached.set(true);
-        self.with_mut(std::mem::take)
+        if let Mem::External(m) = &self.mem {
+            m.take();
+        }
+        self.with_vec(std::mem::take)
     }
+}
+#[cold]
+fn with_external<R>(m: &RefCell<Option<Rc<dyn ExternalMem>>>, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let (mut f, mut out) = (Some(f), None);
+    let mut once = |d: &mut [u8]| out = f.take().map(|f| f(d));
+    match &*m.borrow() {
+        Some(m) => m.with(&mut once),
+        None => once(&mut []),
+    }
+    out.expect("external memory calls back once")
 }
 
 /// Memory behind a SharedArrayBuffer object.

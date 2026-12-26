@@ -363,6 +363,7 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, k: &Key) -> bool {
             "a" => "selectall",
             "c" | "insert" => "copy",
             "x" => "cut",
+            "v" if m.shift => "pasteandmatchstyle",
             "v" => "paste",
             "z" if m.shift => "redo",
             "z" => "undo",
@@ -441,14 +442,17 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, k: &Key) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Clipboard and commands
 
-/// `DataTransfer` for clipboard events, holding text by format.
+/// `DataTransfer` for clipboard and drag events.
 #[derive(Default)]
 pub struct DataTransfer {
+    /// Text by format.
     items: RefCell<Vec<(String, String)>>,
+    /// Type and `File`, which is null while it is still being dragged.
+    files: Vec<(String, Value)>,
 }
 impl Host for DataTransfer {}
-pub fn new_transfer(ctx: &mut Context, s: &Shared, text: Option<&str>) -> Object {
-    let t = DataTransfer { items: RefCell::new(text.map(|t| ("text/plain".into(), t.into())).into_iter().collect()) };
+pub fn new_transfer(ctx: &mut Context, s: &Shared, items: Vec<(String, String)>, files: Vec<(String, Value)>) -> Object {
+    let t = DataTransfer { items: RefCell::new(items), files };
     ctx.new_host(t, s.proto("DataTransfer"))
 }
 fn format(name: &str) -> String {
@@ -460,6 +464,54 @@ fn format(name: &str) -> String {
 }
 fn this_transfer<'a>(ctx: &mut Context, v: &'a Value) -> nw_js::JsResult<&'a DataTransfer> {
     v.as_object().and_then(|o| o.host::<DataTransfer>()).ok_or_else(|| ctx.type_error("Illegal invocation"))
+}
+
+/// What pages can see of the clipboard: every kind of text, and pictures as files.
+fn pasted(ctx: &mut Context, s: &Rc<Shared>) -> (Vec<(String, String)>, Vec<(String, Value)>) {
+    let shell = &s.hooks.shell;
+    let (mut texts, mut files) = (Vec::new(), Vec::new());
+    for f in shell.clipboard_formats() {
+        if f == "image/png" {
+            let bytes = shell.clipboard_get(&f).unwrap_or_default();
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as f64;
+            if let Ok(file) = crate::desktop::new_file(ctx, "image.png", &f, bytes, now) {
+                files.push((f, file));
+            }
+        } else if (f.starts_with("text/") || f.starts_with("application/")) && let Some(b) = shell.clipboard_get(&f) {
+            // Browsers put a mark at the end of HTML.
+            texts.push((f, String::from_utf8_lossy(&b).trim_end_matches('\0').to_owned()));
+        }
+    }
+    (texts, files)
+}
+
+/// The native half of `js/clipboard.js`.
+pub fn clipboard_native(ctx: &mut Context) -> nw_js::JsResult<Object> {
+    let o = ctx.new_object();
+    methods(
+        ctx,
+        &o,
+        &[
+            ("formats", 0, |ctx, _, _| {
+                let list = shared(ctx).hooks.shell.clipboard_formats().iter().map(|f| js_str(f)).collect();
+                Ok(ctx.new_array(list).into())
+            }),
+            ("get", 1, |ctx, _, args| {
+                let f = str_arg(ctx, args, 0)?;
+                Ok(shared(ctx).hooks.shell.clipboard_get(&f).map_or(Value::Null, |b| ctx.new_array_buffer(b).into()))
+            }),
+            ("set", 1, |ctx, _, args| {
+                let mut out = Vec::new();
+                for pair in ctx.list_from_array_like(args.at(0))? {
+                    let pair = ctx.list_from_array_like(&pair)?;
+                    out.push((string(ctx, pair.at(0))?, nw_node::util::with_bytes(pair.at(1), <[u8]>::to_vec).unwrap_or_default()));
+                }
+                shared(ctx).hooks.shell.clipboard_set(out);
+                Ok(U)
+            }),
+        ],
+    );
+    Ok(o)
 }
 
 pub fn selected_text(s: &Rc<Shared>, id: NodeId) -> String {
@@ -482,7 +534,7 @@ fn delete_selection(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &'stati
     is_editable(&s.doc(), id) && crate::rich::insert(ctx, s, id, "", kind)
 }
 
-pub const COMMANDS: &[&str] = &["copy", "cut", "paste", "selectall", "undo", "redo", "inserttext", "inserthtml", "delete", "forwarddelete"];
+pub const COMMANDS: &[&str] = &["copy", "cut", "paste", "selectall", "pasteandmatchstyle", "undo", "redo", "inserttext", "inserthtml", "delete", "forwarddelete"];
 
 fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
     let text_control = s.doc().element(id).is_some_and(is_text_control);
@@ -497,29 +549,42 @@ fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
             }
             true
         }
-        "copy" | "cut" | "paste" => {
-            let pasted = (cmd == "paste").then(|| s.hooks.shell.clipboard_read());
-            let transfer = new_transfer(ctx, s, pasted.as_deref());
+        "copy" | "cut" | "paste" | "pasteandmatchstyle" => {
+            let pastes = cmd.starts_with("paste");
+            let event = if pastes { "paste" } else { cmd };
+            let (texts, files) = if pastes { pasted(ctx, s) } else { Default::default() };
+            let find = |f: &str| texts.iter().find(|t| t.0 == f).map(|t| t.1.replace("\r\n", "\n")).filter(|t| !t.is_empty());
+            let (plain, html) = (find("text/plain"), find("text/html"));
+            let transfer = new_transfer(ctx, s, texts, files);
             let init = EventInit { bubbles: true, cancelable: true, composed: true };
-            let go = fire(ctx, &s.wrap(id), "ClipboardEvent", cmd, init, &[("clipboardData", (&transfer).into())]);
-            if cmd == "paste" {
-                if let Some(t) = pasted.filter(|t| go && !t.is_empty()) {
-                    insert(ctx, s, id, &t.replace("\r\n", "\n"), "insertFromPaste");
+            let go = fire(ctx, &s.wrap(id), "ClipboardEvent", event, init, &[("clipboardData", (&transfer).into())]);
+            if pastes {
+                let rich = !text_control && cmd == "paste" && !crate::rich::is_plain(s, id);
+                match (html.filter(|_| rich && go), plain.filter(|_| go)) {
+                    (Some(h), _) => drop(crate::rich::insert_html(ctx, s, id, &h, true)),
+                    (None, Some(t)) => drop(insert(ctx, s, id, &t, "insertFromPaste")),
+                    _ => {}
                 }
                 return true;
             }
+            let bytes = |f: &str, t: String| (f.to_owned(), t.into_bytes());
             if go {
                 let text = selected_text(s, id);
                 if !text.is_empty() {
-                    s.hooks.shell.clipboard_write(&text);
+                    let mut out = vec![bytes("text/plain", text)];
+                    if !text_control {
+                        out.push(bytes("text/html", crate::range::selected_html(ctx, s)));
+                    }
+                    s.hooks.shell.clipboard_set(out);
                     if cmd == "cut" {
                         delete_selection(ctx, s, id, "deleteByCut");
                     }
                 }
             } else if let Some(t) = transfer.host::<DataTransfer>() {
                 // The page supplied its own data.
-                if let Some((_, text)) = t.items.borrow().iter().find(|i| i.0 == "text/plain") {
-                    s.hooks.shell.clipboard_write(text);
+                let items = t.items.borrow();
+                if !items.is_empty() {
+                    s.hooks.shell.clipboard_set(items.iter().map(|(f, t)| bytes(f, t.clone())).collect());
                 }
             }
             true
@@ -540,7 +605,7 @@ pub fn command(ctx: &mut Context, s: &Rc<Shared>, cmd: &str, value: &str) -> boo
     let Some(id) = target else { return false };
     match cmd {
         "inserttext" => insert(ctx, s, id, value, "insertText"),
-        "inserthtml" => is_editable(&s.doc(), id) && crate::rich::insert_html(ctx, s, id, value),
+        "inserthtml" => is_editable(&s.doc(), id) && crate::rich::insert_html(ctx, s, id, value, false),
         _ => run(ctx, s, id, cmd),
     }
 }
@@ -571,7 +636,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 this_transfer(ctx, this)?.items.borrow_mut().retain(|i| f.as_ref().is_some_and(|f| i.0 != *f));
                 Ok(U)
             }),
-            ("setDragImage", 3, |_, _, _| Ok(U)),
+            ("setDragImage", 3, crate::drag::set_drag_image),
         ],
     );
     getters(
@@ -579,11 +644,42 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &c.1,
         &[
             ("types", |ctx, this, _| {
-                let types = this_transfer(ctx, this)?.items.borrow().iter().map(|i| js_str(&i.0)).collect();
+                let t = this_transfer(ctx, this)?;
+                let mut types: Vec<Value> = t.items.borrow().iter().map(|i| js_str(&i.0)).collect();
+                if !t.files.is_empty() {
+                    types.push(js_str("Files"));
+                }
                 Ok(ctx.new_array(types).into())
             }),
-            ("files", |ctx, _, _| Ok(ctx.new_array(vec![]).into())),
-            ("items", |ctx, _, _| Ok(ctx.new_array(vec![]).into())),
+            ("files", |ctx, this, _| {
+                let files = this_transfer(ctx, this)?.files.iter().filter(|f| !f.1.is_null()).map(|f| f.1.clone()).collect();
+                Ok(crate::desktop::file_list(ctx, files)?.into())
+            }),
+            ("items", |ctx, this, _| {
+                let t = this_transfer(ctx, this)?;
+                let texts = t.items.borrow().iter().map(|(f, t)| (f.clone(), js_str(t))).collect::<Vec<_>>();
+                let mut out = Vec::new();
+                for (i, (ty, v)) in texts.iter().chain(&t.files).enumerate() {
+                    let o = ctx.new_object();
+                    let text = i < texts.len();
+                    ctx.def(&o, "kind", js_str(if text { "string" } else { "file" }), nw_js::ENUMERABLE);
+                    ctx.def(&o, "type", js_str(ty), nw_js::ENUMERABLE);
+                    let file = if text { Value::Null } else { v.clone() };
+                    let f = ctx.new_data_function("getAsFile", 0, |_, _, _, d| Ok(d[0].clone()), vec![file]);
+                    ctx.def(&o, "getAsFile", f, nw_js::HIDDEN);
+                    let f = |ctx: &mut Context, _: &Value, args: &[Value], d: &[Value]| {
+                        if let (Value::Object(f), false) = (args.at(0), d[0].is_null()) {
+                            let (f, v) = (f.clone(), d[0].clone());
+                            nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| ctx.call(&Value::Object(f.clone()), &U, &[v.clone()]).map(drop));
+                        }
+                        Ok(U)
+                    };
+                    let f = ctx.new_data_function("getAsString", 1, f, vec![if text { v.clone() } else { Value::Null }]);
+                    ctx.def(&o, "getAsString", f, nw_js::HIDDEN);
+                    out.push(o.into());
+                }
+                Ok(ctx.new_array(out).into())
+            }),
         ],
     );
     ctx.def(&c.1, "dropEffect", "none", nw_js::ALL);

@@ -628,6 +628,7 @@ const ARIA: &str = "Atomic AutoComplete BrailleLabel BrailleRoleDescription Busy
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) -> (Object, Object) {
     let element = class(ctx, "Element", Some(node), 0, illegal);
+    crate::script::members(ctx, &element.1, "animate", "animate getAnimations", "");
     let p = &element.1;
     getters(
         ctx,

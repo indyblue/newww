@@ -30,6 +30,8 @@ pub mod url;
 pub mod util;
 pub mod web_api;
 mod vm;
+#[cfg(feature = "wasm")]
+mod wasm;
 mod websocket;
 pub mod worker;
 mod zlib;
@@ -59,6 +61,8 @@ fn native_init(name: &str) -> Option<builtin::NativeInit> {
         "timers" => web_api::timers_native,
         "url" => url::native,
         "vm" => vm::native,
+        #[cfg(feature = "wasm")]
+        "wasm" => wasm::native,
         "websocket" => websocket::native,
         "worker" => worker::native,
         "zlib" => zlib::native,

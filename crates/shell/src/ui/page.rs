@@ -115,11 +115,14 @@ impl nw_web::Shell for Shell {
     fn close_notification(&self, id: u32) {
         self.bridge.events.borrow_mut().push(PageEvent::CloseNotification(id));
     }
-    fn clipboard_read(&self) -> String {
-        crate::clipboard::read()
+    fn clipboard_formats(&self) -> Vec<String> {
+        crate::clipboard::formats()
     }
-    fn clipboard_write(&self, text: &str) {
-        crate::clipboard::write(text);
+    fn clipboard_get(&self, mime: &str) -> Option<Vec<u8>> {
+        crate::clipboard::get(mime)
+    }
+    fn clipboard_set(&self, contents: Vec<(String, Vec<u8>)>) {
+        crate::clipboard::set(contents);
     }
 }
 
@@ -454,12 +457,8 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 bridge(ctx)?.events.borrow_mut().push(PageEvent::Zoom(z));
                 Ok(Value::Undefined)
             }),
-            ("clipboardRead", 0, |_, _, _| Ok(JsStr::from(crate::clipboard::read().as_str()).into())),
-            ("clipboardWrite", 1, |ctx, _, args| {
-                crate::clipboard::write(&ctx.to_string(args.at(0))?.to_string());
-                Ok(Value::Undefined)
-            }),
         ],
     );
+    crate::clipboard::install(ctx, &o);
     Ok(o)
 }

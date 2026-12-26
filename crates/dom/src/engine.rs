@@ -8,7 +8,7 @@ use crate::rules::{RuleSet, ancestor_hashes};
 use crate::selector::El;
 use crate::shadow::FlatCursor;
 use crate::style::ComputedStyle;
-use crate::stylesheet::{DeclarationBlock, FontFace, Origin, Rule, StyleSheet, join_url};
+use crate::stylesheet::{DeclarationBlock, FontFace, Keyframe, Keyframes, Origin, Rule, StyleSheet, join_url};
 use crate::tree::{Document, ElementState, NodeFlags, NodeId, QuirksMode};
 use crate::values::{ContainerType, Content, Display, Overflow, Str};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -582,6 +582,7 @@ impl StyleEngine {
     /// Advance animations to `now`, in seconds on any monotonic clock. Call before `update` in
     /// every frame. Returns whether another frame is needed.
     pub fn tick(&mut self, doc: &mut Document, now: f64) -> bool {
+        self.animations.forget_effects(|n| doc.get(n).is_some());
         for node in self.animations.tick(now) {
             if doc.get(node).is_some_and(|n| n.flags.contains(NodeFlags::CONNECTED)) {
                 doc.mark_animated(node);
@@ -590,6 +591,29 @@ impl StyleEngine {
             }
         }
         self.animations.running()
+    }
+
+    /// Lets keyframes with offsets in `0..=1` act on an element, as `Element.animate` does.
+    /// Later ids win. They do nothing until [`Self::set_effect_progress`].
+    pub fn set_effect(&mut self, doc: &mut Document, target: AnimationTarget, id: u32, frames: Vec<(f32, String)>, easing: &str) {
+        let frame = |(offset, css): (f32, String)| Keyframe { offsets: vec![offset], style: Rc::new(DeclarationBlock::parse(&css)) };
+        let keyframes = Keyframes { name: "".into(), frames: frames.into_iter().map(frame).collect() };
+        if doc.get(target.node).is_some() {
+            self.animations.set_effect(target, id, keyframes, easing);
+            doc.mark_animated(target.node);
+        }
+    }
+    /// `None` takes the effect away for now.
+    pub fn set_effect_progress(&mut self, doc: &mut Document, target: AnimationTarget, id: u32, progress: Option<f32>) {
+        if self.animations.set_progress(target, id, progress) && doc.get(target.node).is_some() {
+            doc.mark_animated(target.node);
+        }
+    }
+    pub fn remove_effect(&mut self, doc: &mut Document, target: AnimationTarget, id: u32) {
+        self.animations.remove_effect(target, id);
+        if doc.get(target.node).is_some() {
+            doc.mark_animated(target.node);
+        }
     }
 
     pub fn take_animation_events(&mut self) -> Vec<AnimationEvent> {

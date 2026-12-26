@@ -7,6 +7,7 @@ use crate::object::*;
 use crate::typed::*;
 use crate::*;
 use std::cmp::Ordering;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// Largest buffer allowed, as in QuickJS.
@@ -69,6 +70,11 @@ impl Context {
     pub fn new_shared_buffer(&self, mem: Arc<SharedMem>) -> Object {
         buffer_object(BufferData::new_shared(mem), self.intr(I::SharedArrayBufferP))
     }
+    /// ArrayBuffer showing memory of the embedder, who can detach it with
+    /// [`BufferData::detach`].
+    pub fn new_external_buffer(&self, mem: Rc<dyn ExternalMem>) -> Object {
+        buffer_object(BufferData::new_external(mem), self.intr(I::ArrayBufferP))
+    }
     /// Typed array covering a new buffer with `bytes`, whose length must suit `ty`.
     pub fn new_typed_array(&self, ty: ElemType, bytes: Vec<u8>) -> Object {
         let proto = self.intr(PROTOS[type_index(ty)]);
@@ -80,9 +86,7 @@ impl Context {
     /// contents.
     pub fn detach_buffer(&mut self, v: &Value) -> JsResult<Vec<u8>> {
         let b = this_buffer(self, v, "detach")?;
-        if b.immutable {
-            return Err(immutable_error(self));
-        }
+        check_detachable(self, b)?;
         Ok(b.detach())
     }
 }
@@ -94,6 +98,15 @@ fn typed_object(ty: ElemType, proto: Object, buffer: Object, offset: usize, leng
     Object::new(Kind::TypedArray(Box::new(ViewData { buffer, ty, offset, length })), Some(proto))
 }
 
+fn check_detachable(ctx: &mut Context, b: &BufferData) -> JsResult<()> {
+    if b.immutable {
+        return Err(immutable_error(ctx));
+    }
+    if b.is_external() {
+        return Err(ctx.type_error("This ArrayBuffer cannot be detached"));
+    }
+    Ok(())
+}
 fn immutable_error(ctx: &mut Context) -> Value {
     ctx.type_error("ArrayBuffer is immutable")
 }
@@ -271,7 +284,7 @@ fn buffer_resize(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Va
     if n > max as f64 {
         return Err(ctx.range_error("ArrayBuffer length exceeds its maximum"));
     }
-    b.with_mut(|d| d.resize(n as usize, 0));
+    b.with_vec(|d| d.resize(n as usize, 0));
     Ok(Value::Undefined)
 }
 fn shared_grow(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -279,7 +292,7 @@ fn shared_grow(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Valu
     let Some(max) = b.max else { return Err(ctx.type_error("SharedArrayBuffer is not growable")) };
     let n = ctx.to_index(args.at(0))?;
     let ok = n <= max as f64
-        && b.with_mut(|d| {
+        && b.with_vec(|d| {
             let grows = n as usize >= d.len();
             if grows {
                 d.resize(n as usize, 0);
@@ -302,9 +315,7 @@ fn transfer(ctx: &mut Context, this: &Value, args: &[Value], keep_max: bool, imm
     if b.detached.get() {
         return Err(detached_error(ctx));
     }
-    if b.immutable {
-        return Err(immutable_error(ctx));
-    }
+    check_detachable(ctx, b)?;
     let max = b.max.filter(|_| keep_max);
     if n > max.map_or(MAX_BYTES, |m| m as f64) {
         return Err(ctx.range_error("Array buffer allocation failed"));
@@ -316,7 +327,7 @@ fn transfer(ctx: &mut Context, this: &Value, args: &[Value], keep_max: bool, imm
             Err(e) => {
                 // Failing must leave the source as it was.
                 b.detached.set(false);
-                b.with_mut(|d| *d = data);
+                b.with_vec(|d| *d = data);
                 return Err(e);
             }
         };

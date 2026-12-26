@@ -58,6 +58,13 @@ function dueLabel(due) {
 
 // ---------------------------------------------------------------- parts
 
+/** A component that is only rendered again when a prop changed. Matters for long lists. */
+const memo = (component) =>
+  function Memo(props) {
+    this.shouldComponentUpdate = (next) => Object.keys(next).some((key) => next[key] !== this.props[key]);
+    return h(component, props);
+  };
+
 function Progress({ done, total }) {
   const length = 2 * Math.PI * 19;
   const part = total ? done / total : 0;
@@ -68,21 +75,31 @@ function Progress({ done, total }) {
   </svg>`;
 }
 
+/** The items of a list in plain text, without bullets. */
+const linesOf = (text) => text.split('\n').map((l) => l.replace(/^\s*[-*]\s+(\[.\]\s*)?/, '').trim()).filter(Boolean);
+
 function Composer({ onAdd, inputRef }) {
   const [text, setText] = useState('');
   const submit = (e) => {
     e.preventDefault();
     if (!text.trim()) return;
-    onAdd(text.trim());
+    onAdd([text.trim()]);
     setText('');
   };
+  /** Several lines become several todos. */
+  const paste = (e) => {
+    const lines = linesOf(e.clipboardData.getData('text/plain'));
+    if (lines.length < 2) return;
+    e.preventDefault();
+    onAdd(lines);
+  };
   return html`<form class="composer" onSubmit=${submit}>
-    <input ref=${inputRef} value=${text} onInput=${(e) => setText(e.target.value)} placeholder="What needs doing?" autofocus aria-label="New todo" />
+    <input ref=${inputRef} value=${text} onInput=${(e) => setText(e.target.value)} onPaste=${paste} placeholder="What needs doing?" autofocus aria-label="New todo" />
     <button disabled=${!text.trim()}>Add</button>
   </form>`;
 }
 
-function Todo({ todo, dispatch, onRemove, dragging, setDragging }) {
+const Todo = memo(({ todo, dispatch, onRemove, dragging, setDragging }) => {
   const [draft, setDraft] = useState(null);
   const input = useRef();
   const editing = draft !== null;
@@ -136,7 +153,7 @@ function Todo({ todo, dispatch, onRemove, dragging, setDragging }) {
       <svg viewBox="0 0 16 16" width="15" height="15"><path d="M4 4 12 12 M12 4 4 12" /></svg>
     </button>
   </li>`;
-}
+});
 
 function Toast({ children, onAction, onClose }) {
   useEffect(() => {
@@ -157,8 +174,8 @@ function DropZone({ onLines }) {
         e.preventDefault();
         setOver(false);
         const texts = await Promise.all([...e.dataTransfer.files].map((f) => f.text()));
-        const lines = texts.join('\n').split('\n').map((l) => l.replace(/^\s*[-*]\s+(\[.\]\s*)?/, '').trim());
-        onLines(lines.filter(Boolean));
+        const lines = linesOf(texts.join('\n'));
+        onLines(lines);
       },
     };
     for (const type in listeners) addEventListener(type, listeners[type]);
@@ -212,10 +229,12 @@ function App({ initial }) {
     () => todos.filter((t) => FILTERS[filter].test(t) && t.text.toLowerCase().includes(query.toLowerCase())),
     [todos, filter, query],
   );
-  const remove = (todo) => {
-    setRemoved({ todo, index: todos.indexOf(todo) });
+  const latest = useRef();
+  latest.current = todos;
+  const remove = useCallback((todo) => {
+    setRemoved({ todo, index: latest.current.indexOf(todo) });
     dispatch({ type: 'remove', id: todo.id });
-  };
+  }, []);
   const undo = () => {
     dispatch({ type: 'insert', ...removed });
     setRemoved(null);
@@ -230,7 +249,7 @@ function App({ initial }) {
       </div>
       <${Progress} done=${done} total=${todos.length} />
     </header>
-    <${Composer} inputRef=${input} onAdd=${(text) => dispatch({ type: 'add', texts: [text] })} />
+    <${Composer} inputRef=${input} onAdd=${(texts) => dispatch({ type: 'add', texts })} />
     <div class="tools">
       <nav>
         ${Object.entries(FILTERS).map(

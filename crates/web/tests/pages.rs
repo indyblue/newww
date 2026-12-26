@@ -16,7 +16,7 @@ struct Driver {
 }
 
 #[derive(Default)]
-struct TestShell(RefCell<String>);
+struct TestShell(RefCell<Vec<(String, Vec<u8>)>>);
 impl Shell for TestShell {
     fn confirm(&self, text: &str) -> bool {
         text == "yes?"
@@ -24,11 +24,14 @@ impl Shell for TestShell {
     fn prompt(&self, _: &str, default: &str) -> Option<String> {
         Some(format!("{default}!"))
     }
-    fn clipboard_read(&self) -> String {
-        self.0.borrow().clone()
+    fn clipboard_formats(&self) -> Vec<String> {
+        self.0.borrow().iter().map(|c| c.0.clone()).collect()
     }
-    fn clipboard_write(&self, text: &str) {
-        *self.0.borrow_mut() = text.to_owned();
+    fn clipboard_get(&self, mime: &str) -> Option<Vec<u8>> {
+        self.0.borrow().iter().find(|c| c.0 == mime).map(|c| c.1.clone())
+    }
+    fn clipboard_set(&self, contents: Vec<(String, Vec<u8>)>) {
+        *self.0.borrow_mut() = contents;
     }
 }
 
@@ -94,6 +97,14 @@ fn perform(page: &mut Page, args: &[Value]) {
             page.composition(Composition::End, &text(2));
         }
         "resize" => page.resize(number(1) as f32, number(2) as f32, 1.0),
+        "mouse" => {
+            let kind = match &*text(1) {
+                "down" => MouseKind::Down,
+                "up" => MouseKind::Up,
+                _ => MouseKind::Move,
+            };
+            page.mouse(kind, number(2), number(3), MouseButton::Left, Modifiers::default());
+        }
         "wheel" => page.wheel(number(1), number(2), number(3), number(4), Modifiers::default()),
         _ => {
             let target = page.node(&args[1]).unwrap_or_else(|| panic!("{kind}: not a node: {:?}", args[1]));
@@ -184,7 +195,7 @@ fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: !["layout.js", "images.js", "scroll.js"].iter().any(|f| file.ends_with(f)),
+        headless: !["layout.js", "images.js", "scroll.js", "drag.js"].iter().any(|f| file.ends_with(f)),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
