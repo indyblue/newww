@@ -9,6 +9,8 @@ fn run(script: &str, app: &str) {
         .args(["--headless", "--require"])
         .args([root.join(script), root.join(app)])
         .env("TODO_QUIET", "1")
+        // Tests must not show up on the desktop of whoever runs them.
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
@@ -20,6 +22,13 @@ fn shell() {
     let empty = std::env::temp_dir().join("newww-empty.js");
     std::fs::write(&empty, "").unwrap();
     run("crates/shell/tests/js/shell.js", empty.to_str().unwrap());
+}
+
+#[test]
+fn desktop() {
+    let empty = std::env::temp_dir().join("newww-empty-desktop.js");
+    std::fs::write(&empty, "").unwrap();
+    run("crates/shell/tests/js/desktop.js", empty.to_str().unwrap());
 }
 
 #[test]

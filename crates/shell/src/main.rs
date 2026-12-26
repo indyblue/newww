@@ -6,6 +6,7 @@ mod data;
 mod instance;
 mod main_process;
 mod package;
+mod tray;
 mod ui;
 
 fn main() {

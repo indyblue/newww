@@ -347,7 +347,10 @@ declare module 'newww' {
     title?: string;
     body?: string;
     icon?: string;
+    silent?: boolean;
     urgency?: 'low' | 'normal' | 'critical';
+    timeoutType?: 'default' | 'never';
+    actions?: { type: 'button'; text: string }[];
   }
   export class Notification extends EventEmitter {
     constructor(options?: NotificationOptions);
@@ -355,7 +358,25 @@ declare module 'newww' {
     show(): void;
     close(): void;
     on(event: 'show' | 'click' | 'close', listener: () => void): this;
+    on(event: 'action', listener: (event: object, index: number) => void): this;
     on(event: 'failed', listener: (event: object, error: string) => void): this;
+  }
+  /** Icon in the desktop's tray. On a desktop without one it does nothing. */
+  export class Tray extends EventEmitter {
+    /** A path, or a picture such as `nativeImage` makes. Relative paths start at the app's folder. */
+    constructor(image: string | NativeImage);
+    setImage(image: string | NativeImage): void;
+    setToolTip(text: string): void;
+    setTitle(title: string): void;
+    getTitle(): string;
+    /** Opened by a right click, and by a left one if nobody listens for `click`. */
+    setContextMenu(menu: Menu | null): void;
+    destroy(): void;
+    isDestroyed(): boolean;
+    on(
+      event: 'click' | 'right-click' | 'middle-click',
+      listener: (event: object, bounds: Rectangle, position: { x: number; y: number }) => void,
+    ): this;
   }
   export interface Display {
     id: number;
