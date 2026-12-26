@@ -67,6 +67,8 @@ pub struct State {
     pressed: Cell<Option<NodeId>>,
     /// Position, time, count and button of the last press, for double clicks.
     last_press: Cell<(f64, f64, f64, u32, u32)>,
+    /// Element of the last press; a double click needs the same one.
+    last_target: Cell<Option<NodeId>>,
     /// Text control being selected with the mouse, and the fixed end.
     selecting: Cell<Option<(NodeId, u32)>>,
     /// `setPointerCapture`
@@ -354,7 +356,8 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
             s.input.keyboard.set(false);
             let now = nw_node::events::now(ctx);
             let (lx, ly, lt, count, last_button) = s.input.last_press.get();
-            let again = now - lt < 500.0 && (lx - x).abs() < 5.0 && (ly - y).abs() < 5.0 && last_button == bit;
+            let same = s.input.last_target.replace(Some(id)) == Some(id);
+            let again = now - lt < 500.0 && (lx - x).abs() < 5.0 && (ly - y).abs() < 5.0 && last_button == bit && same;
             let count = if again { count + 1 } else { 1 };
             s.input.last_press.set((x, y, now, count, bit));
             s.input.pressed.set(Some(id));

@@ -3,9 +3,9 @@
 use crate::bind::*;
 use crate::page::Event;
 use crate::shared::*;
-use nw_js::{ALL, Args, Context, Object, Value};
+use nw_js::{ALL, Args, Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
 use nw_node::events;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 /// Events only windows have.
 pub const HANDLERS: &[&str] = &[
@@ -40,6 +40,24 @@ fn open(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let url = if url.is_empty() { "about:blank".to_owned() } else { s.resolve_url(&url) };
     s.hooks.emit(Event::Open { url, target, features });
     Ok(Value::Null)
+}
+
+/// Sits on the prototype chain of the window and makes elements global variables by `id`.
+struct Named(Weak<Shared>);
+impl Host for Named {
+    fn exotic(&self) -> Option<&dyn Exotic> {
+        Some(self)
+    }
+}
+impl Exotic for Named {
+    fn get_own(&self, _: &mut Context, _: &Object, key: &PropKey) -> JsResult<Option<Prop>> {
+        let (Some(s), PropKey::Atom(a)) = (self.0.upgrade(), key) else { return Ok(None) };
+        if !a.is_string() {
+            return Ok(None);
+        }
+        let found = s.doc().get_element_by_id(&a.as_str().to_string());
+        Ok(found.map(|id| Prop::data(s.wrap(id), nw_js::HIDDEN)))
+    }
 }
 
 /// Read-only numbers that depend on the window.
@@ -170,6 +188,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
     let target = event_target(ctx);
     let w = class(ctx, "Window", Some((&target.0, &target.1)), 0, illegal);
     let g = ctx.global();
+    let named = ctx.new_host(Named(Rc::downgrade(s)), target.1.clone());
+    let _ = ctx.set_proto(&w.1, Some(named));
     let _ = ctx.set_proto(&g, Some(w.1));
     events::install_global(ctx);
     events::define_handlers(ctx, &g, crate::html::HANDLERS);
