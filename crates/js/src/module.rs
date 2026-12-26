@@ -10,7 +10,7 @@ use crate::object::*;
 use crate::shape::{ENUMERABLE, WRITABLE};
 use crate::string::JsStr;
 use crate::value::{JsResult, Value};
-use nw_syntax::ast::{ImportName, ModuleInfo, ProgramKind};
+use nw_syntax::ast::{ImportEntry, ImportName, ModuleInfo, ModuleRequest, ProgramKind};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -34,6 +34,10 @@ pub trait ModuleLoader {
     /// Turns a specifier into a unique module name (a path or URL).
     fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String>;
     fn load(&self, ctx: &mut Context, name: &str, attributes: &[(JsStr, JsStr)]) -> JsResult<ModuleSource>;
+    /// A module and exports of it that all code of the module `name` can use without importing them.
+    fn ambient_imports(&self, _name: &str) -> Option<(&str, &[&str])> {
+        None
+    }
     /// Fills in `import.meta`.
     fn meta(&self, ctx: &mut Context, name: &str, meta: &Object) -> JsResult<()> {
         ctx.def(meta, "url", name, crate::ALL);
@@ -257,6 +261,19 @@ impl Context {
     fn compile_module(&mut self, src: &[u8], name: &str) -> JsResult<Rc<Module>> {
         let source = self.source(name, src.to_vec(), (0, 0));
         let mut program = self.parse(src, name, ProgramKind::Module)?;
+        if let (Some(info), Some(loader)) = (&mut program.module, &self.loader)
+            && let Some((from, names)) = loader.ambient_imports(name)
+        {
+            info.requests.push(ModuleRequest { specifier: from.encode_utf16().collect(), attributes: vec![], pos: 0 });
+            let request = info.requests.len() as u32 - 1;
+            // Declarations and imports of the module itself come first when names are looked up.
+            info.imports.extend(names.iter().map(|&n| ImportEntry {
+                request,
+                import: ImportName::Named(n.encode_utf16().collect()),
+                local: n.into(),
+                pos: 0,
+            }));
+        }
         let code = crate::compiler::compile_program(&program, &source, None).map_err(|e| self.syntax_error(&e))?;
         self.source_compiled(&source);
         let cells = (0..code.ncells).map(|_| VarCell::new(Value::Undefined)).collect();
