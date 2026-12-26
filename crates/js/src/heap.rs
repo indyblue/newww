@@ -221,9 +221,14 @@ impl Drop for ObjInner {
                 return;
             }
             h.dropping.set(depth + 1);
-            d.slots.clear();
+            for s in std::mem::take(&mut d.slots) {
+                match s {
+                    Slot::Value(v) => v.discard(),
+                    s => drop(s),
+                }
+            }
             match &mut d.elems {
-                Elems::Dense(v) => v.clear(),
+                Elems::Dense(v) => std::mem::take(v).into_iter().for_each(Value::discard),
                 sparse => *sparse = Elems::Dense(Vec::new()),
             }
             d.proto = None;

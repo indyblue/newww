@@ -157,7 +157,17 @@ impl Value {
     #[inline(always)]
     pub(crate) fn release(&mut self) {
         if self.owns_heap() {
-            *self = Value::Undefined;
+            std::mem::take(self).discard();
+        }
+    }
+    /// Like `drop`, but inline and without a jump table for the usual types.
+    #[inline(always)]
+    pub(crate) fn discard(self) {
+        match self {
+            Value::Object(o) => drop(o),
+            Value::String(s) => drop(s),
+            v if v.owns_heap() => drop(v),
+            v => std::mem::forget(v),
         }
     }
     pub const TRUE: Value = Value::Bool(Bool::True);
