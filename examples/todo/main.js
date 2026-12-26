@@ -35,6 +35,25 @@ function createWindow() {
   win.loadFile('index.html');
 }
 
+/** A second window with the same preload script. */
+let stats;
+function showStats() {
+  if (stats) return stats.focus();
+  stats = new BrowserWindow({
+    parent: win,
+    width: 620,
+    height: 420,
+    minWidth: 360,
+    minHeight: 300,
+    title: 'Statistics',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#16181d' : '#f4f5f7',
+    webPreferences: { preload: path.join(__dirname, 'preload.js') },
+  });
+  stats.setMenu(null);
+  stats.loadFile('stats.html');
+  stats.on('closed', () => (stats = null));
+}
+
 const send = (command) => () => win?.webContents.send('command', command);
 
 async function exportTodos() {
@@ -81,6 +100,7 @@ Menu.setApplicationMenu(
         { label: 'Active', accelerator: 'CmdOrCtrl+2', click: send('active') },
         { label: 'Done', accelerator: 'CmdOrCtrl+3', click: send('done') },
         { type: 'separator' },
+        { label: 'Statistics', accelerator: 'CmdOrCtrl+I', click: showStats },
         { label: 'Switch Theme', accelerator: 'CmdOrCtrl+T', click: send('theme') },
         { type: 'separator' },
         { role: 'zoomIn' },
@@ -136,6 +156,7 @@ ipcMain.handle('load', () => {
 ipcMain.handle('save', (_event, state) => {
   followTheme(state);
   save(state);
+  stats?.webContents.send('change', state);
 });
 
 app.whenReady().then(() => {

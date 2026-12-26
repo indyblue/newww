@@ -343,6 +343,19 @@ footer button:hover:enabled {
   background: var(--line);
   color: var(--text);
 }
+.dropzone {
+  position: fixed;
+  inset: 10px;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--bg) 85%, transparent);
+  color: var(--accent);
+  font-size: 18px;
+  font-weight: 600;
+  pointer-events: none;
+}
 .toast {
   position: fixed;
   left: 50%;

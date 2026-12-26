@@ -6,14 +6,18 @@ const html = htm.bind(h);
 
 // ---------------------------------------------------------------- state
 
+/** Remembers when something was completed, for the statistics. */
+const update = (todo, values) => ({ ...todo, ...values, ...('done' in values && { completed: values.done ? Date.now() : undefined }) });
+const create = (text) => ({ id: crypto.randomUUID(), text, done: false, priority: 0, created: Date.now() });
+
 function reduce(todos, action) {
   switch (action.type) {
     case 'load':
       return action.todos;
     case 'add':
-      return [{ id: crypto.randomUUID(), text: action.text, done: false, priority: 0, created: Date.now() }, ...todos];
+      return [...action.texts.map(create), ...todos];
     case 'change':
-      return todos.map((t) => (t.id === action.id ? { ...t, ...action.with } : t));
+      return todos.map((t) => (t.id === action.id ? update(t, action.with) : t));
     case 'remove':
       return todos.filter((t) => t.id !== action.id);
     case 'insert':
@@ -22,7 +26,7 @@ function reduce(todos, action) {
       return todos.filter((t) => !t.done);
     case 'toggle-all': {
       const done = todos.some((t) => !t.done);
-      return todos.map((t) => ({ ...t, done }));
+      return todos.map((t) => (t.done === done ? t : update(t, { done })));
     }
     case 'move': {
       const from = todos.findIndex((t) => t.id === action.id);
@@ -142,6 +146,29 @@ function Toast({ children, onAction, onClose }) {
   return html`<div class="toast" role="status"><span>${children}</span><button onClick=${onAction}>Undo</button></div>`;
 }
 
+/** Takes text files dropped anywhere: every line becomes a todo. */
+function DropZone({ onLines }) {
+  const [over, setOver] = useState(false);
+  useEffect(() => {
+    const listeners = {
+      dragover: (e) => (e.preventDefault(), setOver(true)),
+      dragleave: (e) => e.relatedTarget || setOver(false),
+      drop: async (e) => {
+        e.preventDefault();
+        setOver(false);
+        const texts = await Promise.all([...e.dataTransfer.files].map((f) => f.text()));
+        const lines = texts.join('\n').split('\n').map((l) => l.replace(/^\s*[-*]\s+(\[.\]\s*)?/, '').trim());
+        onLines(lines.filter(Boolean));
+      },
+    };
+    for (const type in listeners) addEventListener(type, listeners[type]);
+    return () => {
+      for (const type in listeners) removeEventListener(type, listeners[type]);
+    };
+  }, []);
+  return over && html`<div class="dropzone">Drop a text file to add its lines</div>`;
+}
+
 // ---------------------------------------------------------------- app
 
 function App({ initial }) {
@@ -202,7 +229,7 @@ function App({ initial }) {
       </div>
       <${Progress} done=${done} total=${todos.length} />
     </header>
-    <${Composer} inputRef=${input} onAdd=${(text) => dispatch({ type: 'add', text })} />
+    <${Composer} inputRef=${input} onAdd=${(text) => dispatch({ type: 'add', texts: [text] })} />
     <div class="tools">
       <nav>
         ${Object.entries(FILTERS).map(
@@ -219,6 +246,7 @@ function App({ initial }) {
       )}
       ${!visible.length && html`<li class="empty">${query ? `No todos match “${query}”.` : FILTERS[filter].empty}</li>`}
     </ul>
+    <${DropZone} onLines=${(texts) => dispatch({ type: 'add', texts })} />
     <footer>
       <span><b>${left}</b> ${left === 1 ? 'item' : 'items'} left</span>
       <button onClick=${() => dispatch({ type: 'toggle-all' })} disabled=${!todos.length}>${left ? 'Complete all' : 'Reopen all'}</button>

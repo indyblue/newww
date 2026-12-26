@@ -138,10 +138,27 @@ async function run(win) {
   await step('menu', async () => {});
   await key('Escape');
 
+  const list = path.join(dir, 'list.txt');
+  fs.writeFileSync(list, '- [ ] From a file\n- Another one\n');
+  input('dropFiles', { x: 200, y: 300, files: [list] });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await step('dropped', async () => assert.deepStrictEqual((await texts()).slice(0, 2), ['From a file', 'Another one']));
+
+  const opened = new Promise((resolve) => app.once('browser-window-created', (_event, w) => resolve(w)));
+  await key('i', 'control');
+  const stats = await opened;
+  await new Promise((resolve) => stats.webContents.once('did-finish-load', resolve));
+  await click('.todo input[type=checkbox]', 0);
+  await stats.webContents.settle();
+  if (process.env.SHOTS) fs.writeFileSync(path.join(process.env.SHOTS, 'stats.png'), (await stats.capturePage()).toPNG());
+  assert.strictEqual(await stats.webContents.executeJavaScript(`document.getElementById('done').textContent`), '2');
+  console.log('ok statistics');
+  stats.close();
+
   win.reload();
   await new Promise((resolve) => page.once('did-finish-load', resolve));
   await step('reloaded', async () => {
-    assert.strictEqual((await texts()).length, 4);
+    assert.strictEqual((await texts()).length, 6);
     assert.strictEqual(await js('document.documentElement.dataset.theme'), 'dark');
   });
 }
