@@ -353,6 +353,10 @@ impl Layouter<'_> {
         if pct > 0.0 && pct < 1.0 {
             max = max.max(cols.iter().filter(|c| c.pct.is_none()).map(|c| c.max).sum::<f32>() / (1.0 - pct));
         }
+        let style = &self.t[id].style;
+        let is_fixed = style.misc.table_layout == TableLayout::Fixed && !style.layout.width.is_auto();
+        // Content does not matter then, only the widths given in the first row.
+        let min = if is_fixed { self.fixed_columns(&g, 0.0, 0.0).iter().sum() } else { min };
         let mut out = (min + extra, max.max(min) + extra);
         for c in g.captions {
             let m = self.contribution(c).0;

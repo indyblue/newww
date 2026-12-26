@@ -1096,11 +1096,17 @@ impl<'a> Painter<'a> {
             }
             // Outlines of inline boxes go above the text.
             if self.probe.is_none() {
-                for f in frags {
-                    let (FragKind::Box { .. } | FragKind::Around) = &f.kind else { continue };
-                    let fb = &t[b.inline_boxes[f.bx as usize]];
+                for (i, f) in frags.iter().enumerate() {
+                    let Some(&own) = b.inline_boxes.get(f.bx as usize) else { continue };
+                    let fb = &t[own];
+                    let f = match f.kind {
+                        FragKind::Box { .. } => f,
+                        // Around the block itself rather than its line.
+                        FragKind::Around => frags[i..].iter().find(|f| matches!(f.kind, FragKind::Atomic)).unwrap_or(f),
+                        _ => continue,
+                    };
                     if fb.style.border.outline_width > 0.0 && self.shown(fb) {
-                        let off = self.s.geo[b.inline_boxes[f.bx as usize].ix()].off;
+                        let off = self.s.geo[own.ix()].off;
                         self.state(g.inner);
                         let r = Rect { x: ox + f.x + off.0, y: oy + f.y + off.1, w: f.w, h: f.h };
                         self.draw_outline(&fb.style, rounded(&fb.style, r), false);

@@ -1716,7 +1716,8 @@ impl Layouter<'_> {
             }
             let ff = out.frags.len() as u32;
             for o in cells.iter().filter(|q| q.kind == ItemKind::Open) {
-                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x, y, w: a.w, h: a.h, base });
+                // The line is as wide as the block around, whatever the margins of the one in it.
+                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x: 0.0, y, w: l.width, h: a.h, base });
             }
             out.frags.push(Frag { kind: FragKind::Atomic, bx: q.bx, x, y, w: a.w, h: a.h, base });
             out.lines.push(Line { y, h: a.h, x0: x, x1: x + a.w, frags: ff..out.frags.len() as u32 });
