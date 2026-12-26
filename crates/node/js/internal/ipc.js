@@ -78,16 +78,16 @@ function parent(child, env) {
 /** In the child, when `process` is set up. */
 function child(process, file) {
   const p = native('pipe'), pipe = p.connect(file);
+  let reading = false;
   const channel = setup(process, (text, cb) => {
     let e = null;
     // Not later: the process may exit right after sending.
     try { p.writeSync(pipe, Buffer.from(text)); } catch (x) { e = x; }
     nextTick(cb, e);
     return !e;
-  }, () => { p.close(pipe); nextTick(channel.end); }, (on) => p.setRef(pipe, on));
+  }, () => { p.hangUp(pipe); if (!reading) { p.close(pipe); nextTick(channel.end); } }, (on) => p.setRef(pipe, on));
   const read = () => p.read(pipe, (e, b) => { if (e || !b) { p.close(pipe); channel.end(); } else { read(); channel.data(b); } });
   // Only a child that wants messages is kept waiting for them. Until then they stay in the pipe.
-  let reading = false;
   const wanted = (name) => name === 'message' || name === 'disconnect';
   process.on('newListener', (name) => {
     if (!wanted(name) || !process.connected) return;

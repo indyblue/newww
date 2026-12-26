@@ -102,6 +102,13 @@ test('fork', async () => {
   const d = fork('./child.js');
   d.disconnect();
   assert.deepEqual(await once(d, 'exit'), [0, null]);
+  // Children that hang up themselves, with and without having listened.
+  for (const code of ["process.once('message', () => { process.on('disconnect', () => { process.exitCode = 5; }); process.disconnect(); });", 'process.send(1, () => process.disconnect()); process.exitCode = 5;']) {
+    fs.writeFileSync('leaves.js', code);
+    const e = fork('./leaves.js');
+    e.send('go');
+    assert.deepEqual(await once(e, 'exit'), [5, null]);
+  }
   // One that never opens the channel.
   assert.deepEqual(await once(spawn('true', { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }), 'exit'), [0, null]);
 });
