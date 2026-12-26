@@ -1,0 +1,134 @@
+'use strict';
+// CommonJS: the `Module` class and `require`. Resolution itself is in Rust.
+const m = native('modules');
+const path = require('path');
+const { codedError, invalidArgValue, checkString } = require('internal/errors');
+
+function Module(id = '', parent) {
+  this.id = id;
+  this.path = path.dirname(id);
+  this.exports = {};
+  Object.defineProperty(this, 'parent', { value: parent, writable: true, configurable: true });
+  this.filename = null;
+  this.loaded = false;
+  this.children = [];
+  parent?.children?.push(this);
+}
+Module.Module = Module;
+Module._cache = Object.create(null);
+Module._pathCache = Object.create(null);
+Module.globalPaths = [];
+Module.builtinModules = m.builtins();
+Module.isBuiltin = (name) => m.isBuiltin(String(name));
+Module.wrapper = ['(function (exports, require, module, __filename, __dirname) { ', '\n});'];
+Module.wrap = (s) => Module.wrapper[0] + s + Module.wrapper[1];
+Module.syncBuiltinESMExports = () => {};
+Module.findSourceMap = () => undefined;
+Module.enableCompileCache = () => ({ status: 3 });
+Module.register = () => { throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'module.register() is not supported'); };
+
+Module._nodeModulePaths = (from) => {
+  const out = [];
+  for (let d = path.resolve(from); ; d = path.dirname(d)) {
+    if (path.basename(d) !== 'node_modules') out.push(path.join(d, 'node_modules'));
+    if (d === path.dirname(d)) return out;
+  }
+};
+Module._resolveLookupPaths = (request, parent) => (Module.isBuiltin(request) ? null : /^\.\.?(\/|$)/.test(request) ? [parent?.path ?? '.'] : parent?.paths ?? []);
+Module._resolveFilename = function (request, parent, isMain, options) {
+  if (options?.paths) {
+    let error;
+    for (const p of options.paths) {
+      try { return strip(m.resolve(request, path.resolve(p, 'noop.js'), false)); } catch (e) { error = e; }
+    }
+    throw error;
+  }
+  return strip(m.resolve(request, parent?.filename ?? path.join(m.cwd(), 'noop.js'), false));
+};
+// `node:` stays only where it was asked for or is required.
+const strip = (name) => (name.startsWith('node:') ? name.slice(5) : name);
+
+Module._load = function (request, parent, isMain) {
+  if (request.startsWith('node:')) return m.requireBuiltin(m.resolve(request, '', false));
+  const filename = Module._resolveFilename(request, parent, isMain);
+  const cached = Module._cache[filename];
+  if (cached !== undefined) {
+    if (parent && !parent.children.includes(cached)) parent.children.push(cached);
+    return cached.exports;
+  }
+  if (Module.isBuiltin(filename)) return m.requireBuiltin(filename);
+  const module = new Module(filename, parent);
+  if (isMain) {
+    process.mainModule = module;
+    module.id = '.';
+    mainModule = module;
+  }
+  Module._cache[filename] = module;
+  let ok = false;
+  try {
+    module.load(filename);
+    ok = true;
+  } finally {
+    if (!ok) {
+      delete Module._cache[filename];
+      const siblings = parent?.children;
+      if (siblings?.includes(module)) siblings.splice(siblings.indexOf(module), 1);
+    }
+  }
+  return module.exports;
+};
+let mainModule;
+/** Entry point for the ES loader and the runtime. */
+Module._loadFile = (filename, isMain = false) => Module._load(filename, null, isMain);
+
+Module.prototype.load = function (filename) {
+  this.filename = filename;
+  this.paths = Module._nodeModulePaths(path.dirname(filename));
+  const ext = path.extname(filename);
+  (Module._extensions[ext] ?? Module._extensions['.js'])(this, filename);
+  this.loaded = true;
+};
+Module.prototype.require = function (id) {
+  checkString(id, 'id');
+  if (id === '') throw invalidArgValue('id', id, 'must be a non-empty string');
+  return Module._load(id, this, false);
+};
+Module.prototype._compile = function (content, filename) {
+  const f = m.compile(content, filename);
+  return Reflect.apply(f, this.exports, [this.exports, makeRequire(this), this, filename, path.dirname(filename)]);
+};
+Module._extensions = {
+  __proto__: null,
+  '.js'(module, filename) {
+    const src = m.readFile(filename);
+    if (m.isEsm(filename, src)) module.exports = m.importSync(filename);
+    else module._compile(src, filename);
+  },
+  '.json'(module, filename) {
+    try { module.exports = JSON.parse(m.readFile(filename)); } catch (e) { e.message = `${filename}: ${e.message}`; throw e; }
+  },
+  '.node'(_, filename) { throw codedError(Error, 'ERR_DLOPEN_FAILED', `Native addons are not supported: ${filename}`); },
+};
+// An ES module that default-exports for CommonJS users says so with this export.
+const importSync = m.importSync;
+m.importSync = (f) => { const ns = importSync(f); return Object.hasOwn(ns, 'module.exports') ? ns['module.exports'] : ns; };
+
+function makeRequire(module) {
+  const require = (id) => module.require(id);
+  require.resolve = (request, options) => { checkString(request, 'request'); return Module._resolveFilename(request, module, false, options); };
+  require.resolve.paths = (request) => Module._resolveLookupPaths(request, module);
+  require.main = mainModule;
+  require.extensions = Module._extensions;
+  require.cache = Module._cache;
+  return require;
+}
+Module.createRequire = (filename) => {
+  if (filename instanceof URL || (typeof filename === 'string' && filename.startsWith('file:'))) filename = require('url').fileURLToPath(filename);
+  else if (typeof filename !== 'string' || !path.isAbsolute(filename)) throw invalidArgValue('filename', filename, 'must be a file URL object, file URL string, or absolute path string');
+  const module = new Module(filename);
+  module.filename = filename;
+  module.paths = Module._nodeModulePaths(module.path);
+  return makeRequire(module);
+};
+Module.runMain = (main = process.argv[1]) => Module._load(path.resolve(main), null, true);
+module.exports = Module;

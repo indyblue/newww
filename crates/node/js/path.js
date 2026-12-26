@@ -1,0 +1,144 @@
+'use strict';
+const { invalidArgType } = require('internal/errors');
+const check = (s, name) => { if (typeof s !== 'string') throw invalidArgType(name, 'string', s); };
+const isWindows = native('os').platform === 'win32';
+const cwd = () => native('modules').cwd();
+
+function normalizeParts(p, absolute, sep) {
+  const out = [];
+  for (const s of p.split(sep)) {
+    if (s === '' || s === '.') continue;
+    if (s !== '..') out.push(s);
+    else if (out.length && out.at(-1) !== '..') out.pop();
+    else if (!absolute) out.push('..');
+  }
+  return out.join(sep === '/' ? '/' : '\\');
+}
+/** Functions that only depend on what a separator and a root are. */
+function common(sepRe, sep, rootOf) {
+  const trimEnd = (p, root) => {
+    let e = p.length;
+    while (e > root && sepRe.test(p[e - 1])) e--;
+    return e;
+  };
+  const lastSep = (p, from) => { for (let i = from - 1; i >= 0; i--) if (sepRe.test(p[i])) return i; return -1; };
+  const api = {
+    sep,
+    delimiter: sep === '/' ? ':' : ';',
+    dirname(p) {
+      check(p, 'path');
+      const root = rootOf(p).length, end = trimEnd(p, root);
+      let i = lastSep(p, end);
+      if (i < root) return root ? p.slice(0, root) : '.';
+      while (i > root && sepRe.test(p[i - 1])) i--;
+      return p.slice(0, i) || (root ? p.slice(0, root) : '.');
+    },
+    basename(p, suffix) {
+      check(p, 'path');
+      if (suffix !== undefined) check(suffix, 'suffix');
+      const root = sep === '/' ? 0 : /^[a-z]:/i.test(p) ? 2 : 0;
+      const end = trimEnd(p, root);
+      const b = p.slice(Math.max(root, lastSep(p, end) + 1), end);
+      return suffix && b !== suffix && b.endsWith(suffix) ? b.slice(0, -suffix.length) : b;
+    },
+    extname(p) {
+      const b = api.basename(p), i = b.lastIndexOf('.');
+      return i <= 0 || b === '..' ? '' : b.slice(i);
+    },
+    parse(p) {
+      check(p, 'path');
+      const root = rootOf(p), base = p.length > root.length ? api.basename(p) : '', ext = api.extname(base);
+      const dir = p.length > root.length ? api.dirname(p) : root;
+      return { root, dir: dir === '.' && !/^\./.test(p) ? '' : dir === '.' && base === p ? '' : dir, base, ext, name: ext ? base.slice(0, -ext.length) : base };
+    },
+    format(o) {
+      if (o === null || typeof o !== 'object') throw invalidArgType('pathObject', 'Object', o);
+      const dir = o.dir || o.root, ext = o.ext ? (o.ext[0] === '.' ? o.ext : `.${o.ext}`) : '';
+      const base = o.base || `${o.name || ''}${ext}`;
+      return !dir ? base : dir === o.root ? dir + base : dir + sep + base;
+    },
+    join(...parts) {
+      parts.forEach((p) => check(p, 'path'));
+      const s = parts.filter((p) => p !== '').join(sep);
+      return s ? api.normalize(s) : '.';
+    },
+    matchesGlob(p, pattern) { return require('internal/glob').matches(p, pattern); },
+  };
+  return api;
+}
+
+const posix = common(/\//, '/', (p) => (p[0] === '/' ? '/' : ''));
+Object.assign(posix, {
+  isAbsolute(p) { check(p, 'path'); return p[0] === '/'; },
+  normalize(p) {
+    check(p, 'path');
+    if (p === '') return '.';
+    const abs = p[0] === '/';
+    let s = normalizeParts(p, abs, '/');
+    if (s && p.endsWith('/')) s += '/';
+    return abs ? `/${s}` : s || (p.endsWith('/') ? './' : '.');
+  },
+  resolve(...parts) {
+    let s = '';
+    for (let i = parts.length - 1; i >= 0 && s[0] !== '/'; i--) {
+      check(parts[i], `paths[${i}]`);
+      if (parts[i] !== '') s = s ? `${parts[i]}/${s}` : parts[i];
+    }
+    if (s[0] !== '/') s = `${cwd()}/${s}`;
+    return `/${normalizeParts(s, true, '/')}`;
+  },
+  relative(from, to) {
+    check(from, 'from'); check(to, 'to');
+    const a = posix.resolve(from).split('/').filter(Boolean), b = posix.resolve(to).split('/').filter(Boolean);
+    let i = 0;
+    while (i < a.length && i < b.length && a[i] === b[i]) i++;
+    return [...a.slice(i).fill('..'), ...b.slice(i)].join('/');
+  },
+  toNamespacedPath: (p) => p,
+});
+
+/** `C:\`, `C:`, `\\server\share\` or `\`. */
+const winRoot = (p) => /^(?:[a-z]:[\\/]?|[\\/]{2}[^\\/]+[\\/]+[^\\/]+[\\/]?|[\\/])/i.exec(p)?.[0] ?? '';
+const win32 = common(/[\\/]/, '\\', winRoot);
+Object.assign(win32, {
+  isAbsolute(p) { check(p, 'path'); return /^(?:[a-z]:)?[\\/]/i.test(p); },
+  normalize(p) {
+    check(p, 'path');
+    if (p === '') return '.';
+    let root = winRoot(p);
+    const abs = win32.isAbsolute(p);
+    let s = normalizeParts(p.slice(root.length), abs, /[\\/]+/);
+    if (s && /[\\/]$/.test(p)) s += '\\';
+    root = root.replace(/\//g, '\\');
+    if (root.startsWith('\\\\') && !root.endsWith('\\')) root += '\\';
+    return root + s || '.';
+  },
+  resolve(...parts) {
+    let drive = '', tail = '', abs = false;
+    for (let i = parts.length - 1; i >= -1 && !(drive && abs); i--) {
+      const p = i >= 0 ? parts[i] : isWindows ? cwd() : cwd().replaceAll('/', '\\');
+      check(p, `paths[${i}]`);
+      if (p === '') continue;
+      const root = winRoot(p), d = /^[a-z]:/i.exec(root)?.[0] ?? (root.length > 1 ? root.replace(/[\\/]$/, '') : '');
+      if (d && drive && d.toLowerCase() !== drive.toLowerCase()) continue;
+      drive ||= d;
+      if (!abs) {
+        tail = `${p.slice(root.length)}\\${tail}`;
+        abs = win32.isAbsolute(p);
+      }
+    }
+    return `${drive}${abs ? '\\' : ''}${normalizeParts(tail, abs, /[\\/]+/)}` || '.';
+  },
+  relative(from, to) {
+    check(from, 'from'); check(to, 'to');
+    const f = win32.resolve(from), t = win32.resolve(to), rf = winRoot(f), rt = winRoot(t);
+    if (rf.toLowerCase() !== rt.toLowerCase()) return t;
+    const a = f.slice(rf.length).split('\\').filter(Boolean), b = t.slice(rt.length).split('\\').filter(Boolean);
+    let i = 0;
+    while (i < a.length && i < b.length && a[i].toLowerCase() === b[i].toLowerCase()) i++;
+    return [...a.slice(i).fill('..'), ...b.slice(i)].join('\\');
+  },
+  toNamespacedPath: (p) => p,
+});
+for (const api of [posix, win32]) { api.posix = posix; api.win32 = win32; api._makeLong = api.toNamespacedPath; }
+module.exports = isWindows ? win32 : posix;

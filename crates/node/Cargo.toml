@@ -17,3 +17,7 @@ mio = { version = "1.2", default-features = false, features = ["net", "os-poll"]
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["feature", "fs", "hostname", "inotify", "net", "process", "resource", "signal", "term", "time", "user"] }
+signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }

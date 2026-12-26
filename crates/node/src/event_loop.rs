@@ -86,6 +86,10 @@ impl<T: Send + 'static> Sender<T> {
     pub fn id(&self) -> u64 {
         self.id
     }
+    /// Whether this sends to the loop of `h`.
+    pub fn is_for(&self, h: &LoopHandle) -> bool {
+        Arc::ptr_eq(&self.handle.0, &h.0)
+    }
 }
 
 type ReceiveFn<T> = Box<dyn Fn(&mut Context, T)>;
@@ -97,6 +101,33 @@ struct Timer {
     delay: Duration,
     repeat: bool,
     refed: bool,
+}
+
+/// Whether some work in progress keeps the loop alive.
+#[derive(Clone, Default)]
+pub struct Pending(Rc<Cell<PendingState>>);
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PendingState {
+    #[default]
+    Unrefed,
+    Refed,
+    Finished,
+}
+impl Pending {
+    /// Has no effect once the work is done.
+    pub fn set_ref(&self, l: &EventLoop, refed: bool) {
+        let new = if refed { PendingState::Refed } else { PendingState::Unrefed };
+        if self.0.get() == new || self.0.get() == PendingState::Finished {
+            return;
+        }
+        self.0.set(new);
+        if refed { l.add_ref() } else { l.drop_ref() }
+    }
+    fn finish(&self, l: &EventLoop) {
+        if self.0.replace(PendingState::Finished) == PendingState::Refed {
+            l.drop_ref();
+        }
+    }
 }
 
 /// What an error passed to the uncaught hook was.
@@ -232,13 +263,24 @@ impl EventLoop {
         work: impl FnOnce() -> T + Send + 'static,
         done: impl FnOnce(&mut Context, T) + 'static,
     ) {
-        self.add_ref();
+        self.spawn_blocking_ref(true, work, done);
+    }
+    /// Like [`EventLoop::spawn_blocking`], for work the loop need not wait for.
+    pub fn spawn_blocking_ref<T: Send + 'static>(
+        &self,
+        refed: bool,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Context, T) + 'static,
+    ) -> Pending {
+        let pending = Pending::default();
+        pending.set_ref(self, refed);
+        let own = pending.clone();
         let id = Rc::new(Cell::new(0));
         let id2 = id.clone();
         let done = Cell::new(Some(done));
         let tx = self.channel(move |ctx, v: T| {
             let l = EventLoop::of(ctx);
-            l.drop_ref();
+            own.finish(&l);
             l.close(id2.get());
             if let Some(d) = done.take() {
                 enter(ctx, |ctx| {
@@ -249,6 +291,7 @@ impl EventLoop {
         });
         id.set(tx.id);
         crate::pool::submit(move || tx.send(work()));
+        pending
     }
 
     // ------------------------------------------------------------ timers

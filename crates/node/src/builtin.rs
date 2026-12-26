@@ -17,17 +17,47 @@ macro_rules! sources {
 }
 /// Public modules come first; names starting with `internal/` cannot be required by users.
 static SOURCES: &[(&str, &str)] = sources![
+    "assert",
+    "assert/strict",
+    "buffer",
+    "child_process",
+    "events",
+    "fs",
+    "fs/promises",
     "internal/abort",
     "internal/blob",
     "internal/console",
+    "internal/deep_equal",
     "internal/dom_exception",
     "internal/errors",
     "internal/fetch",
+    "internal/fs_streams",
     "internal/inspect",
+    "internal/mime",
+    "internal/pipe",
+    "internal/stdio",
     "internal/url",
     "internal/web_streams",
     "internal/webcrypto",
     "internal/websocket",
+    "module",
+    "os",
+    "path",
+    "path/posix",
+    "path/win32",
+    "process",
+    "querystring",
+    "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "timers",
+    "timers/promises",
+    "tty",
+    "url",
+    "util",
+    "util/types",
 ];
 
 pub(crate) struct Builtins {
@@ -153,4 +183,12 @@ pub fn lazy_property(ctx: &mut Context, o: &Object, name: &str, module: &str, wh
         Ok(Value::Undefined)
     }, vec![name.into()]);
     let _ = ctx.define_or_throw(o, name, Desc::accessor(Some(get), Some(set), CONFIG));
+}
+
+/// Names of all public modules.
+pub fn names(ctx: &mut Context) -> Vec<&'static str> {
+    let own: Vec<_> = builtins(ctx).sources.borrow().keys().copied().collect();
+    let mut all: Vec<_> = SOURCES.iter().map(|s| s.0).chain(own).filter(|n| !n.starts_with("internal/")).collect();
+    all.sort_unstable();
+    all
 }

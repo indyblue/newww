@@ -3,28 +3,44 @@
 
 pub mod builtin;
 pub mod clone;
+mod child;
 mod crypto;
 pub mod encoding;
 pub mod event_loop;
 pub mod events;
 mod fetch;
+mod fs;
 pub mod http_client;
+pub mod modules;
+mod os;
+mod pipe;
 pub mod pool;
 pub mod ports;
+pub mod process;
+mod runtime;
 pub mod tls;
 pub mod url;
 pub mod util;
 pub mod web_api;
 mod websocket;
 
+pub use runtime::{eval, exit_code, install, install_node, require_from, run, run_main};
+
 fn native_init(name: &str) -> Option<builtin::NativeInit> {
     Some(match name {
+        "child" => child::native,
         "console" => web_api::console_native,
         "crypto" => crypto::native,
         "encoding" => encoding::native,
         "events" => web_api::events_native,
         "fetch" => fetch::native,
+        "fs" => fs::native,
         "inspect" => web_api::inspect_native,
+        "modules" => modules::native,
+        "os" => os::native,
+        "pipe" => pipe::native,
+        "process" => process::native,
+        "stdio" => process::stdio_native,
         "timers" => web_api::timers_native,
         "url" => url::native,
         "websocket" => websocket::native,

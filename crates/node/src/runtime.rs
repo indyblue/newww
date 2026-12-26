@@ -1,0 +1,96 @@
+//! Putting it together: what a main process, a window or a script runner calls.
+
+use crate::builtin::{self, lazy_property};
+use crate::event_loop::{self, EventLoop, enter};
+use crate::{modules, process, web_api};
+use nw_js::{Context, HIDDEN, JsResult, Value};
+use std::path::Path;
+
+/// Web APIs, `process` and the module system, for a Node-style context. `argv` is
+/// `process.argv`: the program, the script, then its arguments.
+pub fn install(ctx: &mut Context, argv: Vec<String>) {
+    web_api::install(ctx);
+    add_node(ctx, argv);
+    EventLoop::of(ctx).set_uncaught_hook(process::report_error);
+    web_api::set_console_hook(ctx, process::console_write);
+    let g = ctx.global();
+    // Node's timers are objects.
+    for name in ["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate"] {
+        lazy_property(ctx, &g, name, "timers", false);
+    }
+}
+
+/// Adds `process`, `Buffer`, `global` and `require` to a window that has [`web_api::install`]
+/// already. Its other globals, module loader and error reporting stay as they are.
+pub fn install_node(ctx: &mut Context, argv: Vec<String>) {
+    add_node(ctx, argv);
+    let g = ctx.global();
+    ctx.accessor(&g, "require", Some(|ctx, _, _| {
+        let create = builtin::require_member(ctx, "module", "createRequire")?;
+        let here = std::env::current_dir().unwrap_or_default().join("[window]");
+        let r = ctx.call(&create, &Value::Undefined, &[here.to_string_lossy().into_owned().into()])?;
+        let g = ctx.global();
+        ctx.def(&g, "require", r.clone(), HIDDEN);
+        Ok(r)
+    }), None, HIDDEN);
+}
+
+fn add_node(ctx: &mut Context, argv: Vec<String>) {
+    *process::process(ctx).argv.borrow_mut() = argv;
+    if ctx.loader.is_none() {
+        modules::install(ctx);
+    }
+    let g = ctx.global();
+    lazy_property(ctx, &g, "process", "process", true);
+    lazy_property(ctx, &g, "Buffer", "buffer", false);
+    ctx.def(&g, "global", &g, HIDDEN);
+}
+
+/// Starts a script like `node file.js` does, as CommonJS or ES module. An error counts as
+/// uncaught, which ends the process with code 1 unless the script handles it. Follow with
+/// [`run`], or drive the event loop some other way.
+pub fn run_main(ctx: &mut Context, path: &Path) {
+    let file = path.to_string_lossy().into_owned();
+    enter(ctx, |ctx| modules::run_main(ctx, &file));
+}
+/// Runs the event loop until nothing is left to do, with `beforeExit` and `exit` events.
+/// Returns the exit code.
+pub fn run(ctx: &mut Context) -> i32 {
+    loop {
+        event_loop::run(ctx);
+        let l = EventLoop::of(ctx);
+        if l.is_stopped() || ctx.is_terminated() {
+            break;
+        }
+        process::emit(ctx, "beforeExit");
+        if !l.is_alive() {
+            process::emit(ctx, "exit");
+            break;
+        }
+    }
+    process::restore_terminal();
+    exit_code(ctx)
+}
+/// `process.exitCode`, or what a fatal error made of it.
+pub fn exit_code(ctx: &mut Context) -> i32 {
+    process::process(ctx).exit_code.get()
+}
+
+/// `require(file)` from Rust: runs a file, such as a preload script, and returns its exports.
+pub fn require_from(ctx: &mut Context, file: &Path) -> JsResult<Value> {
+    let load = builtin::require_member(ctx, "module", "_loadFile")?;
+    let full = std::env::current_dir().unwrap_or_default().join(file);
+    ctx.call(&load, &Value::Undefined, &[full.to_string_lossy().into_owned().into()])
+}
+
+/// Evaluates code as `node -e` does: a script with `require`.
+pub fn eval(ctx: &mut Context, code: &str) {
+    enter(ctx, |ctx| {
+        let create = builtin::require_member(ctx, "module", "createRequire")?;
+        let here = std::env::current_dir().unwrap_or_default().join("[eval]");
+        let r = ctx.call(&create, &Value::Undefined, &[here.to_string_lossy().into_owned().into()])?;
+        let g = ctx.global();
+        ctx.def(&g, "require", r, HIDDEN);
+        ctx.eval(code.as_bytes(), "[eval]")
+    });
+}
