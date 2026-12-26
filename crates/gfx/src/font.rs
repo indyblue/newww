@@ -71,6 +71,8 @@ pub struct Metrics {
     pub strike_thickness: f32,
     /// Advance of `0`, the CSS `ch` unit.
     pub zero_width: f32,
+    /// Advance of `水`, the CSS `ic` unit.
+    pub ideograph_width: f32,
     pub space_width: f32,
     /// Average advance and widest glyph according to the font's tables.
     pub average_width: f32,
@@ -243,6 +245,7 @@ impl Font {
             strike: if st.offset > 0.0 { st.offset } else { x_height * 0.6 },
             strike_thickness: thick(st.thickness),
             zero_width: adv('0').unwrap_or(size * 0.5),
+            ideograph_width: adv('水').unwrap_or(size),
             space_width: adv(' ').unwrap_or(size * 0.25),
             average_width: m.average_width.filter(|v| *v > 0.0).or_else(|| adv('x')).unwrap_or(size * 0.5),
             max_width: m.bounds.map_or(0.0, |b| b.x_max - b.x_min),

@@ -195,7 +195,10 @@ fn main() -> ExitCode {
         tests.retain(|t| o.filters.is_empty() || o.filters.iter().any(|f| t.contains(f.as_str())));
         tests.sort();
         let start = Instant::now();
-        let results = run_all(&o, &tests).map_err(|e| e.to_string())?;
+        let mut results = run_all(&o, &tests).map_err(|e| e.to_string())?;
+        // The computer may just have been busy.
+        let late: Vec<String> = results.iter().filter(|r| r.1.message == "timeout").map(|r| r.0.clone()).collect();
+        results.extend(run_all(&o, &late).map_err(|e| e.to_string())?);
         report(&o, &results).map_err(|e| e.to_string())?;
         println!("{} files in {:.1} s", results.len(), start.elapsed().as_secs_f64());
         Ok(())

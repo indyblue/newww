@@ -403,6 +403,12 @@ pub(crate) fn ratio(b: &LBox) -> Option<f32> {
     if a.auto { natural.or(own) } else { own }
 }
 
+/// Whether the ratio is that of the border box. With `auto` it is always that of the content.
+pub(crate) fn ratio_of_border_box(b: &LBox) -> bool {
+    let l = &b.style.layout;
+    l.box_sizing == BoxSizing::BorderBox && !l.aspect_ratio.auto
+}
+
 pub(crate) fn border_edges(style: &ComputedStyle) -> Edges {
     let w = &style.border.width;
     Edges { top: w.top, right: w.right, bottom: w.bottom, left: w.left }

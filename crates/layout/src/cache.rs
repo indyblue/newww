@@ -7,9 +7,12 @@ pub(crate) struct Cache {
     full: Option<Box<(LayoutInput, LayoutOutput)>>,
     measured: Vec<(LayoutInput, LayoutOutput)>,
     next: u8,
-    /// Min-content and max-content border-box widths, ignoring the box's own `width`.
-    pub min_max: Option<(f32, f32)>,
+    min_max: [Option<MinMax>; 2],
 }
+
+/// Min-content and max-content border-box widths, ignoring the box's own `width`, and the height
+/// of the content that they are for.
+type MinMax = ((f32, f32), Option<f32>);
 
 const SLOTS: usize = 6;
 
@@ -61,6 +64,13 @@ impl Cache {
             self.measured[self.next as usize % SLOTS] = (*i, o.clone());
             self.next = self.next.wrapping_add(1);
         }
+    }
+
+    pub fn min_max(&self, h: Option<f32>) -> Option<(f32, f32)> {
+        self.min_max.iter().flatten().find(|m| m.1 == h).map(|m| m.0)
+    }
+    pub fn store_min_max(&mut self, h: Option<f32>, v: (f32, f32)) {
+        self.min_max = [Some((v, h)), self.min_max[0]];
     }
 
     /// Forget the full layout: descendants were moved by something else.

@@ -599,7 +599,7 @@ impl Layouter<'_> {
     }
 
     /// Min-content and max-content widths of the content box.
-    pub(crate) fn inline_min_max(&mut self, id: BoxId) -> (f32, f32) {
+    pub(crate) fn inline_min_max(&mut self, id: BoxId, h: Option<f32>) -> (f32, f32) {
         let c = self.inline_content(id);
         let boxes = self.t[id].inline_boxes.clone();
         let indent = match &self.t[id].style.text.indent.length {
@@ -643,7 +643,7 @@ impl Layouter<'_> {
                 ItemKind::Tab => w = self.tab_advance(&c, p.bx, &boxes, line),
                 ItemKind::Open | ItemKind::Close => w = self.edge_width(boxes[p.bx as usize], p.kind == ItemKind::Open, None),
                 ItemKind::Atomic => {
-                    let (a, b) = self.contribution(boxes[p.bx as usize]);
+                    let (a, b) = self.contribution(boxes[p.bx as usize], h);
                     unit += a;
                     line += b;
                     hang = 0.0;
@@ -655,7 +655,7 @@ impl Layouter<'_> {
                     continue;
                 }
                 ItemKind::Block => {
-                    let (a, b) = self.contribution(boxes[p.bx as usize]);
+                    let (a, b) = self.contribution(boxes[p.bx as usize], h);
                     min = min.max(a);
                     max = max.max(b);
                     (unit, line, hang) = (0.0, 0.0, 0.0);
@@ -663,7 +663,7 @@ impl Layouter<'_> {
                     continue;
                 }
                 ItemKind::Float => {
-                    let (a, b) = self.contribution(boxes[p.bx as usize]);
+                    let (a, b) = self.contribution(boxes[p.bx as usize], h);
                     min = min.max(a);
                     floats += b;
                     continue;

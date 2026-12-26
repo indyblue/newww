@@ -68,7 +68,7 @@ impl Browser {
     /// Loads a page and gives it time until `done` says so. Returns console errors with it.
     fn open(&self, url: &str, mut done: impl FnMut(&mut Page) -> bool) -> (Page, bool, String) {
         let media = MediaContext { width: SIZE.0 as f32, height: SIZE.1 as f32, ..MediaContext::default() };
-        let mut page = Page::new(Options { shell: self.server.clone(), fonts: self.fonts.clone(), media, ..Options::default() });
+        let mut page = Page::new(Options { shell: self.server.clone(), fonts: self.fonts.separate(), media, ..Options::default() });
         page.load(url);
         let (start, mut errors) = (Instant::now(), String::new());
         loop {

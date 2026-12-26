@@ -327,7 +327,7 @@ impl Layouter<'_> {
         let size = style.font.size;
         let by_content = style.misc.field_sizing == FieldSizing::Content;
         match c {
-            Control::Text { .. } | Control::TextArea { .. } if by_content => self.contribution(self.t[id].children[0]).1 + trailing_room(c, &style) + 1.0,
+            Control::Text { .. } | Control::TextArea { .. } if by_content => self.contribution(self.t[id].children[0], None).1 + trailing_room(c, &style) + 1.0,
             // The characters shown, spacing between the fields and the icon.
             Control::Text { cols, icon: Some(i) } => *cols as f32 * self.average_char(&style) + if *i == Icon::Clock { 27.0 } else { 36.0 },
             Control::Text { cols, .. } => {
@@ -340,13 +340,13 @@ impl Layouter<'_> {
                 let w = labels.iter().map(|l| nw_gfx::shape_line(self.fonts, &font, l, None).1).fold(0.0, f32::max);
                 w.ceil() + trailing_room(c, &style) + 2.0 * select_pad(&style).0
             }
-            Control::List { .. } => self.t[id].children.clone().into_iter().map(|k| self.contribution(k).1).fold(20.0, f32::max) + 11.0,
+            Control::List { .. } => self.t[id].children.clone().into_iter().map(|k| self.contribution(k, None).1).fold(20.0, f32::max) + 11.0,
             Control::Checkbox | Control::Radio => 13.0,
             Control::Range => 129.0,
             Control::Progress => size * 10.0,
             Control::Meter => size * 5.0,
             Control::Color => 44.0,
-            Control::File => self.contribution(self.t[id].children[0]).1.max(size * 17.0),
+            Control::File => self.contribution(self.t[id].children[0], None).1.max(size * 17.0),
         }
     }
 

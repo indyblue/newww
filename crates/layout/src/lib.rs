@@ -120,7 +120,7 @@ impl LayoutEngine {
         let fonts = self.fonts.clone();
         Box::new(move |f| {
             let m = fonts.resolve(&convert::font_desc(f, "")).metrics;
-            nw_dom::css::FontMetrics { ex: m.x_height, ch: m.zero_width, cap: m.cap_height, ic: f.size }
+            nw_dom::css::FontMetrics { ex: m.x_height, ch: m.zero_width, cap: m.cap_height, ic: m.ideograph_width }
         })
     }
 
@@ -129,7 +129,11 @@ impl LayoutEngine {
     pub fn update(&mut self, doc: &mut Document, styles: &mut StyleEngine, res: &dyn Resources, media: &MediaContext) {
         for _ in 0..3 {
             styles.update(doc, media);
-            self.load_fonts(styles, res);
+            if self.load_fonts(styles, res) {
+                // Units like `ch` depend on the fonts.
+                styles.set_font_metrics(self.metrics());
+                styles.update(doc, media);
+            }
             self.layout(doc, styles, res, (media.width, media.height), media.scale);
             for b in &self.tree.boxes {
                 if b.part == boxes::Part::Main && b.style.layout.container_type != ContainerType::Normal {
@@ -175,17 +179,17 @@ impl LayoutEngine {
         }
     }
 
-    /// Register `@font-face` fonts as they become available.
-    fn load_fonts(&mut self, styles: &StyleEngine, res: &dyn Resources) {
+    /// Register `@font-face` fonts as they become available. Tells whether there are other fonts now.
+    fn load_fonts(&mut self, styles: &StyleEngine, res: &dyn Resources) -> bool {
         use nw_dom::stylesheet::FontSource;
         let faces = styles.font_faces();
+        let mut changed = false;
         if faces.len() != self.faces.len() || faces.iter().zip(&self.faces).any(|(a, b)| !Rc::ptr_eq(a, b) && a != b) {
             self.faces = faces.to_vec();
             self.waiting = (0..faces.len()).collect();
             self.fonts.clear_registered();
-            self.invalidate();
+            changed = true;
         }
-        let mut loaded = false;
         let (fonts, all) = (&self.fonts, &self.faces);
         self.waiting.retain(|&i| {
             let f = &all[i];
@@ -200,15 +204,16 @@ impl LayoutEngine {
                     unicode_range: f.unicode_range.clone(),
                 };
                 if fonts.register(desc, bytes).is_ok() {
-                    loaded = true;
+                    changed = true;
                     return false;
                 }
             }
             true
         });
-        if loaded {
+        if changed {
             self.invalidate();
         }
+        changed
     }
 
     /// Bring geometry up to date. Styles must be current (`StyleEngine::update`). Unchanged parts
