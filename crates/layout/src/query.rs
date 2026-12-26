@@ -97,7 +97,7 @@ impl LayoutEngine {
         match &*c {
             Some((v, s)) if *v == doc.scroll_version() => s.clone(),
             _ => {
-                let s = Rc::new(Scene::build(&self.tree, doc, self.viewport));
+                let s = Rc::new(Scene::build(&self.tree, doc, &self.fonts, self.viewport));
                 *c = Some((doc.scroll_version(), s.clone()));
                 s
             }
@@ -114,7 +114,7 @@ impl LayoutEngine {
     pub fn paint_whole(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> (DisplayList, (f32, f32)) {
         let d = &self.tree[BoxId::ROOT].d;
         let size = (self.viewport.0.max(d.scroll_w), self.viewport.1.max(d.scroll_h));
-        let s = Scene::build(&self.tree, doc, size);
+        let s = Scene::build(&self.tree, doc, &self.fonts, size);
         (Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, size, self.scale, opts, &self.ink).paint(), (size.0, d.scroll_h))
     }
 

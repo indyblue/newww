@@ -33,6 +33,9 @@ pub struct TextRange {
 pub struct PaintOptions {
     /// Selected text outside of form controls. Controls show their own selection when focused.
     pub selection: Option<TextRange>,
+    /// Marked text such as search results: a color for the text, if it changes, and one for the
+    /// background. Later ones cover earlier ones, the selection covers all.
+    pub highlights: Vec<(TextRange, Option<Color>, Color)>,
     /// Caret in editable content. The focused text control's caret is found automatically.
     pub caret: Option<Position>,
     /// Off half of the time while blinking.
@@ -46,7 +49,7 @@ pub struct PaintOptions {
 
 impl Default for PaintOptions {
     fn default() -> Self {
-        Self { selection: None, caret: None, caret_visible: true, scrollbars: true, base: Color::WHITE, dark: false }
+        Self { selection: None, highlights: Vec::new(), caret: None, caret_visible: true, scrollbars: true, base: Color::WHITE, dark: false }
     }
 }
 
@@ -108,6 +111,8 @@ pub(crate) struct Painter<'a> {
     pub list: DisplayList,
     /// Selected offsets per text node, and the focused control with its caret.
     selected: FxHashMap<NodeId, (u32, u32)>,
+    /// Offsets per text node, and which of `opts.highlights` it is.
+    marked: FxHashMap<NodeId, Vec<(u32, u32, usize)>>,
     field: Option<(NodeId, u32, u32, u32)>,
     /// Clip/transform nodes pushed onto the list, and how many belong to an outer layer.
     pushed: Vec<u32>,
@@ -167,6 +172,12 @@ impl<'a> Painter<'a> {
             let caret = if f.selection_direction == nw_dom::SelectionDirection::Backward { f.selection_start } else { f.selection_end };
             Some((n, f.selection_start, f.selection_end, caret))
         });
+        let mut marked: FxHashMap<NodeId, Vec<_>> = FxHashMap::default();
+        for (i, h) in opts.highlights.iter().enumerate() {
+            for (n, (a, z)) in selected_text(doc, &h.0) {
+                marked.entry(n).or_default().push((a, z, i));
+            }
+        }
         Self {
             t,
             s,
@@ -180,6 +191,7 @@ impl<'a> Painter<'a> {
             ink,
             list: DisplayList::new(),
             selected: opts.selection.map(|r| selected_text(doc, &r)).unwrap_or_default(),
+            marked,
             field,
             pushed: vec![],
             floor: 0,
@@ -1212,28 +1224,43 @@ impl<'a> Painter<'a> {
             }
         }
         let fill = convert::color(style, style.text.fill_color);
-        // Selection highlight.
-        let mut picked: Option<(Rect, Option<Color>)> = None;
-        if let Some((a, z)) = self.selection_of(b)
-            && let FragKind::Text { start, end, .. } = &f.kind
-        {
+        // Highlights and selection, with the color of the text on them.
+        let mut picked: Vec<(Rect, Color)> = Vec::new();
+        // The place of offsets into the node that fall into this fragment.
+        let part = |a: u32, z: u32| {
+            let FragKind::Text { start, end, .. } = &f.kind else { return None };
             let (a, z) = (content.byte_of_dom(f.bx, a).unwrap_or(0), content.byte_of_dom(f.bx, z).unwrap_or(0));
             let (a, z) = (a.clamp(*start, *end), z.clamp(*start, *end));
-            if a < z {
-                let (x0, x1) = (content.x_in(f, a), content.x_in(f, z));
-                let (x0, x1) = (x0.min(x1), x0.max(x1));
-                // Selected line breaks show as a sliver.
-                let w = if x1 - x0 < 0.5 && run.is_none() { style.font.size * 0.25 } else { x1 - x0 };
-                let r = Rect { x: x + x0, w, ..line };
-                let el = if b.part == Part::Main { self.doc.flat_parent_element(b.node) } else { Some(b.node) };
-                let custom = el.and_then(|e| self.styles.pseudo_style(e, PseudoElement::Selection));
-                let dark = fill.luminance() > 0.6;
-                let (bg, fg) = match &custom {
-                    Some(s) => (convert::color(s, s.background.color), Some(convert::color(s, s.text.color))),
-                    None => (if dark { Color::rgba(76, 133, 214, 140) } else { Color::rgba(51, 144, 255, 90) }, None),
-                };
-                self.list.fill_rect(r, bg);
-                picked = Some((r, fg));
+            let (x0, x1) = (content.x_in(f, a), content.x_in(f, z));
+            let (x0, x1) = (x0.min(x1), x0.max(x1));
+            // Selected line breaks show as a sliver.
+            let w = if x1 - x0 < 0.5 && run.is_none() { style.font.size * 0.25 } else { x1 - x0 };
+            (a < z).then_some(Rect { x: x + x0, w, ..line })
+        };
+        if b.part == Part::Main
+            && let Some(marks) = self.marked.get(&b.node)
+        {
+            for &(a, z, i) in marks {
+                if let Some(r) = part(a, z) {
+                    let (_, fg, bg) = &self.opts.highlights[i];
+                    self.list.fill_rect(r, *bg);
+                    picked.extend(fg.map(|c| (r, c)));
+                }
+            }
+        }
+        if let Some((a, z)) = self.selection_of(b)
+            && let Some(r) = part(a, z)
+        {
+            let el = if b.part == Part::Main { self.doc.flat_parent_element(b.node) } else { Some(b.node) };
+            let custom = el.and_then(|e| self.styles.pseudo_style(e, PseudoElement::Selection));
+            let dark = fill.luminance() > 0.6;
+            let (bg, fg) = match &custom {
+                Some(s) => (convert::color(s, s.background.color), convert::color(s, s.text.color)),
+                None => (if dark { Color::rgba(76, 133, 214, 140) } else { Color::rgba(51, 144, 255, 90) }, fill),
+            };
+            self.list.fill_rect(r, bg);
+            if fg != fill || !picked.is_empty() {
+                picked.push((r, fg));
             }
         }
         for s in style.text.shadow.iter().rev() {
@@ -1259,9 +1286,7 @@ impl<'a> Painter<'a> {
             if fill.a > 0 {
                 self.list.text(run.clone(), x, y, fill);
             }
-            if let Some((r, Some(fg))) = picked
-                && fg != fill
-            {
+            for (r, fg) in picked {
                 self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(r)));
                 self.list.text(run.clone(), x, y, fg);
                 self.list.push(Cmd::PopClip);

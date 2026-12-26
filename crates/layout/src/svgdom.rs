@@ -107,6 +107,17 @@ fn style(s: &ComputedStyle, transform: Option<&str>, root: bool) -> SvgStyle {
     }
 }
 
+/// An element with its attributes only.
+pub(crate) fn plain(doc: &Document, id: NodeId) -> SvgNode {
+    let Some(el) = doc.element(id) else { return SvgNode::default() };
+    SvgNode {
+        tag: el.local_name().to_string(),
+        attrs: el.attributes().iter().map(|a| (a.name.local.to_string(), a.value.clone())).collect(),
+        children: doc.children(id).filter(|c| doc.element(*c).is_some()).map(|c| plain(doc, c)).collect(),
+        ..Default::default()
+    }
+}
+
 fn node(doc: &Document, styles: &StyleEngine, id: NodeId, inherited: &Rc<ComputedStyle>, root: bool, refs: &mut Vec<String>, keys: &mut Vec<NodeId>) -> SvgNode {
     let el = match &doc.node(id).kind {
         NodeKind::Text(t) => return SvgNode { text: t.clone(), ..Default::default() },

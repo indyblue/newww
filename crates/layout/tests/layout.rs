@@ -96,6 +96,21 @@ fn pictures_fill_grid_tracks() {
 }
 
 #[test]
+fn cards_flip() {
+    let html = |turn: &str| {
+        format!(
+            "<style>.s div{{position:absolute;inset:0;backface-visibility:hidden}}</style><div style='perspective:500px;width:100px;height:100px'>
+             <div class=s style='position:relative;height:100px;transform-style:preserve-3d;transform:{turn}'><div id=front></div><div id=back style='transform:rotateY(180deg)'></div></div></div>"
+        )
+    };
+    assert_eq!(Page::new(&html("none")).hit(30.0, 30.0), "front");
+    assert_eq!(Page::new(&html("rotateY(180deg)")).hit(30.0, 30.0), "back");
+    assert_eq!(Page::new(&html("rotateY(60deg)")).hit(50.0, 30.0), "front");
+    let p = Page::new("<div id=a style='width:100px;height:100px;transform:perspective(200px) translateZ(100px)'></div>");
+    assert_eq!(p.rect("a"), (-50.0, -50.0, 200.0, 200.0));
+}
+
+#[test]
 fn floats_and_positioning() {
     let p = Page::new(
         "<div id=f style='float:left;width:100px;height:50px'></div><div id=g style='float:right;width:350px;height:10px'></div>
@@ -258,6 +273,10 @@ const PROPS: &[(&str, &[&str])] = &[
     ("font-size", &["0", "1px", "40px"]),
     ("letter-spacing", &["-5px", "2px"]),
     ("transform", &["rotate(30deg)", "scale(0)", "translate(50%, 1e6px)", "matrix(1,1,1,1,0,0)"]),
+    ("transform", &["rotateY(180deg)", "perspective(50px) rotateX(80deg) translateZ(30px)"]),
+    ("transform-style", &["preserve-3d"]),
+    ("perspective", &["100px"]),
+    ("backface-visibility", &["hidden"]),
     ("opacity", &["0", "0.5"]),
     ("filter", &["blur(3px)", "drop-shadow(0 0 2px red)"]),
     ("clip-path", &["circle(10px)", "inset(60%)"]),
@@ -388,6 +407,23 @@ fn first_letter_and_line() {
     assert_eq!(c(9).y, c(0).y);
     assert_eq!(c(11).y, c(0).y + 20.0);
     near(c(12).x, w);
+}
+
+#[test]
+fn highlights() {
+    let p = Page::new("<p id=a style='margin:0'>some <b>text</b> here</p>");
+    let ends = |id: &str| p.doc.descendants(p.id(id)).filter(|n| p.doc.text(*n).is_some()).collect::<Vec<_>>();
+    let t = ends("a");
+    let (yellow, green) = (Color::rgb(255, 255, 0), Color::rgb(0, 200, 0));
+    let range = |start, end| TextRange { start, end };
+    let opts = PaintOptions { highlights: vec![(range((t[0], 2), (t[2], 3)), None, yellow), (range((t[1], 0), (t[1], 2)), Some(green), Color::BLACK)], ..Default::default() };
+    let c = p.draw(&opts);
+    let w = p.rect("a").2 / 400.0 * 9.6;
+    // At the top of the line there is only background.
+    let at = |i: f32| c.data[400 + (i * w) as usize];
+    let rgb = |c: Color| u32::from_le_bytes([c.r, c.g, c.b, 255]);
+    assert_eq!([0.5, 1.9, 2.5, 4.5, 5.5, 6.5, 7.5, 11.5, 13.5].map(at), [Color::WHITE, Color::WHITE, yellow, yellow, Color::BLACK, Color::BLACK, yellow, yellow, Color::WHITE].map(rgb));
+    assert!(c.data.contains(&rgb(green)) || c.data.iter().any(|p| p.to_le_bytes()[1] > 90 && p.to_le_bytes()[0] == 0));
 }
 
 #[test]

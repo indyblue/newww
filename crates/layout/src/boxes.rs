@@ -195,6 +195,8 @@ bitflags::bitflags! {
         const CLIP_PATH = 4096;
         /// `background-clip: text`
         const TEXT_BG = 8192;
+        /// `transform-style: preserve-3d`, where nothing prevents it.
+        const SPACE = 16384;
     }
 }
 
@@ -312,6 +314,7 @@ impl LBox {
             || !e.filter.is_empty()
             || !e.backdrop_filter.is_empty()
             || e.perspective.is_some()
+            || e.transform_style == TransformStyle::Preserve3d
             || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER)
             || l.contain.intersects(Contain::LAYOUT | Contain::PAINT);
         is.set(Is::HOLDS_FIXED, holds_fixed);
@@ -335,6 +338,15 @@ impl LBox {
             || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER | WillChange::OPACITY)
             || !inline && holds_fixed;
         is.set(Is::STACKING, stacking);
+        let flat = inline
+            || is.intersects(Is::CLIPS_X | Is::CLIPS_Y | Is::CLIP_PATH)
+            || e.opacity < 1.0
+            || !e.filter.is_empty()
+            || !e.backdrop_filter.is_empty()
+            || e.mix_blend_mode != BlendMode::Normal
+            || e.isolation == Isolation::Isolate
+            || e.mask_images.iter().any(|i| *i != Image::None);
+        is.set(Is::SPACE, e.transform_style == TransformStyle::Preserve3d && !flat);
         is
     }
     pub fn is(&self, what: Is) -> bool {
@@ -1327,7 +1339,10 @@ pub(crate) fn same_layout(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> bool 
         }
     }
     // Out-of-flow containers depend on these.
-    let e = |s: &ComputedStyle| s.effects.has_transform() || !s.effects.filter.is_empty() || !s.effects.backdrop_filter.is_empty();
+    let e = |s: &ComputedStyle| {
+        let e = &s.effects;
+        e.has_transform() || !e.filter.is_empty() || !e.backdrop_filter.is_empty() || e.perspective.is_some() || e.transform_style == TransformStyle::Preserve3d
+    };
     Rc::ptr_eq(&a.effects, &b.effects) || e(a) == e(b)
 }
 

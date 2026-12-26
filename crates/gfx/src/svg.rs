@@ -759,7 +759,14 @@ impl Svg {
         self.run(&mut DisplayList::new(), to, base, fonts, Some(Vec::new())).unwrap_or_default()
     }
 
-    fn run(&self, list: &mut DisplayList, to: Rect, base: &SvgStyle, fonts: &FontContext, shapes: Option<Vec<SvgShape>>) -> Option<Vec<SvgShape>> {
+    /// For a `<clipPath>` as the root: its outline for something of this size at the origin.
+    pub fn clip_path(&self, (w, h): (f32, f32), fonts: &FontContext) -> Option<(Arc<Path>, FillRule)> {
+        let mut list = DisplayList::default();
+        let d = Drawer::new(self.ids(), &mut list, fonts, (w, h), 0);
+        d.clip(&self.root, || Some(Rect { x: 0.0, y: 0.0, w, h }), false)
+    }
+
+    fn ids(&self) -> HashMap<&str, &SvgNode> {
         let mut ids = HashMap::new();
         fn collect<'a>(n: &'a SvgNode, ids: &mut HashMap<&'a str, &'a SvgNode>) {
             if let Some(i) = n.attr("id") {
@@ -772,7 +779,11 @@ impl Svg {
             ids.entry(k).or_insert(n);
             n.children.iter().for_each(|c| collect(c, &mut ids));
         }
-        let mut d = Drawer { shapes, ..Drawer::new(ids, list, fonts, (to.w, to.h), 0) };
+        ids
+    }
+
+    fn run(&self, list: &mut DisplayList, to: Rect, base: &SvgStyle, fonts: &FontContext, shapes: Option<Vec<SvgShape>>) -> Option<Vec<SvgShape>> {
+        let mut d = Drawer { shapes, ..Drawer::new(self.ids(), list, fonts, (to.w, to.h), 0) };
         let style = d.style(&self.root, base, false);
         let vb = self.view_box();
         let m = match vb {
@@ -917,7 +928,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
         }
         for (id, is_mask) in [(&s.clip_path, false), (&s.mask, true)] {
             if let Some(c) = self.ids.get(id.as_str()).copied()
-                && let Some((p, rule)) = self.clip(c, n, &s, is_mask)
+                && let Some((p, rule)) = self.clip(c, || self.shape(n, s.font.size).map(|p| bounds(&p)), is_mask)
             {
                 self.list.push(Cmd::PushClip(ClipShape::Path(p, rule)));
                 pops.push(Cmd::PopClip);
@@ -941,7 +952,7 @@ impl<'a, 'l> Drawer<'a, 'l> {
         self.within(s.transform, |d| {
             let clips = d.clips.len();
             if let Some(c) = d.ids.get(s.clip_path.as_str()).copied()
-                && let Some((p, rule)) = d.clip(c, n, s, false)
+                && let Some((p, rule)) = d.clip(c, || d.shape(n, s.font.size).map(|p| bounds(&p)), false)
             {
                 d.clips.push((d.ctm, p, rule));
             }
@@ -1222,14 +1233,14 @@ impl<'a, 'l> Drawer<'a, 'l> {
     }
 
     /// Outline of a `<clipPath>`. Masks are approximated by the outline of their light shapes.
-    fn clip(&self, c: &SvgNode, target: &SvgNode, s: &SvgStyle, mask: bool) -> Option<(Arc<Path>, FillRule)> {
+    fn clip(&self, c: &SvgNode, target: impl Fn() -> Option<Rect>, mask: bool) -> Option<(Arc<Path>, FillRule)> {
         let base = SvgStyle::default();
         let mut b = PathBuilder::new();
         let mut rule = FillRule::NonZero;
         let mut m = Affine::IDENTITY;
         let units = c.attr(if mask { "maskContentUnits" } else { "clipPathUnits" });
         if units == Some("objectBoundingBox") {
-            let r = bounds(&*self.shape(target, s.font.size)?);
+            let r = target()?;
             m = Affine { a: r.w, b: 0.0, c: 0.0, d: r.h, e: r.x, f: r.y };
         }
         m = m.then(&c.attr("transform").map_or(Affine::IDENTITY, parse_transform));
