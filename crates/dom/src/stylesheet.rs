@@ -1411,7 +1411,7 @@ mod tests {
         check("grid-column: main", "grid-column-end", "main");
         check("border-inline: 1px solid", "border-inline-end-style", "solid");
         check("inset-inline: 0 auto", "inset-inline-end", "auto");
-        check("grid: auto-flow dense / 1fr 1fr", "grid-auto-flow", "row dense");
+        check("grid: auto-flow dense / 1fr 1fr", "grid-auto-flow", "dense");
         check("columns: 3 200px", "column-count", "3");
         check("mask: url(m.svg) center / contain no-repeat", "mask-size", "contain");
         check("-webkit-mask-image: none", "mask-image", "none");

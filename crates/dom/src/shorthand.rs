@@ -374,7 +374,7 @@ impl ShorthandId {
                 } else {
                     let rows = split_top(&v[0], ' ');
                     let strings: Vec<&str> = v[2].split('"').filter(|s| !s.trim().is_empty()).collect();
-                    if rows.len() != strings.len() || rows.iter().any(|r| r.starts_with('[')) {
+                    if is_initial(0) || rows.len() != strings.len() || rows.iter().any(|r| r.starts_with('[')) {
                         return None;
                     }
                     let lines: Vec<String> =
