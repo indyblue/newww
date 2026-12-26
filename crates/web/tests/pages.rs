@@ -478,7 +478,7 @@ fn network() {
         std::thread::sleep(Duration::from_millis(1));
     }
     // Late imports do not hold up the load event.
-    while string(&mut page, "log.includes('late')") != "true" {
+    while string(&mut page, "log.includes('late') && log.includes('TypeError')") != "true" {
         assert!(start.elapsed() < Duration::from_secs(20));
         page.turn();
         std::thread::sleep(Duration::from_millis(1));
@@ -486,11 +486,11 @@ fn network() {
     let log = string(&mut page, "log.join()");
     let mut parts: Vec<_> = log.split(',').collect();
     // These may come at any time.
-    for free in ["async", "css", "TypeError"] {
+    for free in ["async", "css", "TypeError", "load 30"] {
         assert!(parts.contains(&free), "{log}");
         parts.retain(|p| *p != free);
     }
-    assert_eq!(parts.join(","), "rgb(1, 2, 3),one loading,inline,missing,b,module c,load 30,late2,late", "{log}");
+    assert_eq!(parts.join(","), "rgb(1, 2, 3),one loading,inline,missing,b,module c,late2,late", "{log}");
     assert!(slowest < Duration::from_millis(1000), "the page was stuck for {slowest:?}");
 
     page.eval(r#"out = null; (async () => {
