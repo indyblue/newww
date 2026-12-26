@@ -439,15 +439,40 @@ impl StyleEngine {
     fn load_imports(&mut self, sheet: &mut StyleSheet, base: &str, depth: u32) {
         for rule in &mut sheet.rules {
             let Rule::Import(import) = rule else { continue };
-            if import.sheet.is_none() && import.supported && depth < 16 {
-                let url = join_url(base, &import.url);
-                if let Some(css) = self.load(&url) {
-                    let mut inner = self.parse(&css, &url, sheet.origin);
-                    self.load_imports(&mut inner, &url, depth + 1);
-                    import.sheet = Some(Box::new(inner));
+            if !import.supported || depth >= 16 {
+                continue;
+            }
+            let url = join_url(base, &import.url);
+            if import.sheet.is_none() {
+                import.sheet = self.load(&url).map(|css| Box::new(self.parse(&css, &url, sheet.origin)));
+            }
+            if let Some(inner) = &mut import.sheet {
+                self.load_imports(inner, &url, depth + 1);
+            }
+        }
+    }
+
+    /// Addresses of the sheets that an element's sheet imports and that are not here.
+    pub fn missing_imports(&self, owner: NodeId) -> Vec<String> {
+        fn add(sheet: &StyleSheet, base: &str, depth: u32, out: &mut Vec<String>) {
+            for rule in &sheet.rules {
+                if let Rule::Import(i) = rule
+                    && i.supported
+                    && depth < 16
+                {
+                    let url = join_url(base, &i.url);
+                    match &i.sheet {
+                        Some(s) => add(s, &url, depth + 1, out),
+                        None => out.push(url),
+                    }
                 }
             }
         }
+        let mut out = Vec::new();
+        if let Some(s) = self.sheets.iter().find(|s| s.owner == Some(owner)) {
+            add(&s.sheet, s.sheet.href.as_deref().unwrap_or(&self.document_base), 0, &mut out);
+        }
+        out
     }
 
     /// Sync with the `<style>` and `<link>` elements, reusing sheets whose source is unchanged.
@@ -553,7 +578,9 @@ impl StyleEngine {
         // Imports may have been provided since.
         let mut sheets = std::mem::take(&mut self.sheets);
         for s in sheets.iter_mut().filter(|s| s.tree == Some(root) || s.tree.is_none()) {
-            let pending = |r: &Rule| matches!(r, Rule::Import(i) if i.sheet.is_none() && i.supported);
+            fn pending(r: &Rule) -> bool {
+                matches!(r, Rule::Import(i) if i.supported && i.sheet.as_ref().is_none_or(|s| s.rules.iter().any(pending)))
+            }
             if s.sheet.rules.iter().any(pending) {
                 let from = s.sheet.href.as_ref().map_or(base.clone(), |h| h.to_string());
                 self.load_imports(Rc::make_mut(&mut s.sheet), &from, 0);

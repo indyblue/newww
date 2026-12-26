@@ -1093,9 +1093,13 @@ fn supports_in_parens(p: &mut Parser) -> Res<bool> {
             while p.next().is_ok() {}
             Ok(ok)
         }),
-        Token::Function(_) => p.parse_nested_block(|p| {
-            while p.next().is_ok() {}
-            Ok(false)
+        Token::Function(f) => p.parse_nested_block(|p| {
+            let word = rest(p).to_ascii_lowercase();
+            Ok(match &*f.to_ascii_lowercase() {
+                "font-format" => matches!(&*word, "opentype" | "truetype" | "collection" | "woff" | "woff2"),
+                "font-tech" => matches!(&*word, "features-opentype" | "variations" | "color-colrv0" | "color-colrv1" | "color-sbix" | "color-cbdt"),
+                _ => false,
+            })
         }),
         _ => bad(),
     }

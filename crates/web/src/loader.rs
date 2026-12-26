@@ -124,7 +124,7 @@ pub struct State {
     remote: RefCell<FxHashMap<String, Option<Loaded>>>,
     /// Remote style sheets on their way, and `<link>`s whose events wait for them.
     sheets: RefCell<FxHashSet<String>>,
-    links: RefCell<Vec<(NodeId, String)>>,
+    links: RefCell<Vec<NodeId>>,
     /// What is left to do for the initial document.
     steps: RefCell<VecDeque<Step>>,
     /// Scripts inserted later that wait for their code.
@@ -325,7 +325,7 @@ impl Shared {
         enter(ctx, |ctx| {
             let resources: Vec<_> = {
                 let doc = self.doc();
-                doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("img") || e.is("link"))).collect()
+                doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("img") || e.is("link") || e.is("style"))).collect()
             };
             for id in resources {
                 self.resource_inserted(ctx, id);
@@ -440,7 +440,6 @@ impl Shared {
             self.loading.sheets.borrow_mut().insert(url.clone());
             self.read_later("Stylesheet", &url, |s, ctx, url, r| {
                 s.loading.sheets.borrow_mut().remove(url);
-                let ty = if r.is_ok() { "load" } else { "error" };
                 match r {
                     Ok(css) => s.styles.borrow_mut().provide_sheet(url, &decode(&css)),
                     Err(e) => s.failed(ctx, url, &e),
@@ -449,12 +448,28 @@ impl Shared {
                 s.styles.borrow_mut().sync_sheets(&mut s.doc_mut());
                 s.fetch_sheets();
                 s.restyle_soon();
-                let links: Vec<_> = s.loading.links.borrow_mut().extract_if(.., |l| l.1 == url).collect();
-                for (id, _) in links {
-                    fire_later(ctx, s, id, ty);
+                for id in s.loading.links.take() {
+                    s.sheet_inserted(ctx, id);
                 }
                 s.finish_load(ctx);
             });
+        }
+    }
+    /// Announces the sheet of a link or style element as soon as it is here with its imports.
+    fn sheet_inserted(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        let (found, mut missing) = {
+            let styles = self.styles.borrow();
+            (styles.sheet_of(id).is_some(), styles.missing_imports(id))
+        };
+        if !found {
+            missing.extend(self.attr(id, "href").map(|h| self.resolve_url(&h)));
+        }
+        let loading = |u| self.loading.sheets.borrow().contains(u);
+        if missing.iter().any(loading) {
+            self.wrap(id);
+            self.loading.links.borrow_mut().push(id);
+        } else {
+            fire_later(ctx, self, id, if found && missing.is_empty() { "load" } else { "error" });
         }
     }
 
@@ -630,19 +645,26 @@ impl Shared {
             },
             "link" if connected => {
                 let is_sheet = self.attr(id, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|r| r.eq_ignore_ascii_case("stylesheet")));
-                if let Some(href) = self.attr(id, "href").filter(|_| is_sheet) {
+                if is_sheet && self.attr(id, "href").is_some() {
                     self.set_location_base();
                     self.styles.borrow_mut().sync_sheets(&mut self.doc_mut());
                     self.fetch_sheets();
-                    let url = self.resolve_url(&href);
-                    if self.loading.sheets.borrow().contains(&url) {
-                        self.wrap(id);
-                        self.loading.links.borrow_mut().push((id, url));
-                        return;
-                    }
-                    let found = self.styles.borrow().sheet_of(id).is_some();
-                    fire_later(ctx, self, id, if found { "load" } else { "error" });
+                    self.sheet_inserted(ctx, id);
                 }
+            }
+            "style" if connected => {
+                let s = self.clone();
+                let o = self.wrap(id);
+                // Later, because pages may insert many.
+                EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
+                    let _alive = &o;
+                    s.styles.borrow_mut().sync_sheets(&mut s.doc_mut());
+                    s.fetch_sheets();
+                    if s.styles.borrow().sheet_of(id).is_some() {
+                        s.sheet_inserted(ctx, id);
+                    }
+                    Ok(())
+                });
             }
             _ => {}
         }
