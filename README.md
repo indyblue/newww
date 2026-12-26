@@ -66,7 +66,7 @@ Breakpoints, stepping, exceptions, variables and the console work. Elements, sty
 | `crates/test262` | Conformance test runner |
 | `crates/wpt` | Runner for the CSS tests of web-platform-tests, [results](crates/wpt/README.md) |
 
-Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context.
+Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context; only the preload script, CommonJS or ES module, sees Node's globals.
 
 ## Limits
 

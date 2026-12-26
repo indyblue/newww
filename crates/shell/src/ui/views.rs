@@ -10,7 +10,7 @@ use std::rc::Rc;
 /// What a view shows and wants, for the window it is in.
 #[derive(Default)]
 pub struct Layer {
-    /// `0RGB` pixels.
+    /// `ARGB` pixels.
     pixels: Vec<u32>,
     size: (u32, u32),
     damage: Vec<IRect>,
@@ -66,8 +66,9 @@ impl Slot {
             // How far the middle of this row is beyond the centers of the corners.
             let beyond = (radius - (y - at.y0) as f32 - 0.5).max(radius - (at.y1 - y) as f32 + 0.5);
             let below = if beyond > 0.0 { row.to_vec() } else { Vec::new() };
-            if let Some(c) = self.color.filter(|c| c.a > 0) {
-                row.fill((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32);
+            if let Some(c) = self.color {
+                let solid = u32::from_be_bytes([255, c.r, c.g, c.b]);
+                row.iter_mut().for_each(|p| *p = mix(*p, solid, c.a as f32 / 255.0));
             }
             if let Some(l) = &layer {
                 let from = (y - at.y0) as usize * l.size.0 as usize + (x0 - at.x0) as usize;
@@ -87,13 +88,13 @@ impl Slot {
     }
 }
 
-/// `part` of the second color over the first, both `0RGB`.
+/// `part` of the second color over the first, both `ARGB`.
 fn mix(a: u32, b: u32, part: f32) -> u32 {
     let channel = |shift: u32| {
         let (a, b) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
         ((a + (b - a) * part).round() as u32) << shift
     };
-    channel(16) | channel(8) | channel(0)
+    channel(24) | channel(16) | channel(8) | channel(0)
 }
 
 impl Windows {

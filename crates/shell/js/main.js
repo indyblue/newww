@@ -586,6 +586,7 @@ for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: '
 class BrowserWindow extends EventEmitter {
   #parent;
   #background;
+  #transparent;
   #enabled = true;
   #content;
   #fixed = {};
@@ -602,12 +603,15 @@ class BrowserWindow extends EventEmitter {
     if (!ready) throw new Error('Cannot create BrowserWindow before app is ready');
     const web = options.webPreferences ?? {};
     if (web.offscreen) process.emitWarning('Off-screen rendering is not supported by newww: the window is an ordinary one', 'NotSupportedWarning');
-    // Title bars belong to the window manager here: all or nothing.
-    const frame = options.frame !== false && !String(options.titleBarStyle ?? 'default').startsWith('hidden');
+    // Title bars belong to the window manager here: all or nothing. Its bar stays if the buttons are wanted.
+    const plain = options.frame !== false && !String(options.titleBarStyle ?? 'default').startsWith('hidden');
+    const frame = plain || (options.frame !== false && !!options.titleBarOverlay);
     this.#parent = options.parent ?? null;
-    this.#background = String(options.backgroundColor ?? '#ffffff');
+    // Softbuffer has no alpha on Wayland, where clear parts would be black.
+    this.#transparent = !!options.transparent && !process.env.WAYLAND_DISPLAY;
+    this.#background = this.#color(options.backgroundColor ?? (this.#transparent ? '#00000000' : '#ffffff'));
     this.#fixed = { resizable: options.resizable !== false, alwaysOnTop: !!options.alwaysOnTop, modal: !!options.modal, min: [options.minWidth ?? 0, options.minHeight ?? 0], max: [options.maxWidth ?? 0, options.maxHeight ?? 0] };
-    this.#menuShown = { on: frame && !options.autoHideMenuBar, auto: frame && !!options.autoHideMenuBar };
+    this.#menuShown = { on: plain && !options.autoHideMenuBar, auto: plain && !!options.autoHideMenuBar };
     this.id = nextId++;
     this.#title = String(options.title ?? app.name);
     this.#state = {
@@ -626,6 +630,7 @@ class BrowserWindow extends EventEmitter {
     ui.op(this.id, 'create', {
       ...options,
       title: this.#title,
+      backgroundColor: this.#background,
       parent: options.parent?.id,
       frame,
       icon: imageFile(options.icon),
@@ -887,8 +892,12 @@ class BrowserWindow extends EventEmitter {
     return this.#background;
   }
   setBackgroundColor(color) {
-    this.#background = String(color);
-    this.#op('background', String(color));
+    this.#background = this.#color(color);
+    this.#op('background', this.#background);
+  }
+  /** Only transparent windows can have a colour with alpha, which comes first: `#80ffffff`. */
+  #color(color) {
+    return this.#transparent ? String(color) : String(color).replace(/^#..(?=.{6}$)/, '#');
   }
   setMenu(menu) {
     this.#menu = menu ?? null;

@@ -364,7 +364,8 @@ const tests = {
   },
   async 'clipboard'() {
     const { clipboard } = require('electron');
-    const red = await (await open('<style>html { background: #f00 }</style>')).capturePage({ x: 0, y: 0, width: 4, height: 2 });
+    const red = await (await open('<style>html { background: #f00 }</style>', { backgroundColor: '#800000ff' })).capturePage({ x: 0, y: 0, width: 4, height: 2 });
+    assert.strictEqual(BrowserWindow.getAllWindows().at(-1).getBackgroundColor(), '#0000ff');
     clipboard.write({ text: 'plain', html: '<b>rich</b>', image: red });
     assert.deepStrictEqual(clipboard.availableFormats(), ['text/plain', 'text/html', 'image/png']);
     assert.strictEqual(clipboard.read('text/html'), '<b>rich</b>');

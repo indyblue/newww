@@ -79,15 +79,18 @@ declare module 'newww' {
     show?: boolean;
     /** Without a frame, pages mark what moves the window with `-webkit-app-region: drag`. */
     frame?: boolean;
-    /** `hidden` is the same as `frame: false`. */
+    /** `hidden` is the same as `frame: false`, unless `titleBarOverlay` asks for the buttons of the window. */
     titleBarStyle?: 'default' | 'hidden';
+    /** Keeps the title bar of the window manager, which has them. */
+    titleBarOverlay?: boolean | { color?: string; symbolColor?: string; height?: number };
     /** The Alt key shows the menu bar. */
     autoHideMenuBar?: boolean;
     resizable?: boolean;
     fullscreen?: boolean;
     alwaysOnTop?: boolean;
+    /** Needs a compositor; not on Wayland yet. */
     transparent?: boolean;
-    /** `#rgb`, `#rrggbb` or `#aarrggbb`. */
+    /** `#rgb`, `#rrggbb`, or with `transparent` also `#aarrggbb`. */
     backgroundColor?: string;
     parent?: BrowserWindow;
     webPreferences?: WebPreferences;
