@@ -258,6 +258,9 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
     if disabled {
         return;
     }
+    if matches!(name.as_str(), "button" | "input") && (ty == "button" || s.doc().form_owner(id).is_none()) && s.invoke_popover(ctx, id) {
+        return;
+    }
     match (name.as_str(), ty) {
         ("a" | "area", _) => {
             let href = s.attr(id, "href").unwrap_or_default();
@@ -299,7 +302,7 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
                 control.filter(|&c| !inner && !doc.is_disabled(c))
             };
             if let Some(c) = control {
-                if crate::input::is_focusable(&s.doc(), c) {
+                if s.can_focus(c) {
                     s.set_focus(ctx, Some(c), false);
                 }
                 crate::input::synthetic_click(ctx, s, c);
@@ -328,6 +331,12 @@ fn is_interactive(doc: &Document, id: NodeId) -> bool {
 }
 
 impl Shared {
+    /// Closes a dialog unless the page objects.
+    pub fn request_close(self: &Rc<Self>, ctx: &mut Context, id: NodeId, value: Option<String>) {
+        if events::fire(ctx, &self.wrap(id), "Event", "cancel", EventInit { cancelable: true, ..Default::default() }, &[]) {
+            self.close_dialog(ctx, id, value);
+        }
+    }
     /// `close()` of a dialog, also used by `method=dialog` and Escape.
     pub fn close_dialog(self: &Rc<Self>, ctx: &mut Context, id: NodeId, value: Option<String>) {
         if self.attr(id, "open").is_none() {
@@ -355,10 +364,9 @@ impl Shared {
         let back = self.doc().focused();
         self.dialogs.borrow_mut().push((id, back));
         let target = {
-            let doc = self.doc();
-            let focusable = |n: &NodeId| crate::input::is_focusable(&doc, *n);
-            let auto = doc.descendants(id).filter(focusable).find(|&n| doc.element(n).is_some_and(|e| e.has_attr("autofocus")));
-            auto.or_else(|| doc.descendants(id).find(focusable))
+            let all: Vec<NodeId> = self.doc().descendants(id).collect();
+            let auto = all.iter().find(|&&n| self.attr(n, "autofocus").is_some() && self.can_focus(n));
+            auto.or_else(|| all.iter().find(|&&n| self.can_focus(n))).copied()
         };
         self.set_focus(ctx, target, target.is_some());
     }

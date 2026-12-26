@@ -407,9 +407,25 @@ impl Document {
             None => self.node_mut(parent).last_child = prev,
         }
         if self.is_connected(parent) {
+            self.leave_states(id, parent);
             self.set_connected(id, false);
             self.track.removed.push(id);
             self.children_changed(parent);
+        }
+    }
+
+    /// What is hovered or pressed in a removed tree passes to the parent; focus is lost.
+    fn leave_states(&mut self, top: NodeId, parent: NodeId) {
+        let inside = |doc: &Self, n: Option<NodeId>| n.is_some_and(|n| doc.get(n).is_some() && doc.ancestors_or_self(n).any(|a| a == top));
+        if inside(self, self.hovered) {
+            self.set_hovered(Some(parent));
+        }
+        if inside(self, self.active) {
+            self.set_active(Some(parent));
+        }
+        if inside(self, self.focused) {
+            self.focused = None;
+            self.move_chain(Some(parent), None, ElementState::FOCUS_WITHIN);
         }
     }
 

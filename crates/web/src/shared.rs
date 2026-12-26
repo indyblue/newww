@@ -117,6 +117,8 @@ pub struct Shared {
     pub target: Cell<Option<NodeId>>,
     /// Modal dialogs, topmost last, and what had focus before each.
     pub dialogs: RefCell<Vec<(NodeId, Option<NodeId>)>>,
+    /// Open popovers, topmost last.
+    pub popovers: RefCell<Vec<crate::popover::Popover>>,
 }
 
 /// What a window needs from outside.
@@ -154,6 +156,7 @@ impl Shared {
             cookies: RefCell::default(),
             target: Cell::default(),
             dialogs: RefCell::default(),
+            popovers: RefCell::default(),
         })
     }
 

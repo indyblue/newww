@@ -18,6 +18,7 @@ mod location;
 mod node;
 mod observe;
 mod page;
+mod popover;
 mod range;
 mod reflect;
 mod shared;

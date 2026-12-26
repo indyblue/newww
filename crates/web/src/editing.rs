@@ -216,6 +216,7 @@ fn edit(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, start: u32, end: u32, tex
         }
         let typing = matches!(kind, "insertText" | "deleteContentBackward" | "deleteContentForward");
         let merge = typing && start.abs_diff(end) <= 1 && h.last.is_some_and(|(k, at)| k == kind && at == old.selection.1) && text != " ";
+        let merge = merge || kind == COMPOSE && s.input.composed.get() > 0 && h.last == Some((kind, old.selection.1));
         if !merge {
             h.undo.push(old);
         }
@@ -232,6 +233,21 @@ fn edit(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, start: u32, end: u32, tex
 }
 
 /// Inserts text at the caret, replacing the selection.
+const COMPOSE: &str = "insertCompositionText";
+/// Shows text from an input method in place of the `old` units before the caret. Returns its length.
+/// Editing hosts only get the finished text.
+pub fn compose(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, text: &str, old: u32, done: bool) -> u32 {
+    if s.doc().element(id).is_some_and(is_text_control) {
+        let (start, end, _) = selection(s, id);
+        let start = start.saturating_sub(old);
+        let changed = edit(ctx, s, id, start, end, text, COMPOSE);
+        return if changed { selection(s, id).1.saturating_sub(start) } else { old };
+    }
+    if done && !text.is_empty() {
+        insert(ctx, s, id, text, COMPOSE);
+    }
+    0
+}
 pub fn insert(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, text: &str, kind: &'static str) -> bool {
     if s.doc().element(id).is_some_and(is_text_control) {
         let (start, end, _) = selection(s, id);

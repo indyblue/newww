@@ -612,7 +612,7 @@ impl Context {
             let i = s.pos.get();
             let key = s.keys.borrow().get(i).cloned();
             let Some(key) = key else {
-                let next = self.get_proto(&cur)?;
+                let next = self.get_proto(&cur)?.filter(|o| !o.nothing_enumerable());
                 let keys = match &next {
                     Some(o) => self.own_keys(o)?,
                     None => Vec::new(),

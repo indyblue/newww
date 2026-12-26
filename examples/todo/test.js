@@ -94,6 +94,17 @@ async function run(win) {
   await key('Enter');
   await step('edited', async () => assert.strictEqual(saved().todos[1].text, 'Buy oat milk'));
 
+  // The menu of an item, by keyboard: Due > Tomorrow.
+  const at = await middle('.todo .text', 0);
+  input('mouseDown', { ...at, button: 'right' });
+  input('mouseUp', { ...at, button: 'right' });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  for (const k of ['Down', 'Down', 'Right', 'Down']) await key(k);
+  await step('context-menu', async () => {});
+  await key('Enter');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await step('due', async () => assert.strictEqual(await js(`document.querySelector('.due').textContent`), 'Tomorrow'));
+
   await click('nav button', 2);
   await step('filtered', async () => assert.deepStrictEqual(await texts(), ['Write the engine']));
   await key('1', 'control');
