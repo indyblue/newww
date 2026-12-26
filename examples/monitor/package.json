@@ -1,0 +1,10 @@
+{
+  "name": "monitor",
+  "productName": "System Monitor",
+  "version": "1.0.0",
+  "main": "main.ts",
+  "dependencies": {
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0"
+  }
+}
