@@ -380,7 +380,8 @@ pub struct PatternProp {
 #[derive(Debug)]
 pub struct Expr {
     /// For calls, the callee's property name or opening paren; for members, the property
-    /// name; otherwise the first token. Used for error positions.
+    /// name; for binary operators, assignments and updates, the operator; otherwise the first
+    /// token. Used for error positions.
     pub pos: u32,
     pub kind: ExprKind,
 }

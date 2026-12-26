@@ -18,7 +18,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Built-ins: Object, Function, Array, String, Number, Math, BigInt, Date, JSON, Symbol, Promise, Map/Set, Weak*, typed arrays, Proxy, Reflect
 - [x] Rust embedding API
 - [x] test262 runner: parallel, filter, per-test timeout
-- [ ] QuickJS's own tests passing
+- [x] QuickJS's own tests passing
 - [x] 90% or more of core test262 (excluding `Intl`)
 
 ## 2. Node-style runtime

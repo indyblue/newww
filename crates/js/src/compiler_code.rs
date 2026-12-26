@@ -1496,6 +1496,7 @@ impl Compiler<'_> {
         self.mark(pos);
         if prefix || !keep {
             self.emit(if delta > 0 { Op::Inc } else { Op::Dec });
+            self.mark(place(target));
             return self.put_lvalue(&lv, keep);
         }
         self.emit(if delta > 0 { Op::PostInc } else { Op::PostDec });
@@ -1505,6 +1506,7 @@ impl Compiler<'_> {
             2 => self.emit(Op::Perm4),
             _ => self.emit(Op::Perm5),
         }
+        self.mark(place(target));
         self.put_lvalue(&lv, false)
     }
 
@@ -1524,18 +1526,21 @@ impl Compiler<'_> {
         match op {
             AssignOp::Assign => {
                 named(self)?;
-                self.mark(pos);
+                self.mark(place(target));
                 self.put_lvalue(&lv, keep)
             }
             AssignOp::Binary(b) => {
+                self.mark(place(target));
                 self.get_lvalue(&lv)?;
                 self.expr(value)?;
                 self.mark(pos);
                 self.binary_op(b);
+                self.mark(place(target));
                 self.put_lvalue(&lv, keep)
             }
             AssignOp::Logical(l) => {
                 let (short, end) = (self.label(), self.label());
+                self.mark(place(target));
                 self.get_lvalue(&lv)?;
                 self.emit(match l {
                     LogicalOp::And => Op::JumpIfNotKeep(short),
@@ -1543,7 +1548,7 @@ impl Compiler<'_> {
                     LogicalOp::Nullish => Op::JumpIfNotNullishKeep(short),
                 });
                 named(self)?;
-                self.mark(pos);
+                self.mark(place(target));
                 self.put_lvalue(&lv, keep)?;
                 self.emit(Op::Jump(end));
                 self.bind_label(short);
@@ -2178,5 +2183,13 @@ impl Compiler<'_> {
         code.is_class = true;
         code.is_ctor = true;
         Ok(i)
+    }
+}
+
+/// Where errors about storing to `p` are reported.
+fn place(p: &Pattern) -> u32 {
+    match &p.kind {
+        PatternKind::Expr(e) => e.pos,
+        _ => p.pos,
     }
 }

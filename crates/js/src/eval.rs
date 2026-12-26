@@ -18,7 +18,7 @@ fn check_regex(pattern: &[u16], flags: &str) -> Result<(), String> {
 impl Context {
     fn parse_error(&mut self, e: ParseError, src: &[u8], name: &str) -> Value {
         let (line, col) = nw_syntax::line_col(src, e.pos);
-        self.syntax_error(&format!("{} ({name}:{line}:{col})", e.message))
+        self.syntax_error_at(&e.message, &format!("{name}:{line}:{col}"))
     }
     /// Parser stack use that leaves enough of the thread's stack for everything else.
     fn parse_budget(&self) -> usize {

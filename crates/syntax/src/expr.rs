@@ -260,6 +260,7 @@ impl Parser<'_> {
         if paren {
             cover.bind_err = start + 1;
         }
+        let pos = self.tok.start;
         self.next()?;
         self.enter()?;
         let value = self.assign()?;
@@ -271,7 +272,7 @@ impl Parser<'_> {
             value: Box::new(value),
             infer_name: !paren,
         };
-        Ok(Expr { pos: start, kind })
+        Ok(Expr { pos, kind })
     }
 
     fn yield_expr(&mut self) -> PResult<Expr> {
@@ -318,7 +319,6 @@ impl Parser<'_> {
     }
 
     fn binary(&mut self, min_prec: u8) -> PResult<Expr> {
-        let pos = self.tok.start;
         let mut left = if self.tok.kind == T::PrivateName {
             self.private_in(min_prec)?
         } else {
@@ -351,6 +351,7 @@ impl Parser<'_> {
                 return self.unexpected();
             }
             last = op;
+            let pos = self.tok.start;
             self.next()?;
             let right = if op == T::Exp {
                 self.enter()?;
@@ -438,6 +439,7 @@ impl Parser<'_> {
                         e,
                         "Invalid left-hand side expression in postfix operation",
                     )?);
+                let pos = self.tok.start;
                 self.next()?;
                 return Ok(Expr {
                     pos,
@@ -1351,7 +1353,7 @@ impl Parser<'_> {
                 value: default,
                 infer_name: true,
             };
-            value = Expr { pos: start, kind };
+            value = Expr { pos: assign_pos, kind };
         }
         Ok(ObjectMember::Prop {
             key,

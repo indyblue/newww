@@ -566,7 +566,7 @@ impl Source {
     pub fn new(name: &str, text: Vec<u8>) -> Rc<Source> {
         Rc::new(Source { name: name.into(), text, lines: OnceCell::new() })
     }
-    /// 1-based line and column of a byte offset.
+    /// 1-based line and column of a byte offset. Columns count UTF-16 units.
     pub fn line_col(&self, pos: u32) -> (u32, u32) {
         let lines = self.lines.get_or_init(|| {
             let mut v = vec![0];
@@ -576,7 +576,7 @@ impl Source {
             v
         });
         let i = lines.partition_point(|&s| s <= pos).max(1) - 1;
-        (i as u32 + 1, pos - lines[i] + 1)
+        (i as u32 + 1, nw_syntax::line_col(&self.text[lines[i] as usize..], pos - lines[i]).1)
     }
 }
 
