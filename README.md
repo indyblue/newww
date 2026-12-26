@@ -24,7 +24,8 @@ app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFi
 - `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run.
 - `newww types` writes `newww.d.ts` for editors.
 - `newww package <app>` makes a folder that runs on machines without newww.
-- Without a build step, pages use native modules and import maps. See `examples/todo`.
+- No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
+- `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
 
 ## Parts
@@ -37,6 +38,7 @@ app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFi
 | `crates/dom` | HTML parsing, DOM tree, CSS parsing and cascade, animations |
 | `crates/layout`, `crates/gfx` | Layout and text; painting, fonts, images, SVG |
 | `crates/web` | DOM bindings for scripts, events, forms, editing |
+| `crates/transpile` | TypeScript and JSX through `oxc`, only with the `typescript` feature |
 | `crates/shell` | The `newww` program: windows, menus, dialogs, processes, command line |
 | `crates/test262` | Conformance test runner |
 

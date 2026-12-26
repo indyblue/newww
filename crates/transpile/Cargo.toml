@@ -1,0 +1,17 @@
+[package]
+name = "nw-transpile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+oxc_allocator = "0.164"
+oxc_diagnostics = "0.164"
+oxc_codegen = "0.164"
+oxc_parser = { version = "0.164", default-features = false }
+oxc_semantic = "0.164"
+oxc_span = "0.164"
+oxc_transformer = "0.164"
