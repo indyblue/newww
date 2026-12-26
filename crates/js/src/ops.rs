@@ -354,27 +354,19 @@ impl Context {
         Ok(Value::Bool(r))
     }
 
-    fn super_base(&mut self, home: &Value) -> JsResult<Option<Object>> {
-        match home {
-            Value::Object(h) => self.get_proto(h),
-            _ => Ok(None),
-        }
-    }
-    pub(crate) fn super_get(&mut self, this: &Value, home: &Value, key: &Value) -> JsResult<Value> {
-        let base = self.super_base(home)?;
+    pub(crate) fn super_get(&mut self, this: &Value, base: &Value, key: &Value) -> JsResult<Value> {
         let key = self.to_key(key)?;
         match base {
-            Some(b) => self.get_with(&b, &key, Some(this)),
-            None => Err(self.type_error(&format!("Cannot read properties of null (reading '{key:?}')"))),
+            Value::Object(b) => self.get_with(b, &key, Some(this)),
+            _ => Err(self.type_error(&format!("Cannot read properties of null (reading '{key:?}')"))),
         }
     }
-    pub(crate) fn super_put(&mut self, this: &Value, home: &Value, key: &Value, v: Value, strict: bool) -> JsResult<()> {
-        let base = self.super_base(home)?;
+    pub(crate) fn super_put(&mut self, this: &Value, base: &Value, key: &Value, v: Value, strict: bool) -> JsResult<()> {
         let key = self.to_key(key)?;
-        let Some(b) = base else {
+        let Value::Object(b) = base else {
             return Err(self.type_error(&format!("Cannot set properties of null (setting '{key:?}')")));
         };
-        if !self.set_with(&b, &key, v, Some(this))? && strict {
+        if !self.set_with(b, &key, v, Some(this))? && strict {
             return Err(self.type_error(&format!("Cannot assign to read only property '{key:?}' of object")));
         }
         Ok(())

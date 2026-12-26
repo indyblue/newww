@@ -785,14 +785,22 @@ impl Context {
                                 stack.push(k);
                             }
                         }
+                        Op::SuperBase => {
+                            let i = stack.len() - 2;
+                            let base = match &stack[i] {
+                                Value::Object(h) => ok!(self.get_proto(h)),
+                                _ => None,
+                            };
+                            stack[i] = base.map_or(Value::Null, Value::Object);
+                        }
                         Op::SuperGet => {
-                            let (key, home, this) = (pop!(), pop!(), pop!());
-                            let v = ok!(self.super_get(&this, &home, &key));
+                            let (key, base, this) = (pop!(), pop!(), pop!());
+                            let v = ok!(self.super_get(&this, &base, &key));
                             stack.push(v);
                         }
                         Op::SuperPut => {
-                            let (v, key, home, this) = (pop!(), pop!(), pop!(), pop!());
-                            ok!(self.super_put(&this, &home, &key, v, code.strict));
+                            let (v, key, base, this) = (pop!(), pop!(), pop!(), pop!());
+                            ok!(self.super_put(&this, &base, &key, v, code.strict));
                         }
                         Op::GetPrivate => {
                             let name = pop!();
@@ -1337,8 +1345,13 @@ impl Context {
                             let o = ok!(self.to_object(&v));
                             stack.push(o.into());
                         }
-                        Op::PushHandler(l) => handlers.push((l, stack.len() as u32)),
+                        Op::PushHandler { target, under } => handlers.push((target, stack.len() as u32 - under as u32)),
                         Op::PopHandler => drop(handlers.pop()),
+                        Op::Unwind => {
+                            if let Some((_, depth)) = handlers.pop() {
+                                stack.truncate(depth as usize);
+                            }
+                        }
                         Op::Gosub(l) => {
                             stack.push(Value::Int(pc as i32));
                             pc = l as usize;

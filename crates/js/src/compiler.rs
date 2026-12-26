@@ -170,6 +170,8 @@ struct Func {
     is_program: bool,
     is_module: bool,
     is_field_init: bool,
+    /// Compiling the parameter list.
+    in_params: bool,
     simple_params: bool,
     nparams: u32,
     /// Bindings of simple parameters by position, None when shadowed by a duplicate.
@@ -852,6 +854,11 @@ impl Compiler<'_> {
             return Ok(());
         }
         for v in &p.var_names {
+            if s.in_params
+                && self.outer.iter().take_while(|n| n.kind != EvalNameKind::FunctionScope).any(|n| n.name == *v)
+            {
+                return Err(format!("Identifier '{v}' has already been declared"));
+            }
             for n in self.outer {
                 match n.kind {
                     EvalNameKind::VarObject if !s.global_vars => break,
@@ -1009,6 +1016,7 @@ impl Compiler<'_> {
                 self.arguments_binding(level);
             }
         }
+        self.f().in_params = true;
         if !func.simple_params {
             for (i, p) in func.params.iter().enumerate() {
                 self.mark(p.target.pos);
@@ -1023,6 +1031,7 @@ impl Compiler<'_> {
                 self.bind_pattern(r, BindMode::Init)?;
             }
         }
+        self.f().in_params = false;
         // `var` declarations. With parameter expressions they live in their own scope and start
         // with the parameter's value.
         if func.has_param_exprs {
@@ -1214,7 +1223,7 @@ impl Compiler<'_> {
                 | Op::JumpIfNotNullishKeep(l)
                 | Op::JumpIfDefinedKeep(l)
                 | Op::OptJump { jump: l, .. }
-                | Op::PushHandler(l)
+                | Op::PushHandler { target: l, .. }
                 | Op::Gosub(l)
                 | Op::ForInNext(l)
                 | Op::ForOfNext(l)
