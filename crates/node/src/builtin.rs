@@ -22,8 +22,12 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/console",
     "internal/dom_exception",
     "internal/errors",
+    "internal/fetch",
     "internal/inspect",
     "internal/url",
+    "internal/web_streams",
+    "internal/webcrypto",
+    "internal/websocket",
 ];
 
 pub(crate) struct Builtins {

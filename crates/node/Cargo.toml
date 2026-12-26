@@ -8,4 +8,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+aes = "0.9"
 nw-js.workspace = true
+ghash = "0.6"
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+httparse = { version = "1.10", default-features = false, features = ["std"] }
+mio = { version = "1.2", default-features = false, features = ["net", "os-poll"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
