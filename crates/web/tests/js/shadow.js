@@ -144,6 +144,14 @@ test('declarative shadow roots', () => {
   eq(root.innerHTML, '');
   ok('shadowRootMode' in HTMLTemplateElement.prototype);
 });
+test('shadow roots as HTML', () => {
+  const host = mount('<div><b>x</b></div>').firstChild;
+  const root = host.attachShadow({ mode: 'closed', slotAssignment: 'manual', serializable: true });
+  root.innerHTML = '<i>y</i>';
+  eq(host.getHTML(), '<b>x</b>');
+  const all = '<template shadowrootmode="closed" shadowrootslotassignment="manual" shadowrootserializable=""><i>y</i></template><b>x</b>';
+  eq([host.getHTML({ serializableShadowRoots: true }), host.getHTML({ shadowRoots: [root] })], [all, all]);
+});
 test('custom elements in shadow trees', () => {
   const log = [];
   customElements.define('s-inner', class extends HTMLElement {

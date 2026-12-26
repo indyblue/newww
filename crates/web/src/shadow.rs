@@ -196,9 +196,16 @@ fn set_html_unsafe(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     h.s.set_html(ctx, h.id, &html, true);
     Ok(U)
 }
-fn get_html(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+/// Shadow roots are left out unless they are listed, or are `serializable` and those are asked for.
+fn get_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    Ok(js_str(&h.s.doc().inner_html(h.id)))
+    let all = opt_bool(ctx, args.at(0), "serializableShadowRoots")?;
+    let listed = opt(ctx, args.at(0), "shadowRoots")?;
+    let listed = if listed.is_undefined() { vec![] } else { ctx.iterate_to_vec(&listed)? };
+    let listed: Vec<_> = listed.iter().filter_map(node_of).filter(|n| Rc::ptr_eq(&n.s, &h.s)).map(|n| n.id).collect();
+    let doc = h.s.doc();
+    let shown = |id| listed.contains(&id) || all && doc.as_shadow(id).is_some_and(|r| r.options().serializable);
+    Ok(js_str(&doc.html_with_shadows(h.id, &shown)))
 }
 
 /// What `js/shadow.js` cannot do itself.

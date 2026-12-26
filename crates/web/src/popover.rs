@@ -308,7 +308,7 @@ fn set_reference(ctx: &mut Context, this: &Value, args: &[Value], attribute: usi
 }
 /// Members of buttons and inputs.
 pub fn define_invoker(ctx: &mut Context, proto: &Object) {
-    crate::reflect::define(ctx, proto, "e:popoverTargetAction~toggle");
+    crate::reflect::define(ctx, proto, "e:popoverTargetAction~toggle|toggle|toggle,show,hide");
     crate::reflect::define(ctx, proto, "s:command");
     accessors(
         ctx,

@@ -13,13 +13,18 @@ const CLASSES: &[(&str, &str, &str)] = &[
     (
         "Anchor",
         "a",
-        "s:target s:download s:ping s:rel s:hreflang s:type s:referrerPolicy s:name s:charset s:coords s:rev s:shape",
+        "s:target s:download s:ping s:rel s:hreflang s:type e:referrerPolicy~||@referrer s:name s:charset s:coords s:rev s:shape",
     ),
-    ("Area", "area", "s:alt s:coords s:shape s:target s:download s:ping s:rel s:referrerPolicy"),
+    ("Area", "area", "s:alt s:coords s:shape s:target s:download s:ping s:rel e:referrerPolicy~||@referrer b:noHref"),
     ("Base", "base", "u:href s:target"),
     ("Body", "body", "s:bgColor s:text s:link s:vLink s:aLink s:background"),
     ("BR", "br", "s:clear"),
-    ("Button", "button", "b:disabled s:name s:value s:formAction s:formEnctype s:formMethod b:formNoValidate s:formTarget"),
+    (
+        "Button",
+        "button",
+        "b:disabled s:name s:value e:formEnctype~application/x-www-form-urlencoded||@enctype e:formMethod~get||get,post,dialog b:formNoValidate \
+         s:formTarget",
+    ),
     ("Canvas", "canvas", "n:width~300 n:height~150"),
     ("Data", "data", "s:value"),
     ("DataList", "datalist", ""),
@@ -27,9 +32,11 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("Dialog", "dialog", "b:open"),
     ("Div", "div", "s:align"),
     ("DList", "dl", "b:compact"),
-    ("Embed", "embed", "u:src s:type s:width s:height"),
+    ("Embed", "embed", "u:src s:type s:width s:height s:align s:name"),
     ("FieldSet", "fieldset", "b:disabled s:name"),
-    ("Form", "form", "s:acceptCharset=accept-charset s:autocomplete s:name b:noValidate s:target s:rel s:enctype s:encoding=enctype"),
+    ("Form", "form", "s:acceptCharset=accept-charset e:autocomplete~on|on|on,off s:name b:noValidate s:target s:rel \
+         e:enctype~application/x-www-form-urlencoded|application/x-www-form-urlencoded|@enctype \
+         e:encoding=enctype~application/x-www-form-urlencoded|application/x-www-form-urlencoded|@enctype"),
     ("Head", "head", ""),
     ("Heading", "h1 h2 h3 h4 h5 h6", "s:align"),
     ("HR", "hr", "s:align s:color b:noShade s:size s:width"),
@@ -37,18 +44,22 @@ const CLASSES: &[(&str, &str, &str)] = &[
     (
         "IFrame",
         "iframe",
-        "u:src s:srcdoc s:name s:allow b:allowFullscreen s:width s:height s:referrerPolicy s:loading s:align s:frameBorder s:scrolling",
+        "u:src s:srcdoc s:name s:allow b:allowFullscreen s:width s:height e:referrerPolicy~||@referrer e:loading~eager|eager|lazy,eager s:align \
+         s:frameBorder s:scrolling u:longDesc s:marginHeight s:marginWidth",
     ),
     (
         "Image",
         "img",
-        "s:alt u:src s:srcset s:sizes o:crossOrigin s:useMap b:isMap s:referrerPolicy e:decoding~auto e:loading~eager e:fetchPriority~auto s:name s:align s:border",
+        "s:alt u:src s:srcset s:sizes c:crossOrigin~anonymous||anonymous,use-credentials s:useMap b:isMap e:referrerPolicy~||@referrer \
+         e:decoding~auto|auto|async,sync,auto e:loading~eager|eager|lazy,eager e:fetchPriority~auto|auto|high,low,auto s:name s:align s:border \
+         n:hspace n:vspace u:longDesc",
     ),
     (
         "Input",
         "input",
-        "s:accept s:alt s:autocomplete s:dirName b:disabled s:formAction s:formEnctype s:formMethod b:formNoValidate s:formTarget n:height s:max \
-         i:maxLength~-1 s:min i:minLength~-1 b:multiple s:name s:pattern s:placeholder b:readOnly b:required n:size~20 u:src s:step n:width \
+        "s:accept s:alt s:autocomplete s:dirName b:disabled e:formEnctype~application/x-www-form-urlencoded||@enctype \
+         e:formMethod~get||get,post,dialog b:formNoValidate s:formTarget n:height s:max \
+         l:maxLength~-1 s:min l:minLength~-1 b:multiple s:name s:pattern s:placeholder b:readOnly b:required p:size~20 u:src s:step n:width \
          s:defaultValue=value b:defaultChecked=checked s:align s:useMap",
     ),
     ("LI", "li", "i:value s:type"),
@@ -57,8 +68,10 @@ const CLASSES: &[(&str, &str, &str)] = &[
     (
         "Link",
         "link",
-        "u:href o:crossOrigin s:rel s:as s:media s:integrity s:hreflang s:type s:referrerPolicy b:disabled s:imageSrcset s:imageSizes \
-         e:fetchPriority~auto",
+        "u:href c:crossOrigin~anonymous||anonymous,use-credentials s:rel \
+         e:as~||fetch,audio,document,embed,font,image,manifest,object,report,script,sharedworker,style,track,video,worker,xslt,json s:media \
+         s:integrity s:hreflang s:type e:referrerPolicy~||@referrer b:disabled s:imageSrcset s:imageSizes e:fetchPriority~auto|auto|high,low,auto \
+         s:charset s:rev s:target",
     ),
     ("Map", "map", "s:name"),
     ("Menu", "menu", "b:compact"),
@@ -79,7 +92,8 @@ const CLASSES: &[(&str, &str, &str)] = &[
     (
         "Script",
         "script",
-        "u:src s:type b:noModule b:defer o:crossOrigin s:integrity s:referrerPolicy s:charset s:event s:htmlFor=for e:fetchPriority~auto",
+        "u:src s:type b:noModule b:defer c:crossOrigin~anonymous||anonymous,use-credentials s:integrity e:referrerPolicy~||@referrer s:charset \
+         s:event s:htmlFor=for e:fetchPriority~auto|auto|high,low,auto",
     ),
     ("Select", "select", "s:autocomplete b:disabled b:multiple s:name b:required n:size"),
     ("Slot", "slot", "s:name"),
@@ -87,33 +101,33 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("Span", "span", ""),
     ("Style", "style", "s:media s:type"),
     ("Table", "table", "s:align s:border s:frame s:rules s:summary s:width s:bgColor s:cellPadding s:cellSpacing"),
-    ("Slot", "slot", "s:name"),
     ("TableCaption", "caption", "s:align"),
     (
         "TableCell",
         "td th",
-        "n:colSpan~1 n:rowSpan~1 s:headers s:scope s:abbr s:align s:axis s:height s:width b:noWrap s:vAlign s:bgColor",
+        "n:colSpan~1|1|1000 n:rowSpan~1|0|65534 s:headers e:scope~||row,col,rowgroup,colgroup s:abbr s:align s:axis s:height s:width b:noWrap s:vAlign s:bgColor",
     ),
-    ("TableCol", "col colgroup", "n:span~1 s:align s:width s:vAlign"),
+    ("TableCol", "col colgroup", "n:span~1|1|1000 s:align s:width s:vAlign"),
     ("TableRow", "tr", "s:align s:vAlign s:bgColor"),
     ("TableSection", "tbody thead tfoot", "s:align s:vAlign"),
     (
         "Template",
         "template",
-        "s:shadowRootMode b:shadowRootDelegatesFocus b:shadowRootClonable b:shadowRootSerializable",
+        "e:shadowRootMode~||open,closed e:shadowRootSlotAssignment~named|named|named,manual b:shadowRootDelegatesFocus b:shadowRootClonable b:shadowRootSerializable",
     ),
     (
         "TextArea",
         "textarea",
-        "s:autocomplete n:cols~20 s:dirName b:disabled i:maxLength~-1 i:minLength~-1 s:name s:placeholder b:readOnly b:required n:rows~2 s:wrap",
+        "s:autocomplete n:cols~20|1 s:dirName b:disabled l:maxLength~-1 l:minLength~-1 s:name s:placeholder b:readOnly b:required n:rows~2|1 s:wrap",
     ),
     ("Time", "time", "s:dateTime"),
     ("Title", "title", ""),
-    ("Track", "track", "s:kind u:src s:srclang s:label b:default"),
+    ("Track", "track", "e:kind~metadata|subtitles|subtitles,captions,descriptions,chapters,metadata u:src s:srclang s:label b:default"),
     ("UList", "ul", "b:compact s:type"),
 ];
 /// `HTMLMediaElement` subclasses. Media does not play; the properties exist so that apps run.
-const MEDIA: &str = "u:src o:crossOrigin e:preload~auto b:autoplay b:loop b:controls b:defaultMuted=muted";
+const MEDIA: &str = "u:src c:crossOrigin~anonymous||anonymous,use-credentials e:preload~auto|auto|none,metadata,auto b:autoplay b:loop b:controls \
+    b:defaultMuted=muted e:loading~eager|eager|lazy,eager";
 
 /// HTML elements without a class of their own. Others are `HTMLUnknownElement`.
 const PLAIN: &str = "abbr acronym address article aside b basefont bdi bdo big center cite code dd dfn dt em figcaption figure footer header hgroup \
@@ -798,7 +812,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     crate::reflect::define(
         ctx,
         p,
-        "s:title s:lang s:dir b:hidden b:inert s:accessKey s:autocapitalize s:enterKeyHint s:inputMode s:itemId s:itemProp",
+        "s:title s:lang e:dir~||ltr,rtl,auto b:hidden b:inert s:accessKey s:autocapitalize \
+         e:enterKeyHint~||enter,done,go,next,previous,search,send e:inputMode~||none,text,tel,url,email,numeric,decimal,search s:itemId s:itemProp",
     );
     keyword_bool(ctx, p, "draggable", "true", "false", false);
     keyword_bool(ctx, p, "spellcheck", "true", "false", true);

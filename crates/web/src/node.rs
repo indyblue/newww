@@ -128,7 +128,7 @@ fn node_value_set(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_node(ctx, this)?;
     let text = string_or_empty(ctx, args.at(0))?;
     if h.s.doc().text(h.id).is_some() {
-        h.s.set_text(ctx, h.id, &text);
+        h.s.replace_text(ctx, h.id, 0, u32::MAX, &text);
     }
     Ok(U)
 }
@@ -157,9 +157,34 @@ impl Shared {
         crate::shadow::queue_slot_changes(self, ctx);
     }
 
-    pub fn set_text(self: &Rc<Self>, ctx: &mut Context, id: NodeId, text: &str) {
-        self.doc_mut().set_text(id, text);
+    /// Puts `new` in the place of `count` units of a text from `at` on. Ranges move along.
+    pub fn replace_text(self: &Rc<Self>, ctx: &mut Context, id: NodeId, at: u32, count: u32, new: &str) {
+        let mut text = self.doc().text(id).unwrap_or("").to_owned();
+        let count = count.min((utf16_len(&text) as u32).saturating_sub(at));
+        text.replace_range(byte_at(&text, at as usize)..byte_at(&text, (at + count) as usize), new);
+        crate::range::text_replaced(self, id, at, count, utf16_len(new) as u32);
+        self.doc_mut().set_text(id, &text);
         self.touch(ctx);
+    }
+    /// Makes a node of a text from `at` on.
+    pub fn split_text(self: &Rc<Self>, ctx: &mut Context, id: NodeId, at: u32) -> JsResult<NodeId> {
+        let rest = {
+            let mut doc = self.doc_mut();
+            let text = doc.text(id).unwrap_or("");
+            let text = text[byte_at(text, at as usize)..].to_owned();
+            doc.create_text(&text)
+        };
+        self.set_owner(&[rest], self.owner_document(id));
+        let place = {
+            let doc = self.doc();
+            doc.parent(id).map(|p| (p, doc.node(id).next_sibling()))
+        };
+        if let Some((parent, next)) = place {
+            self.insert(ctx, parent, rest, next)?;
+            crate::range::text_split(self, id, at, rest);
+        }
+        self.replace_text(ctx, id, at, u32::MAX, "");
+        Ok(rest)
     }
 
     pub fn set_text_content(self: &Rc<Self>, ctx: &mut Context, id: NodeId, text: &str) {
@@ -353,8 +378,28 @@ fn clone_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
 }
 fn normalize(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    h.s.doc_mut().normalize(h.id);
-    h.s.touch(ctx);
+    let texts: Vec<_> = h.s.doc().descendants(h.id).filter(|&n| h.s.doc().node(n).is_text()).collect();
+    let mut texts = texts.into_iter().peekable();
+    while let Some(n) = texts.next() {
+        let len = crate::range::length(&h.s.doc(), n);
+        if len == 0 {
+            h.s.remove(ctx, n);
+            continue;
+        }
+        let (mut last, mut more, mut merged) = (n, String::new(), Vec::new());
+        while let Some(next) = texts.next_if(|&t| h.s.doc().node(last).next_sibling() == Some(t)) {
+            merged.push((next, len + utf16_len(&more) as u32));
+            more += h.s.doc().text(next).unwrap_or("");
+            last = next;
+        }
+        if !merged.is_empty() {
+            h.s.replace_text(ctx, n, len, 0, &more);
+            for (old, at) in merged {
+                crate::range::text_merged(&h.s, old, n, at);
+                h.s.remove(ctx, old);
+            }
+        }
+    }
     Ok(U)
 }
 
@@ -621,33 +666,32 @@ fn length(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(utf16_len(doc.text(h.id).unwrap_or("")).into())
 }
 
-/// The `offset, count` arguments as a byte range of the node's data.
-fn char_range(ctx: &mut Context, h: &NodeHost, args: &[Value], count: bool) -> JsResult<(String, usize, usize)> {
-    let text = h.s.doc().text(h.id).unwrap_or("").to_owned();
-    let offset = u32_arg(ctx, args, 0)? as usize;
-    let count = if count { u32_arg(ctx, args, 1)? as usize } else { 0 };
-    if offset > utf16_len(&text) {
+/// The `offset, count` arguments.
+fn char_range(ctx: &mut Context, h: &NodeHost, args: &[Value], count: bool) -> JsResult<(u32, u32)> {
+    let offset = u32_arg(ctx, args, 0)?;
+    let count = if count { u32_arg(ctx, args, 1)? } else { 0 };
+    if offset > crate::range::length(&h.s.doc(), h.id) {
         return Err(exception(ctx, "IndexSizeError", "The offset is larger than the node's length."));
     }
-    let (a, b) = (byte_at(&text, offset), byte_at(&text, offset.saturating_add(count)));
-    Ok((text, a, b))
+    Ok((offset, count))
 }
 fn substring_data(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    let (text, a, b) = char_range(ctx, h, args, true)?;
-    Ok(js_str(&text[a..b]))
+    let (at, count) = char_range(ctx, h, args, true)?;
+    let doc = h.s.doc();
+    let text = doc.text(h.id).unwrap_or("");
+    Ok(js_str(&text[byte_at(text, at as usize)..byte_at(text, at.saturating_add(count) as usize)]))
 }
 fn append_data(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_node(ctx, this)?;
     let new = str_arg(ctx, args, 0)?;
-    let text = h.s.doc().text(h.id).unwrap_or("").to_owned() + &new;
-    h.s.set_text(ctx, h.id, &text);
+    let end = crate::range::length(&h.s.doc(), h.id);
+    h.s.replace_text(ctx, h.id, end, 0, &new);
     Ok(U)
 }
 fn splice(ctx: &mut Context, h: &NodeHost, args: &[Value], count: bool, new: &str) -> R {
-    let (mut text, a, b) = char_range(ctx, h, args, count)?;
-    text.replace_range(a..b, new);
-    h.s.set_text(ctx, h.id, &text);
+    let (at, count) = char_range(ctx, h, args, count)?;
+    h.s.replace_text(ctx, h.id, at, count, new);
     Ok(U)
 }
 fn insert_data(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
@@ -666,16 +710,8 @@ fn replace_data(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
 }
 fn split_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    let (text, at, _) = char_range(ctx, h, args, false)?;
-    let rest = h.s.doc_mut().create_text(&text[at..]);
-    let place = {
-        let doc = h.s.doc();
-        doc.parent(h.id).map(|p| (p, doc.node(h.id).next_sibling()))
-    };
-    if let Some((parent, next)) = place {
-        h.s.insert(ctx, parent, rest, next)?;
-    }
-    h.s.set_text(ctx, h.id, &text[..at]);
+    let (at, _) = char_range(ctx, h, args, false)?;
+    let rest = h.s.split_text(ctx, h.id, at)?;
     Ok(h.s.wrap(rest).into())
 }
 fn whole_text(ctx: &mut Context, this: &Value, _: &[Value]) -> R {

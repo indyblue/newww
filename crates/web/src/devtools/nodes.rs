@@ -513,7 +513,7 @@ impl Devtools {
                 if s.doc().text(n).is_none() {
                     return Err("Can only set value of text nodes".into());
                 }
-                s.set_text(ctx, n, text(p, "value")?);
+                s.replace_text(ctx, n, 0, u32::MAX, text(p, "value")?);
                 done
             }
             "removeNode" => {

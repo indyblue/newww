@@ -154,6 +154,13 @@ test('FileReader', async () => {
   r.abort();
   await gone;
   eq([r.result, r.error.name], [null, 'AbortError']);
+  const input = document.createElement('input'), data = new DataTransfer();
+  input.type = 'file';
+  data.items.add(new File(['x'], 'a.txt'));
+  input.files = data.files;
+  eq([input.value, input.files.length], ['C:\\fakepath\\a.txt', 1]);
+  eq(await new Blob(['a\r\nb\r'], { endings: 'native' }).text(), 'a\nb\n');
+  ok(URL.createObjectURL(blob).startsWith(`blob:${location.origin}/`));
   const files = new DataTransfer().files;
   eq([files instanceof FileList, files.length, files.item(0), [...files].length], [true, 0, null, 0]);
 });
