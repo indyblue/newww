@@ -180,3 +180,19 @@ test('variables of handlers in attributes', () => {
   root.querySelector('input').click();
   eq(window.ran, ['1', true, 'f', '', 'number', 'click']);
 });
+test('scripts that are filled later', async () => {
+  const s = document.createElement('script');
+  document.body.append(s);
+  s.text = 'globalThis.ran = 1';
+  eq(ran, 1);
+  s.append(';ran = 2');
+  eq(ran, 1);
+  const m = document.createElement('script');
+  m.type = 'module';
+  m.textContent = `import text from 'data:text/plain,hello' with { type: 'text' };
+import sheet from 'data:text/css,b{color:red}' with { type: 'css' };
+globalThis.ran = [text, sheet.cssRules[0].cssText, import.meta.resolve('data:a')].join()`;
+  document.body.append(m);
+  await new Promise(r => (m.onload = r, setTimeout(r, 200)));
+  eq(ran, 'hello,b { color: red; },data:a');
+});

@@ -193,6 +193,17 @@ impl Shared {
         self.doc_mut().set_text_content(id, text);
         self.touch(ctx);
         self.removed(ctx, &removed);
+        self.script_filled(ctx, id);
+    }
+    /// An empty script in the page runs as soon as it gets some code.
+    fn script_filled(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        let is_script = {
+            let doc = self.doc();
+            doc.element(id).is_some_and(|e| e.is("script") && !e.has_attr("src")) && doc.is_connected(id)
+        };
+        if is_script {
+            self.resource_inserted(ctx, id);
+        }
     }
 
     /// Inserts with the checks and side effects of `insertBefore`.
@@ -212,6 +223,7 @@ impl Shared {
         self.doc_mut().insert_before(parent, node, before);
         self.touch(ctx);
         self.entered(ctx, &added, was_connected);
+        self.script_filled(ctx, parent);
         Ok(())
     }
     /// What inserting `node` adds, and whether that is in the page already.

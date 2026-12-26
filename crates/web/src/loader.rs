@@ -660,8 +660,20 @@ impl Shared {
             Ready::No => return false,
             Ready::Failed(e) => {
                 self.doc_mut().set_script_started(id, true);
-                enter(ctx, |_| Err::<(), _>(e));
-                fire_later(ctx, self, id, "error");
+                enter(ctx, |ctx| {
+                    let name = match &e {
+                        Value::Object(o) => ctx.get(o, "name")?,
+                        _ => U,
+                    };
+                    if ctx.to_string(&name)?.eq_str("SyntaxError") {
+                        return Err(e);
+                    }
+                    // Something did not load.
+                    let why = ctx.to_string(&e)?.to_string();
+                    nw_node::web_api::console_write(ctx, nw_node::web_api::ConsoleLevel::Error, &why);
+                    fire_later(ctx, self, id, "error");
+                    Ok(())
+                });
             }
         }
         true
@@ -840,6 +852,7 @@ impl Shared {
 const PRELOAD: nw_node::modules::Loader = nw_node::modules::Loader { preload: true };
 
 /// Finds modules by import map and URL. What neither can resolve goes to Node's loader.
+#[derive(Clone)]
 pub struct Modules {
     /// The page, unless this is for a worker.
     pub page: Option<Weak<Shared>>,
@@ -981,13 +994,30 @@ impl ModuleLoader for Modules {
             Ok(b) => b,
             Err(e) => return Err(ctx.type_error(&format!("Failed to fetch module {name}: {e}"))),
         };
-        Ok(if ty.as_deref() == Some("json") { ModuleSource::Json(bytes) } else { ModuleSource::Js(bytes) })
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").map(<[u8]>::to_vec).unwrap_or(bytes);
+        Ok(match ty.as_deref() {
+            Some("json") => ModuleSource::Json(bytes),
+            Some("text") => ModuleSource::Synthetic(vec![("default".into(), js_str(&decode(&bytes)))]),
+            Some("css") => {
+                let Value::Object(class) = ctx.get(&ctx.global(), "CSSStyleSheet")? else { return Err(ctx.type_error("Workers have no style sheets")) };
+                let sheet = ctx.construct(&class, &[], None)?;
+                ctx.invoke(&sheet, "replaceSync", &[js_str(&decode(&bytes))])?;
+                ModuleSource::Synthetic(vec![("default".into(), sheet)])
+            }
+            _ => ModuleSource::Js(bytes),
+        })
     }
     fn meta(&self, ctx: &mut Context, name: &str, meta: &nw_js::Object) -> JsResult<()> {
         if Path::new(name).is_absolute() {
             return PRELOAD.meta(ctx, name, meta);
         }
         ctx.def(meta, "url", name, nw_js::ALL);
+        let (modules, name) = (self.clone(), name.to_owned());
+        let resolve = ctx.new_closure("resolve", 1, move |ctx, _, args| {
+            let specifier = ctx.to_string(args.at(0))?;
+            Ok(js_str(&modules.resolve(ctx, &specifier, &name)?))
+        });
+        ctx.def(meta, "resolve", resolve, nw_js::ALL);
         Ok(())
     }
     fn ambient_imports(&self, name: &str) -> Option<(&str, &[&str])> {
