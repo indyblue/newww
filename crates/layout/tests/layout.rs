@@ -612,3 +612,20 @@ fn grid_items_with_auto_margins_fit_their_area() {
     let p = Page::new(&format!("<div style='display:grid;grid-template-columns:repeat(2,1fr)'><i>x</i><div id=a style='margin:0 auto;display:grid;grid-template-columns:repeat(2,1fr)'><p>{text}<p>{text}</div><i>x</i><div id=b style='margin:0 auto'>{text}</div><i>x</i><div id=c style='margin:0 auto;display:flex'><p>{text}<p>{text}</div></div>"));
     assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2], [200.0; 3]);
 }
+
+#[test]
+fn flex_items_are_no_wider_than_their_column() {
+    let text = "some words ".repeat(40);
+    let boxes = ["flex", "grid"].map(|d| format!("<div id={d} style='display:{d}'><p>{text}</p></div>")).concat();
+    let p = Page::new(&format!("<div style='display:flex;flex-direction:column;align-items:center;width:300px'>{boxes}<div id=c style='display:flex'>x</div></div>"));
+    assert_eq!([p.rect("flex").2, p.rect("grid").2], [300.0; 2]);
+    assert!(p.rect("c").2 < 30.0);
+}
+
+#[test]
+fn masks_apply_to_backdrop_filters() {
+    let p = Page::new("<body style='margin:0'><div style='position:absolute;inset:0;background:#fff'></div><div style='position:absolute;width:100px;height:100px;backdrop-filter:invert(1);mask-image:linear-gradient(#000 50%,transparent 50%)'></div>");
+    let c = p.draw(&PaintOptions::default());
+    let at = |x: u32, y: u32| c.data[(y * c.w + x) as usize] & 0xffffff;
+    assert_eq!([at(10, 10), at(10, 90), at(110, 10)], [0, 0xffffff, 0xffffff]);
+}

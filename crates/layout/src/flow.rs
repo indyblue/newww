@@ -408,11 +408,14 @@ impl Layouter<'_> {
     fn compute_uncached(&mut self, id: BoxId, mut i: LayoutInput, bfc: Option<(&mut Bfc, f32, f32)>) -> LayoutOutput {
         let perform = i.run_mode == RunMode::PerformLayout;
         let saved = self.content_offset;
-        if let (Kind::Flex | Kind::Grid, None, AvailableSpace::Definite(a), SizingMode::InherentSize) =
-            (&self.t[id].kind, i.known_dimensions.width, i.available_space.width, i.sizing_mode)
-        {
+        if let (Kind::Flex | Kind::Grid, None, AvailableSpace::Definite(a)) = (&self.t[id].kind, i.known_dimensions.width, i.available_space.width) {
             // Taffy would take the width of the content even if there is less room.
-            i.known_dimensions.width = Some(self.used_width(id, i.parent_size.width.unwrap_or(a), i.parent_size.height, a, false));
+            i.known_dimensions.width = Some(if i.sizing_mode == SizingMode::InherentSize {
+                self.used_width(id, i.parent_size.width.unwrap_or(a), i.parent_size.height, a, false)
+            } else {
+                let (min, max) = self.min_max(id);
+                clamp(a, min, max)
+            });
         }
         if matches!(self.t[id].kind, Kind::Flex | Kind::Grid) {
             self.limit_items(id);
