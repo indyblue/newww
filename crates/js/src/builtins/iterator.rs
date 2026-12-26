@@ -82,6 +82,7 @@ pub(crate) fn init(ctx: &mut Context) {
 
     let async_p = Object::new(Kind::Ordinary, Some(object_p));
     ctx.method(&async_p, Sym::AsyncIterator, 0, |_, this, _| Ok(this.clone()));
+    ctx.method(&async_p, Sym::AsyncDispose, 0, async_dispose);
     ctx.realm.set_intr(I::AsyncIteratorP, &async_p);
 }
 
@@ -111,6 +112,23 @@ fn dispose(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
         ctx.call(&f.into(), this, &[])?;
     }
     Ok(Value::Undefined)
+}
+
+fn async_dispose(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
+    let promise = ctx.new_promise();
+    let r = match ctx.get_method(this, K::r#return) {
+        Ok(None) => Ok(None),
+        Ok(Some(f)) => ctx.call(&f.into(), this, &[]).and_then(|v| ctx.promise_resolve_intrinsic(&v)).map(Some),
+        Err(e) => Err(e),
+    };
+    match r {
+        Ok(None) => ctx.resolve_promise(&promise, Value::Undefined),
+        Ok(Some(p)) => ctx.promise_react(&p, &promise, |ctx, promise, v, ok| {
+            if ok { ctx.resolve_promise(promise, Value::Undefined) } else { ctx.reject_promise(promise, v) }
+        }),
+        Err(e) => ctx.reject_promise(&promise, e),
+    }
+    Ok(promise.into())
 }
 
 // ------------------------------------------------------------ shared steps

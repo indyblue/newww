@@ -5,6 +5,7 @@
 //! they work on the element vector directly (see [`dense`] and [`dense_mut`]).
 
 use crate::context::*;
+use crate::heap::Tracer;
 use crate::iter::IterKind;
 use crate::object::*;
 use crate::shape::*;
@@ -260,7 +261,7 @@ fn new_array_len(ctx: &mut Context, elems: Vec<Value>, len: usize) -> JsResult<O
 
 /// Result array of a method. A plain new array cannot be seen by user code before the method
 /// returns, so it is built as a vector.
-enum Out {
+pub(super) enum Out {
     Vec(Vec<Value>),
     /// What a vector turns into when the elements are too far apart.
     Sparse(Object),
@@ -270,7 +271,7 @@ enum Out {
 
 impl Out {
     /// CreateDataPropertyOrThrow.
-    fn set(&mut self, ctx: &mut Context, i: usize, v: Value) -> JsResult<()> {
+    pub(super) fn set(&mut self, ctx: &mut Context, i: usize, v: Value) -> JsResult<()> {
         match self {
             Out::Vec(out) if i <= out.len() + MAX_GAP => {
                 if i > out.len() {
@@ -292,7 +293,7 @@ impl Out {
         }
     }
     /// The result, after setting its `length`.
-    fn finish(self, ctx: &mut Context, len: usize) -> JsResult<Value> {
+    pub(super) fn finish(self, ctx: &mut Context, len: usize) -> JsResult<Value> {
         Ok(match self {
             Out::Vec(v) => new_array_len(ctx, v, len)?.into(),
             Out::Sparse(a) | Out::Custom(a) => {
@@ -300,6 +301,12 @@ impl Out {
                 a.into()
             }
         })
+    }
+    pub(super) fn trace(&self, t: &mut Tracer) {
+        match self {
+            Out::Vec(v) => t.values(v),
+            Out::Sparse(o) | Out::Custom(o) => t.object(o),
+        }
     }
     /// Like `finish`, but leaves the length of a custom object alone.
     fn finish_elems(self, ctx: &mut Context, len: usize) -> JsResult<Value> {
@@ -352,7 +359,7 @@ fn construct_out(ctx: &mut Context, c: &Object, args: &[Value]) -> JsResult<Out>
 }
 
 /// `IsConstructor(C) ? Construct(C, args) : ArrayCreate(len)`, for the static methods.
-fn ctor_create(ctx: &mut Context, c: &Value, len: Option<usize>) -> JsResult<Out> {
+pub(super) fn ctor_create(ctx: &mut Context, c: &Value, len: Option<usize>) -> JsResult<Out> {
     match c {
         Value::Object(c) if c.is_constructor() && *c != ctx.intr(I::Array) => match len {
             Some(n) => construct_out(ctx, c, &[n.into()]),
