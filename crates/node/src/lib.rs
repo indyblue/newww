@@ -24,6 +24,7 @@ mod pipe;
 pub mod pool;
 pub mod ports;
 pub mod process;
+pub mod repl;
 mod runtime;
 #[cfg(feature = "sqlite")]
 mod sqlite;
@@ -62,6 +63,7 @@ fn native_init(name: &str) -> Option<builtin::NativeInit> {
         "process" => process::native,
         #[cfg(feature = "sqlite")]
         "sqlite" => sqlite::native,
+        "repl" => repl::native,
         "stdio" => process::stdio_native,
         "timers" => web_api::timers_native,
         "url" => url::native,

@@ -1601,6 +1601,7 @@ dependencies = [
  "nix",
  "num-bigint 0.4.8",
  "nw-js",
+ "nw-syntax",
  "p256",
  "p384",
  "ring",

@@ -184,6 +184,14 @@ test('semver', () => {
   assert.ok(compare('1.0.0-alpha.1', '1.0.0-alpha.beta') < 0 && compare('1.0.0-rc.1', '1.0.0') < 0);
 });
 
+test('v8.Serializer', () => {
+  const { Serializer, DefaultDeserializer, deserialize } = require('v8');
+  const s = new Serializer();
+  s.writeHeader(); s.writeValue({ a: [1] }); s.writeUint32(300); s.writeUint64(1, 2); s.writeDouble(0.5); s.writeRawBytes(Buffer.from('xy'));
+  const bytes = s.releaseBuffer(), d = new DefaultDeserializer(bytes);
+  assert.deepEqual([d.readHeader(), d.readValue(), d.readUint32(), d.readUint64(), d.readDouble(), d.readRawBytes(2).toString()], [true, { a: [1] }, 300, [1, 2], 0.5, 'xy']);
+  assert.deepEqual(deserialize(bytes), { a: [1] });
+});
 test('v8.serialize', () => {
   const { serialize, deserialize } = require('v8');
   // Bytes as Node writes them.

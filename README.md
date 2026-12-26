@@ -11,6 +11,8 @@ cargo run -- --headless --require examples/todo/test.js examples/todo   # its au
 cargo run -- --watch examples/todo                  # reload on changes while developing
 cargo run -- --inspect examples/todo                # debug with chrome://inspect or VS Code
 cargo run -- script.js                              # a script, as with node
+cargo run                                           # a console, with `await`, history and completion
+cargo run -- --test                                 # runs test files that use node:test
 cargo run -- --help
 ```
 
@@ -36,6 +38,8 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents` (fi
 - `WebAssembly` is there in builds with `--features wasm`, in the main process and in pages. It is interpreted, and has no SIMD or threads.
 - `webContents.printToPDF` writes vector PDFs with selectable text and working links; `print()` and `window.print()` ask for a printer (through CUPS) or a file.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
+- `newww --test [files]` runs tests written with `node:test`, each file in a process of its own: suites, hooks, mocks, timers, snapshots, the `spec`, `tap`, `dot` and `junit` reporters. Test files can open windows.
+- `webContents.debugger` talks to the same debugging server as `--inspect`.
 
 ## Debugging
 
@@ -69,7 +73,7 @@ Main process and windows run on separate threads and talk through structured clo
 - `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` and the session's request rules do not apply to them. Find in page and the debugger do not look inside.
 - `Intl` formats like `en-US`.
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
-- Node modules without an implementation: `http2`, `cluster`, `inspector`. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
+- Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage and no `mock.module`, and contexts of `node:vm` (about 0.25 MB each) are freed only at the end. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
 
 ## Conformance
 

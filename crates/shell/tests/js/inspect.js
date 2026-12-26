@@ -91,6 +91,7 @@ async function mainProcess(url) {
   await c.send('Runtime.releaseObjectGroup', { objectGroup: 'test' });
   await assert.rejects(c.send('Runtime.getProperties', { objectId: point.objectId }), /Could not find object/);
   assert.equal(await c.value('await Promise.resolve(5)', { replMode: true }), 5);
+  assert.equal(await c.value('const awaited = await Promise.resolve(6); awaited', { replMode: true }), 6);
   const failed = await c.send('Runtime.evaluate', { expression: 'Promise.reject(new RangeError("no"))', awaitPromise: true });
   assert.match(failed.exceptionDetails.exception.description, /^RangeError: no/);
   // Evaluating while the user types must not change anything.
