@@ -76,9 +76,20 @@ pub fn fetch_here(url: &str, user_agent: &str) -> Option<Result<Vec<u8>, String>
         _ => return None,
     })
 }
-/// Reads a resource right away: from its URL, over HTTP, or through the embedder.
-pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
+pub fn is_file(url: &str) -> bool {
+    url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+}
+pub fn not_allowed(url: &str) -> String {
+    format!("Not allowed to load local resource: {url}")
+}
+/// Reads right away: from the URL, over HTTP, or through the embedder.
+pub fn open(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
     fetch_here(url, &hooks.user_agent()).unwrap_or_else(|| hooks.shell.load(url))
+}
+/// [`open`] for the document, which may not have everything.
+pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
+    let shown = hooks.shown.borrow().upgrade();
+    if shown.is_some_and(|s| !s.may_load(url)) { Err(not_allowed(url)) } else { open(hooks, url) }
 }
 /// [`fetch`] for something in the page, which a debugger may want to know about.
 pub fn fetch_as(kind: &'static str, hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
@@ -801,6 +812,10 @@ impl ModuleLoader for Modules {
         }
         if name.starts_with("node:") {
             return self.fallback.load(ctx, name, attributes);
+        }
+        let local = s.as_ref().map_or_else(|| crate::worker::is_local(ctx), |s| s.local);
+        if !local && is_file(name) {
+            return Err(ctx.type_error(&not_allowed(name)));
         }
         let path = file_url_to_path(name);
         if let Some(path) = path.as_ref().filter(|p| in_package(name) && !is_asset(p)) {

@@ -43,6 +43,7 @@ fn open(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let inside = s.frame_window(ctx, None, &target);
     match inside {
         Some(_) => s.navigate(&crate::Navigation { url, target, post: None }),
+        None if !s.may_load(&url) => {}
         None => s.hooks.emit(Event::Open { url, target, features, post: None }),
     }
     Ok(inside.unwrap_or(Value::Null))

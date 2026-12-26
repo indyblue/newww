@@ -5,6 +5,7 @@
 //! takes up what they ask for.
 
 use crate::bind::*;
+use crate::loader::{is_file, not_allowed};
 use crate::page::{ConsoleLevel, Embedder, Event, Navigation, Page};
 use crate::shared::*;
 use crate::url::Url;
@@ -74,9 +75,13 @@ impl Frame {
     }
 }
 
-/// Remote pages do not get to show local files.
-fn may_show(from: &Shared, url: &str) -> bool {
-    !(url.starts_with("file:") && from.origin.starts_with("http"))
+/// Whether a document comes from a file, itself or by the page that made it.
+pub fn is_local(url: &Url, outer: Option<&Outer>) -> bool {
+    match url.scheme.as_str() {
+        "file" => true,
+        "about" | "blob" => outer.and_then(|o| o.s.upgrade()).is_some_and(|s| s.local),
+        _ => false,
+    }
 }
 /// What a page may see of another: pages with the same second string can use each other's
 /// objects. The first is the public `origin`.
@@ -135,7 +140,7 @@ fn send_to(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let target = this.as_object().and_then(|o| o.host::<RemoteWindow>()).and_then(|w| w.0.upgrade());
     let (Some(target), Some(from)) = (target, ctx.home().data::<Shared>()) else { return Ok(U) };
     let url = from.resolve_url(&url);
-    if !may_show(&from, &url) {
+    if !from.may_load(&url) {
         return Ok(U);
     }
     let is = |s: Option<Rc<Shared>>| s.is_some_and(|s| Rc::ptr_eq(&s, &target));
@@ -231,7 +236,7 @@ impl Shared {
         }
         let url = self.resolve_url(self.attr(id, "src").as_deref().map(str::trim).filter(|s| !s.is_empty())?);
         let parsed = Url::parse(&url, None)?;
-        if parsed.scheme == "about" || !may_show(self, &url) {
+        if parsed.scheme == "about" || !self.may_load(&url) {
             return None;
         }
         // A page does not contain itself.
@@ -310,9 +315,15 @@ impl Shared {
         })
     }
 
+    /// As in browsers, only documents from files get to load or show files.
+    pub fn may_load(&self, url: &str) -> bool {
+        self.local || !is_file(url)
+    }
+
     /// Follows a link or submits a form. A target may be the name of a frame of this window.
     pub fn navigate(self: &Rc<Self>, n: &Navigation) {
-        if self.hooks.outer.is_some() && !may_show(self, &n.url) {
+        if !self.may_load(&n.url) {
+            self.hooks.emit(Event::Console(ConsoleLevel::Error, not_allowed(&n.url)));
             return;
         }
         fn find(s: &Shared, name: &str) -> Option<Rc<Frame>> {

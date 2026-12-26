@@ -17,6 +17,8 @@ pub struct PageOptions {
     pub preloads: Vec<PathBuf>,
     /// `nodeIntegration`
     pub node: bool,
+    /// `webSecurity`
+    pub web_security: bool,
     /// Folder for `localStorage`.
     pub storage: Option<PathBuf>,
     pub background: Color,
@@ -184,6 +186,7 @@ impl Page {
             media: nw_dom::MediaContext { dark: o.dark, ..Default::default() },
             background: o.background,
             user_agent: crate::session::user_agent(),
+            web_security: o.web_security,
             storage: o.storage.map(|d| d.join("localStorage.json")),
             inspect: debug.get().is_some(),
             worker_preload: Some(|ctx, owner| {

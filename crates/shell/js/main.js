@@ -643,6 +643,7 @@ class BrowserWindow extends EventEmitter {
       icon: imageFile(options.icon),
       preloads: [...preloads.map((p) => p.filePath), ...(web.preload ? [path.resolve(info.path, web.preload)] : [])],
       nodeIntegration: !!web.nodeIntegration,
+      webSecurity: web.webSecurity !== false,
       zoomFactor: web.zoomFactor,
       storage: path.join(app.getPath('userData'), 'Local Storage'),
       webPreferences: undefined,

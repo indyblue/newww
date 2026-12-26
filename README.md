@@ -70,7 +70,7 @@ Main process and windows run on separate threads and talk through structured clo
 
 ## Limits
 
-- **For your own code only.** There is no sandbox. Do not open untrusted web pages.
+- **For your own code only.** There is no sandbox. Do not open untrusted web pages. Pages that are not files themselves cannot load `file:` URLs, unless `webSecurity` is `false`.
 - Linux is the only system tried so far.
 - No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.

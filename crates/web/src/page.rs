@@ -145,6 +145,7 @@ pub struct Embedder {
     /// `sessionStorage` by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
     storage: Option<PathBuf>,
+    web_security: bool,
     frame_preload: Option<Preload>,
     pub worker_preload: Option<WorkerPreload>,
     /// The page around, if this one is in a frame.
@@ -181,6 +182,7 @@ impl Embedder {
             session: Session::default(),
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
+            web_security: options.web_security,
             frame_preload: options.frame_preload.clone(),
             worker_preload: options.worker_preload,
             outer: outer.map(|o| o.0),
@@ -233,6 +235,8 @@ pub struct Options {
     /// File for `localStorage`.
     pub storage: Option<PathBuf>,
     pub user_agent: String,
+    /// Without it, pages from anywhere may load files.
+    pub web_security: bool,
     /// Runs in every new page after the globals exist and before its scripts.
     pub preload: Option<Preload>,
     /// The same for the pages of frames.
@@ -252,6 +256,7 @@ impl Default for Options {
             media: MediaContext::default(),
             storage: None,
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
+            web_security: true,
             preload: None,
             frame_preload: None,
             worker_preload: None,
@@ -307,6 +312,7 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
     let layout: Box<dyn Layout> =
         if options.headless { Box::new(NoLayout) } else { Box::new(PageLayout::new(options.fonts.clone(), resources.clone())) };
     let (origin, site) = crate::frame::identity(&url, hooks.outer.as_ref());
+    let local = !hooks.web_security || crate::frame::is_local(&url, hooks.outer.as_ref());
     // Remote pages do not see what the app stores, and pages without an origin store nothing.
     let storage = options.storage.as_ref().filter(|_| !site.starts_with("opaque:")).map(|p| match origin.split_once("://") {
         Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
@@ -328,6 +334,7 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         url,
         origin,
         site,
+        local,
         view: crate::view::State::new(layout, media),
         local_storage: Store::open(&mut ctx, storage),
         session_storage,
@@ -371,6 +378,7 @@ impl Page {
             media,
             storage: s.hooks.storage.clone(),
             user_agent: s.hooks.user_agent(),
+            web_security: s.hooks.web_security,
             preload: s.hooks.frame_preload.clone(),
             frame_preload: s.hooks.frame_preload.clone(),
             worker_preload: s.hooks.worker_preload,
@@ -504,7 +512,7 @@ impl Page {
             );
             return;
         }
-        let body = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
+        let body = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::open(&self.hooks, url) };
         if let (Some(_), Ok(b)) = (&request, &body) {
             self.hooks.request_ends(request, Ok(&Remote::local(url, b)));
         }

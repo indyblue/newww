@@ -991,6 +991,7 @@ impl Windows {
         let page = Page::new(PageOptions {
             preloads: o.get("preloads").list().iter().filter_map(|p| p.str().map(Into::into)).collect(),
             node: o.get("nodeIntegration").bool() == Some(true),
+            web_security: o.get("webSecurity").bool() != Some(false),
             storage: o.get("storage").str().map(Into::into),
             background: o.get("backgroundColor").str().map_or(Color::WHITE, color),
             dark: self.dark,
