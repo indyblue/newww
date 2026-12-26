@@ -1,0 +1,11 @@
+[package]
+name = "nw-test262"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nw-js.workspace = true

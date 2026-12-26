@@ -1,0 +1,36 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/shell"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+nw-regexp = { path = "crates/regexp" }
+nw-syntax = { path = "crates/syntax" }
+nw-js = { path = "crates/js" }
+nw-dom = { path = "crates/dom" }
+nw-gfx = { path = "crates/gfx" }
+nw-layout = { path = "crates/layout" }
+nw-node = { path = "crates/node" }
+nw-web = { path = "crates/web" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+# Fast rebuilds: little debug info. Hot crates get light optimization so tests stay quick.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package.nw-js]
+opt-level = 1
+[profile.dev.package.nw-regexp]
+opt-level = 1
+[profile.dev.package.nw-gfx]
+opt-level = 2
+
+[profile.release]
+debug = false
+panic = "unwind"

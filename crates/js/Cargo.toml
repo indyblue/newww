@@ -1,0 +1,12 @@
+[package]
+name = "nw-js"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nw-regexp.workspace = true
+nw-syntax.workspace = true
