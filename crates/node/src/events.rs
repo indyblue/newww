@@ -350,9 +350,9 @@ pub fn dispatch(ctx: &mut Context, target: &Object, event: &Object) -> bool {
         let phase = if i == 0 { Phase::AtTarget } else { Phase::Capturing };
         invoke(ctx, ev, event, &path[i], storage(&st, &path[i]), phase, true);
     }
-    for i in 0..if ev.bubbles.get() { path.len() } else { 1 } {
+    for (i, target) in path.iter().enumerate().take(if ev.bubbles.get() { path.len() } else { 1 }) {
         let phase = if i == 0 { Phase::AtTarget } else { Phase::Bubbling };
-        invoke(ctx, ev, event, &path[i], storage(&st, &path[i]), phase, false);
+        invoke(ctx, ev, event, target, storage(&st, target), phase, false);
     }
     ev.phase.set(Phase::None);
     set(&ev.current_target, None);

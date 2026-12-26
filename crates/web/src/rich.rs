@@ -12,7 +12,7 @@ use nw_js::{Context, JsResult};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
-fn block_of(doc: &Document, host: NodeId, id: NodeId) -> Option<NodeId> {
+pub fn block_of(doc: &Document, host: NodeId, id: NodeId) -> Option<NodeId> {
     doc.ancestors_or_self(id).take_while(|&n| n != host).find(|&n| is_block(doc, n))
 }
 

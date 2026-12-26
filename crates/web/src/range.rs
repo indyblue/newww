@@ -377,7 +377,14 @@ fn caret_step(s: &Shared, host: NodeId, at: Point, f: &dyn Fn(&str, u32) -> u32)
         Some(t) => {
             let len = utf16_len(t) as u32;
             // Deleting takes a character of the next node; moving goes to its near edge.
-            Some((n, if back { f(t, len) } else { f(t, 0) }))
+            // The gap between two blocks counts as a character itself.
+            let same = crate::rich::block_of(&doc, host, at.0) == crate::rich::block_of(&doc, host, n);
+            Some((n, match (same, back) {
+                (true, true) => f(t, len),
+                (true, false) => f(t, 0),
+                (false, true) => len,
+                (false, false) => 0,
+            }))
         }
         None => {
             let (p, i) = (doc.parent(n)?, doc.child_index(n) as u32);

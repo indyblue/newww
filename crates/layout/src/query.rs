@@ -137,7 +137,7 @@ impl LayoutEngine {
         let g = s.geo.get(bx.ix()).copied().unwrap_or_default();
         let (px, py) = unclipped(&s, g.own, x, y);
         let svg = self.tree[bx].kind == Kind::Replaced(Replaced::Svg);
-        let node = Some(bx).filter(|_| svg).and_then(|b| self.svg_hit(&s, doc, styles, b, unclipped(&s, g.inner, x, y))).unwrap_or(node);
+        let node = svg.then_some(bx).and_then(|b| self.svg_hit(&s, doc, styles, b, unclipped(&s, g.inner, x, y))).unwrap_or(node);
         Some(Hit { node, x: px - g.x, y: py - g.y, text, scrollbar })
     }
 

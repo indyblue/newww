@@ -54,7 +54,8 @@ pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
     fetch_here(url, &hooks.user_agent).unwrap_or_else(|| hooks.shell.load(url))
 }
 /// [`fetch`] for the current context, a page or a worker.
-pub struct Reader(pub Box<dyn Fn(&str) -> Result<Vec<u8>, String>>);
+pub struct Reader(pub Box<dyn Fn(&str) -> Loaded>);
+type Loaded = Result<Vec<u8>, String>;
 pub fn read(ctx: &Context, url: &str) -> Result<Vec<u8>, String> {
     ctx.data::<Reader>().ok_or("no page")?.0(url)
 }
@@ -82,7 +83,7 @@ pub struct State {
     /// `<img>` elements whose `load` or `error` is still to come, and their URLs.
     waiting: RefCell<Vec<(NodeId, String)>>,
     /// Remote scripts by URL: on their way, or there and not used yet.
-    remote: RefCell<FxHashMap<String, Option<Result<Vec<u8>, String>>>>,
+    remote: RefCell<FxHashMap<String, Option<Loaded>>>,
     /// Remote style sheets on their way, and `<link>`s whose events wait for them.
     sheets: RefCell<FxHashSet<String>>,
     links: RefCell<Vec<(NodeId, String)>>,
