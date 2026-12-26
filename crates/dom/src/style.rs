@@ -713,3 +713,10 @@ impl ComputedStyle {
 thread_local! {
     static INITIAL: ComputedStyle = ComputedStyle::default();
 }
+
+impl ComputedStyle {
+    /// All initial values, sharing one set of groups per thread.
+    pub fn initial() -> Self {
+        INITIAL.with(|s| s.clone())
+    }
+}

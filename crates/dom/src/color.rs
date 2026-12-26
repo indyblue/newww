@@ -338,3 +338,65 @@ impl AbsoluteColor {
         Self::new(space, out, alpha)
     }
 }
+
+impl AbsoluteColor {
+    pub fn components_with_alpha(self) -> [f32; 4] {
+        [self.components[0], self.components[1], self.components[2], self.alpha]
+    }
+
+    /// Animation interpolation: sRGB between legacy colors, Oklab otherwise. `t` may overshoot.
+    pub fn lerp(a: Self, b: Self, t: f32) -> Self {
+        let space = if a.space == ColorSpace::Legacy && b.space == ColorSpace::Legacy { ColorSpace::Legacy } else { ColorSpace::Oklab };
+        let mut c = Self::mix(a, b, t, Interpolation { space, hue: HueMethod::Shorter });
+        c.alpha = c.alpha.clamp(0.0, 1.0);
+        if space == ColorSpace::Legacy {
+            c.components = c.components.map(|v| v.clamp(0.0, 1.0));
+        }
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::css::{Css, Cx, Env, parse_all, to_css};
+
+    fn color(s: &str) -> String {
+        to_css(&parse_all(s, |p| super::Color::parse(p, &Cx::new(Env::default()))).unwrap_or_else(|_| panic!("{s}")))
+    }
+
+    #[test]
+    fn parse_and_serialize() {
+        for (input, want) in [
+            ("RED", "rgb(255, 0, 0)"),
+            ("#0f08", "rgba(0, 255, 0, 0.533)"),
+            ("rgb(1 2 3 / 50%)", "rgba(1, 2, 3, 0.5)"),
+            ("rgba(1,2,3,.25)", "rgba(1, 2, 3, 0.25)"),
+            ("hsl(120deg 100% 25%)", "rgb(0, 128, 0)"),
+            ("hsl(210, 40%, 96.1%)", "rgb(241, 245, 249)"),
+            ("hwb(0 50% 0%)", "rgb(255, 128, 128)"),
+            ("oklch(70% 0.1 200)", "oklch(0.7 0.1 200)"),
+            ("lab(50% 40 none / 0.5)", "lab(50 40 none / 0.5)"),
+            ("color(display-p3 1 0 0)", "color(display-p3 1 0 0)"),
+            ("currentColor", "currentcolor"),
+            ("color-mix(in srgb, red, blue)", "color(srgb 0.5 0 0.5)"),
+            ("color-mix(in srgb, red 50%, transparent)", "color(srgb 1 0 0 / 0.5)"),
+            ("color-mix(in hsl, red, lime)", "color(srgb 1 1 0)"),
+            ("rgb(from red r g b / 40%)", "color(srgb 1 0 0 / 0.4)"),
+            ("oklch(from oklch(0.5 0.2 30) calc(l + 0.1) c h)", "oklch(0.6 0.2 30)"),
+            ("light-dark(red, blue)", "rgb(255, 0, 0)"),
+            ("ButtonFace", "rgb(239, 239, 239)"),
+        ] {
+            assert_eq!(color(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn conversions_round_trip() {
+        for name in super::ColorSpace::ALL {
+            let c = super::AbsoluteColor::rgba8(200, 100, 50, 1.0);
+            assert_eq!(c.to_space(*name).to_rgba8(), [200, 100, 50, 255], "{name:?}");
+        }
+        let red = super::AbsoluteColor::rgba8(255, 0, 0, 1.0).to_space(super::ColorSpace::Oklch).components;
+        assert!((red[0] - 0.628).abs() < 1e-3 && (red[1] - 0.2577).abs() < 1e-3 && (red[2] - 29.23).abs() < 0.05, "{red:?}");
+    }
+}

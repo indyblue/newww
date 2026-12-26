@@ -6,6 +6,7 @@ mod bigint;
 mod collections;
 mod date;
 mod error;
+mod from_async;
 mod function;
 mod generator;
 mod global;

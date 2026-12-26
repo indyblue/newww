@@ -11,10 +11,10 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 ## 1. JS engine (QuickJS design, rewritten in Rust)
 - [ ] Values, strings, atoms, shapes, objects
 - [ ] Reference counting plus cycle collector
-- [ ] Lexer and parser, with early errors
+- [x] Lexer and parser, with early errors
 - [ ] Bytecode compiler and interpreter
 - [ ] Closures, classes, destructuring, generators, async, modules, eval
-- [ ] Regex: `libregexp` port as its own crate, with interrupt support
+- [x] Regex: `libregexp` port as its own crate, with interrupt support
 - [ ] Built-ins: Object, Function, Array, String, Number, Math, BigInt, Date, JSON, Symbol, Promise, Map/Set, Weak*, typed arrays, Proxy, Reflect
 - [ ] Rust embedding API
 - [ ] test262 runner: parallel, filter, per-test timeout

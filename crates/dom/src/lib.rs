@@ -1,10 +1,15 @@
 //! DOM tree, HTML parsing, CSS parsing and the cascade. Knows nothing about JS or pixels.
 
 pub mod color;
+mod color_parse;
 pub mod css;
 mod dom;
+pub mod effects;
 mod engine;
+pub mod grammar;
 pub mod html;
+pub mod properties;
+pub mod shorthand;
 pub mod style;
 pub mod stylesheet;
 mod tree;
