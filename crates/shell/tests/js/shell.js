@@ -37,6 +37,8 @@ const tests = {
   async 'nodeIntegration'() {
     const win = await open(`<script>const v = require('fs').existsSync(process.cwd())</script>`, { webPreferences: { nodeIntegration: true } });
     assert.strictEqual(await win.js('v'), true);
+    write('near.js', 'exports.x = 5');
+    assert.deepStrictEqual(await win.js(`[require('./near').x, __dirname, __filename]`), [5, dir, path.join(dir, 'index.html')]);
     assert.strictEqual(await win.js(`import('path').then((p) => p.basename('/a/b'))`), 'b');
   },
   async 'messages'() {
@@ -58,6 +60,25 @@ const tests = {
     assert.strictEqual(await win.js('api.silent()'), null);
     const got = await win.js(`api.ping({ map: new Map([[1, new Date(5)]]), bytes: new Uint8Array([1, 2]) })`);
     assert.deepStrictEqual(got, { map: new Map([[1, new Date(5)]]), bytes: new Uint8Array([1, 2]) });
+  },
+  async 'remote'() {
+    globalThis.shared = { list: [1, 2], later: async (x) => x * 2, fail() { throw new RangeError('no'); } };
+    const win = await open('', { webPreferences: { nodeIntegration: true }, title: 'far' });
+    const js = (code) => win.js(`(async () => { const { remote } = require('electron'); ${code} })()`);
+    assert.strictEqual(await js('return remote.getCurrentWindow().id'), win.id);
+    assert.strictEqual(await js('return remote.getCurrentWindow() === remote.BrowserWindow.fromId(remote.getCurrentWindow().id)'), true);
+    assert.strictEqual(await js('return remote.app.getPath("userData")'), app.getPath('userData'));
+    assert.deepStrictEqual(await js('const s = remote.getGlobal("shared"); return [s.list, await s.later(4)]'), [[1, 2], 8]);
+    await assert.rejects(js('remote.getGlobal("shared").fail()'), /RangeError: no|no/);
+    await js(`window.sizes = []; const w = remote.getCurrentWindow(); w.on('resize', () => sizes.push(w.getSize()[0])); w.setSize(500, 300)`);
+    await sleep(50);
+    assert.deepStrictEqual(await win.js('sizes'), [500]);
+    await js(`const { Menu } = require('@electron/remote');
+      Menu.setApplicationMenu(Menu.buildFromTemplate([{ label: 'A', submenu: [{ label: 'B', click: (item) => { window.picked = item.label } }] }]))`);
+    Menu.getApplicationMenu().items[0].submenu.items[0].click(Menu.getApplicationMenu().items[0].submenu.items[0]);
+    await sleep(50);
+    assert.strictEqual(await win.js('picked'), 'B');
+    Menu.setApplicationMenu(null);
   },
   async 'custom protocols'() {
     write('style.css', 'p { color: rgb(1, 2, 3) }');

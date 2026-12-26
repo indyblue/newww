@@ -90,6 +90,9 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
     nw_node::builtin::register_module(ctx, "newww", main);
     nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
     nw_node::builtin::register_module(ctx, "newww/net", include_str!("../js/net.js"));
+    nw_node::builtin::register_module(ctx, "newww/remote", include_str!("../js/remote.js"));
+    // Always on here.
+    nw_node::builtin::register_module(ctx, "@electron/remote/main", "module.exports = { initialize() {}, enable() {}, isInitialized: () => true };");
     nw_node::builtin::register_module(ctx, "newww/dialog", include_str!("../js/dialog.js"));
     nw_node::builtin::register_module(ctx, "newww/watch", include_str!("../js/watch.js"));
     nw_node::builtin::register_native(ctx, "ui", native);

@@ -1088,3 +1088,4 @@ module.exports = {
   nativeTheme,
   Notification,
 };
+require('newww/remote').serve(ipcMain, module.exports);

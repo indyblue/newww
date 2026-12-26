@@ -65,4 +65,16 @@ const webFrame = {
   getZoomFactor: () => page.zoom(),
 };
 
-module.exports = { ipcRenderer, contextBridge, clipboard, webFrame };
+let remote;
+module.exports = {
+  ipcRenderer,
+  contextBridge,
+  clipboard,
+  webFrame,
+  get remote() {
+    return (remote ??= require('newww/remote').connect(ipcRenderer));
+  },
+};
+// In Electron, windows have these too.
+Object.defineProperties(module.exports, Object.fromEntries(['shell', 'nativeImage'].map((k) => [k, { get: () => module.exports.remote[k], enumerable: true }])));
+

@@ -158,6 +158,8 @@ impl Page {
                 b.on_reply.take();
                 b.calls.set(0);
                 nw_node::builtin::register_module(ctx, "newww", include_str!("../../js/renderer.js"));
+                nw_node::builtin::register_module(ctx, "newww/remote", include_str!("../../js/remote.js"));
+                nw_node::builtin::register_module(ctx, "@electron/remote", "module.exports = require('newww').remote;");
                 nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
                 nw_node::builtin::register_native(ctx, "page", native);
                 if production {
@@ -165,7 +167,8 @@ impl Page {
                 }
                 let argv = || std::env::args().collect();
                 if node {
-                    nw_node::install_node(ctx, argv());
+                    let file = file_of_page(ctx);
+                    nw_node::install_node(ctx, argv(), &file);
                 }
                 match &preload {
                     Some(p) if node => {
@@ -377,6 +380,15 @@ impl Page {
 }
 
 /// The native half of `js/renderer.js`.
+/// What `__filename` is in a page. Pages from elsewhere get a name in the current folder.
+fn file_of_page(ctx: &mut Context) -> PathBuf {
+    let g = ctx.global();
+    let href = ctx.get(&g, "location").and_then(|l| ctx.get_v(&l, "href")).and_then(|h| ctx.to_string(&h));
+    href.ok()
+        .and_then(|h| nw_node::url::file_url_to_path(&h.to_string()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("[window]"))
+}
 fn native(ctx: &mut Context) -> JsResult<Object> {
     fn bridge(ctx: &mut Context) -> JsResult<Rc<Bridge>> {
         ctx.data::<Bridge>().ok_or_else(|| ctx.type_error("not a window"))
