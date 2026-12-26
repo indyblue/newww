@@ -2,9 +2,9 @@
 
 use crate::bind::*;
 use crate::collection::{self, Query};
-use crate::range::Point;
+
 use crate::shared::*;
-use nw_dom::{Document, NodeId, NodeKind};
+use nw_dom::{Document, NodeId};
 use nw_js::{Args, Context, Object, Value};
 use std::rc::Rc;
 
@@ -143,7 +143,7 @@ const SVG_OTHER: &str = "animate animateMotion animateTransform desc feBlend feC
 fn click(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     if !h.s.doc().is_disabled(h.id) {
-        crate::input::synthetic_click(ctx, &h.s, h.id);
+        crate::input::click(ctx, &h.s, h.id, true);
     }
     Ok(U)
 }
@@ -177,81 +177,14 @@ pub fn is_block(doc: &Document, id: NodeId) -> bool {
         )
     })
 }
-/// `innerText`, going by tag names rather than by layout. Only the part between two points if given.
-pub fn inner_text(doc: &Document, id: NodeId, part: Option<(Point, Point)>) -> String {
-    /// Appends text with collapsed white space.
-    fn push(out: &mut String, t: &str, pre: bool) {
-        if pre {
-            out.push_str(t);
-            return;
-        }
-        for c in t.chars() {
-            if !matches!(c, ' ' | '\t' | '\n' | '\r') {
-                out.push(c);
-            } else if !out.is_empty() && !out.ends_with([' ', '\n', '\t']) {
-                out.push(' ');
-            }
-        }
-    }
-    fn newlines(out: &mut String, n: usize) {
-        if n == 0 {
-            return;
-        }
-        while out.ends_with(' ') {
-            out.pop();
-        }
-        if !out.is_empty() {
-            let have = out.len() - out.trim_end_matches('\n').len();
-            (have..n).for_each(|_| out.push('\n'));
-        }
-    }
-    fn walk(doc: &Document, id: NodeId, pre: bool, part: Option<(Point, Point)>, out: &mut String) {
-        for c in doc.children(id) {
-            let clipped = part.map(|(a, b)| crate::range::clip(doc, c, a, b));
-            if clipped == Some(None) {
-                continue;
-            }
-            match &doc.node(c).kind {
-                NodeKind::Text(t) => push(out, clipped.flatten().map_or(&**t, |r| &t[r]), pre),
-                NodeKind::Element(e) => {
-                    let name = &**e.local_name();
-                    if matches!(name, "script" | "style" | "template" | "head" | "title" | "noscript") || e.has_attr("hidden") {
-                        continue;
-                    }
-                    if e.inline_style().is_some_and(|s| s.get("display") == "none") {
-                        continue;
-                    }
-                    if name == "br" {
-                        while out.ends_with(' ') {
-                            out.pop();
-                        }
-                        out.push('\n');
-                        continue;
-                    }
-                    let gap = if name == "p" { 2 } else { is_block(doc, c) as usize };
-                    newlines(out, gap);
-                    walk(doc, c, pre || matches!(name, "pre" | "textarea"), part, out);
-                    newlines(out, gap);
-                    if matches!(name, "td" | "th") && doc.next_element(c).is_some() {
-                        out.push('\t');
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    let mut out = String::new();
-    walk(doc, id, doc.element(id).is_some_and(|e| e.is("pre")), part, &mut out);
-    out.trim_end_matches(['\n', ' ']).to_owned()
-}
 fn get_inner_text(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    Ok(js_str(&inner_text(&h.s.doc(), h.id, None)))
+    Ok(js_str(&crate::rendered::text(&h.s, h.id, None)))
 }
 fn text_with_breaks(h: &NodeHost, text: &str) -> NodeId {
     let mut doc = h.s.doc_mut();
     let f = doc.create_fragment();
-    for (i, line) in text.replace("\r\n", "\n").split('\n').enumerate() {
+    for (i, line) in text.replace("\r\n", "\n").split(['\n', '\r']).enumerate() {
         if i > 0 {
             let br = doc.create_element("br");
             doc.append(f, br);
@@ -392,11 +325,15 @@ impl Shared {
 
     /// Compiles the handler attributes of elements that came from the HTML parser.
     pub fn parsed_handlers(self: &Rc<Self>, ctx: &mut Context, root: NodeId) {
+        let all: Vec<_> = std::iter::once(root).chain(self.doc().composed_descendants(root)).collect();
+        self.handler_attributes(ctx, &all);
+    }
+    pub fn handler_attributes(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
         let found: Vec<_> = {
             let doc = self.doc();
-            std::iter::once(root)
-                .chain(doc.composed_descendants(root))
-                .filter_map(|n| Some((n, doc.element(n)?)))
+            nodes
+                .iter()
+                .filter_map(|&n| Some((n, doc.element(n)?)))
                 .flat_map(|(n, e)| e.attributes().iter().map(move |a| (n, a)))
                 .filter(|(_, a)| a.name.local.starts_with("on") && a.name.ns.is_empty())
                 .map(|(n, a)| (n, a.name.local.clone(), a.value.clone()))
@@ -683,6 +620,10 @@ fn dialog_show(ctx: &mut Context, this: &Value, modal: bool) -> R {
     if modal && !h.s.doc().is_connected(h.id) {
         return Err(exception(ctx, "InvalidStateError", "The element is not in a Document."));
     }
+    if !h.s.before_toggle(ctx, h.id, true) || h.s.attr(h.id, "open").is_some() {
+        return Ok(U);
+    }
+    h.s.toggled(ctx, h.id, true);
     h.s.set_attr(ctx, h.id, "open", Some(""));
     h.s.doc_mut().set_state(h.id, nw_dom::ElementState::MODAL, modal);
     h.s.dialog_opened(ctx, h.id);
@@ -878,7 +819,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
                 },
                 |ctx, this, args| {
                     let h = this_element(ctx, this)?;
-                    h.s.set_attr(ctx, h.id, "async", args.at(0).truthy().then_some(""));
+                    let is_async = args.at(0).truthy();
+                    h.extra().in_order = !is_async;
+                    h.s.set_attr(ctx, h.id, "async", is_async.then_some(""));
                     Ok(U)
                 },
             ),

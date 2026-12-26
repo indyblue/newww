@@ -2,7 +2,7 @@
 
 use crate::bind::*;
 use crate::shared::*;
-use nw_dom::{ElementState, NodeId, QualName};
+use nw_dom::{Document, ElementState, NodeId, NodeKind, QualName};
 use nw_js::{Args, Context, JsResult, K, Object, Value};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -97,6 +97,10 @@ fn callback(ctx: &mut Context, f: &Option<Object>, this: &Object, args: &[Value]
     }
 }
 
+/// Whether a node is in some document, not only that of the page.
+fn in_document(doc: &Document, id: NodeId) -> bool {
+    doc.composed_ancestors(id).last().is_some_and(|n| matches!(doc.node(n).kind, NodeKind::Document))
+}
 impl Shared {
     /// Creates an element, running its class constructor if it is a custom one. `is` names a class for an ordinary tag.
     pub fn create_element(self: &Rc<Self>, ctx: &mut Context, name: QualName, is: Option<&str>) -> Object {
@@ -171,33 +175,42 @@ impl Shared {
 
     /// Runs after nodes were inserted.
     pub fn inserted(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
-        let mut scripts = Vec::new();
+        let all: Vec<_> = {
+            let doc = self.doc();
+            let roots = nodes.iter().copied().filter(|&n| doc.is_connected(n) || !self.custom.is_empty() && in_document(&doc, n));
+            roots.flat_map(|root| std::iter::once(root).chain(doc.composed_descendants(root))).collect()
+        };
+        self.elements_inserted(ctx, &all, true);
+    }
+    /// The page's parser takes care of scripts itself.
+    pub fn elements_inserted(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId], scripts: bool) {
+        let mut resources = Vec::new();
         let mut customs = Vec::new();
         {
             let doc = self.doc();
             let custom = !self.custom.is_empty();
-            for &root in nodes.iter().filter(|&&n| doc.is_connected(n)) {
-                for id in std::iter::once(root).chain(doc.composed_descendants(root)) {
-                    if let Some(e) = doc.element(id) {
-                        if ["script", "img", "link", "style", "iframe", "audio", "video", "source"].iter().any(|t| e.is(t)) {
-                            scripts.push(id);
-                        }
-                        if custom && (e.local_name().contains('-') || e.has_attr("is")) {
-                            customs.push(id);
-                        }
-                    }
+            for (id, e) in nodes.iter().filter_map(|&n| Some((n, doc.element(n)?))) {
+                let is_resource = scripts && e.is("script") || ["img", "link", "style", "iframe", "audio", "video", "source"].iter().any(|t| e.is(t));
+                if is_resource && doc.is_connected(id) {
+                    resources.push(id);
+                }
+                if custom && (e.local_name().contains('-') || e.has_attr("is")) {
+                    customs.push(id);
                 }
             }
         }
+        for id in resources {
+            self.resource_inserted(ctx, id);
+        }
+        // A script may have taken some away.
+        customs.retain(|&id| self.doc().get(id).is_some_and(|_| in_document(&self.doc(), id)));
         for id in customs {
             match self.custom_of(id) {
                 Some((o, def)) => self.connected(ctx, &o, &def),
-                None => self.upgrade(ctx, id),
+                None if self.doc().is_connected(id) => self.upgrade(ctx, id),
+                None => {}
             }
             crate::shadow::update_form_state(ctx, self, id);
-        }
-        for id in scripts {
-            self.resource_inserted(ctx, id);
         }
     }
 
@@ -254,6 +267,11 @@ impl Shared {
         if name.ns.is_empty() {
             if name.local.starts_with("on") {
                 self.handler_attribute(ctx, id, &name.local, new);
+            } else if &*name.local == "open" && old.is_some() != new.is_some() && self.doc().element(id).is_some_and(|e| e.is("details")) {
+                self.toggled(ctx, id, new.is_some());
+                if new.is_some() {
+                    self.close_other_details(ctx, id);
+                }
             } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type" | "srcdoc" | "controls" | "loop") {
                 let tag = self.doc().element(id).map(|e| e.local_name().to_string()).unwrap_or_default();
                 match &*tag {
@@ -267,6 +285,21 @@ impl Shared {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+impl Shared {
+    /// Only one `<details>` of a name is open at a time.
+    fn close_other_details(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        let others: Vec<_> = {
+            let doc = self.doc();
+            let Some(name) = doc.attr(id, "name").filter(|n| !n.is_empty()) else { return };
+            let same = |&n: &NodeId| n != id && doc.element(n).is_some_and(|e| e.is("details") && e.has_attr("open") && e.attr("name") == Some(name));
+            doc.descendants(doc.root_of(id)).filter(same).collect()
+        };
+        for n in others {
+            self.set_attr(ctx, n, "open", None);
         }
     }
 }

@@ -3,8 +3,9 @@
 //
 //     newww crates/js/tools/locales.js /usr/lib/libicudata.so.78 [FOLDER FOR READABLE COPIES]
 //
-// Every line of the result is `key value`, sorted, with lists separated by `|`, and all of it is
-// compressed. A locale only has what differs from its parent.
+// `common` consists of lines `key value`, sorted. The keys of all locales are in `keys`, and the file of
+// a locale has their values, line by line. Lines are empty for what is the same in its parent. Lists are
+// separated by `|`, and all of it is compressed.
 const fs = require('fs')
 const path = require('path')
 const os = require('os')
@@ -280,12 +281,15 @@ function* entries(locale) {
 const made = new Map()
 /** The key whose value counts if a key is missing: short instead of narrow names, and so on. */
 const similar = (k) => k.replace(/\bnarrow\b/, 'short').replace(/^(mon|day)\.s\./, '$1.f.').replace(/^(short|long|shortcur)\..*/, '$1.other')
-function write(name, entries) {
-  const text = entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([k, v]) => `${k} ${v}\n`).join('')
-  fs.writeFileSync(path.join(out, `${name}.z`), zlib.deflateRawSync(text, { level: 9 }))
-  if (copies) fs.writeFileSync(path.join(copies, `${name}.txt`), text)
+const pack = (name, lines) => fs.writeFileSync(path.join(out, `${name}.z`), zlib.deflateRawSync(lines.join('\n').replace(/\n*$/, '\n'), { level: 9 }))
+/** Lines `key value`, in order. */
+function list(name, values) {
+  const lines = [...values].map((e) => e.join(' ')).sort()
+  if (copies) fs.writeFileSync(path.join(copies, `${name}.txt`), lines.join('\n'))
+  return lines
 }
-/** The lines of a locale: those that its parent does not have as well. */
+/** What each locale has and its parent has not. */
+const locales = new Map()
 function make(locale) {
   const all = new Map()
   for (let [k, v] of entries(locale)) {
@@ -301,7 +305,7 @@ function make(locale) {
   made.set(locale, new Map([...inherited, ...own]))
   const usual = locale.includes('_') ? locale.replace(/_.*/, '') : 'root'
   if (up && up !== usual) own.push(['parent', bcp(up)])
-  write(bcp(locale), own)
+  locales.set(bcp(locale), new Map(own))
 }
 
 // ---------------------------------------------------------------- what is not of a locale
@@ -422,5 +426,11 @@ function* common() {
 
 fs.mkdirSync(out, { recursive: true })
 for (const l of ['root', ...LOCALES]) make(l)
-write('common', [...common()].filter(([, v]) => v.length).map(([k, v]) => [k, Array.isArray(v) ? v.join('|') : v]))
+pack('common', list('common', [...common()].filter(([, v]) => v.length).map(([k, v]) => [k, Array.isArray(v) ? v.join('|') : v])))
+const keys = [...new Set([...locales.values()].flatMap((l) => [...l.keys()]))].sort()
+pack('keys', keys)
+for (const [name, values] of locales) {
+  list(name, values)
+  pack(name, keys.map((k) => values.get(k) ?? ''))
+}
 fs.rmSync(tmp, { recursive: true })

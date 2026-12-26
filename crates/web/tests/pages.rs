@@ -494,6 +494,11 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
                         continue;
                     }
                     let (status, text) = match files.iter().find(|f| f.0 == path) {
+                        _ if path == "/who" => {
+                            let head = |name: &str| lines.iter().find_map(|l| Some(l.split_once(':').filter(|l| l.0.eq_ignore_ascii_case(name))?.1.trim())).unwrap_or("-");
+                            let own = format!("http://{}", head("host"));
+                            ("200 OK", format!("{} {}", head("referer").replace(&own, ""), head("origin").replace(&own, "own")))
+                        }
                         _ if path == "/echo" => ("200 OK", format!("{} {}", lines[0], String::from_utf8_lossy(&body))),
                         Some(f) => ("200 OK", f.1.to_owned()),
                         None => ("404 Not Found", "nothing".to_owned()),
@@ -555,9 +560,67 @@ document.fonts.ready.then(f => log.push('ready ' + width('a') + ' ' + width('b')
 }
 
 #[test]
+fn servers_hear_who_asks() {
+    let base = serve(&[
+        ("/?a", "<!DOCTYPE html><iframe src=/inner></iframe><script>window.log = []; const get = (...a) => fetch(...a).then(r => r.text()).then(t => log.push(t));</script>"),
+        ("/inner", "<p>frame"),
+        ("/quiet", "<meta name=referrer content=no-referrer><script>window.log = []; fetch('/who').then(r => r.text()).then(t => log.push(document.referrer, t))</script>"),
+    ]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/?a#b"));
+    wait_for(&mut page, "document.readyState === 'complete' && !!frames[0].document.body");
+    assert_eq!(string(&mut page, "document.referrer + ' ' + frames[0].document.referrer.replace(location.origin, '')"), " /?a");
+    let ask = "(async () => { await get('/who'); await get('/who', { method: 'POST' }); await get('/who', { referrerPolicy: 'origin' });
+        const x = new XMLHttpRequest(); x.open('GET', '/who', false); x.send(); log.push(x.responseText); })(); 0";
+    string(&mut page, ask);
+    wait_for(&mut page, "log.length > 3");
+    assert_eq!(string(&mut page, "log.join()"), "/?a -,/?a own,/ -,/?a -");
+    // Another server only hears where we are from.
+    let other = serve(&[]);
+    string(&mut page, &format!("log.length = 0; get('{other}/who'); 0"));
+    wait_for(&mut page, "log.length > 0");
+    assert_eq!(string(&mut page, "log.join()"), format!("{base}/ {base}"));
+
+    string(&mut page, "location.href = '/quiet'; 0");
+    let to = page.take_events().into_iter().find_map(|e| if let nw_web::Event::Navigate(n) = e { Some(n.url) } else { None });
+    page.load(&to.unwrap());
+    wait_for(&mut page, "location.pathname === '/quiet' && log.length > 1");
+    assert_eq!(string(&mut page, "log.join()"), format!("{base}/?a,- -"));
+}
+
+#[test]
+fn scripts_see_the_page_up_to_themselves() {
+    let base = serve(&[
+        (
+            "/",
+            r#"<!DOCTYPE html><title>x</title><script>window.log = [document.body, document.scripts.length];
+new MutationObserver(l => l.forEach(r => r.addedNodes.forEach(n => n.id && log.push('+' + n.id)))).observe(document, { childList: true, subtree: true });
+customElements.define('x-a', class extends HTMLElement { connectedCallback() { log.push('x-a') } });</script>
+<div id=a><x-a></x-a><script>document.write('<b id=b>one'); log.push(b.textContent); document.write(' two</b><i id=i>'); document.write('three</i>'); log.push(a.lastChild.textContent)</script>!</div>
+<p id=p>text<script>document.write('<script src=w.js><\/script><script>log.push("inline " + p.lastChild.localName)<\/script>end'); log.push(document.scripts.length)</script></p>
+<script defer src=d.js></script><script>
+for (const n of [1, 2, 3]) { const s = document.createElement('script'); s.async = false; s.src = 'o' + n + '.js'; document.head.append(s) }</script><u id=u></u>"#,
+        ),
+        ("/w.js", "document.write('w1<script>document.write(\"w2\")<\\/script>w3'); log.push('w.js')"),
+        ("/d.js", "document.write('ignored'); log.push('d.js ' + document.readyState); onload = () => log.push('load')"),
+        ("/o1.js", "log.push(1)"),
+        ("/o2.js", "log.push(2); { const s = document.createElement('script'); s.src = 'last.js'; document.head.append(s) }"),
+        ("/o3.js", "log.push(3)"),
+        ("/last.js", "log.push('last')"),
+    ]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    wait_for(&mut page, "log.includes('load')");
+    let log = string(&mut page, "log.filter(l => typeof l != 'number' || l > 3).join()");
+    assert_eq!(log, ",x-a,+a,one,three,+b,+i,+p,4,w.js,inline script,+u,d.js interactive,last,load");
+    assert_eq!(string(&mut page, "[1, 2, 3].map(n => log.lastIndexOf(n)).every((n, i, a) => !i || n > a[i - 1])"), "true");
+    assert_eq!(string(&mut page, "a.innerText + '|' + p.innerText"), "one twothree!|textw1w2w3end");
+}
+
+#[test]
 fn network() {
     let base = serve(&[
-        ("/", r#"<!DOCTYPE html><title>net</title><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>window.log = [getComputedStyle(document.documentElement).color]</script>
+        ("/", r#"<!DOCTYPE html><title>net</title><script>window.log = []</script><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>log.push(getComputedStyle(document.documentElement).color)</script>
 <script src=one.js></script><script>log.push('inline'); Promise.resolve().then(() => log.push(document.currentScript.localName))</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
 <script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg#a><img src=pic.svg#b><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
         ("/a.css", "@import 'b.css';"),
@@ -1059,8 +1122,8 @@ fn forms_are_sent() {
     }
     // The page itself is up to the embedder.
     page.take_events();
-    page.eval("f.target = ''; f.enctype = ''; f.submit()").ok().unwrap();
-    let events = page.take_events();
+    page.eval("f.target = ''; f.enctype = ''; f.submit(); f.submit()").ok().unwrap();
+    let events = settle(&mut page);
     let sent = events.iter().find_map(|e| if let Event::Navigate(n) = e { Some(n.clone()) } else { None }).unwrap_or_else(|| panic!("{events:?}"));
     let post = sent.post.unwrap();
     assert_eq!((post.content_type.as_str(), std::str::from_utf8(&post.body).unwrap()), ("application/x-www-form-urlencoded", "a=%C3%A9+%221%22"));
@@ -1076,7 +1139,7 @@ fn custom_highlights() {
          ::highlight(find) { background: rgb(255, 255, 0) }
          ::highlight(over) { background: rgb(0, 255, 0) }
          ::highlight(error) { text-decoration: underline 4px rgb(255, 0, 0); text-underline-offset: 8px }</style>
-         <p id=p style='margin: 0'>████ ████ <a id=a href=x>████</a></p>
+         <p id=p style='margin: 0'>▄▄▄▄ ▄▄▄▄ <a id=a href=x>▄▄▄▄</a></p>
          <script>const range = (n, a, z) => { const r = new Range(); r.setStart(n, a); r.setEnd(n, z); return r };
          const box = r => { const b = r.getBoundingClientRect(); return b.x + b.width / 2 - 5 };
          const first = range(p.firstChild, 0, 4), link = range(a.firstChild, 0, 4), h = new Highlight(first, link);
@@ -1089,15 +1152,15 @@ fn custom_highlights() {
         let mut canvas = nw_gfx::Canvas::new(400, 100);
         page.frame(&mut canvas, true);
         let [first, second, link] = ["first", "range(p.firstChild, 5, 9)", "link"].map(|r| page.eval(&format!("box({r})")).ok().and_then(|v| v.as_f64()).unwrap() as usize);
-        // Above the letters, in them, and below.
+        // In the upper half of the text, which is empty, in the lower one, and below.
         let at = |x: usize, y: usize| canvas.data[y * 400 + x] & 0xFFFFFF;
-        [at(first, 3), at(first, 22), at(second, 3), at(link, 3), at(link, 22), at(link, 37)]
+        [at(first, 13), at(first, 25), at(second, 13), at(link, 13), at(link, 25), at(link, 37)]
     };
     // Blue comes first in the pixels.
     let (white, yellow, green, red, blue) = (0xFFFFFF, 0x00FFFF, 0x00FF00, 0x0000FF, 0xFF0000);
     assert_eq!(look("0"), [yellow, 0, white, yellow, blue, red]);
-    assert_eq!(look("CSS.highlights.set('over', new Highlight(first)); CSS.highlights.delete('error')"), [green, 0, white, yellow, blue, yellow]);
-    assert_eq!(look("h.priority = 1; first.setStart(p.firstChild, 5); first.setEnd(p.firstChild, 9)"), [yellow, 0, yellow, yellow, blue, yellow]);
+    assert_eq!(look("CSS.highlights.set('over', new Highlight(first)); CSS.highlights.delete('error')"), [green, 0, white, yellow, blue, white]);
+    assert_eq!(look("h.priority = 1; first.setStart(p.firstChild, 5); first.setEnd(p.firstChild, 9)"), [yellow, 0, yellow, yellow, blue, white]);
     assert_eq!(string(&mut page, "[CSS.highlights.size, h.size, getComputedStyle(a, '::highlight(find)').backgroundColor].join()"), "2,2,rgb(255, 255, 0)");
 }
 

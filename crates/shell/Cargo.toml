@@ -24,6 +24,10 @@ nw-transpile = { workspace = true, optional = true }
 x11rb = { version = "0.13", default-features = false, features = ["screensaver"] }
 wl-clipboard-rs = "0.9"
 
+# Counts instructions in tests/startup.rs.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+perf-event = "0.4"
+
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 arboard = { version = "3.7", default-features = false }
 

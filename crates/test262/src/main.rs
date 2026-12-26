@@ -186,6 +186,7 @@ fn run_child(
         .args(["--timeout", &o.timeout.as_secs_f64().to_string()])
         .arg(format!("--skip-features={}", o.skip.join(",")))
         .env("TEST262", &o.root)
+        .env("LC_ALL", "en_US")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
     if o.debugger {

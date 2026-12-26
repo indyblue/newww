@@ -214,8 +214,9 @@ runAll({
       const win = new BrowserWindow({ show: false, webPreferences: options });
       await win.loadURL(page);
       const got = await win.webContents.executeJavaScript(reads);
+      const left = once(win.webContents, 'did-navigate');
       await win.webContents.executeJavaScript(`location.href = 'file://${dir}/page.html'; 0`);
-      await sleep(100);
+      await Promise.race([left, sleep(options ? 4000 : 300)]);
       got.navigation = win.webContents.getURL().startsWith('file:') && !page.startsWith('file:');
       win.destroy();
       return Object.keys(got).filter((k) => got[k]);

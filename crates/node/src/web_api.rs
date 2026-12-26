@@ -93,10 +93,14 @@ pub fn fire_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<
 pub fn report_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>) {
     // Errors in the handlers for errors only go to the console.
     thread_local!(static REPORTING: Cell<bool> = const { Cell::new(false) });
-    let settled = !REPORTING.replace(true) && {
-        let r = fire_error(ctx, e, kind, promise);
-        REPORTING.set(false);
-        r
+    let settled = if kind == Uncaught::Rejection {
+        fire_error(ctx, e, kind, promise)
+    } else {
+        !REPORTING.replace(true) && {
+            let r = fire_error(ctx, e, kind, promise);
+            REPORTING.set(false);
+            r
+        }
     };
     if !settled {
         let text = describe(ctx, e);
@@ -369,7 +373,7 @@ pub fn install(ctx: &mut Context) {
         ("clearInterval", 1, clear_timer),
         ("clearImmediate", 1, clear_immediate),
         ("queueMicrotask", 1, |ctx, _, args| {
-            let f = callback(ctx, args, 1)?;
+            let f = callback(ctx, args, args.len())?;
             ctx.enqueue_job(f);
             Ok(Value::Undefined)
         }),
@@ -379,7 +383,8 @@ pub fn install(ctx: &mut Context) {
             Ok(Value::Undefined)
         }),
     ]);
-    let p = ctx.new_object();
+    let proto = events::event_target_proto(ctx);
+    let p = ctx.new_object_with_proto(Some(proto));
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     let origin = start - events::now(ctx);
     ctx.def(&p, "timeOrigin", origin, nw_js::ENUMERABLE);

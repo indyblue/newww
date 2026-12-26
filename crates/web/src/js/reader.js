@@ -62,7 +62,6 @@ class FileList {
   item(i) { return this[i] ?? null; }
 }
 Object.defineProperty(FileList.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
-Object.defineProperty(FileList.prototype, Symbol.toStringTag, { value: 'FileList', configurable: true });
 // An array underneath, so that it has a length of its own.
 const fileList = files => Object.setPrototypeOf(files, FileList.prototype);
 

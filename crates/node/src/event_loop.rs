@@ -160,6 +160,8 @@ pub struct EventLoop {
     after: RefCell<Vec<Box<dyn FnOnce(&mut Context)>>>,
     handlers: RefCell<HashMap<u64, Rc<dyn Any>>>,
     rejections: RefCell<Vec<(Object, Value)>>,
+    /// Whether rejections are reported in a task, as in browsers, and if so, whether it is on its way.
+    rejection_task: Cell<Option<bool>>,
     refs: Cell<usize>,
     /// Work on other threads that has not come back.
     jobs: Cell<usize>,
@@ -206,6 +208,7 @@ impl EventLoop {
             after: RefCell::default(),
             handlers: RefCell::default(),
             rejections: RefCell::default(),
+            rejection_task: Cell::new(None),
             refs: Cell::new(0),
             jobs: Cell::new(0),
             next_id: Cell::new(1),
@@ -245,6 +248,10 @@ impl EventLoop {
                 w();
             }
         });
+    }
+    /// Reports unhandled rejections in a task of their own instead of right after the microtasks.
+    pub fn report_rejections_later(&self) {
+        self.rejection_task.set(Some(false));
     }
     /// Receives uncaught exceptions and unhandled rejections. Without a hook they go to stderr.
     pub fn set_uncaught_hook(&self, f: impl Fn(&mut Context, &Value, Uncaught, Option<&Object>) + 'static) {
@@ -526,17 +533,32 @@ pub fn checkpoint(ctx: &mut Context) {
         if !l.ticks.borrow().is_empty() {
             continue;
         }
-        let failed = l.rejections.take();
-        if failed.is_empty() {
+        if l.rejections.borrow().is_empty() {
             break;
         }
-        for (p, e) in failed {
-            report(ctx, &e, Uncaught::Rejection, Some(&p));
+        match l.rejection_task.get() {
+            None => report_rejections(ctx, &l),
+            Some(true) => break,
+            Some(false) => {
+                l.rejection_task.set(Some(true));
+                l.handle().post(|ctx| {
+                    let l = EventLoop::of(ctx);
+                    l.rejection_task.set(Some(false));
+                    report_rejections(ctx, &l);
+                });
+                break;
+            }
         }
     }
     l.checking.set(false);
     for f in l.after.take() {
         f(ctx);
+    }
+}
+
+fn report_rejections(ctx: &mut Context, l: &EventLoop) {
+    for (p, e) in l.rejections.take() {
+        report(ctx, &e, Uncaught::Rejection, Some(&p));
     }
 }
 

@@ -679,7 +679,6 @@ class IDBFactory {
 const out = {
   IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRecord, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
 };
-for (const [name, c] of Object.entries(out)) Object.defineProperty(c.prototype, Symbol.toStringTag, { value: name, configurable: true });
 native.handlers(IDBRequest.prototype, 'success error');
 native.handlers(IDBOpenDBRequest.prototype, 'blocked upgradeneeded');
 native.handlers(IDBTransaction.prototype, 'abort complete error');

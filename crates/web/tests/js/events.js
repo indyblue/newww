@@ -81,6 +81,27 @@ test('tab order', async () => {
   await input.key('Shift+Tab');
   eq(document.activeElement.id, 'f');
 });
+test('clicks by scripts are not trusted', () => {
+  const [label] = mount('<label><input type=checkbox></label>').children, trusted = [];
+  label.addEventListener('click', e => trusted.push(e.isTrusted));
+  label.addEventListener('change', e => trusted.push(e.isTrusted));
+  label.click();
+  eq(trusted, [false, false, true]);
+});
+
+test('unhandled rejections are reported in a task', async () => {
+  const log = [], take = e => { log.push(e.reason); e.preventDefault(); };
+  addEventListener('unhandledrejection', take);
+  const late = Promise.reject('late');
+  Promise.reject('lost');
+  await null;
+  await null;
+  late.catch(() => log.push('caught'));
+  await new Promise(r => setTimeout(r, 5));
+  removeEventListener('unhandledrejection', take);
+  eq(log, ['caught', 'lost']);
+});
+
 test('checkboxes, radios, labels', async () => {
   mount('<label id=l>x<input type=checkbox id=c></label><input type=radio name=r id=r1 checked><input type=radio name=r id=r2><details id=d><summary id=s>s</summary></details>');
   const log = [];

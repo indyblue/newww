@@ -329,7 +329,7 @@ impl Context {
             };
             let mut scopes: Vec<FrameScope> = Vec::new();
             // Each piece of code follows its statement.
-            let statement = code.ops[..=pc].iter().rev().find_map(|op| match op {
+            let statement = code.body().ops[..=pc].iter().rev().find_map(|op| match op {
                 Op::Statement(i) => Some(info.statements[*i as usize]),
                 _ => None,
             });

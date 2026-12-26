@@ -738,3 +738,29 @@ fn quirks_mode_tables() {
     let new = Page::new(&format!("<!doctype html>{body}"));
     assert_eq!([new.get("#c", "text-align"), new.get("#c", "font-size"), new.get("#c", "font-style")], ["-webkit-center", "20px", "italic"]);
 }
+
+#[test]
+fn direction_from_text() {
+    let mut p = Page::css(
+        "i:dir(rtl) { width: 1px }",
+        "<div dir=auto><script>a</script><bdi>b</bdi> 1) <i>שלום</i> c</div><p dir=auto>a<bdi>ש</bdi></p><input dir=auto value=ש><ul dir=rtl><bdi>1</bdi><li>",
+    );
+    let dirs = |p: &Page| ["div", "i", "div bdi", "p", "p bdi", "input", "ul bdi", "li"].map(|s| p.get(s, "direction") == "rtl");
+    assert_eq!(dirs(&p), [true, true, false, false, true, true, false, true]);
+    assert_eq!(p.get("i", "width"), "1px");
+
+    let (i, input, para) = (p.find("i"), p.find("input"), p.find("p"));
+    let text = p.doc.node(i).first_child().unwrap();
+    p.doc.set_text(text, "hello");
+    p.doc.set_value(input, "a");
+    let first = p.doc.create_text("ש");
+    let before = p.doc.node(para).first_child();
+    p.doc.insert_before(para, first, before);
+    p.update();
+    p.check_consistent();
+    assert_eq!(dirs(&p), [false, false, false, true, true, false, false, true]);
+    p.doc.set_attribute(para, "dir", "ltr");
+    p.update();
+    p.check_consistent();
+    assert_eq!(p.get("p", "direction"), "ltr");
+}

@@ -183,6 +183,7 @@ test('load waits for frames, document.write', async () => {
   const d = g.contentDocument;
   d.open();
   d.write('<title>w</title><p>one');
+  eq([d.readyState, d.body.textContent, d.compatMode], ['loading', 'one', 'CSS1Compat']);
   d.write(' two</p><script>window.ran = 1</' + 'script>');
   d.close();
   eq([d.title, d.body.textContent.slice(0, 7), g.contentWindow.ran], ['w', 'one two', 1]);

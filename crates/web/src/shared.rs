@@ -30,7 +30,8 @@ pub struct Extra {
     pub attributes: Option<Object>,
     /// The `Attr` objects scripts asked for.
     pub attrs: Vec<Object>,
-    pub options: Option<Object>,
+    /// `options` or `elements`
+    pub list: Option<Object>,
     pub sheet: Option<Object>,
     pub implementation: Option<Object>,
     /// Chosen in an `<input type=file>`.
@@ -46,6 +47,12 @@ pub struct Extra {
     /// The form a custom element knows it belongs to, and whether it is disabled.
     pub form_state: (Option<NodeId>, bool),
     pub validity_message: String,
+    /// A script with `async = false`.
+    pub in_order: bool,
+    /// `defaultValue` of an `<output>` whose value was set.
+    pub default_value: Option<String>,
+    /// A `toggle` event that is on its way: from open to open.
+    pub toggling: Option<(bool, bool)>,
     /// `internals.setFormValue()`: names, unless that of the element, and values.
     pub form_value: Vec<(Option<String>, String)>,
     /// A script took over the shadow root.
@@ -58,7 +65,7 @@ pub struct Extra {
 
 impl Extra {
     fn objects(&self) -> impl Iterator<Item = &Object> {
-        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.options, &self.sheet, &self.implementation, &self.files, &self.context]
+        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.list, &self.sheet, &self.implementation, &self.files, &self.context]
             .into_iter()
             .chain(&self.refers)
             .flatten()

@@ -238,6 +238,12 @@ ipcMain.handle('menu', (_event, todo) => {
       item('Edit', 'edit'),
       { label: 'Due', submenu: [...due, { type: 'separator' }, item('No Date', { due: null }, { enabled: !!todo.due })] },
       {
+        label: 'Repeat',
+        submenu: [['Never', null], ['Every Day', 'days'], ['Every Week', 'weeks'], ['Every Month', 'months']].map(([label, repeat]) =>
+          item(label, { repeat }, { type: 'radio', checked: (todo.repeat?.every ?? null) === repeat }),
+        ),
+      },
+      {
         label: 'Priority',
         submenu: ['None', 'Low', 'Medium', 'High'].map((label, priority) =>
           item(label, { priority }, { type: 'radio', checked: todo.priority === priority }),

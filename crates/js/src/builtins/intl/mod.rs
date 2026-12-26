@@ -22,6 +22,7 @@ pub(super) use case::prepare_case;
 pub(super) use collate::locale_compare;
 pub(super) use date::{Moment, date_to_locale_string};
 pub(super) use duration::duration_to_locale_string;
+pub use locale::default_locale;
 pub(super) use number::number_to_locale_string;
 
 pub(super) fn create(ctx: &mut Context) -> Object {

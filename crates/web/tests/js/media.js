@@ -20,5 +20,5 @@ test('controls', async () => {
   eq([a.shadowRoot, getComputedStyle(b).display], [null, 'none']);
   throws(() => a.attachShadow({ mode: 'open' }), 'NotSupportedError');
   b.controls = true;
-  eq([getComputedStyle(b).display, b.offsetWidth, b.offsetHeight, b.innerText], ['inline-block', 300, 54, 'text']);
+  eq([getComputedStyle(b).display, b.offsetWidth, b.offsetHeight, b.innerText], ['inline-block', 300, 54, '']);
 });

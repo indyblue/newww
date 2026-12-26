@@ -425,7 +425,8 @@ pub fn selected_text(s: &Rc<Shared>) -> String {
     let doc = s.doc();
     let Some(scope) = common(&doc, a.0, b.0) else { return String::new() };
     let scope = if doc.text(scope).is_some() { doc.parent(scope).unwrap_or(scope) } else { scope };
-    crate::html::inner_text(&doc, scope, Some((a, b)))
+    drop(doc);
+    crate::rendered::text(s, scope, Some((a, b)))
 }
 /// The selection as HTML, for the clipboard.
 pub fn selected_html(ctx: &mut Context, s: &Rc<Shared>) -> String {
@@ -808,6 +809,7 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
                 };
                 let context = context.unwrap_or(start);
                 let f = s.fragment(ctx, context, &html, false);
+                s.set_scripts_started(f, false);
                 Ok(s.wrap(f).into())
             }),
             ("getBoundingClientRect", 0, |ctx, this, _| {

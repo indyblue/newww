@@ -69,7 +69,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     if let Some(o) = known {
         return Ok(o);
     }
-    let Some((name, src, _)) = PARTS.iter().find(|p| p.0 == name) else { return Err(ctx.type_error("No such part")) };
+    let Some((name, src, classes)) = PARTS.iter().find(|p| p.0 == name) else { return Err(ctx.type_error("No such part")) };
     let strict = [b"'use strict';", src.as_bytes()].concat();
     let f = ctx.compile_function(&["native"], &strict, &format!("newww:{name}"))?;
     let native = ctx.new_object();
@@ -98,6 +98,15 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     }
     let exports = ctx.call(&f.into(), &U, &[native.into()])?;
     let Value::Object(o) = exports else { return Err(ctx.type_error("Nothing exported")) };
+    for class in classes.split_whitespace() {
+        let c = ctx.get(&o, class)?;
+        let Some(c) = c.as_object() else { continue };
+        if let Value::Object(proto) = ctx.get(c, "prototype")?
+            && !ctx.has_own(&proto, nw_js::Sym::ToStringTag)?
+        {
+            ctx.def(&proto, nw_js::Sym::ToStringTag, class, CONFIGURABLE);
+        }
+    }
     parts.0.borrow_mut().insert(name, o.clone());
     Ok(o)
 }
@@ -255,7 +264,7 @@ fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     for v in ctx.list_from_array_like(args.at(2))? {
         headers.push(string(ctx, &v)?);
     }
-    let headers = headers.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
+    let headers: Vec<_> = headers.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
     let (status, text, headers, url, body) = if crate::loader::is_remote(&url) {
         let Some(url) = nw_node::url::Url::parse(&url, None) else { return Ok(U) };
         let r = Request { method, url, headers, body: nw_node::util::with_bytes(args.at(3), <[u8]>::to_vec), cookies: args.at(4).truthy() };
@@ -281,6 +290,13 @@ fn network<R>(ctx: &mut Context, f: impl FnOnce(&crate::devtools::Network, &mut 
 }
 
 const NATIVE: Methods = &[
+    // What the server at a URL hears about the page: (url, method, referrer policy) -> [name, value, …]
+    ("introduce", 3, |ctx, _, args| {
+        let (url, method, policy) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?, str_arg(ctx, args, 2)?);
+        let client = crate::worker::client(ctx);
+        let headers = client.headers(&url, &policy, !matches!(method.as_str(), "GET" | "HEAD") || client.is_foreign(&url));
+        Ok(ctx.new_array(headers.iter().flat_map(|(k, v)| [js_str(k), js_str(v)]).collect()).into())
+    }),
     // An internal module of nw-node.
     ("require", 1, |ctx, _, args| {
         let name = str_arg(ctx, args, 0)?;

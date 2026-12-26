@@ -247,54 +247,72 @@ fn folding_pairs(unicode: bool) -> &'static [(u32, u32)] {
     })
 }
 
-impl CharSet {
-    /// Adds the canonical form of every member. Non-canonical members stay but
-    /// are never consulted again, see [`CharSet::close_over_case`].
-    pub(crate) fn canonicalize(&self, unicode: bool) -> CharSet {
-        let mut added = Vec::new();
-        for &(c, k) in folding_pairs(unicode) {
-            if self.contains(c) {
-                added.push((k, k + 1));
-            }
-        }
-        if added.is_empty() {
-            self.clone()
-        } else {
-            self.union(&CharSet::from_ranges(added))
-        }
-    }
-
-    /// Given a set whose canonical members are significant, returns all code
-    /// points whose canonical form is in the set, so that matching needs no
-    /// folding at run time.
-    pub(crate) fn close_over_case(&self, unicode: bool) -> CharSet {
-        let mut folded = CharSet::new();
-        let mut members = CharSet::new();
-        for &(c, k) in folding_pairs(unicode) {
-            folded.push(c, c + 1);
-            if self.contains(k) {
-                members.push(c, c + 1);
-            }
-        }
-        self.subtract(&folded).union(&members)
-    }
-}
-
-/// All code points that match `c` case-insensitively.
-pub(crate) fn case_variants(c: u32, unicode: bool) -> CharSet {
-    static INVERSE: [OnceLock<Vec<(u32, u32)>>; 2] = [OnceLock::new(), OnceLock::new()];
-    let inverse = INVERSE[unicode as usize].get_or_init(|| {
+/// The same pairs the other way round, `(canonicalize(c), c)`, sorted.
+fn unfolding_pairs(unicode: bool) -> &'static [(u32, u32)] {
+    static PAIRS: [OnceLock<Vec<(u32, u32)>>; 2] = [OnceLock::new(), OnceLock::new()];
+    PAIRS[unicode as usize].get_or_init(|| {
         let mut v: Vec<_> = folding_pairs(unicode)
             .iter()
             .map(|&(c, k)| (k, c))
             .collect();
         v.sort_unstable();
         v
-    });
-    let k = canonicalize(c, unicode);
-    let start = inverse.partition_point(|&(key, _)| key < k);
-    let same = inverse[start..].iter().take_while(|&&(key, _)| key == k);
-    CharSet::from_ranges(same.map(|&(_, c)| (c, c + 1)).chain([(k, k + 1)]).collect())
+    })
+}
+
+impl CharSet {
+    /// The second halves of the sorted `pairs` whose first half is in the set.
+    fn mapped(&self, pairs: &[(u32, u32)]) -> CharSet {
+        let mut found = Vec::new();
+        for (start, end) in self.ranges() {
+            let from = pairs.partition_point(|p| p.0 < start);
+            let inside = pairs[from..].iter().take_while(|p| p.0 < end);
+            found.extend(inside.map(|p| (p.1, p.1 + 1)));
+        }
+        CharSet::from_ranges(found)
+    }
+
+    /// Without `u`, ASCII and the rest of Unicode never match each other.
+    fn is_plain_ascii(&self, unicode: bool) -> bool {
+        !unicode && self.points().last().is_none_or(|&end| end <= 128)
+    }
+
+    /// Adds the canonical form of every member. Non-canonical members stay but
+    /// are never consulted again, see [`CharSet::close_over_case`].
+    pub(crate) fn canonicalize(&self, unicode: bool) -> CharSet {
+        if self.is_plain_ascii(unicode) {
+            return self.union(&self.shifted('a', 'A'));
+        }
+        self.union(&self.mapped(folding_pairs(unicode)))
+    }
+
+    /// Given a set whose canonical members are significant, returns all code
+    /// points whose canonical form is in the set, so that matching needs no
+    /// folding at run time.
+    pub(crate) fn close_over_case(&self, unicode: bool) -> CharSet {
+        if self.is_plain_ascii(unicode) {
+            let lower = CharSet::from_points(&['a' as u32, 'z' as u32 + 1]);
+            return self.subtract(&lower).union(&self.shifted('A', 'a'));
+        }
+        static FOLDED: [OnceLock<CharSet>; 2] = [OnceLock::new(), OnceLock::new()];
+        let folded = FOLDED[unicode as usize].get_or_init(|| {
+            let pairs = folding_pairs(unicode).iter();
+            CharSet::from_ranges(pairs.map(|&(c, _)| (c, c + 1)).collect())
+        });
+        self.subtract(folded).union(&self.mapped(unfolding_pairs(unicode)))
+    }
+
+    /// The members among the 26 letters from `first`, moved to those from `to`.
+    fn shifted(&self, first: char, to: char) -> CharSet {
+        let (first, to) = (first as u32, to as u32);
+        let letters = self.intersect(&CharSet::from_points(&[first, first + 26]));
+        CharSet::from_ranges(letters.ranges().map(|(s, e)| (s - first + to, e - first + to)).collect())
+    }
+}
+
+/// All code points that match `c` case-insensitively.
+pub(crate) fn case_variants(c: u32, unicode: bool) -> CharSet {
+    CharSet::single(canonicalize(c, unicode)).close_over_case(unicode)
 }
 
 // ---- Compressed boolean tables ----

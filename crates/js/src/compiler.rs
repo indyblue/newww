@@ -1,8 +1,8 @@
 //! AST to bytecode.
 //!
 //! One pass, no separate resolver: variable accesses are emitted against binding ids, and once a
-//! function is complete `finish` knows which bindings closures captured and rewrites the ids to
-//! frame slots or heap cells.
+//! function is complete `finish` knows which bindings closures captured and gives them frame slots or
+//! heap cells. The instructions are rewritten to use those when the function first runs.
 
 use crate::atom::Atom;
 use crate::bytecode::*;
@@ -12,7 +12,7 @@ use crate::string::JsStr;
 use crate::value::{JsType, Value};
 use nw_syntax::ast::*;
 use rustc_hash::FxHashMap;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 type Label = u32;
@@ -866,11 +866,9 @@ impl Compiler<'_> {
                 }
             }
         }
-        let mut code = self.finish(JsStr::empty(), 0, Span { start: 0, end: self.source.text.len() as u32 })?;
-        // `finish` leaves slot numbers behind for exactly this purpose.
-        code.1.sort();
-        code.0.module_cells = cells.into_iter().map(|(n, b)| (n, code.2[b as usize])).collect();
-        Ok(code.0)
+        let (mut code, slots) = self.finish(JsStr::empty(), 0, Span { start: 0, end: self.source.text.len() as u32 })?;
+        code.module_cells = cells.into_iter().map(|(n, b)| (n, slots[b as usize])).collect();
+        Ok(code)
     }
 
     fn check_eval_conflicts(&mut self, p: &Program, s: &EvalScope) -> Res {
@@ -988,7 +986,7 @@ impl Compiler<'_> {
             Some(n) => n,
             None => func.name.as_ref().map_or_else(JsStr::empty, |n| JsStr::from(&**n)),
         };
-        let (mut code, _, _) = self.finish(fname, func.length, func.span)?;
+        let (mut code, _) = self.finish(fname, func.length, func.span)?;
         code.is_class = matches!(func.kind, FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor);
         code.is_ctor = code.is_class || (func.kind == FunctionKind::Normal && !func.is_async && !func.is_generator);
         code.has_prototype = !code.is_class && (code.is_ctor || func.is_generator);
@@ -1138,7 +1136,8 @@ impl Compiler<'_> {
 
     /// Rewrites binding ids and labels, and builds the final code. Also returns captured
     /// bindings and the slot of every binding.
-    fn finish(&mut self, name: JsStr, length: u32, span: Span) -> Res<(FunctionCode, Vec<u32>, Vec<u32>)> {
+    /// Ends the current function. Also returns the slots of its bindings.
+    fn finish(&mut self, name: JsStr, length: u32, span: Span) -> Res<(FunctionCode, Vec<u32>)> {
         self.capture_visible();
         let mut f = self.funcs.pop().unwrap_or_default();
         if let Some(mut d) = f.debug.take() {
@@ -1186,69 +1185,6 @@ impl Compiler<'_> {
         }
 
         let binds = &f.bindings;
-        let mut out: Vec<Op> = Vec::with_capacity(pro.len() + f.ops.len());
-        let lower = |op: Op, out: &mut Vec<Op>| {
-            let pick = |b: u32, loc: fn(u32) -> Op, cell: fn(u32) -> Op| {
-                let b = &binds[b as usize];
-                if b.captured { cell(b.slot) } else { loc(b.slot) }
-            };
-            let op = match op {
-                Op::GetBind(b) => pick(b, Op::GetLoc, Op::GetCell),
-                Op::GetBindCheck(b) => pick(b, Op::GetLocCheck, Op::GetCellCheck),
-                Op::PutBind(b) | Op::InitBind(b) => pick(b, Op::PutLoc, Op::PutCell),
-                Op::PutBindCheck(b) => pick(b, Op::PutLocCheck, Op::PutCellCheck),
-                Op::UninitBind(b) => {
-                    let bi = &binds[b as usize];
-                    if bi.captured && !bi.tdz {
-                        // A function declaration or catch parameter: fresh cell, set right away.
-                        Op::UninitCell(bi.slot)
-                    } else if bi.captured || bi.checked {
-                        pick(b, Op::UninitLoc, Op::UninitCell)
-                    } else {
-                        return;
-                    }
-                }
-                Op::CopyBind(b) => {
-                    if !binds[b as usize].captured {
-                        return;
-                    }
-                    Op::CopyCell(binds[b as usize].slot)
-                }
-                Op::IncBind(b) | Op::DecBind(b) => {
-                    let bi = &binds[b as usize];
-                    let inc = matches!(op, Op::IncBind(_));
-                    if bi.captured {
-                        out.push(Op::GetCell(bi.slot));
-                        out.push(if inc { Op::Inc } else { Op::Dec });
-                        Op::PutCell(bi.slot)
-                    } else if inc {
-                        Op::IncLoc(bi.slot)
-                    } else {
-                        Op::DecLoc(bi.slot)
-                    }
-                }
-                op => op,
-            };
-            out.push(op);
-        };
-        for op in pro {
-            lower(op, &mut out);
-        }
-        let mut map: Vec<u32> = Vec::with_capacity(f.ops.len() + 1);
-        for op in &f.ops {
-            map.push(out.len() as u32);
-            lower(*op, &mut out);
-        }
-        map.push(out.len() as u32);
-        for op in &mut out {
-            if let Some(l) = target_mut(op) {
-                *l = map[f.labels[*l as usize] as usize];
-            }
-        }
-        let strings: Vec<bool> = f.consts.iter().map(Value::is_string).collect();
-        let Some(lowered) = crate::lower::lower(&out, nvars, &f.literals, &strings) else {
-            return Err("too many variables in a function".into());
-        };
         let fix = |c: &mut Capture| {
             if let Capture::Local(b) = c {
                 *b = binds[*b as usize].slot;
@@ -1267,25 +1203,34 @@ impl Compiler<'_> {
             d.this.iter_mut().for_each(fix);
         }
         let slots = binds.iter().map(|b| b.slot).collect();
-        let captured = (0..binds.len() as u32).filter(|b| binds[*b as usize].captured).collect();
         let mapped = if mapped {
             f.param_binds.iter().map(|b| b.map(|b| binds[b as usize].slot)).collect()
         } else {
             Box::new([]) as Box<[_]>
         };
-        let uses_args = out.iter().any(|o| matches!(o, Op::Arguments | Op::MappedArguments | Op::Rest(_)));
-        let coerces_this = !f.strict && out.contains(&Op::This);
-        let uses_new_target = out.contains(&Op::PushNewTarget);
+        let (mut uses_args, mut uses_this, mut uses_new_target) = (false, false, false);
+        for op in pro.iter().chain(&f.ops) {
+            match op {
+                Op::Arguments | Op::MappedArguments | Op::Rest(_) => uses_args = true,
+                Op::This => uses_this = true,
+                Op::PushNewTarget => uses_new_target = true,
+                _ => {}
+            }
+        }
+        let too_big = "too many variables in a function";
+        let first_temp = u16::try_from(nvars).map_err(|_| too_big)?;
+        // No instruction adds more than three values to the stack.
+        let may_not_fit = nvars as usize + 3 * (pro.len() + f.ops.len()) >= u16::MAX as usize;
+        let draft = Draft { prologue: pro, ops: f.ops, labels: f.labels, bindings: f.bindings, lines: f.lines };
         let code = FunctionCode {
             debug: f.debug,
             uses_args,
-            coerces_this,
+            coerces_this: !f.strict && uses_this,
             is_simple: !uses_args && ncells == 0 && !f.is_async && !f.is_generator,
             uses_new_target,
             is_program: f.is_program,
-            ops: lowered.ops.into(),
-            info: lowered.info.into(),
-            handlers: lowered.handlers.into(),
+            body: OnceCell::new(),
+            draft: Cell::new(Some(draft)),
             consts: f.consts.into(),
             atoms: f.atoms.into(),
             ics: f.ics.into_iter().map(Ic::new).collect(),
@@ -1299,8 +1244,8 @@ impl Compiler<'_> {
             module_cells: Vec::new(),
             nparams: f.nparams,
             mapped,
-            first_temp: nvars as u16,
-            frame_size: lowered.frame_size,
+            first_temp,
+
             ncells,
             name,
             length,
@@ -1313,9 +1258,103 @@ impl Compiler<'_> {
             has_prototype: false,
             source: self.source.clone(),
             span,
-            lines: f.lines.iter().map(|&(pc, pos)| (lowered.map[map[pc as usize] as usize], pos)).collect(),
         };
-        Ok((code, captured, slots))
+        if may_not_fit {
+            let body = code.lower().ok_or(too_big)?;
+            code.body.get_or_init(|| body);
+        }
+        Ok((code, slots))
+    }
+}
+
+/// Code for a stack machine, as the compiler leaves it. It refers to bindings and labels by number.
+pub(crate) struct Draft {
+    /// Comes before `ops`
+    prologue: Vec<Op>,
+    ops: Vec<Op>,
+    /// Where labels are in `ops`
+    labels: Vec<u32>,
+    bindings: Vec<Binding>,
+    /// (index in `ops`, source position), ascending
+    lines: Vec<(u32, u32)>,
+}
+impl Draft {
+    /// Adds an instruction with the places of bindings filled in.
+    fn resolve(&self, op: Op, out: &mut Vec<Op>) {
+        let pick = |b: u32, loc: fn(u32) -> Op, cell: fn(u32) -> Op| {
+            let b = &self.bindings[b as usize];
+            if b.captured { cell(b.slot) } else { loc(b.slot) }
+        };
+        let op = match op {
+            Op::GetBind(b) => pick(b, Op::GetLoc, Op::GetCell),
+            Op::GetBindCheck(b) => pick(b, Op::GetLocCheck, Op::GetCellCheck),
+            Op::PutBind(b) | Op::InitBind(b) => pick(b, Op::PutLoc, Op::PutCell),
+            Op::PutBindCheck(b) => pick(b, Op::PutLocCheck, Op::PutCellCheck),
+            Op::UninitBind(b) => {
+                let bi = &self.bindings[b as usize];
+                if bi.captured && !bi.tdz {
+                    // A function declaration or catch parameter: fresh cell, set right away.
+                    Op::UninitCell(bi.slot)
+                } else if bi.captured || bi.checked {
+                    pick(b, Op::UninitLoc, Op::UninitCell)
+                } else {
+                    return;
+                }
+            }
+            Op::CopyBind(b) => {
+                if !self.bindings[b as usize].captured {
+                    return;
+                }
+                Op::CopyCell(self.bindings[b as usize].slot)
+            }
+            Op::IncBind(b) | Op::DecBind(b) => {
+                let bi = &self.bindings[b as usize];
+                let inc = matches!(op, Op::IncBind(_));
+                if bi.captured {
+                    out.push(Op::GetCell(bi.slot));
+                    out.push(if inc { Op::Inc } else { Op::Dec });
+                    Op::PutCell(bi.slot)
+                } else if inc {
+                    Op::IncLoc(bi.slot)
+                } else {
+                    Op::DecLoc(bi.slot)
+                }
+            }
+            op => op,
+        };
+        out.push(op);
+    }
+}
+
+impl FunctionCode {
+    /// Makes the body out of the draft. None if it needs too many registers.
+    #[cold]
+    pub(crate) fn lower(&self) -> Option<Body> {
+        let draft = self.draft.take()?;
+        let mut out: Vec<Op> = Vec::with_capacity(draft.prologue.len() + draft.ops.len());
+        for op in &draft.prologue {
+            draft.resolve(*op, &mut out);
+        }
+        let mut map: Vec<u32> = Vec::with_capacity(draft.ops.len() + 1);
+        for op in &draft.ops {
+            map.push(out.len() as u32);
+            draft.resolve(*op, &mut out);
+        }
+        map.push(out.len() as u32);
+        for op in &mut out {
+            if let Some(l) = target_mut(op) {
+                *l = map[draft.labels[*l as usize] as usize];
+            }
+        }
+        let strings: Vec<bool> = self.consts.iter().map(Value::is_string).collect();
+        let lowered = crate::lower::lower(&out, self.first_temp as u32, &self.literals, &strings)?;
+        Some(Body {
+            ops: lowered.ops.into(),
+            info: lowered.info.into(),
+            handlers: lowered.handlers.into(),
+            frame_size: lowered.frame_size,
+            lines: draft.lines.iter().map(|&(pc, pos)| (lowered.map[map[pc as usize] as usize], pos)).collect(),
+        })
     }
 }
 

@@ -73,8 +73,10 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Automated run with synthetic input and screenshots
 - [x] Running in a real window on the virtual desktop
 - [x] Notes in the todo app: rich text, find, saved when the window closes
+- [x] Todos that repeat every day, week or month (`Temporal`)
 - [x] `examples/browser`: tabs with real websites, history, find, downloads
 - [x] `examples/notebook`: cells of JavaScript in a process of their own, plots, tables, completion
+- [x] `examples/photos`: brightness, color, crop and turn on canvas, histogram from a worker, undo, copy and paste
 
 ## 7. Checkpoint
 - [x] Clean dev build in 60s or less (46s; a clean release build takes 71s, both next to light load)

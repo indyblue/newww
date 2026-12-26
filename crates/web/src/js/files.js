@@ -155,7 +155,6 @@ class FileSystemDirectoryHandle extends FileSystemHandle {
 }
 
 const classes = { FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemWritableFileStream, FileSystemSyncAccessHandle };
-for (const [name, c] of Object.entries(classes)) Object.defineProperty(c.prototype, Symbol.toStringTag, { value: name, configurable: true });
 
 const accepted = types => (types ?? []).flatMap(t => Object.entries(t.accept ?? {}).flatMap(([type, extensions]) => (extensions?.length ? [].concat(extensions) : [type])));
 function pick(what, types, multiple, name) {

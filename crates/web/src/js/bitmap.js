@@ -44,7 +44,6 @@ class OffscreenCanvas extends EventTarget {
     return ['bitmap', 'canvas', this.#width, this.#height, this.#port];
   }
 }
-Object.defineProperty(OffscreenCanvas.prototype, Symbol.toStringTag, { value: 'OffscreenCanvas', configurable: true });
 
 function show(canvas, bitmap) {
   if (canvas.width !== bitmap.width) canvas.width = bitmap.width;

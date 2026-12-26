@@ -96,11 +96,13 @@ pub struct Location {
     pub url: RefCell<Url>,
     /// `history.state`
     state: RefCell<Value>,
+    /// Forms about to be submitted.
+    submissions: RefCell<Vec<crate::Navigation>>,
 }
 
 impl Location {
     pub fn new(url: Url) -> Location {
-        Location { url: RefCell::new(url), state: RefCell::default() }
+        Location { url: RefCell::new(url), state: RefCell::default(), submissions: RefCell::default() }
     }
     pub fn href(&self) -> String {
         self.url.borrow().href()
@@ -146,6 +148,28 @@ impl Shared {
         let base = base.and_then(|b| Url::parse(&b, Some(url))).filter(|b| !matches!(b.scheme.as_str(), "data" | "javascript"));
         base.map_or_else(|| url.href(), |u| u.href())
     }
+    /// Where a link or form leads: the first of its attributes that is there, else what `<base>` says.
+    pub fn target_of(&self, own: [Option<String>; 2]) -> String {
+        let doc = self.doc();
+        let base = || doc.child_elements(doc.head()?).filter_map(|n| doc.element(n)).filter(|e| e.is("base")).find_map(|e| e.attr("target")).map(str::to_owned);
+        own.into_iter().flatten().next().or_else(base).unwrap_or_default()
+    }
+    /// Submits a form in a later task. Of several submissions to one place, as from `form.submit()` in the listener of
+    /// a button, only the last one counts.
+    pub fn submit_later(self: &Rc<Self>, ctx: &mut Context, n: crate::Navigation) {
+        let mut planned = self.location.submissions.borrow_mut();
+        if planned.is_empty() {
+            let s = self.clone();
+            nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |_| {
+                for n in s.location.submissions.take() {
+                    s.navigate(&n);
+                }
+                Ok(())
+            });
+        }
+        planned.retain(|p| p.target != n.target);
+        planned.push(n);
+    }
     /// Absolute form of a URL in the page; unchanged when it is invalid.
     pub fn resolve_url(&self, url: &str) -> String {
         absolute(&self.base_url(), url)
@@ -188,8 +212,9 @@ impl Shared {
         self.runs_scripts() && nw_node::event_loop::enter(ctx, |ctx| {
             let result = ctx.eval(&code, "javascript:")?;
             let Some(html) = result.as_str().filter(|_| self.hooks.outer.is_some()) else { return Ok(false) };
-            crate::frame::write(self, &html.to_string());
-            crate::frame::close(ctx, self);
+            crate::frame::open(ctx, self);
+            self.write_source(ctx, &html.to_string());
+            self.close_source(ctx);
             Ok(true)
         })
     }

@@ -154,8 +154,11 @@ pub enum SelectionDirection {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FormControl {
     pub value: String,
-    /// The value no longer follows the `value` attribute / text content.
+    /// The value no longer follows the `value` attribute / text content. On a `<select>`: no
+    /// option is selected, and that is on purpose.
     pub dirty: bool,
+    /// The user changed it last.
+    pub edited: bool,
     pub selection_start: u32,
     pub selection_end: u32,
     pub selection_direction: SelectionDirection,
@@ -175,6 +178,8 @@ pub struct Element {
     pub(crate) state: ElementState,
     pub(crate) form: Option<Box<FormControl>>,
     pub(crate) scroll: (f32, f32),
+    /// A script that ran, or never may. Copies are the same.
+    pub(crate) script_started: bool,
     pub(crate) inline_style: Option<Box<crate::stylesheet::DeclarationBlock>>,
     /// `ElementSelectorFlags` bits noted while matching: which selectors looked at children.
     pub(crate) selector_flags: std::cell::Cell<u32>,
@@ -304,6 +309,10 @@ pub struct Document {
     pub(crate) focused: Option<NodeId>,
     /// Connected shadow roots.
     pub(crate) shadows: rustc_hash::FxHashSet<NodeId>,
+    /// Connected elements whose direction follows their text (`dir=auto`), and whether that is right to left.
+    pub(crate) auto_dirs: rustc_hash::FxHashMap<NodeId, bool>,
+    /// Forms of controls that the parser had to put elsewhere, as those between the rows of a table.
+    pub(crate) parsed_forms: rustc_hash::FxHashMap<NodeId, NodeId>,
 }
 
 impl Default for Document {
@@ -336,6 +345,8 @@ impl Document {
             active: None,
             focused: None,
             shadows: Default::default(),
+            auto_dirs: Default::default(),
+            parsed_forms: Default::default(),
         }
     }
 

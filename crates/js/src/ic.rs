@@ -73,8 +73,8 @@ struct Found {
     /// 0 for the object itself
     depth: usize,
     protos: [u64; FAR],
-    /// Slot, and whether it holds a plain value. None when there is no such property.
-    slot: Option<(u32, bool)>,
+    /// The property and its number. None when there is no such property.
+    slot: Option<(u32, Slot)>,
 }
 
 /// None if caching is not possible. `o` itself is not checked.
@@ -86,12 +86,8 @@ fn find(o: &Object, a: &Atom) -> Option<Found> {
         let next = {
             let d = cur.0.d.borrow();
             if let Some(i) = d.shape.find(a) {
-                let plain = match d.slots.get(i)? {
-                    Slot::Value(Value::Uninit) => return None,
-                    Slot::Value(_) => true,
-                    _ => false,
-                };
-                return Some(Found { depth, protos, slot: Some((i as u32, plain)) });
+                let slot = d.slots.get(i).filter(|s| !matches!(s, Slot::Value(Value::Uninit)))?;
+                return Some(Found { depth, protos, slot: Some((i as u32, slot.clone())) });
             }
             let Some(p) = &d.proto else { return Some(Found { depth, protos, slot: None }) };
             if depth == FAR || p.has_flag(NAMED_EXOTIC) {
@@ -167,16 +163,31 @@ impl Context {
         {
             return if let Slot::Value(v) = s { Ok(v) } else { self.slot_value(&s, Some(v), o) };
         }
+        // Objects of many kinds come by here: skip the detour for their own properties.
+        if v.is_object() {
+            let d = o.0.d.borrow();
+            if let Some(i) = d.shape.find(&ic.atom)
+                && let Some(Slot::Value(v)) = d.slots.get(i)
+                && !v.is_uninit()
+            {
+                ic.near(d.shape.id.get(), 0, i as u32);
+                return Ok(v.clone());
+            }
+        }
         // The length of arrays and strings is not in their layout.
         if !ic.atom.ptr_eq(self.atom(K::length))
             && let Some(f) = find(o, &ic.atom)
         {
             let shape = o.0.d.borrow().shape.id.get();
-            match f.slot {
-                Some((i, true)) if v.is_object() && f.depth < 2 => ic.near(shape, f.protos[0], i),
-                Some((i, _)) => drop(ic.set_far(shape, &f, i)),
+            match &f.slot {
+                Some((i, Slot::Value(_))) if v.is_object() && f.depth < 2 => ic.near(shape, f.protos[0], *i),
+                Some((i, _)) => drop(ic.set_far(shape, &f, *i)),
                 None => drop(ic.set_far(shape, &f, ABSENT)),
             }
+            return match f.slot {
+                Some((_, s)) => self.slot_value(&s, Some(v), o),
+                None => Ok(Value::Undefined),
+            };
         }
         self.get_value(v, &PropKey::Atom(ic.atom.clone()))
     }
@@ -220,7 +231,7 @@ impl Context {
             if let Some(f) = find(o, &ic.atom) {
                 let shape = o.0.d.borrow().shape.clone();
                 match f.slot {
-                    Some((i, true)) if f.depth == 0 && shape.flags(i as usize) & WRITABLE != 0 => {
+                    Some((i, Slot::Value(_))) if f.depth == 0 && shape.flags(i as usize) & WRITABLE != 0 => {
                         ic.near(shape.id.get(), 0, i);
                     }
                     None => {
