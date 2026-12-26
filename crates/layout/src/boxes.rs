@@ -795,7 +795,7 @@ impl<'a> Builder<'a> {
     fn child_nodes(&mut self, id: NodeId, style: &Rc<ComputedStyle>, item: bool, out: &mut Vec<BoxId>) {
         self.pseudo(id, PseudoElement::Before, style, item, out);
         let closed = self.doc.element(id).is_some_and(|e| e.is("details") && !e.has_attr("open"));
-        for c in self.doc.children(id) {
+        for c in self.doc.flat_children(id) {
             match &self.doc.node(c).kind {
                 NodeKind::Element(e) if !closed || e.is("summary") => self.element(c, item, out),
                 NodeKind::Text(t) if !closed && !t.is_empty() => {

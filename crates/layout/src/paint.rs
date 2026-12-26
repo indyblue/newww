@@ -1201,7 +1201,7 @@ impl<'a> Painter<'a> {
                 // Selected line breaks show as a sliver.
                 let w = if x1 - x0 < 0.5 && run.is_none() { style.font.size * 0.25 } else { x1 - x0 };
                 let r = Rect { x: x + x0, w, ..line };
-                let el = if b.part == Part::Main { self.doc.parent_element(b.node) } else { Some(b.node) };
+                let el = if b.part == Part::Main { self.doc.flat_parent_element(b.node) } else { Some(b.node) };
                 let custom = el.and_then(|e| self.styles.pseudo_style(e, PseudoElement::Selection));
                 let dark = fill.luminance() > 0.6;
                 let (bg, fg) = match &custom {

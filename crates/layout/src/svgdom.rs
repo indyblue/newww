@@ -154,7 +154,7 @@ pub(crate) fn build(doc: &Document, styles: &StyleEngine, id: NodeId, s: &Rc<Com
         if svg.external.contains_key(&r) {
             continue;
         }
-        if let Some(n) = doc.get_element_by_id(&r).filter(|n| !doc.contains(id, *n)) {
+        if let Some(n) = doc.element_by_id_near(id, &r).filter(|n| !doc.contains(id, *n)) {
             let x = node(doc, styles, n, s, false, &mut refs, &mut keys);
             svg.external.insert(r, x);
         }

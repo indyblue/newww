@@ -56,7 +56,7 @@ impl LayoutEngine {
 
     /// Geometry of an `<svg>` element or one inside it, if it is rendered.
     pub fn svg_box(&self, doc: &Document, styles: &StyleEngine, node: NodeId) -> Option<SvgBox> {
-        let id = doc.ancestors_or_self(node).find_map(|n| self.tree.by_node.get(&n))?;
+        let id = doc.flat_ancestors(node).find_map(|n| self.tree.by_node.get(&n))?;
         if self.tree[*id].kind != Kind::Replaced(Replaced::Svg) {
             return None;
         }
@@ -129,7 +129,7 @@ impl LayoutEngine {
         let node = if doc.element(b.node).is_some() {
             b.node
         } else {
-            doc.parent_element(self.tree[id].node).or(doc.document_element())?
+            doc.flat_parent_element(self.tree[id].node).or(doc.document_element())?
         };
         if let Some(main) = self.tree.by_node.get(&node) {
             bx = *main;
@@ -211,7 +211,7 @@ impl LayoutEngine {
         if b.style.layout.position == PositionKind::Fixed || Some(node) == doc.body() || Some(node) == doc.document_element() {
             return None;
         }
-        let mut p = doc.parent_element(node);
+        let mut p = doc.flat_parent_element(node);
         while let Some(e) = p {
             if Some(e) == doc.body() {
                 return p;
@@ -223,7 +223,7 @@ impl LayoutEngine {
                     return p;
                 }
             }
-            p = doc.parent_element(e);
+            p = doc.flat_parent_element(e);
         }
         None
     }
@@ -294,7 +294,7 @@ impl LayoutEngine {
         let mut at = Some(node);
         let root = doc.document_element();
         while let Some(n) = at {
-            at = doc.parent_element(n);
+            at = doc.flat_parent_element(n);
             let is_root = Some(n) == root;
             let Some(id) = (if is_root { Some(BoxId::ROOT) } else { self.tree.by_node.get(&n).copied() }) else { continue };
             let b = &self.tree[id];
@@ -387,7 +387,7 @@ impl LayoutEngine {
     pub fn position_at(&self, doc: &Document, styles: &StyleEngine, x: f32, y: f32, within: Option<NodeId>) -> Option<Position> {
         let hit = self.hit_test(doc, styles, x, y);
         if let Some(p) = hit.as_ref().and_then(|h| h.text)
-            && within.is_none_or(|w| doc.contains(w, p.0) || w == p.0)
+            && within.is_none_or(|w| doc.composed_ancestors(p.0).any(|n| n == w))
         {
             return Some(p);
         }
@@ -402,7 +402,7 @@ impl LayoutEngine {
             if within.is_some() {
                 break;
             }
-            root = doc.parent_element(r);
+            root = doc.flat_parent_element(r);
         }
         None
     }
