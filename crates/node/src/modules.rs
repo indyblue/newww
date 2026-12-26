@@ -417,12 +417,13 @@ pub fn format(ctx: &mut Context, path: &str, src: &[u8]) -> JsResult<Format> {
     Ok(match pkg.as_ref().and_then(|p| p.ty.as_deref()) {
         Some("module") => Format::Esm,
         Some("commonjs") => Format::CommonJs,
-        _ if looks_like_esm(src) && ctx.parse_only(src, true).is_ok() => match compile(ctx, src, path) {
-            Ok(_) => Format::CommonJs,
-            Err(_) => Format::Esm,
-        },
+        _ if only_esm(ctx, src, path) => Format::Esm,
         _ => Format::CommonJs,
     })
+}
+/// Whether source is an ES module, but not CommonJS.
+pub fn only_esm(ctx: &mut Context, src: &[u8], name: &str) -> bool {
+    looks_like_esm(src) && ctx.parse_only(src, true).is_ok() && compile(ctx, src, name).is_err()
 }
 /// Cheap test that is only wrong in saying yes too often.
 fn looks_like_esm(src: &[u8]) -> bool {

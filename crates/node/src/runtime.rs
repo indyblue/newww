@@ -139,9 +139,12 @@ pub(crate) fn require_here(ctx: &mut Context) -> JsResult<Value> {
     ctx.call(&create, &Value::Undefined, &[here.to_string_lossy().into_owned().into()])
 }
 
-/// Evaluates code as `node -e` does: a script with `require`.
+/// Evaluates code as `node -e` does: a script with `require`, or a module.
 pub fn eval(ctx: &mut Context, code: &str) {
     enter(ctx, |ctx| {
+        if crate::modules::only_esm(ctx, code.as_bytes(), "[eval]") {
+            return ctx.eval_module(code.as_bytes(), "[eval]").map(Value::from);
+        }
         let r = require_here(ctx)?;
         let g = ctx.global();
         ctx.def(&g, "require", r, HIDDEN);

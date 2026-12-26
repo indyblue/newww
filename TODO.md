@@ -89,6 +89,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Elements panel (`DOM` and `CSS` domains), highlighting and picking elements, screenshots and screencast
 - [x] Network panel (requests, bodies, WebSocket messages), event listeners, local and session storage
 - [x] Type checking (`newww check`)
+- [x] Node's own tests: a runner, and pass rates per module in the README
 - [ ] macOS and Windows testing
 
 ## Out of scope for the prototype

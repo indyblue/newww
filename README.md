@@ -78,15 +78,25 @@ Main process and windows run on separate threads and talk through structured clo
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
 - `Intl` formats like `en-US`.
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
-- Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage and no `mock.module`, and contexts of `node:vm` (about 0.25 MB each) are freed only at the end. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
+- Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
 
 ## Conformance
 
 test262: 45,369 of 45,375 tests pass. 5,300 tests of `Intl`, `Temporal` and unfinished proposals are skipped.
 
+Node's own tests for the modules below: 1,466 of 2,483 pass (59%). 57 are skipped, and those of V8, of Node's insides and of unplanned modules are left out. A file with one failing check counts as failed, and the tests are those of Node's main branch, newer than the version 22 that we follow.
+
+| `assert` 3/13 | `buffer` 50/65 | `child_process` 80/104 | `crypto` 30/215 | `events` 31/37 | `fs` 285/360 |
+|---|---|---|---|---|---|
+| `http` 265/417 | `https` 37/70 | `net` 119/160 | `path` 8/17 | `process` 63/112 | `querystring` 3/5 |
+| `readline` 9/16 | `stream` 175/236 | `string_decoder` 3/4 | `timers` 43/48 | `tls` 73/238 | `url` 31/39 |
+| `util` 11/22 | `vm` 51/73 | `worker_threads` 68/128 | `zlib` 28/104 |  |  |
+
 ```sh
-scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS
+scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS, the tests of Node
 cargo run --release -p nw-test262 -- built-ins/Promise
+cargo build --release -p nw-node --examples         # Node's tests need bwrap
+target/release/examples/node_tests -v fs http
 ```
 
 ## `unsafe`

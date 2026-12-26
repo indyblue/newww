@@ -870,6 +870,8 @@ declare module 'newww' {
     writeBookmark(title: string, url: string): void;
     /** Several forms of the same thing. What pastes it takes the one it likes best. */
     write(data: { text?: string; html?: string; rtf?: string; image?: NativeImage; bookmark?: string }): void;
+    /** Text of a format, by its MIME type. */
+    read(format: string): string;
     /** MIME types. */
     availableFormats(): string[];
     has(format: string): boolean;
