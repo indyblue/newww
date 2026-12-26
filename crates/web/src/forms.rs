@@ -492,7 +492,10 @@ fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<Nod
         let base = url.split(['?', '#']).next().unwrap_or("").to_owned();
         url = format!("{base}?{body}");
     }
-    s.hooks.navigate(&crate::Navigation { url, target: setting("target"), post_body: post.then_some(body) });
+    if s.hooks.outer.as_ref().is_some_and(|o| !o.allows("allow-forms")) {
+        return;
+    }
+    s.navigate(&crate::Navigation { url, target: setting("target"), post_body: post.then_some(body) });
 }
 
 // ---------------------------------------------------------------------------------------------

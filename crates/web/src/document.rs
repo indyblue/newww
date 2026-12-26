@@ -201,6 +201,10 @@ fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     for a in args {
         html.push_str(&string(ctx, a)?);
     }
+    if h.s.hooks.outer.is_some() && h.id == h.s.doc().root() && (h.s.loading.is_loaded() || h.s.loading.written.borrow().is_some()) {
+        crate::frame::write(&h.s, &html);
+        return Ok(U);
+    }
     // While loading, text goes where the running script is; the parser is already done.
     let current = h.s.loading.current_script.get().filter(|&c| h.s.doc().is_connected(c));
     let place = match current {
@@ -494,8 +498,18 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("hasFocus", 0, |ctx, this, _| Ok(this_document(ctx, this)?.s.view.focused.get().into())),
             ("write", 0, write),
             ("writeln", 0, write),
-            ("open", 0, |_, this, _| Ok(this.clone())),
-            ("close", 0, |_, _, _| Ok(U)),
+            ("open", 0, |ctx, this, _| {
+                let s = this_document(ctx, this)?.s.clone();
+                if s.hooks.outer.is_some() && s.loading.is_loaded() {
+                    crate::frame::write(&s, "");
+                }
+                Ok(this.clone())
+            }),
+            ("close", 0, |ctx, this, _| {
+                let s = this_document(ctx, this)?.s.clone();
+                crate::frame::close(ctx, &s);
+                Ok(U)
+            }),
             ("execCommand", 1, exec_command),
             ("queryCommandSupported", 1, |ctx, _, args| {
                 let cmd = command_arg(ctx, args)?;

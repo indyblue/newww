@@ -4,7 +4,6 @@ use crate::bind::*;
 use crate::page::Event;
 use crate::shared::*;
 use nw_js::{ALL, Args, Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
-use nw_node::event_loop::EventLoop;
 use nw_node::{builtin, events};
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
@@ -41,14 +40,24 @@ fn open(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let [url, target, features] = text;
     let s = shared(ctx);
     let url = if url.is_empty() { "about:blank".to_owned() } else { s.resolve_url(&url) };
-    s.hooks.emit(Event::Open { url, target, features });
-    Ok(Value::Null)
+    let inside = s.frame_window(ctx, None, &target);
+    match inside {
+        Some(_) => s.navigate(&crate::Navigation { url, target, post_body: None }),
+        None => s.hooks.emit(Event::Open { url, target, features }),
+    }
+    Ok(inside.unwrap_or(Value::Null))
 }
 
 /// `postMessage(message, targetOrigin, transfer)` or `postMessage(message, { targetOrigin, transfer })`,
-/// from the window to itself.
-fn post_message(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
-    let origin = shared(ctx).location.url.borrow().origin();
+/// from the window to itself or between frames.
+pub fn post_message(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let to = match this.as_object().and_then(|o| o.host::<crate::frame::RemoteWindow>()) {
+        Some(w) => w.0.upgrade(),
+        None => Some(shared(ctx)),
+    };
+    let Some(to) = to else { return Ok(U) };
+    // The realm is that of the function by now, but the context is still that of the caller.
+    let from = ctx.home().data::<Shared>().unwrap_or_else(|| to.clone());
     let (target, transfer) = match args.at(1) {
         Value::Object(o) => (ctx.get(o, "targetOrigin")?, args.at(1)),
         v => (v.clone(), args.at(2)),
@@ -57,17 +66,19 @@ fn post_message(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let message = Cell::new(Some(nw_node::clone::serialize(ctx, args.at(0), &transfer)?));
     if !target.is_undefined() {
         let target = string(ctx, &target)?;
-        let same = matches!(target.as_str(), "*" | "/") || target.trim_end_matches('/') == origin || target.starts_with("file:") && origin == "null";
-        if !same {
+        let origin = if target == "/" { &from.origin } else { target.trim_end_matches('/') };
+        if target != "*" && origin != to.origin && !(target.starts_with("file:") && to.origin == "null" && to.site.starts_with("file:")) {
             return Ok(U);
         }
     }
-    EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
+    let event_loop = to.resources.event_loop.clone();
+    event_loop.add_timer(Duration::ZERO, false, move |ctx| {
         let Some(message) = message.take() else { return Ok(()) };
         let window = ctx.global();
         let (data, ports) = message.deserialize(ctx)?;
         let ports = ctx.new_array(ports);
-        let fields = [("data", data), ("ports", ports.into()), ("origin", js_str(&origin)), ("source", (&window).into())];
+        let source = crate::frame::window_of(ctx, &to, &from);
+        let fields = [("data", data), ("ports", ports.into()), ("origin", js_str(&from.origin)), ("source", source)];
         events::fire(ctx, &window, "MessageEvent", "message", events::EventInit::default(), &fields);
         Ok(())
     });
@@ -82,12 +93,22 @@ impl Host for Named {
     }
 }
 impl Exotic for Named {
-    fn get_own(&self, _: &mut Context, _: &Object, key: &PropKey) -> JsResult<Option<Prop>> {
-        let (Some(s), PropKey::Atom(a)) = (self.0.upgrade(), key) else { return Ok(None) };
+    fn get_own(&self, ctx: &mut Context, _: &Object, key: &PropKey) -> JsResult<Option<Prop>> {
+        let Some(s) = self.0.upgrade() else { return Ok(None) };
+        let a = match key {
+            PropKey::Index(i) => return Ok(s.frame_window(ctx, Some(*i as usize), "").map(|w| Prop::data(w, nw_js::HIDDEN))),
+            PropKey::Atom(a) => a,
+        };
         if !a.is_string() {
             return Ok(None);
         }
-        let found = s.doc().get_element_by_id(&a.as_str().to_string());
+        let name = a.as_str().to_string();
+        if !s.frames.borrow().is_empty()
+            && let Some(w) = s.frame_window(ctx, None, &name)
+        {
+            return Ok(Some(Prop::data(w, nw_js::HIDDEN)));
+        }
+        let found = s.doc().get_element_by_id(&name);
         Ok(found.map(|id| Prop::data(s.wrap(id), nw_js::HIDDEN)))
     }
 }
@@ -101,6 +122,7 @@ fn number(name: &str, s: &Shared) -> f64 {
         "devicePixelRatio" => m.scale as f64,
         "screenX" | "screenLeft" => at.0,
         "screenY" | "screenTop" => at.1,
+        "length" => s.frames.borrow().len() as f64,
         "scrollX" | "pageXOffset" => s.page_scroll().0 as f64,
         "scrollY" | "pageYOffset" => s.page_scroll().1 as f64,
         "width" | "availWidth" => screen.0,
@@ -242,12 +264,11 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
         ("name", js_str("")),
         ("status", js_str("")),
         ("closed", false.into()),
-        ("length", 0.into()),
         ("opener", Value::Null),
         ("frameElement", Value::Null),
         ("isSecureContext", true.into()),
         ("crossOriginIsolated", false.into()),
-        ("origin", js_str(&s.location.url.borrow().origin())),
+        ("origin", js_str(&s.origin)),
     ] {
         ctx.def(&g, name, v, ALL);
     }
@@ -255,10 +276,11 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
         ctx,
         &g,
         &[
-            "innerWidth", "innerHeight", "outerWidth", "outerHeight", "devicePixelRatio", "screenX", "screenY", "screenLeft", "screenTop", "scrollX",
+            "length", "innerWidth", "innerHeight", "outerWidth", "outerHeight", "devicePixelRatio", "screenX", "screenY", "screenLeft", "screenTop", "scrollX",
             "scrollY", "pageXOffset", "pageYOffset",
         ],
     );
+    crate::frame::setup(ctx, s);
     let screen = class(ctx, "Screen", None, 0, illegal);
     let o = ctx.new_object_with_proto(Some(screen.1.clone()));
     numbers(ctx, &screen.1, &["width", "height", "availWidth", "availHeight", "availLeft", "availTop"]);

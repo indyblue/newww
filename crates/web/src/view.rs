@@ -68,6 +68,10 @@ pub trait Layout {
     fn hit_test(&self, _doc: &Document, _styles: &StyleEngine, _x: f32, _y: f32) -> Option<Hit> {
         None
     }
+    /// Whether there is no layout at all.
+    fn is_none(&self) -> bool {
+        true
+    }
     fn has_box(&self, _node: NodeId) -> bool {
         false
     }

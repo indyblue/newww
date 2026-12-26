@@ -208,7 +208,7 @@ impl Shared {
         let mut nodes = Vec::with_capacity(args.len());
         for a in args {
             nodes.push(match node_of(a) {
-                Some(h) => h.id,
+                Some(h) => own_node(ctx, h),
                 None => {
                     let text = string(ctx, a)?;
                     self.doc_mut().create_text(&text)

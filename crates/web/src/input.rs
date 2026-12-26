@@ -145,6 +145,9 @@ impl Shared {
 
     /// Moves focus with all its events: `change`, `blur`, `focusout`, `focus`, `focusin`.
     pub fn set_focus(self: &Rc<Self>, ctx: &mut Context, target: Option<NodeId>, visible: bool) {
+        if target.is_some() && self.hooks.outer.is_some() {
+            self.hooks.wants_focus.set(true);
+        }
         let old = self.doc().focused();
         if old == target {
             return;
@@ -221,10 +224,17 @@ impl Shared {
     pub fn move_focus(self: &Rc<Self>, ctx: &mut Context, back: bool) {
         self.update_layout();
         let order = self.tab_order();
+        let current = self.doc().focused().and_then(|f| order.iter().position(|&n| n == f));
+        // From the end of a frame on to what follows it.
+        let edge = if back { Some(0) } else { order.len().checked_sub(1) };
+        if self.hooks.outer.is_some() && (order.is_empty() || current.is_some() && current == edge) {
+            self.set_focus(ctx, None, false);
+            self.hooks.tab_out.set(Some(back));
+            return;
+        }
         if order.is_empty() {
             return;
         }
-        let current = self.doc().focused().and_then(|f| order.iter().position(|&n| n == f));
         let next = match current {
             Some(i) if back => (i + order.len() - 1) % order.len(),
             Some(i) => (i + 1) % order.len(),
@@ -240,6 +250,9 @@ impl Shared {
                 self.selection_changed(ctx, Some(id));
             }
             self.scroll_to_node(id, crate::view::Align::Nearest, None);
+            if let Some(f) = self.frame_of(id) {
+                f.enter.set(Some(back));
+            }
         }
     }
 }
@@ -636,16 +649,17 @@ fn scrollbar(s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButto
 
 /// Scroll wheel input; positive deltas scroll down and right.
 #[allow(clippy::too_many_arguments)]
-pub fn wheel(ctx: &mut Context, s: &Rc<Shared>, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers, hit: Option<NodeId>) {
+pub fn wheel(ctx: &mut Context, s: &Rc<Shared>, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers, hit: Option<NodeId>) -> bool {
     s.input.pos.set((x, y));
     s.input.modifiers.set(modifiers);
-    let Some(id) = mouse_target(s, hit).or_else(|| s.doc().document_element()) else { return };
+    let Some(id) = mouse_target(s, hit).or_else(|| s.doc().document_element()) else { return false };
     let mut f = mouse_fields(ctx, s, 0, 0);
     f.extend([("deltaX", dx.into()), ("deltaY", dy.into())]);
-    if fire(ctx, &s.wrap(id), "WheelEvent", "wheel", COMPOSED, &f) && s.doc().get(id).is_some() {
-        let (dx, dy) = if modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
-        s.scroll_chain(id, dx as f32, dy as f32);
+    if !fire(ctx, &s.wrap(id), "WheelEvent", "wheel", COMPOSED, &f) {
+        return true;
     }
+    let (dx, dy) = if modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
+    s.doc().get(id).is_some() && s.scroll_chain(id, dx as f32, dy as f32)
 }
 
 // ---------------------------------------------------------------------------------------------

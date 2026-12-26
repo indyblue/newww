@@ -917,7 +917,17 @@ impl<'a> Painter<'a> {
                 svg.draw(&mut self.list, content, &base, self.fonts);
                 return;
             }
-            Replaced::Frame => return,
+            Replaced::Frame => {
+                if let Some(inner) = self.res.frame(b.node) {
+                    self.state(g.inner);
+                    self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(content)));
+                    self.list.push(Cmd::PushTransform(gfx::Affine::translate(content.x, content.y)));
+                    self.list.append((*inner).clone());
+                    self.list.push(Cmd::PopTransform);
+                    self.list.push(Cmd::PopClip);
+                }
+                return;
+            }
         };
         let Some(p) = picture else {
             if let Replaced::Image(u) = r

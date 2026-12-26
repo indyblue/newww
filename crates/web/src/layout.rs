@@ -169,6 +169,9 @@ impl nw_layout::Resources for Resources {
         let source = self.page.get()?.upgrade()?.image_source(doc, id)?;
         self.image(&source.url).map(|p| p.with_density(source.density))
     }
+    fn frame(&self, id: NodeId) -> Option<Rc<DisplayList>> {
+        self.page.get()?.upgrade()?.frame_list(id)
+    }
     fn node_image(&self, id: NodeId) -> Option<Arc<Image>> {
         let context = self.page.get()?.upgrade()?.context_2d(id)?;
         context.host::<crate::canvas::Context2d>().map(|c| c.image())
@@ -264,6 +267,9 @@ impl Layout for PageLayout {
     }
     fn scroll_range(&self, doc: &Document, node: NodeId) -> (f32, f32) {
         self.engine.scroll_range(doc, node)
+    }
+    fn is_none(&self) -> bool {
+        false
     }
     fn used(&self, node: NodeId) -> Option<Used> {
         let u = self.engine.used(node)?;
