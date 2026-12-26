@@ -23,6 +23,11 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/geometry.js"),
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
+    (
+        "indexeddb",
+        include_str!("js/indexeddb.js"),
+        "indexedDB IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList",
+    ),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
     ("platform", include_str!("js/platform.js"), "ViewTransition PermissionStatus TextTrack TextTrackList TimeRanges"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
@@ -57,6 +62,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
         "bitmap" => methods(ctx, &native, crate::canvas::BITMAP),
         "fonts" => methods(ctx, &native, crate::fonts::NATIVE),
         "format" => methods(ctx, &native, crate::rich::NATIVE),
+        "indexeddb" => methods(ctx, &native, crate::indexeddb::NATIVE),
         "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
         _ => {}
     }

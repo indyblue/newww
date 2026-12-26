@@ -982,3 +982,34 @@ fn frames() {
     settle(&mut page);
     assert_eq!(page.title(), "next");
 }
+
+#[test]
+fn databases_are_kept() {
+    let dir = std::env::temp_dir().join(format!("nw-idb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |script: &str| {
+        let mut page = Page::new(Options { storage: Some(dir.join("localStorage.json")), ..Default::default() });
+        page.load_html(&format!("<script>const say = t => document.title = t;{script}</script>"), "http://localhost/x");
+        wait_for(&mut page, "document.title !== ''");
+        string(&mut page, "document.title")
+    };
+    let made = "const r = indexedDB.open('a/b', 3);
+        r.onupgradeneeded = () => { const s = r.result.createObjectStore('s', { keyPath: ['x', 'y'] }); s.createIndex('z', 'z'); s.put({ x: 1, y: 2, z: 'é中' }); };
+        r.onsuccess = () => {
+            const tx = r.result.transaction('s', 'readwrite'), s = tx.objectStore('s');
+            s.put({ x: 1, y: 3, z: 'q' }); s.put({ x: 1, y: 4, z: 'q' }); s.delete([1, 3]);
+            tx.oncomplete = () => say('saved');
+        };";
+    assert_eq!(run(made), "saved");
+    let file = dir.join("IndexedDB/http-localhost/a%2Fb.db");
+    let whole = std::fs::read(&file).unwrap();
+    let read = "indexedDB.databases().then(l => {
+        const r = indexedDB.open(l[0].name);
+        r.onsuccess = () => r.result.transaction('s').objectStore('s').index('z').getAll().onsuccess = e => say(l[0].version + JSON.stringify(e.target.result));
+    });";
+    assert_eq!(run(read), r#"3[{"x":1,"y":4,"z":"q"},{"x":1,"y":2,"z":"é中"}]"#);
+    // Half a transaction at the end did not happen.
+    std::fs::write(&file, &whole[..whole.len() - 3]).unwrap();
+    assert_eq!(run(read), r#"3[{"x":1,"y":2,"z":"é中"}]"#);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

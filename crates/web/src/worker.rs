@@ -33,6 +33,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         Some(s) => s.hooks.user_agent.clone(),
         None => ctx.data::<Agent>().map(|a| a.0.clone()).unwrap_or_default(),
     };
+    let databases = ctx.data::<crate::indexeddb::Place>().and_then(|p| p.0.clone());
     let g = ctx.global();
     let navigator = ctx.get(&g, "navigator")?;
     let language = opt(ctx, &navigator, "language")?;
@@ -43,6 +44,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         web_api::install(ctx);
         nw_node::events::install_global(ctx);
         ctx.set_data(Rc::new(Agent(agent.clone())));
+        ctx.set_data(Rc::new(crate::indexeddb::Place(databases.clone())));
         let to = page.clone();
         web_api::set_console_hook(ctx, move |_, level, text| console(&to, level, text.to_owned()));
         EventLoop::of(ctx).set_uncaught_hook(move |ctx, e, kind, promise| {

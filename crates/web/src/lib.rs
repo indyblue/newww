@@ -20,6 +20,7 @@ mod forms;
 mod frame;
 mod html;
 mod images;
+mod indexeddb;
 mod input;
 mod landing;
 mod layout;

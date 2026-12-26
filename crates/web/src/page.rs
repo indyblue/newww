@@ -139,6 +139,7 @@ pub struct Embedder {
     /// `sessionStorage` by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
     storage: Option<PathBuf>,
+    frame_preload: Option<Preload>,
     /// The page around, if this one is in a frame.
     pub outer: Option<Outer>,
     /// The document of the page.
@@ -168,6 +169,7 @@ impl Embedder {
             session: Session::default(),
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
+            frame_preload: options.frame_preload.clone(),
             outer: outer.map(|o| o.0),
             shown: RefCell::default(),
             reached: Cell::default(),
@@ -208,6 +210,8 @@ pub struct Options {
     pub user_agent: String,
     /// Runs in every new page after the globals exist and before its scripts.
     pub preload: Option<Preload>,
+    /// The same for the pages of frames.
+    pub frame_preload: Option<Preload>,
     /// Answers questions of debuggers about the page.
     pub inspect: bool,
 }
@@ -222,6 +226,7 @@ impl Default for Options {
             storage: None,
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
             preload: None,
+            frame_preload: None,
             inspect: false,
         }
     }
@@ -280,6 +285,15 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
         None => p.clone(),
     });
+    let databases = (!site.starts_with("opaque:")).then(|| {
+        let name = if origin == "null" { "file".to_owned() } else { origin.replace("://", "-").replace(':', "-") };
+        match &options.storage {
+            Some(p) => p.with_file_name("IndexedDB").join(name).to_string_lossy().into_owned(),
+            // Only for this page and its frames.
+            None => format!("{:p} {name}", Rc::as_ptr(&hooks.session_storage)),
+        }
+    });
+    ctx.set_data(Rc::new(crate::indexeddb::Place(databases)));
     let session_storage = hooks.session_storage.borrow_mut().entry(if site.starts_with("opaque:") { site.clone() } else { origin.clone() }).or_default().clone();
     let setup = Setup {
         hooks: hooks.clone(),
@@ -327,7 +341,8 @@ impl Page {
             media,
             storage: s.hooks.storage.clone(),
             user_agent: s.hooks.user_agent.clone(),
-            preload: None,
+            preload: s.hooks.frame_preload.clone(),
+            frame_preload: s.hooks.frame_preload.clone(),
             inspect: false,
         };
         let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
@@ -515,6 +530,7 @@ impl Page {
         s.leave_entry(&mut self.ctx);
         s.local_storage.save(&mut self.ctx);
         drop((s.frames.take(), s.closing.take(), s.retired.take()));
+        crate::indexeddb::leave(&mut self.ctx);
         self.routing = Routing::default();
         s.dispose();
     }
