@@ -1,6 +1,5 @@
 'use strict';
 // CommonJS: the `Module` class and `require`. Resolution itself is in Rust.
-const process = require('process');
 const m = native('modules');
 const path = require('path');
 const { codedError, invalidArgValue, checkString } = require('internal/errors');
@@ -169,5 +168,5 @@ Module.createRequire = (filename) => {
   module.paths = Module._nodeModulePaths(module.path);
   return makeRequire(module);
 };
-Module.runMain = (main = process.argv[1]) => Module._load(path.resolve(main), null, true);
+Module.runMain = (main = require('process').argv[1]) => Module._load(path.resolve(main), null, true);
 module.exports = Module;
