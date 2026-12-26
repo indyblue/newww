@@ -1,4 +1,5 @@
-//! `globalShortcut`. On X11 the keys work anywhere; elsewhere only while the app has the focus.
+//! What reaches beyond our windows: `globalShortcut` and the pointer. On X11 shortcuts work
+//! anywhere; elsewhere only while the app has the focus.
 
 use crate::main_process::MainHandle;
 use crate::ui::{Accelerator, parse_accelerator};
@@ -47,6 +48,15 @@ impl Shortcuts {
             x.release(name);
         }
     }
+}
+
+/// Where the pointer is on the screen, in physical pixels. Only X11 tells.
+pub fn pointer() -> Option<(f64, f64)> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return x11::pointer();
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -132,6 +142,12 @@ mod x11 {
                 g.name != name
             });
         }
+    }
+
+    pub fn pointer() -> Option<(f64, f64)> {
+        let (x, screen) = x11rb::connect(None).ok()?;
+        let at = x.query_pointer(x.setup().roots.get(screen)?.root).ok()?.reply().ok()?;
+        Some((at.root_x.into(), at.root_y.into()))
     }
 
     fn keysym(key: &str) -> Option<u32> {

@@ -30,6 +30,11 @@ pub trait Host {
     fn center(&self) {}
     fn resizable(&self, _on: bool) {}
     fn on_top(&self, _on: bool) {}
+    /// Asks for the user's attention.
+    fn flash(&self, _on: bool) {}
+    /// Whether the pointer hits the window or what is behind it.
+    fn hittable(&self, _on: bool) {}
+    fn icon(&self, _file: &str) {}
     fn cursor(&self, _name: &str) {}
     fn is_maximized(&self) -> bool {
         false
@@ -284,6 +289,9 @@ impl Window {
                 self.resizable = flag;
                 self.host.resizable(flag);
             }
+            "flash" => self.host.flash(flag),
+            "hittable" => self.host.hittable(flag),
+            "icon" => self.host.icon(&text),
             "on-top" => self.host.on_top(flag),
             "title" => self.host.title(&text),
             "background" => self.page.set_background(color(&text)),
@@ -441,7 +449,7 @@ impl Window {
         if alone && !down && k.key == "Alt" && self.bar_auto_hide {
             self.op("menu-shown", Data::List(vec![(!self.bar_shown).into(), true.into()]), None);
         }
-        if down && let Some(name) = crate::shortcuts::find(k.modifiers, &k.key) {
+        if down && let Some(name) = crate::global::find(k.modifiers, &k.key) {
             return self.main.emit(0, "shortcut", vec![name.into()]);
         }
         if self.before_input {
@@ -732,6 +740,15 @@ fn color(s: &str) -> Color {
     }
 }
 
+/// Position and size in CSS px.
+pub struct Screen {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+}
+
 /// All windows of the program.
 pub struct Windows {
     handle: UiHandle,
@@ -757,12 +774,14 @@ impl Windows {
             headless: true,
         }
     }
-    /// The backend is up; screen size in CSS px.
-    pub fn ready(&mut self, width: f64, height: f64, scale: f64, dark: bool) {
-        (self.scale, self.dark) = (scale as f32, dark);
+    /// The backend is up, with these screens; the main one comes first.
+    pub fn ready(&mut self, screens: &[Screen], dark: bool) {
+        (self.scale, self.dark) = (screens.first().map_or(1.0, |s| s.scale as f32), dark);
         self.main.emit(0, "theme", vec![dark.into()]);
-        let screen = map([("width", width.into()), ("height", height.into()), ("scaleFactor", scale.into())]);
-        self.main.emit(0, "ready", vec![screen]);
+        let list = screens.iter().map(|s| {
+            map([("x", s.x.into()), ("y", s.y.into()), ("width", s.width.into()), ("height", s.height.into()), ("scaleFactor", s.scale.into())])
+        });
+        self.main.emit(0, "ready", vec![Data::List(list.collect())]);
     }
     pub fn desktop(&mut self) {
         self.headless = false;

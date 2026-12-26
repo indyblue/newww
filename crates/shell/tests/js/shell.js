@@ -1,5 +1,5 @@
 // The shell's own features, each as one test. Run by tests/js.rs.
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut, shell } = require('electron');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const assert = require('assert');
@@ -174,6 +174,16 @@ const tests = {
     press('K', 'control', 'shift');
     assert.deepStrictEqual(await win.js('keys'), ['y', 'x', 'K']);
     assert.strictEqual(seen.length, 2);
+  },
+  async 'trash'() {
+    process.env.XDG_DATA_HOME = path.join(dir, 'share');
+    for (const text of ['one', 'two']) await shell.trashItem(write('old ä.txt', text));
+    const trash = path.join(dir, 'share/Trash');
+    assert.strictEqual(fs.readFileSync(path.join(trash, 'files/old ä.2.txt'), 'utf8'), 'two');
+    assert.match(fs.readFileSync(path.join(trash, 'info/old ä.txt.trashinfo'), 'utf8'), /^\[Trash Info\]\nPath=\/.*old%20%C3%A4\.txt\nDeletionDate=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\n$/);
+    assert.ok(!fs.existsSync(path.join(dir, 'old ä.txt')));
+    await assert.rejects(shell.trashItem(path.join(dir, 'none')), /ENOENT/);
+    assert.deepStrictEqual(fs.readdirSync(path.join(trash, 'info')).length, 2);
   },
   async 'pictures'() {
     const win = await open('<style>html { background: #f00 }</style>');

@@ -37,6 +37,9 @@ declare module 'newww' {
     /** False if the app runs already: quit then. That run gets `second-instance`. */
     requestSingleInstanceLock(additionalData?: any): boolean;
     releaseSingleInstanceLock(): void;
+    /** Does something only in packaged apps. */
+    setLoginItemSettings(settings: { openAtLogin?: boolean; args?: string[] }): void;
+    getLoginItemSettings(): { openAtLogin: boolean };
     setAboutPanelOptions(options: { applicationName?: string; applicationVersion?: string; copyright?: string; credits?: string }): void;
     showAboutPanel(): void;
     on(event: 'second-instance', listener: (event: object, argv: string[], workingDirectory: string, additionalData: any) => void): this;
@@ -133,6 +136,9 @@ declare module 'newww' {
     center(): void;
     setResizable(on: boolean): void;
     setAlwaysOnTop(on: boolean): void;
+    setIcon(image: string | NativeImage): void;
+    flashFrame(on: boolean): void;
+    setIgnoreMouseEvents(ignore: boolean): void;
     setBackgroundColor(color: string): void;
     setMenu(menu: Menu | null): void;
     removeMenu(): void;
@@ -359,6 +365,7 @@ declare module 'newww' {
     /** Resolves to an error message, or an empty string. */
     openPath(path: string): Promise<string>;
     showItemInFolder(path: string): void;
+    trashItem(path: string): Promise<void>;
     beep(): void;
   };
   export interface NotificationOptions {
@@ -404,7 +411,14 @@ declare module 'newww' {
     size: { width: number; height: number };
     workAreaSize: { width: number; height: number };
   }
-  export const screen: EventEmitter & { getPrimaryDisplay(): Display; getAllDisplays(): Display[] };
+  export const screen: EventEmitter & {
+    getPrimaryDisplay(): Display;
+    getAllDisplays(): Display[];
+    getDisplayNearestPoint(point: { x: number; y: number }): Display;
+    getDisplayMatching(rect: Rectangle): Display;
+    /** The top left corner where the system does not tell, as on Wayland. */
+    getCursorScreenPoint(): { x: number; y: number };
+  };
   export const nativeTheme: EventEmitter & {
     readonly shouldUseDarkColors: boolean;
     themeSource: 'system' | 'light' | 'dark';
