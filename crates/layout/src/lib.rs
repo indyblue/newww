@@ -182,11 +182,14 @@ impl LayoutEngine {
     pub fn update(&mut self, doc: &mut Document, styles: &mut StyleEngine, res: &dyn Resources, media: &MediaContext) {
         for round in 0..4 {
             styles.update(doc, media);
-            self.sync_faces(styles, res);
+            if self.sync_faces(styles, res) {
+                // Units like `ch` depend on the fonts.
+                styles.set_font_metrics(self.metrics());
+                styles.update(doc, media);
+            }
             self.layout(doc, styles, res, (media.width, media.height), media.scale);
             // Text has told by now which fonts it needs.
             if round < 3 && self.load_fonts(res) {
-                // Units like `ch` depend on the fonts.
                 styles.set_font_metrics(self.metrics());
                 continue;
             }
@@ -234,12 +237,13 @@ impl LayoutEngine {
         }
     }
 
-    /// Announces the `@font-face` rules of the page to the text system.
-    fn sync_faces(&mut self, styles: &StyleEngine, res: &dyn Resources) {
+    /// Announces the `@font-face` rules of the page to the text system. Returns whether there are
+    /// new fonts already.
+    fn sync_faces(&mut self, styles: &StyleEngine, res: &dyn Resources) -> bool {
         use nw_dom::stylesheet::FontSource;
         let rules = styles.font_faces();
         if rules.len() == self.faces.len() && rules.iter().zip(&self.faces).all(|(a, b)| Rc::ptr_eq(a, &b.rule) || *a == b.rule) {
-            return;
+            return false;
         }
         let mut old = std::mem::take(&mut self.faces);
         for r in rules {
@@ -257,7 +261,7 @@ impl LayoutEngine {
         old.iter().for_each(|f| self.fonts.remove(f.id));
         self.fonts.arrange(&self.faces.iter().map(|f| f.id).collect::<Vec<_>>());
         self.invalidate();
-        self.load_fonts(res);
+        self.load_fonts(res)
     }
 
     /// Gets the fonts that text needs. Returns whether there are new ones, which takes another layout.

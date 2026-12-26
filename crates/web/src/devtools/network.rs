@@ -1,5 +1,6 @@
 //! The Network panel: notes requests as they happen and tells the client a little later.
 
+use super::frames::documents;
 use super::{Answer, Devtools, text};
 use crate::loader::Remote;
 use crate::shared::*;
@@ -10,6 +11,7 @@ use nw_node::http_client::{Headers, header};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 /// Contents kept for the client; the oldest go first.
@@ -19,7 +21,6 @@ const MAX_KEPT: usize = 64 << 20;
 #[derive(Default)]
 pub struct Network {
     on: Cell<bool>,
-    count: Cell<u64>,
     events: RefCell<Vec<(String, Json)>>,
     kept: RefCell<VecDeque<(String, Vec<u8>)>>,
     /// The page itself, until there is a context for it
@@ -55,9 +56,21 @@ impl Network {
     fn event(&self, method: &str, params: Json) {
         self.events.borrow_mut().push((format!("Network.{method}"), params));
     }
+    /// Unique among all pages and frames
     fn fresh_id(&self) -> String {
-        self.count.set(self.count.get() + 1);
-        format!("request.{}", self.count.get())
+        static COUNT: AtomicU64 = AtomicU64::new(1);
+        format!("request.{}", COUNT.fetch_add(1, Ordering::Relaxed))
+    }
+    /// That of a frame listens if the one of the page around does.
+    pub fn like(&self, outer: &Network) {
+        self.on.set(outer.on.get());
+    }
+    /// Notes the request for the page itself. Clients know it by a given id.
+    pub fn document_shown(&self, id: Option<String>) {
+        let Some((mut r, a)) = self.document.take() else { return };
+        r.id = id.unwrap_or(r.id);
+        self.sent(&r);
+        self.answered(&r, &a);
     }
     /// None if nobody wants to know.
     pub fn begin(&self, url: &str, kind: &'static str) -> Option<Request> {
@@ -115,10 +128,12 @@ impl Network {
     /// `params` lack what is the same for all requests of a script.
     pub fn script_tells(&self, ctx: &mut Context, method: &str, mut params: Json) {
         params["timestamp"] = now().into();
-        if matches!(method, "requestWillBeSent" | "webSocketCreated")
-            && let Some(c) = Client::of(ctx)
-        {
-            params["initiator"] = json!({ "type": "script", "stack": c.stack(ctx) });
+        if matches!(method, "requestWillBeSent" | "webSocketCreated") {
+            params["initiator"] = match Client::of(ctx) {
+                Some(c) => json!({ "type": "script", "stack": c.stack(ctx) }),
+                // In a frame
+                None => json!({ "type": "script" }),
+            };
         }
         self.event(method, params);
     }
@@ -132,18 +147,21 @@ impl Network {
 impl Devtools {
     pub fn network(&self, s: &Rc<Shared>, name: &str, p: &Json) -> Option<Answer> {
         let n = s.hooks.network.get()?;
+        let all = documents(s);
+        let networks = || all.iter().filter_map(|d| d.0.hooks.network.get());
+        let kept = |id: &str| networks().map(|n| n.kept(id)).reduce(|a, b| a.or(b)).unwrap_or_else(|| n.kept(id));
         Some(match name {
             "enable" => {
-                n.on.set(true);
+                networks().for_each(|n| n.on.set(true));
                 Ok(json!({}))
             }
             "disable" => {
-                self.stop_network(s);
+                all.iter().for_each(|(s, d)| d.stop_network(s));
                 Ok(json!({}))
             }
-            "getResponseBody" => text(p, "requestId").and_then(|id| n.kept(id)),
+            "getResponseBody" => text(p, "requestId").and_then(kept),
             "getRequestPostData" => {
-                let body = text(p, "requestId").and_then(|id| n.kept(&format!("{id} sent")));
+                let body = text(p, "requestId").and_then(|id| kept(&format!("{id} sent")));
                 body.map(|b| json!({ "postData": b["body"], "base64Encoded": b["base64Encoded"] }))
             }
             // For source maps. The front end reads remote ones itself after an error.
@@ -192,19 +210,15 @@ impl Devtools {
         let Some(n) = s.hooks.network.get() else { return };
         // Of the old page, which can no longer be told apart.
         n.events.take();
-        if let Some((mut r, a)) = n.document.take() {
-            // This is how clients know which one is the page.
-            r.id = c.context().to_string();
-            n.sent(&r);
-            n.answered(&r, &a);
-        }
+        // This is how clients know which one is the page.
+        n.document_shown(Some(self.loader_id(c)));
         self.flush_network(s, c);
     }
     pub fn flush_network(&self, s: &Rc<Shared>, c: &Client) {
         let Some(n) = s.hooks.network.get() else { return };
         for (method, mut p) in n.events.take() {
-            p["loaderId"] = c.context().to_string().into();
-            p["frameId"] = c.frame().into();
+            p["loaderId"] = self.loader_id(c).into();
+            p["frameId"] = self.frame_id(s, c).into();
             if method == "Network.requestWillBeSent" {
                 p["documentURL"] = s.location.href().into();
                 if p["initiator"]["type"] == "parser" {

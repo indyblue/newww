@@ -69,7 +69,7 @@ impl Frame {
         around.hooks.request_frame();
     }
     /// The document it shows.
-    fn shared(&self) -> Option<Rc<Shared>> {
+    pub fn shared(&self) -> Option<Rc<Shared>> {
         self.hooks.shown.borrow().upgrade()
     }
 }
@@ -366,6 +366,9 @@ pub struct Routing {
 }
 
 impl Page {
+    pub(crate) fn inspect_frames(&self) {
+        self.frames().iter().for_each(|f| f.page.borrow_mut().inspect());
+    }
     fn frames(&self) -> Vec<Rc<Frame>> {
         self.shared().frames.borrow().clone()
     }

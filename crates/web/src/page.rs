@@ -366,7 +366,7 @@ impl Page {
             user_agent: s.hooks.user_agent(),
             preload: s.hooks.frame_preload.clone(),
             frame_preload: s.hooks.frame_preload.clone(),
-            inspect: false,
+            inspect: s.devtools.get().is_some(),
         };
         let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
         let mut page = Page::with(ctx.sibling(), options, hooks);
@@ -427,6 +427,7 @@ impl Page {
         if self.s.devtools.get().is_none() {
             crate::devtools::install(&mut self.ctx, &self.s);
         }
+        self.inspect_frames();
     }
     /// For requests from now on, and scripts of the next page.
     pub fn set_user_agent(&mut self, s: &str) {
@@ -725,10 +726,10 @@ impl Page {
         if let Some((x, y)) = drag {
             s.paint_drag(&mut list, (x as f32, y as f32));
         }
+        drop(doc);
         if let Some(d) = s.devtools.get() {
             d.draw(&s, &mut list);
         }
-        drop(doc);
         Some(self.painted.replace(Painted { list: Rc::new(list), from }))
     }
     /// Even while the caret is shown, odd while it is not.
