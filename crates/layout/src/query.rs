@@ -236,7 +236,7 @@ impl LayoutEngine {
             let view = if is_root {
                 Rect { x: 0.0, y: 0.0, w: self.viewport.0, h: self.viewport.1 }
             } else {
-                self.view_rect(&s, g.own, inset(Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h }, &b.d.border))
+                self.view_rect(&s, g.own, inset(Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h }, &if control { b.d.border.plus(&b.d.padding) } else { b.d.border }))
             };
             let axis = |a: f32, z: f32, v0: f32, v1: f32| match align {
                 Some(k) => (a - v0) * (1.0 - k) + (z - v1) * k,
@@ -246,7 +246,8 @@ impl LayoutEngine {
             };
             let nearest = |a: f32, z: f32, v0: f32, v1: f32| if a < v0 { a - v0 } else if z > v1 { (z - v1).min(a - v0) } else { 0.0 };
             let (dx, dy) = (nearest(rect.x, rect.right(), view.x, view.right()), axis(rect.y, rect.bottom(), view.y, view.bottom()));
-            let (mx, my) = ((b.d.scroll_w - view.w).max(0.0), (b.d.scroll_h - view.h).max(0.0));
+            let pad = if control { (b.d.padding.w(), b.d.padding.h()) } else { (0.0, 0.0) };
+            let (mx, my) = ((b.d.scroll_w - view.w - pad.0).max(0.0), (b.d.scroll_h - view.h - pad.1).max(0.0));
             let (nx, ny) = ((g.scroll.0 + dx).clamp(0.0, mx), (g.scroll.1 + dy).clamp(0.0, my));
             if (nx, ny) != g.scroll {
                 out.push((n, nx, ny));

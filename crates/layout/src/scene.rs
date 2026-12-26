@@ -39,6 +39,8 @@ pub(crate) struct Geo {
     pub listed: bool,
     /// There are floats somewhere inside.
     pub floats: bool,
+    /// Scrollbars are painted after a listed box, see `Scene::late_bars`.
+    pub late_bars: bool,
     /// The box whose `background-clip: text` shows through this text.
     pub text_bg: Option<BoxId>,
 }
@@ -49,6 +51,8 @@ pub(crate) struct Scene {
     /// Per stacking context: (z-index, box), in painting order.
     pub lists: rustc_hash::FxHashMap<BoxId, Vec<(i32, BoxId)>>,
     pub top_layer: Vec<BoxId>,
+    /// Scroll containers whose scrollbars go on top of this box, the last of the listed ones they contain.
+    pub late_bars: rustc_hash::FxHashMap<BoxId, Vec<BoxId>>,
 }
 
 /// Current scroll offset of a box, clamped to what its content allows.
@@ -88,6 +92,7 @@ impl Scene {
             props: vec![Prop { parent: 0, kind: PropKind::Root, bounds: view }],
             lists: Default::default(),
             top_layer: Vec::new(),
+            late_bars: Default::default(),
         };
         if t.boxes.is_empty() {
             return s;
@@ -181,8 +186,18 @@ impl Scene {
                 stack.push((c, sc, scroller));
             }
         }
-        for l in s.lists.values_mut() {
+        for (&sc, l) in s.lists.iter_mut() {
             l.sort_by_key(|e| e.0);
+            // From the top down, so that the first box seen inside a scroll container is the last one painted.
+            for &(_, id) in l.iter().rev().take_while(|e| e.0 >= 0) {
+                let mut c = t[id].container;
+                while c != sc && c != BoxId::ROOT {
+                    if t[c].scrolls() && !std::mem::replace(&mut s.geo[c.ix()].late_bars, true) {
+                        s.late_bars.entry(id).or_default().push(c);
+                    }
+                    c = t[c].container;
+                }
+            }
         }
         s
     }
