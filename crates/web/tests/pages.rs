@@ -505,6 +505,36 @@ fn canvas_on_the_page() {
     assert_eq!((canvas.data[5 * 100 + 5], canvas.data[15 * 100 + 15]), (white, red));
 }
 
+/// Two frames of one pixel, red and blue, 50 ms each.
+#[test]
+fn animated_gif() {
+    let frame = |lzw| [&[0x21, 0xF9, 4, 0, 5, 0, 0, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0][..], &[2, 2, lzw, 1, 0]].concat();
+    let gif = [b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\xff!\xff\x0bNETSCAPE2.0\x03\x01\0\0\0", &frame(0x44)[..], &frame(0x4C), b";"].concat();
+    let url: String = gif.iter().map(|b| format!("%{b:02x}")).collect();
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 50.0, height: 50.0, ..Default::default() }, ..Default::default() });
+    page.load_html(&format!("<body style='margin:0'><img id=i style='display:block' width=20 height=20 src='data:image/gif,{url}'>"), "file:///");
+    let mut canvas = nw_gfx::Canvas::new(50, 50);
+    let mut seen = Vec::new();
+    let end = Instant::now() + Duration::from_secs(5);
+    while seen.len() < 5 && Instant::now() < end {
+        let next = page.turn();
+        if page.wants_frame() {
+            page.frame(&mut canvas, false);
+            let px = canvas.data[5 * 50 + 5];
+            if seen.last() != Some(&px) {
+                seen.push(px);
+            }
+        } else {
+            std::thread::sleep(next.map_or(Duration::from_millis(5), |n| n - Instant::now().min(n)).min(Duration::from_millis(20)));
+        }
+    }
+    assert_eq!(seen[1..], [seen[1], seen[2], seen[1], seen[2]], "white, red, blue, red, blue");
+    // Out of sight it costs nothing.
+    page.eval("i.style.display = 'none'").ok().unwrap();
+    page.frame(&mut canvas, false);
+    assert_eq!(page.turn(), None);
+}
+
 /// One canvas pixel per device pixel, as charts do it.
 #[test]
 fn canvas_at_device_scale() {

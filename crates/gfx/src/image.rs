@@ -165,10 +165,12 @@ pub fn decode(bytes: &[u8]) -> Result<Image, String> {
     }
 }
 
-/// Decodes every frame. Still images give a single frame.
+/// Decodes the frames, as many as fit into a quarter of a gigabyte. Still images give a single one.
 pub fn decode_frames(bytes: &[u8]) -> Result<Frames, String> {
+    let fitting = |w: u32, h: u32| ((1 << 26) / (w as usize * h as usize).max(1)).max(1);
     if bytes.starts_with(b"GIF8") {
-        return decode_gif(bytes, usize::MAX);
+        let size = |i: usize| bytes.get(i..i + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as u32);
+        return decode_gif(bytes, fitting(size(6), size(8)));
     }
     if bytes.starts_with(b"RIFF") {
         let mut d = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(err)?;
@@ -180,7 +182,7 @@ pub fn decode_frames(bytes: &[u8]) -> Result<Frames, String> {
                 image_webp::LoopCount::Times(n) => n.get() as u32,
             };
             let mut buf = vec![0; d.output_buffer_size().ok_or("too large")?];
-            for _ in 0..d.num_frames() {
+            for _ in 0..(d.num_frames() as usize).min(fitting(w, h)) {
                 let ms = d.read_frame(&mut buf).map_err(err)?;
                 frames.push((Arc::new(from_channels(w, h, &buf, d.has_alpha())), ms));
             }
