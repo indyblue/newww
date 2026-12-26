@@ -51,6 +51,35 @@ test('exports and imports maps', async () => {
   assert.throws(() => here('m/in.js'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
   assert.strictEqual(here('m/package.json').version, '1.0.0');
 });
+test('ES modules and CommonJS in one file', async () => {
+  write({
+    // The syntax decides, whatever package.json says.
+    'typed/package.json': '{"type":"module"}', 'typed/cjs.js': 'const { sep } = require("path"); module.exports = { sep, strict: !this }',
+    'plain/package.json': '{"type":"commonjs"}', 'plain/esm.js': 'export const a = 1',
+    'both.js': 'import { sep } from "path"; const { join } = require("path"); export const all = [sep, join("a", "b"), __filename, __dirname, require("./leaf.cjs"), typeof module.exports]',
+    'leaf.cjs': 'module.exports = "c"',
+    'late.js': 'const fs = require("fs"); await 1; globalThis.late = typeof fs.readFileSync',
+    'mixed.js': 'import { sep } from "path"; exports.sep = sep; exports.url = import.meta.url; exports.f = () => 5',
+    'ring.js': 'import seen from "./back.js"; exports.seen = seen', 'back.js': 'import ring from "./ring.js"; export default typeof ring',
+    'whole.js': 'import "path"; module.exports = class Whole {}',
+    'user.mjs': 'import mixed, { f } from "./mixed.js"; import Whole from "./whole.js"; export default [mixed.sep, f(), Whole.name]',
+    'own.mjs': 'import { createRequire } from "module"; const require = createRequire(import.meta.url), module = 1; export default [typeof require("fs").readFileSync, module]',
+  });
+  assert.deepStrictEqual(here('./typed/cjs'), { sep: '/', strict: false });
+  assert.strictEqual(here('./plain/esm').a, 1);
+  assert.deepStrictEqual(here('./both').all, ['/', 'a/b', path.resolve('both.js'), process.cwd(), 'c', 'object']);
+  await import(path.resolve('late.js'));
+  assert.strictEqual(late, 'function');
+  const mixed = here('./mixed');
+  assert.deepStrictEqual([mixed.sep, here('./ring').seen, mixed.url], ['/', 'object', require('url').pathToFileURL(path.resolve('mixed.js')).href]);
+  assert.strictEqual(here('./whole').name, 'Whole');
+  assert.deepStrictEqual((await import(path.resolve('user.mjs'))).default, ['/', 5, 'Whole']);
+  assert.strictEqual((await import(path.resolve('mixed.js'))).default, mixed);
+  assert.deepStrictEqual(here('./own.mjs').default, ['function', 1]);
+  // As the main file.
+  write({ 'run.js': '#!/usr/bin/env newww\nimport "path"; if (require.main === module) console.log("main", import.meta.url.endsWith("/run.js")); module.exports = 1' });
+  assert.strictEqual(require('child_process').execFileSync(process.execPath, ['run.js'], { encoding: 'utf8' }), 'main true\n');
+});
 test('CommonJS from ES modules and back', async () => {
   write({
     'cjs.js': 'exports.named = 1; exports.default = 2; module.exports.fn = () => 3',

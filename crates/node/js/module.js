@@ -63,7 +63,7 @@ const mocks = new Map();
 Module._mock = (specifier, from, create) => {
   const name = strip(m.resolve(specifier, from, true));
   if (mocks.has(name)) throw codedError(Error, 'ERR_INVALID_STATE', `Invalid state: Cannot mock '${specifier}'. The module is already mocked.`);
-  mocks.set(name, create(/\.[cm]?[jt]sx?$/.test(name) && m.isEsm(name, m.readFile(name))));
+  mocks.set(name, create(/\.[cm]?[jt]sx?$/.test(name) && m.format(name, m.readFile(name)) !== 'commonjs'));
   m.setMocks((name) => mocks.get(strip(name))?.resolve(), (id) => mocks.values().find((x) => id.startsWith(x.id)).import());
   return () => mocks.delete(name);
 };
@@ -122,11 +122,26 @@ const pageScope = {
     cwd: () => '/', nextTick: (f, ...args) => queueMicrotask(() => f(...args)),
   },
 };
-/** Runs a script whose globals of Node, and those of what it requires, stay out of the page. */
-Module._loadPrivate = (filename) => {
+function privateRoot(filename) {
   const root = new Module(filename);
   root[kScope] = require('newww/node-globals');
-  return Module._load(filename, root, false);
+  return root;
+}
+/** Runs a script whose globals of Node, and those of what it requires, stay out of the page. */
+Module._loadPrivate = (filename) => Module._load(filename, privateRoot(filename), false);
+/** What an ES module sees of CommonJS. */
+Module._scope = (filename, isPrivate, isMain) => {
+  let module = Module._cache[filename] ?? (mainModule?.filename === filename ? mainModule : undefined);
+  if (!module) {
+    module = new Module(filename, isPrivate ? privateRoot(filename) : undefined);
+    module.filename = filename;
+    module.paths = Module._nodeModulePaths(module.path);
+    if (isMain) {
+      module.id = '.';
+      mainModule = module;
+    }
+  }
+  return { require: makeRequire(module), module, exports: module.exports, __filename: filename, __dirname: module.path };
 };
 Module.prototype._compile = function (content, filename) {
   const scope = this[kScope] ?? ('process' in globalThis ? undefined : pageScope);
@@ -138,8 +153,10 @@ Module._extensions = {
   '.js'(module, filename) {
     if (LOADER_FILE.test(filename)) { module.exports = require('internal/addons').loader(module); return; }
     const src = m.readFile(filename);
-    if (m.isEsm(filename, src)) module.exports = m.importSync(filename, !!module[kScope]);
-    else module._compile(src, filename);
+    const format = m.format(filename, src, !!module[kScope]);
+    if (format === 'commonjs') return module._compile(src, filename);
+    const names = m.importSync(filename, !!module[kScope], format === 'mixed');
+    if (format === 'module') module.exports = names;
   },
   '.json'(module, filename) {
     try { module.exports = JSON.parse(m.readFile(filename)); } catch (e) { e.message = `${filename}: ${e.message}`; throw e; }
@@ -149,7 +166,7 @@ Module._extensions = {
 const LOADER_FILE = /[\\/]node_modules[\\/](bindings|node-gyp-build(-optional-packages)?)[\\/]/;
 // An ES module that default-exports for CommonJS users says so with this export.
 const importSync = m.importSync;
-m.importSync = (f, preload) => { const ns = importSync(f, preload); return Object.hasOwn(ns, 'module.exports') ? ns['module.exports'] : ns; };
+m.importSync = (...args) => { const ns = importSync(...args); return Object.hasOwn(ns, 'module.exports') ? ns['module.exports'] : ns; };
 
 function makeRequire(module) {
   const require = (id) => module.require(id);

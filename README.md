@@ -36,6 +36,7 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents` (fi
 - `newww types` writes `newww.d.ts` for editors.
 - `newww check [folder]` checks types with the TypeScript 7 of the project (`newww add -D typescript @types/node`). It knows the types of `newww` by itself and uses the `tsconfig.json`. Without one it checks the main script, what that loads, and all `.ts` and `.tsx` files. It exits like `tsc`, and passes on further options for it.
 - `newww package <app>` makes a folder that runs on machines without newww.
+- `import` and `require` mix freely in the main process and in preload scripts, as in Bun: ES modules also have `require`, `module`, `exports`, `__filename` and `__dirname`, and the syntax of a file decides what it is, not `"type"` in `package.json`. Only `.mjs` and `.cjs` are taken by their word. A file with both `export` and `module.exports` exports the former.
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
 - `node:sqlite` is there in builds with `--features sqlite`, which need a C compiler.

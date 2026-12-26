@@ -42,9 +42,9 @@ impl Context {
         self.run_program(code, Box::new([]))
     }
     /// Checks syntax without running anything.
-    pub fn parse_only(&mut self, src: &[u8], is_module: bool) -> JsResult<()> {
+    pub fn parse_only(&mut self, src: &[u8], is_module: bool) -> JsResult<Program> {
         let kind = if is_module { ProgramKind::Module } else { ProgramKind::Script };
-        self.parse(src, "<parse>", kind).map(|_| ())
+        self.parse(src, "<parse>", kind)
     }
     fn run_program(&mut self, code: FunctionCode, cells: Box<[CellRef]>) -> JsResult<Value> {
         self.source_compiled(&code.source);

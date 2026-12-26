@@ -298,7 +298,7 @@ impl Test<'_> {
             && phase == "parse"
         {
             return match ctx.parse_only(src, module) {
-                Ok(()) => Err(format!("expected {want} while parsing")),
+                Ok(_) => Err(format!("expected {want} while parsing")),
                 Err(e) => self.expect(ctx, want, &e),
             };
         }

@@ -34,17 +34,20 @@ const tests = {
     assert.strictEqual(await win.js('v.textContent'), process.versions.node + '61/');
     assert.deepStrictEqual(await win.js('seen'), ['undefined', 'undefined', 'undefined']);
     await assert.rejects(win.js(`import('fs')`), /nodeIntegration/);
+    await assert.rejects(win.js(`document.head.append(Object.assign(document.createElement('script'), { type: 'importmap', text: '{"imports":{"mapped":"node:fs"}}' })); import('mapped')`), /nodeIntegration/);
   },
   async 'preload scripts as modules'() {
     write('part.mjs', `export const late = async () => [process.type, typeof Buffer.from, typeof (await import('electron')).ipcRenderer].join();`);
+    write('mixed.js', `import 'node:path'; module.exports = [typeof process.pid, __dirname].join();`);
     const preload = write('preload.mjs', `
       import { contextBridge } from 'electron';
       import { late } from './part.mjs';
-      contextBridge.exposeInMainWorld('process', { late, dir: import.meta.dirname });`);
+      contextBridge.exposeInMainWorld('process', { late, dir: import.meta.dirname, mixed: require('./mixed') });`);
     const win = await open('<script>const seen = [typeof require, typeof Buffer, typeof global]</script>', { webPreferences: { preload } });
     assert.deepStrictEqual(await win.js('seen'), ['undefined', 'undefined', 'undefined']);
     assert.strictEqual(await win.js('process.late()'), 'renderer,function,object');
     assert.strictEqual(await win.js('process.dir'), dir);
+    assert.strictEqual(await win.js('process.mixed'), `number,${dir}`);
     // Also in a page from elsewhere, where relative addresses are its own.
     protocol.handle('far', () => new Response('<p>far', { headers: { 'content-type': 'text/html' } }));
     await win.loadURL('far://away/page');

@@ -22,6 +22,8 @@ pub enum Kind {
 pub enum Format {
     Esm,
     CommonJs,
+    /// Imports, but exports with `module.exports`.
+    Mixed,
     Json,
     Addon,
 }
@@ -405,8 +407,9 @@ pub fn resolve(ctx: &mut Context, spec: &str, parent: &str, kind: Kind) -> JsRes
     }
 }
 
-/// How to load a file, from its extension, the package's `type`, or the source itself.
-pub fn format(ctx: &mut Context, path: &str, src: &[u8]) -> JsResult<Format> {
+/// How to load a file. The syntax decides, as in Bun, unless the extension does. The `type` of the
+/// package is for what could be either, and not even then for what sets `module.exports`.
+pub fn format(ctx: &mut Context, path: &str, src: &[u8], preload: bool) -> JsResult<Format> {
     let p = Path::new(path);
     match p.extension().and_then(|e| e.to_str()) {
         Some("mjs" | "mts") => return Ok(Format::Esm),
@@ -416,30 +419,52 @@ pub fn format(ctx: &mut Context, path: &str, src: &[u8]) -> JsResult<Format> {
         _ => {}
     }
     let pkg = scope(ctx, p.parent().unwrap_or(Path::new("")))?;
-    Ok(match pkg.as_ref().and_then(|p| p.ty.as_deref()) {
-        Some("module") => Format::Esm,
-        Some("commonjs") => Format::CommonJs,
-        _ if only_esm(ctx, src, path) => Format::Esm,
-        _ => Format::CommonJs,
-    })
+    let is_module = pkg.is_some_and(|p| p.ty.as_deref() == Some("module"));
+    let may_set_exports = mentions(src, &["module.exports", "exports.", "exports["]) && !exports_early(src);
+    if is_module && !may_set_exports {
+        return Ok(Format::Esm);
+    }
+    if !(is_module || mentions(src, &["import", "export", "await"])) || is_commonjs(ctx, src, path) {
+        return Ok(Format::CommonJs);
+    }
+    let program = ctx.parse_only(&without_shebang(src), true).ok();
+    let Some(info) = program.as_ref().and_then(|p| p.module.as_ref()) else {
+        return Ok(if is_module { Format::Esm } else { Format::CommonJs });
+    };
+    let exports = !(info.local_exports.is_empty() && info.indirect_exports.is_empty() && info.star_exports.is_empty());
+    // Others import a mixed file after it ran, so it cannot wait. Pages have a loader of their own,
+    // but not their preload scripts.
+    let mixed = may_set_exports && !exports && !program.is_some_and(|p| p.has_top_level_await);
+    let in_page = !preload && modules(ctx).conditions.borrow().iter().any(|c| c == "browser");
+    Ok(if mixed && !in_page { Format::Mixed } else { Format::Esm })
 }
 /// Whether source is an ES module, but not CommonJS.
 pub fn only_esm(ctx: &mut Context, src: &[u8], name: &str) -> bool {
-    if !looks_like_esm(src) {
-        return false;
-    }
-    match compile(ctx, src, name) {
-        Ok(f) => {
-            *modules(ctx).checked.borrow_mut() = Some((name.into(), src.into(), f));
-            false
-        }
-        Err(_) => ctx.parse_only(src, true).is_ok(),
-    }
+    mentions(src, &["import", "export", "await"]) && !is_commonjs(ctx, src, name) && ctx.parse_only(src, true).is_ok()
 }
-/// Cheap test that is only wrong in saying yes too often.
-fn looks_like_esm(src: &[u8]) -> bool {
-    let has = |w: &[u8]| src.windows(w.len()).any(|x| x == w);
-    has(b"import") || has(b"export") || has(b"await")
+fn is_commonjs(ctx: &mut Context, src: &[u8], name: &str) -> bool {
+    let f = compile(ctx, src, name).ok();
+    let found = f.is_some();
+    *modules(ctx).checked.borrow_mut() = f.map(|f| (name.into(), src.into(), f));
+    found
+}
+/// Whether a word occurs anywhere, also in comments.
+fn mentions(src: &[u8], words: &[&str]) -> bool {
+    words.iter().any(|w| src.windows(w.len()).any(|x| x == w.as_bytes()))
+}
+/// Whether a line starts with `export`: saves parsing large files again.
+fn exports_early(src: &[u8]) -> bool {
+    src.split(|c| *c == b'\n').any(|l| l.starts_with(b"export ") || l.starts_with(b"export{"))
+}
+
+/// After the path of an ES module: the module with its CommonJS variables.
+const SCOPE: &str = "?commonjs-scope";
+/// After the path of a [`Format::Mixed`] file: the ES module in it, without `module.exports`.
+const MIXED: &str = "?commonjs";
+/// Makes the variables of CommonJS for an ES module.
+fn commonjs_scope(ctx: &mut Context, path: &str, preload: bool, is_main: bool) -> JsResult<Value> {
+    let create = builtin::require_member(ctx, "module", "_scope")?;
+    ctx.call(&create, &Value::Undefined, &[path.into(), preload.into(), is_main.into()])
 }
 
 /// Compiles CommonJS source to its wrapper function.
@@ -475,7 +500,11 @@ pub struct Loader {
 }
 impl ModuleLoader for Loader {
     fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String> {
-        let name = resolve(ctx, &specifier.to_string(), &referrer_path(referrer), Kind::Import)?;
+        let specifier = specifier.to_string();
+        if specifier.ends_with(SCOPE) {
+            return Ok(specifier);
+        }
+        let name = resolve(ctx, &specifier, &referrer_path(referrer), Kind::Import)?;
         let mocks = modules(ctx).mocks.borrow().clone();
         if let Some((resolve, _)) = mocks {
             let mock = ctx.call(&resolve, &Value::Undefined, &[name.as_str().into()])?;
@@ -499,6 +528,10 @@ impl ModuleLoader for Loader {
         if name.starts_with("data:") {
             return data_module(ctx, name);
         }
+        if let Some(path) = name.strip_suffix(SCOPE) {
+            let scope = commonjs_scope(ctx, path, self.preload, false)?;
+            return Ok(ModuleSource::Synthetic(named_exports(ctx, &scope)?));
+        }
         let path = name.split(['?', '#']).next().unwrap_or(name);
         let src = read_source(ctx, path)?;
         let ty = attributes.first().map(|a| a.1.to_string());
@@ -508,26 +541,34 @@ impl ModuleLoader for Loader {
         if ty.as_deref() == Some("text") {
             return Ok(ModuleSource::Text(src));
         }
-        match format(ctx, path, &src)? {
+        match format(ctx, path, &src, self.preload)? {
             Format::Esm => Ok(ModuleSource::Js(without_shebang(&src))),
+            Format::Mixed if name.ends_with(MIXED) => Ok(ModuleSource::Js(without_shebang(&src))),
             Format::Json => Ok(ModuleSource::Json(src)),
             // Runs the module now, so that its exports are known when linking.
-            Format::CommonJs | Format::Addon => {
+            Format::CommonJs | Format::Mixed | Format::Addon => {
                 let load = builtin::require_member(ctx, "module", if self.preload { "_loadPrivate" } else { "_loadFile" })?;
                 let exports = ctx.call(&load, &Value::Undefined, &[path.into()])?;
                 synthetic(ctx, exports)
             }
         }
     }
-    fn ambient_imports(&self, _name: &str) -> Option<(&str, &[&str])> {
-        self.preload.then_some(("newww/node-globals", &["process", "Buffer", "global"]))
+    fn ambient_imports(&self, name: &str, src: &[u8]) -> Vec<(String, &'static [&'static str])> {
+        let mut list: Vec<(String, &'static [&'static str])> = Vec::new();
+        if self.preload {
+            list.push(("newww/node-globals".into(), &["process", "Buffer", "global"]));
+        }
+        if Path::new(name).is_absolute() && mentions(src, &PARAMS) {
+            list.push((name.split(['?', '#']).next().unwrap_or(name).to_owned() + SCOPE, &PARAMS));
+        }
+        list
     }
     fn meta(&self, ctx: &mut Context, name: &str, meta: &Object) -> JsResult<()> {
         let path = name.split(['?', '#']).next().unwrap_or(name);
         if Path::new(path).is_absolute() {
             ctx.def(meta, "dirname", text(Path::new(path).parent().unwrap_or(Path::new("/"))), ALL);
             ctx.def(meta, "filename", path, ALL);
-            ctx.def(meta, "url", path_to_file_url(path) + &name[path.len()..], ALL);
+            ctx.def(meta, "url", path_to_file_url(path) + name[path.len()..].trim_end_matches(MIXED), ALL);
         } else {
             ctx.def(meta, "url", name, ALL);
         }
@@ -596,9 +637,12 @@ pub fn install(ctx: &mut Context) {
 ///
 /// In a page, another loader goes by URLs. The modules of a preload script are none of the
 /// page's: they have paths for names, by which that loader knows them.
-fn import_sync(ctx: &mut Context, path: &str, preload: bool) -> JsResult<Object> {
+fn import_sync(ctx: &mut Context, path: &str, preload: bool, mixed: bool) -> JsResult<Object> {
     use nw_js::promise::PromiseState;
-    let name = if preload { path.to_owned() } else { path_to_file_url(path) };
+    let mut name = if preload { path.to_owned() } else { path_to_file_url(path) };
+    if mixed {
+        name += MIXED;
+    }
     let p = ctx.import_module(&name, &name)?;
     // The outcome is reported here, so a rejection counts as handled.
     ctx.promise_then(&p, None, None);
@@ -624,8 +668,13 @@ pub fn run_main(ctx: &mut Context, file: &str) -> JsResult<()> {
         coded_error(ctx, "MODULE_NOT_FOUND", &format!("Cannot find module '{}'", text(&normalize(&cwd.join(file)))))
     })?;
     let src = read_source(ctx, &path)?;
-    if format(ctx, &path, &src)? == Format::Esm {
-        let p = ctx.import_module(&path, &path)?;
+    let format = format(ctx, &path, &src, false)?;
+    if matches!(format, Format::Esm | Format::Mixed) {
+        if mentions(&src, &PARAMS) {
+            commonjs_scope(ctx, &path, false, true)?;
+        }
+        let name = if format == Format::Mixed { path + MIXED } else { path };
+        let p = ctx.import_module(&name, &name)?;
         // Without a reaction, a failure would count as an unhandled rejection of `p`, which
         // is what we want: it is reported as uncaught.
         drop(p);
@@ -656,20 +705,25 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             }
             compile_scoped(ctx, &src, &name, &scope).map(Into::into)
         }),
-        // Whether a file is an ES module: (file, source)
-        ("isEsm", 2, |ctx, _, args| {
+        // What a script is: (file, source, for a preload script)
+        ("format", 3, |ctx, _, args| {
             let (path, src) = (string_arg(ctx, args.at(0))?, ctx.to_string(args.at(1))?.to_wtf8());
-            Ok((format(ctx, &path, &src)? == Format::Esm).into())
+            Ok(match format(ctx, &path, &src, args.at(2).truthy())? {
+                Format::Esm => "module",
+                Format::Mixed => "mixed",
+                _ => "commonjs",
+            }
+            .into())
         }),
         ("setMocks", 2, |ctx, _, args| {
             let hooks = (args.at(0).clone(), args.at(1).clone());
             *modules(ctx).mocks.borrow_mut() = Some(hooks);
             Ok(Value::Undefined)
         }),
-        ("importSync", 1, |ctx, _, args| {
+        // (file, for a preload script, mixed with CommonJS)
+        ("importSync", 3, |ctx, _, args| {
             let path = string_arg(ctx, args.at(0))?;
-            let preload = args.at(1).truthy();
-            import_sync(ctx, &path, preload).map(Into::into)
+            import_sync(ctx, &path, args.at(1).truthy(), args.at(2).truthy()).map(Into::into)
         }),
         ("isBuiltin", 1, |ctx, _, args| {
             let name = string_arg(ctx, args.at(0))?;

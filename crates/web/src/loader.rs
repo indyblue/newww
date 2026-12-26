@@ -895,6 +895,14 @@ fn is_asset(path: &str) -> bool {
     let ext = path.rsplit_once('.').map_or("", |p| p.1);
     matches!(ext, "css" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" | "ttf" | "woff" | "woff2")
 }
+/// Keeps Node's modules from pages without `require`.
+fn allowed(ctx: &mut Context, name: String, spec: &str) -> JsResult<String> {
+    let g = ctx.global();
+    if name.starts_with("node:") && !ctx.has_own(&g, "require")? {
+        return Err(ctx.type_error(&format!("Cannot import \"{spec}\": the page has no nodeIntegration")));
+    }
+    Ok(name)
+}
 impl Modules {
     fn page(&self, ctx: &mut Context) -> JsResult<Option<Rc<Shared>>> {
         match &self.page {
@@ -931,7 +939,7 @@ impl ModuleLoader for Modules {
             scoped.or_else(|| find(&map.imports))
         });
         if let Some(m) = mapped {
-            return Ok(m);
+            return allowed(ctx, m, &spec);
         }
         if let Some(u) = url.filter(|u| !u.starts_with("node:") && !in_package(referrer)) {
             return Ok(match file_url_to_path(&u).filter(|p| !Path::new(p).is_file()).and_then(|p| find_file(&p)) {
@@ -942,10 +950,7 @@ impl ModuleLoader for Modules {
         // npm packages work without a bundler: they are looked up in `node_modules`, as in Node.
         let from = if file_url_to_path(referrer).is_some() { referrer.to_owned() } else { here };
         let found = self.fallback.resolve(ctx, specifier, &from)?;
-        let g = ctx.global();
-        if found.starts_with("node:") && !ctx.has_own(&g, "require")? {
-            return Err(ctx.type_error(&format!("Cannot import \"{spec}\": the page has no nodeIntegration")));
-        }
+        let found = allowed(ctx, found, &spec)?;
         Ok(if found.starts_with('/') { path_to_file_url(&found) } else { found })
     }
     fn load(&self, ctx: &mut Context, name: &str, attributes: &[(JsStr, JsStr)]) -> JsResult<ModuleSource> {
@@ -1038,8 +1043,8 @@ impl ModuleLoader for Modules {
         ctx.def(meta, "resolve", resolve, nw_js::ALL);
         Ok(())
     }
-    fn ambient_imports(&self, name: &str) -> Option<(&str, &[&str])> {
-        PRELOAD.ambient_imports(name).filter(|_| Path::new(name).is_absolute())
+    fn ambient_imports(&self, name: &str, src: &[u8]) -> Vec<(String, &'static [&'static str])> {
+        if Path::new(name).is_absolute() { PRELOAD.ambient_imports(name, src) } else { Vec::new() }
     }
 }
 

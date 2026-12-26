@@ -282,7 +282,7 @@ impl Agent {
             ("Runtime", "compileScript") => {
                 let source = p["expression"].as_str().unwrap_or("");
                 Ok(Some(match ctx.parse_only(source.as_bytes(), false) {
-                    Ok(()) => json!({}),
+                    Ok(_) => json!({}),
                     Err(e) => json!({ "exceptionDetails": self.exception(ctx, &e, "Uncaught", &Style::default()) }),
                 }))
             }
