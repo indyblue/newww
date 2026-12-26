@@ -423,7 +423,7 @@ impl Window {
         };
         let code = e.get("keyCode").str().unwrap_or_default();
         let key = key_named(code);
-        let key = Key { code: code_for(&key), key, modifiers: m, ..Default::default() };
+        let key = Key { code: code_for(&key), key, modifiers: m, silent: true, ..Default::default() };
         match e.get("type").str().unwrap_or_default() {
             "mouseDown" => self.mouse(MouseKind::Down, x, y, button),
             "mouseUp" => self.mouse(MouseKind::Up, x, y, button),

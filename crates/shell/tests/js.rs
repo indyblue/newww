@@ -82,6 +82,11 @@ fn browser() {
     run("examples/browser/test.js", "examples/browser");
 }
 
+#[test]
+fn notebook() {
+    run("examples/notebook/test.js", "examples/notebook");
+}
+
 /// Needs `newww add` in the app's folder.
 #[test]
 fn monitor() {

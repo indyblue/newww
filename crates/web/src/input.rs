@@ -47,6 +47,8 @@ pub struct Key {
     pub code: String,
     pub modifiers: Modifiers,
     pub repeat: bool,
+    /// Types nothing by itself: `Page::text` follows, or nothing does.
+    pub silent: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -794,8 +796,11 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, down: bool, k: &Key) -> bool {
         return true;
     }
     let printable = k.key.chars().count() == 1;
-    let typing = !m.ctrl && !m.meta && !m.alt;
-    if (printable || k.key == "Enter") && (typing || m.ctrl && m.alt) {
+    let typing = !m.ctrl && !m.meta && !m.alt || m.ctrl && m.alt;
+    if k.silent && printable && typing && key_target(s).is_some_and(|(id, _)| types_into(s, id)) {
+        return false;
+    }
+    if (printable && !k.silent || k.key == "Enter") && typing {
         let code = if k.key == "Enter" { 13 } else { k.key.chars().next().unwrap() as u32 };
         let mut press = fields.clone();
         press.extend([("charCode", code.into()), ("keyCode", code.into())]);
@@ -805,6 +810,12 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, down: bool, k: &Key) -> bool {
         }
     }
     key_default(ctx, s, k)
+}
+
+/// Whether typed characters end up in this element.
+fn types_into(s: &Shared, id: NodeId) -> bool {
+    let doc = s.doc();
+    doc.element(id).is_some_and(is_text_control) || crate::editing::is_editable(&doc, id)
 }
 
 fn key_default(ctx: &mut Context, s: &Rc<Shared>, k: &Key) -> bool {
@@ -828,8 +839,7 @@ fn key_default(ctx: &mut Context, s: &Rc<Shared>, k: &Key) -> bool {
             let e = doc.element(id).unwrap();
             (e.local_name().to_string(), control_type(e))
         };
-        let text = s.doc().element(id).is_some_and(is_text_control);
-        if text || crate::editing::is_editable(&s.doc(), id) {
+        if types_into(s, id) {
             if crate::editing::key(ctx, s, id, k) {
                 return true;
             }

@@ -77,7 +77,7 @@ fn parse_key(text: &str) -> Key {
         (Some(_), None) => String::new(),
         _ => rest.to_owned(),
     };
-    Key { key: rest.to_owned(), code, modifiers: m, repeat: false }
+    Key { key: rest.to_owned(), code, modifiers: m, ..Default::default() }
 }
 
 fn perform(page: &mut Page, args: &[Value]) {
