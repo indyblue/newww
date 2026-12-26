@@ -57,8 +57,8 @@ fn value_of(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
 
 fn symbol_for(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     let key = ctx.to_string(args.at(0))?;
-    let s = ctx.symbol_registry.entry(key).or_insert_with_key(Atom::new_registered_symbol);
-    Ok(Value::Symbol(s.clone()))
+    let s = ctx.symbol_registry.borrow_mut().entry(key).or_insert_with_key(Atom::new_registered_symbol).clone();
+    Ok(Value::Symbol(s))
 }
 
 fn key_for(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {

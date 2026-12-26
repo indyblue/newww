@@ -230,6 +230,16 @@ impl EventLoop {
     pub fn set_waker(&self, f: impl Fn() + Send + Sync + 'static) {
         self.shared.lock().waker = Some(Arc::new(f));
     }
+    /// Wakes up whoever waits for another loop too, for loops that it takes turns with.
+    pub fn wake_with(&self, outer: LoopHandle) {
+        self.set_waker(move || {
+            let waker = outer.0.lock().waker.clone();
+            outer.0.wake.notify_one();
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
     /// Receives uncaught exceptions and unhandled rejections. Without a hook they go to stderr.
     pub fn set_uncaught_hook(&self, f: impl Fn(&mut Context, &Value, Uncaught, Option<&Object>) + 'static) {
         *self.on_uncaught.borrow_mut() = Some(Rc::new(f));
@@ -427,7 +437,8 @@ impl EventLoop {
             }
         }
     }
-    fn next_deadline(&self, ctx: &Context) -> Option<Instant> {
+    /// When [`turn`] has something to do again.
+    pub fn next_deadline(&self, ctx: &Context) -> Option<Instant> {
         if !self.immediates.borrow().is_empty() || !self.shared.lock().tasks.is_empty() {
             return Some(Instant::now());
         }
@@ -482,7 +493,8 @@ pub fn enter<R: Default>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> JsRe
 /// rejections. Does nothing inside [`enter`].
 pub fn checkpoint(ctx: &mut Context) {
     let l = EventLoop::of(ctx);
-    if l.is_calling() {
+    // In a function called from a sibling context, whoever called it goes first.
+    if l.is_calling() || ctx.is_running() {
         return;
     }
     l.depth.set(1);
