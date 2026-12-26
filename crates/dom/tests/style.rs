@@ -44,7 +44,7 @@ impl Page {
                 for &id in LonghandId::ALL {
                     assert_eq!(a.get(id), b.get(id), "{} of {n:?} in {html}", id.name());
                 }
-                assert_eq!(a.vars, b.vars);
+                assert_eq!(a.vars.entries(), b.vars.entries());
             }
         }
     }

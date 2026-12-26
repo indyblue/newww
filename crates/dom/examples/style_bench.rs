@@ -2,7 +2,13 @@
 //! `cargo run --release --example style_bench -- file.css...`
 
 use nw_dom::*;
-use std::time::Instant;
+use std::time::Duration;
+
+/// CPU time of this thread, which other processes do not disturb.
+fn cpu() -> Duration {
+    let stat = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    Duration::from_nanos(stat.split(' ').next().unwrap().parse().unwrap())
+}
 
 fn main() {
     let css: String = std::env::args().skip(1).map(|p| std::fs::read_to_string(&p).expect(&p)).collect();
@@ -26,31 +32,38 @@ fn main() {
         }
         html.push_str("</ul></div></section>");
     }
-    let t = Instant::now();
+    let t = cpu();
     let mut doc = Document::parse_html(&html);
-    println!("parse html      {:8.2?}  {} nodes", t.elapsed(), doc.node_count());
+    println!("parse html      {:8.2?}  {} nodes", (cpu() - t), doc.node_count());
     let mut engine = StyleEngine::new();
     let media = MediaContext::default();
-    let t = Instant::now();
+    let t = cpu();
     engine.update(&mut doc, &media);
-    println!("UA only         {:8.2?}", t.elapsed());
-    let t = Instant::now();
+    println!("UA only         {:8.2?}", (cpu() - t));
+    let t = cpu();
     let sheet = stylesheet::StyleSheet::parse(&css, stylesheet::Origin::Author);
-    println!("parse css       {:8.2?}  {} KB", t.elapsed(), css.len() / 1024);
+    println!("parse css       {:8.2?}  {} KB", (cpu() - t), css.len() / 1024);
     engine.add_sheet(sheet);
-    let t = Instant::now();
+    let t = cpu();
     let u = engine.update(&mut doc, &media);
-    println!("full restyle    {:8.2?}  {} changed", t.elapsed(), u.changed.len());
+    println!("full restyle    {:8.2?}  {} changed", (cpu() - t), u.changed.len());
     let body = doc.body().unwrap();
     let li = doc.get_elements_by_tag_name(body, "li")[250];
+    // For attaching a profiler.
+    while std::env::var_os("LOOP").is_some() {
+        let id = engine.add_sheet(Default::default());
+        engine.remove_sheet(id);
+        engine.update(&mut doc, &media);
+    }
     let mut time = |name: &str, doc: &mut Document, f: &mut dyn FnMut(&mut Document, usize)| {
-        let t = Instant::now();
-        let mut n = 0;
-        for i in 0..100 {
+        let t = cpu();
+        let (mut n, mut i) = (0, 0);
+        while i < 100 && (i < 4 || cpu() - t < Duration::from_millis(300)) {
             f(doc, i);
             n += engine.update(doc, &media).changed.len();
+            i += 1;
         }
-        println!("{name:15} {:8.2?}  {} changed", t.elapsed() / 100, n / 100);
+        println!("{name:15} {:8.2?}  {} changed", (cpu() - t) / i as u32, n / i);
     };
     time("idle", &mut doc, &mut |_, _| {});
     time("hover", &mut doc, &mut |d, i| d.set_hovered(Some(if i % 2 == 0 { li } else { body })));
