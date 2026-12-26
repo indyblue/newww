@@ -9,6 +9,7 @@ mod error;
 mod function;
 mod generator;
 mod global;
+mod intl;
 mod iterator;
 mod json;
 mod math;
@@ -19,9 +20,11 @@ mod regexp;
 mod string;
 mod symbol;
 mod typedarray;
+mod tz;
 mod weak;
 
 pub(crate) use iterator::array_iterator_next;
+pub(crate) use regexp::{RegExpStatics, new_regexp};
 pub(crate) use weak::run_finalizer;
 
 use crate::context::Context;
@@ -44,6 +47,7 @@ pub(crate) fn init(ctx: &mut Context) {
     date::init(ctx);
     regexp::init(ctx);
     json::init(ctx);
+    intl::init(ctx);
     collections::init(ctx);
     weak::init(ctx);
     typedarray::init(ctx);

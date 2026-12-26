@@ -576,6 +576,13 @@ impl StrBuilder {
             Flat::Utf16(u) => u[start..end].iter().for_each(|&c| self.push_unit(c)),
         }
     }
+    pub fn push_latin1(&mut self, b: &[u8]) {
+        if self.is_wide {
+            self.wide.extend(b.iter().map(|&c| c as u16));
+        } else {
+            self.latin.extend_from_slice(b);
+        }
+    }
     pub fn push_str(&mut self, s: &str) {
         if s.is_ascii() && !self.is_wide {
             self.latin.extend_from_slice(s.as_bytes());

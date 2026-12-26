@@ -142,6 +142,12 @@ pub enum I {
     PromiseResolve,
     RegExpExec,
     ObjectToString,
+    IntlNumberFormatP,
+    IntlDateTimeFormatP,
+    IntlCollatorP,
+    IntlPluralRulesP,
+    IntlRelativeTimeFormatP,
+    IntlListFormatP,
     Count,
 }
 
@@ -153,6 +159,8 @@ pub struct Realm {
     pub(crate) lexicals: RefCell<HashMap<Atom, (CellRef, bool)>>,
     pub(crate) modules: RefCell<HashMap<JsStr, Rc<Module>>>,
     pub(crate) fn_shapes: [Rc<Shape>; 2],
+    /// Last match, for `RegExp.$1` etc.
+    pub(crate) regexp_statics: RefCell<crate::builtins::RegExpStatics>,
     /// Embedder data for this realm.
     pub host: RefCell<Option<Rc<dyn Any>>>,
 }
@@ -274,6 +282,7 @@ impl Context {
             lexicals: RefCell::new(HashMap::new()),
             modules: RefCell::new(HashMap::new()),
             fn_shapes: [plain, ctor],
+            regexp_statics: RefCell::default(),
             host: RefCell::new(None),
         })
     }
