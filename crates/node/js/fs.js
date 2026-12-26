@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const n = native('fs');
 const {
   codedError, invalidArgType, invalidArgValue, outOfRange, checkBoolean, checkFunction, checkInteger, checkObject, checkOneOf, checkSignal, AbortError,

@@ -1,5 +1,6 @@
 'use strict';
 // What `node:test/reporters` exports. Each turns the events of a run into text.
+const process = require('process');
 const { inspect } = require('internal/inspect');
 const { Transform } = require('stream');
 

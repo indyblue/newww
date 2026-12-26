@@ -22,7 +22,10 @@ class Blob {
   static { bytesOf = (b) => b.#bytes; }
   constructor(parts = [], options = {}) {
     if (parts === null || typeof parts !== 'object' || typeof parts[Symbol.iterator] !== 'function') throw new TypeError('The "sources" argument must be a sequence');
-    this.#bytes = concat([...parts].map(toBytes));
+    const endings = options?.endings === undefined ? 'transparent' : String(options.endings);
+    if (endings !== 'transparent' && endings !== 'native') throw new TypeError(`'${endings}' is not a valid enum value of type EndingType.`);
+    const part = (p) => (endings === 'transparent' || typeof p !== 'string' ? toBytes(p) : toBytes(p.replace(/\r\n?/g, '\n')));
+    this.#bytes = concat([...parts].map(part));
     const type = options?.type === undefined ? '' : String(options.type);
     this.#type = /[^\x20-\x7e]/.test(type) ? '' : type.toLowerCase();
   }
@@ -123,7 +126,8 @@ function decodeForm(bytes, type) {
 const urls = native('blob_urls');
 function createObjectURL(blob) {
   if (!(blob instanceof Blob)) throw new TypeError('The argument must be a Blob');
-  const id = `blob:nodedata:${crypto.randomUUID()}`;
+  const { origin } = globalThis.location ?? {};
+  const id = `blob:${origin === undefined ? 'nodedata:' : origin + '/'}${crypto.randomUUID()}`;
   urls.add(id, bytesOf(blob), blob.type);
   return id;
 }

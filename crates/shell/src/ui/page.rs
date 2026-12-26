@@ -4,7 +4,7 @@ use crate::data::{Data, install_packing};
 use nw_gfx::{Canvas, Color, FontContext, IRect, Rect};
 use nw_js::{Args, Context, JsResult, JsStr, Object, Value};
 use nw_node::clone::{self, Message};
-use nw_node::event_loop::EventLoop;
+use nw_node::event_loop::{self, EventLoop, LoopHandle};
 use nw_web::{Composition, ConsoleLevel, DragKind, Event, FileRequest, Key, Modifiers, MouseButton, MouseKind};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
@@ -17,6 +17,8 @@ pub struct PageOptions {
     pub preloads: Vec<PathBuf>,
     /// `nodeIntegration`
     pub node: bool,
+    /// `webSecurity`
+    pub web_security: bool,
     /// Folder for `localStorage`.
     pub storage: Option<PathBuf>,
     pub background: Color,
@@ -41,7 +43,8 @@ pub enum PageEvent {
     Title(String),
     Console(&'static str, String),
     Navigate(String, Option<nw_web::Post>),
-    Open(String, String),
+    /// URL, name of the window, and what a form sends there.
+    Open(String, String, Option<nw_web::Post>),
     /// URL, suggested file name, and content and type if it is a blob.
     Download(String, String, Data),
     /// Channel, arguments, and the id of the call when an answer is expected.
@@ -183,8 +186,14 @@ impl Page {
             media: nw_dom::MediaContext { dark: o.dark, ..Default::default() },
             background: o.background,
             user_agent: crate::session::user_agent(),
+            web_security: o.web_security,
             storage: o.storage.map(|d| d.join("localStorage.json")),
             inspect: debug.get().is_some(),
+            worker_preload: Some(|ctx, owner| {
+                ctx.set_data(Rc::new(Owner(owner)));
+                install_requests(ctx);
+                nw_node::builtin::register_native(ctx, "page", frame_native);
+            }),
             frame_preload: Some(Rc::new(move |ctx: &mut Context| {
                 ctx.set_data(frame_bridge.clone());
                 install_requests(ctx);
@@ -467,7 +476,7 @@ impl Page {
                     let content = content.map_or(Data::Null, |(bytes, ty)| Data::List(vec![Data::Bytes(bytes.to_vec()), ty.into()]));
                     PageEvent::Download(url, filename, content)
                 }
-                Event::Open { url, target, .. } => PageEvent::Open(url, target),
+                Event::Open { url, target, post, .. } => PageEvent::Open(url, target, post),
                 Event::Close => PageEvent::Close,
                 Event::Print => PageEvent::Print,
                 Event::Cursor(c) => PageEvent::Cursor(c),
@@ -521,17 +530,51 @@ fn install_requests(ctx: &mut Context) {
     nw_node::builtin::register_module(ctx, "newww/page-request", include_str!("../../js/page_request.js"));
     ctx.set_data(Rc::new(nw_node::fetch::Policy("newww/page-request")));
 }
-/// What pages in frames get of [`native`].
+/// What pages in frames, and workers, get of [`native`].
 fn frame_native(ctx: &mut Context) -> JsResult<Object> {
     let o = ctx.new_object();
-    ctx.methods(&o, &[
-        ("requestHandlers", 0, crate::session::get_handlers),
-        ("ask", 2, |ctx, _, args| {
-            let ask = ctx.data::<Bridge>().and_then(|b| b.ask.borrow().clone());
-            ask.map_or(Ok(Value::Undefined), |f| ctx.call(&f.into(), &Value::Undefined, args))
-        }),
-    ]);
+    ctx.methods(&o, &[("requestHandlers", 0, crate::session::get_handlers), ("ask", 2, ask)]);
     Ok(o)
+}
+/// The loop of what started a worker.
+struct Owner(LoopHandle);
+/// Asks the handlers of `webRequest` through the window. Gives a promise.
+fn ask(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
+    let Some(owner) = ctx.data::<Owner>() else {
+        let ask = ctx.data::<Bridge>().and_then(|b| b.ask.borrow().clone());
+        return ask.map_or(Ok(Value::Undefined), |f| ctx.call(&f.into(), &Value::Undefined, args));
+    };
+    let question = Data::from_js(ctx, &ctx.new_array(args.to_vec()).into())?;
+    let promise = ctx.new_promise();
+    let (p, id) = (promise.clone(), Rc::new(Cell::new(0)));
+    let own = id.clone();
+    let answer = EventLoop::of(ctx).channel(move |ctx, answer: Data| {
+        EventLoop::of(ctx).close(own.get());
+        event_loop::enter(ctx, |ctx| {
+            let v = answer.into_js(ctx)?;
+            ctx.resolve_promise(&p, v);
+            Ok(())
+        });
+    });
+    id.set(answer.id());
+    owner.0.post(move |ctx| {
+        event_loop::enter(ctx, |ctx| {
+            let question = question.into_js(ctx)?;
+            let args = ctx.list_from_array_like(&question)?;
+            let promise = ask(ctx, &Value::Undefined, &args)?;
+            let failed = answer.clone();
+            let done = ctx.new_closure("", 1, move |ctx, _, args| {
+                answer.send(Data::from_js(ctx, args.at(0))?);
+                Ok(Value::Undefined)
+            });
+            let fail = ctx.new_closure("", 1, move |_, _, _| {
+                failed.send(Data::Null);
+                Ok(Value::Undefined)
+            });
+            ctx.invoke(&promise, "then", &[done.into(), fail.into()]).map(drop)
+        });
+    });
+    Ok(promise.into())
 }
 fn native(ctx: &mut Context) -> JsResult<Object> {
     fn bridge(ctx: &mut Context) -> JsResult<Rc<Bridge>> {

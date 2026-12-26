@@ -88,8 +88,9 @@ const handlers = (proto, names) => {
 handlers(XMLHttpRequestEventTarget.prototype, EVENTS);
 const STATES = ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE'];
 class XMLHttpRequest extends XMLHttpRequestEventTarget {
-  #state = 0; #method; #url; #async = true; #headers; #sent = false; #abort; #response; #bytes = null; #cache; #type = ''; #timeout = 0; #mime; #id = 0; #error = false;
-  withCredentials = false;
+  #state = 0; #method; #url; #async = true; #headers; #sent = false; #abort; #response; #bytes = null; #cache; #text = ''; #decoder; #type = ''; #timeout = 0; #mime; #id = 0; #error = false; #credentials = false;
+  /** Bytes of the body that is on its way. */
+  #uploading = 0;
   upload = new XMLHttpRequestUpload();
   open(method, url, async = true, user, password) {
     this.#cancel();
@@ -97,18 +98,30 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (user != null) url.username = user;
     if (password != null) url.password = password;
     this.#method = /^(get|post|put|delete|head|options)$/i.test(method) ? method.toUpperCase() : String(method);
-    this.#url = url.href; this.#async = !!async; this.#headers = new Headers(); this.#sent = false; this.#response = undefined; this.#bytes = null; this.#cache = undefined; this.#error = false;
+    this.#url = url.href; this.#async = !!async; this.#headers = new Headers(); this.#sent = false; this.#error = false;
+    this.#clear();
     if (this.#state !== 1) this.#set(1);
   }
+  #clear() { this.#response = undefined; this.#bytes = null; this.#cache = undefined; this.#text = ''; this.#decoder = undefined; }
   #cancel() { this.#id++; this.#abort?.abort(); this.#abort = undefined; }
   #set(state) { this.#state = state; this.dispatchEvent(new Event('readystatechange')); }
   #check() { if (this.#state !== 1 || this.#sent) throw new DOMException('The object\'s state must be OPENED.', 'InvalidStateError'); }
   setRequestHeader(name, value) { this.#check(); this.#headers.append(name, value); }
-  overrideMimeType(type) { this.#mime = String(type); }
+  get withCredentials() { return this.#credentials; }
+  set withCredentials(v) {
+    if (this.#state > 1 || this.#sent) throw new DOMException('The value may only be set before the request is sent.', 'InvalidStateError');
+    this.#credentials = !!v;
+  }
+  #early() { if (this.#state > 2) throw new DOMException('The response is loading or done.', 'InvalidStateError'); }
+  overrideMimeType(type) { this.#early(); this.#mime = String(type); }
   #progress(target, type, loaded = 0, total = 0) { target.dispatchEvent(new ProgressEvent(type, { lengthComputable: total > 0, loaded, total })); }
   #fail(type) {
-    this.#sent = false; this.#error = true; this.#response = undefined; this.#bytes = null;
+    this.#sent = false; this.#error = true;
+    this.#clear();
     this.#set(4);
+    const uploading = this.#uploading;
+    this.#uploading = 0;
+    if (uploading) for (const e of [type, 'loadend']) this.#progress(this.upload, e);
     this.#progress(this, type); this.#progress(this, 'loadend');
   }
   send(body = null) {
@@ -116,12 +129,15 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     this.#sent = true;
     if (this.#method === 'GET' || this.#method === 'HEAD') body = null;
     if (globalThis.Document && body instanceof Document) { body = body.documentElement.outerHTML; if (!this.#headers.has('content-type')) this.#headers.set('content-type', 'text/html;charset=UTF-8'); }
-    if (!this.#async) return this.#sync(body);
-    this.#run(body, this.#id, body !== null);
+    let bytes = null, type;
+    if (body !== null) [bytes, type] = node.extract(body);
+    if (type && !this.#headers.has('content-type')) this.#headers.set('content-type', type);
+    if (!this.#async) return this.#sync(bytes);
+    this.#run(bytes, this.#id);
   }
   #sync(body) {
     const w = watch('XHR', this.#url, this.#method, this.#headers, body !== null);
-    const [status, statusText, headers, url, bytes] = native.request(this.#method, this.#url, [...this.#headers].flat(), body === null ? null : bytesOf(new Blob([body])), this.withCredentials || new URL(this.#url).origin === location.origin) ?? [];
+    const [status, statusText, headers, url, bytes] = native.request(this.#method, this.#url, [...this.#headers].flat(), body, this.#credentials || new URL(this.#url).origin === location.origin) ?? [];
     if (status === undefined) w?.failed('net::ERR_FAILED');
     if (status === undefined) { this.#error = true; this.#state = 4; throw new DOMException(`Failed to load '${this.#url}'.`, 'NetworkError'); }
     const h = new Headers();
@@ -129,20 +145,33 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     if (!h.has('content-type')) h.set('content-type', typeOf(url));
     this.#response = { status, statusText, headers: h, url };
     this.#bytes = bytes;
+    this.#read(bytes, true);
     if (w) { w.answered(this.#response); w.data(bytes.length); w.done(bytes); }
     this.#set(4); this.#progress(this, 'load', bytes.length, bytes.length); this.#progress(this, 'loadend', bytes.length, bytes.length);
   }
-  async #run(body, id, upload) {
+  /** Adds to `responseText`. */
+  #read(part, last) {
+    if (this.#type !== '' && this.#type !== 'text') return;
+    if (!this.#decoder) {
+      const label = /charset=["']?([^\s;"']+)/i.exec(this.#contentType)?.[1] ?? 'utf-8';
+      try { this.#decoder = new TextDecoder(label); } catch { this.#decoder = new TextDecoder(); }
+    }
+    this.#text += this.#decoder.decode(part, { stream: !last });
+  }
+  async #run(body, id) {
     const abort = this.#abort = new AbortController();
     const live = () => id === this.#id;
     let timer;
     if (this.#timeout) timer = setTimeout(() => { if (live()) { this.#cancel(); this.#fail('timeout'); } }, this.#timeout);
+    const size = this.#uploading = body?.length ?? 0;
     this.#progress(this, 'loadstart');
-    if (upload) this.#progress(this.upload, 'loadstart');
+    if (size && live()) this.#progress(this.upload, 'loadstart', 0, size);
+    if (!live()) return clearTimeout(timer);
     try {
-      const r = await load('XHR', this.#url, { method: this.#method, headers: this.#headers, body, signal: abort.signal, credentials: this.withCredentials ? 'include' : 'same-origin' });
+      const r = await load('XHR', this.#url, { method: this.#method, headers: this.#headers, body, signal: abort.signal, credentials: this.#credentials ? 'include' : 'same-origin' });
       if (!live()) return;
-      if (upload) for (const e of ['progress', 'load', 'loadend']) this.#progress(this.upload, e, 1, 1);
+      this.#uploading = 0;
+      if (size) for (const e of ['progress', 'load', 'loadend']) this.#progress(this.upload, e, size, size);
       this.#response = r;
       this.#set(2);
       const total = +r.headers.get('content-length') || 0, parts = [];
@@ -150,12 +179,14 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
       if (r.body && live()) for await (const part of r.body) {
         if (!live()) return;
         parts.push(part); n += part.length;
-        if (this.#type === '' || this.#type === 'text') { this.#bytes = parts; this.#cache = undefined; }
-        if (this.#state !== 3) this.#set(3);
+        this.#read(part);
+        this.#set(3);
+        if (!live()) return;
         if (performance.now() - last > 50) { last = performance.now(); this.#progress(this, 'progress', n, total); }
       }
       if (!live()) return;
-      this.#bytes = bytesOf(new Blob(parts)); this.#cache = undefined;
+      this.#bytes = bytesOf(new Blob(parts));
+      this.#read(undefined, true);
       this.#progress(this, 'progress', n, total);
       this.#sent = false; this.#abort = undefined;
       this.#set(4); this.#progress(this, 'load', n, total); this.#progress(this, 'loadend', n, total);
@@ -167,14 +198,17 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     const active = this.#sent && this.#state > 0 && this.#state < 4;
     this.#cancel();
     if (active) this.#fail('abort');
-    if (this.#state === 4) this.#state = 0;
+    if (this.#state === 4) {
+      this.#state = 0;
+      this.#clear();
+    }
   }
   get readyState() { return this.#state; }
   get status() { return this.#response?.status ?? 0; }
   get statusText() { return this.#response?.statusText ?? ''; }
   get responseURL() { return this.#response?.url.split('#')[0] ?? ''; }
   get responseType() { return this.#type; }
-  set responseType(v) { if (['', 'text', 'json', 'blob', 'arraybuffer', 'document'].includes(v)) { this.#type = v; this.#cache = undefined; } }
+  set responseType(v) { this.#early(); if (['', 'text', 'json', 'blob', 'arraybuffer', 'document'].includes(v)) this.#type = v; }
   get timeout() { return this.#timeout; }
   set timeout(v) { this.#timeout = +v; }
   getResponseHeader(name) { return this.#state >= 2 ? this.#response?.headers.get(name) ?? null : null; }
@@ -182,11 +216,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   get #contentType() { return this.#mime ?? this.#response?.headers.get('content-type') ?? ''; }
   get responseText() {
     if (this.#type !== '' && this.#type !== 'text') throw new DOMException('The value is only accessible if responseType is "" or "text".', 'InvalidStateError');
-    if (this.#bytes === null || this.#error) return '';
-    const label = /charset=["']?([^\s;"']+)/i.exec(this.#contentType)?.[1] ?? 'utf-8';
-    let decoder;
-    try { decoder = new TextDecoder(label); } catch { decoder = new TextDecoder(); }
-    return this.#cache ??= decoder.decode(Array.isArray(this.#bytes) ? bytesOf(new Blob(this.#bytes)) : this.#bytes);
+    return this.#text;
   }
   get response() {
     if (this.#type === '' || this.#type === 'text') return this.responseText;

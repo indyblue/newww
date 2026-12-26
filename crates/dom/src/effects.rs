@@ -514,7 +514,7 @@ impl Grammar for Filter {
 fn filter_function(name: &str, p: &mut Parser, cx: &Cx) -> Res<FilterOp> {
     use FilterOp::*;
     let empty = p.is_exhausted();
-    let amount = |p: &mut Parser| if empty { Ok(1.0) } else { number_or_percent(p, cx).and_then(non_negative) };
+    let amount = |p: &mut Parser| if empty { Ok(1.0) } else { non_negative(p, |p| number_or_percent(p, cx), |v| *v < 0.0) };
     let unit = |p: &mut Parser| amount(p).map(|v| v.min(1.0));
     Ok(match name {
         "blur" => Blur(if empty { 0.0 } else { PosLen::parse(p, cx)? }),

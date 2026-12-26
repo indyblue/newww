@@ -157,6 +157,7 @@ pub struct EventLoop {
     /// (id, whether it keeps the loop going, callback)
     immediates: RefCell<VecDeque<(u64, bool, TimerFn)>>,
     ticks: RefCell<VecDeque<TimerFn>>,
+    after: RefCell<Vec<Box<dyn FnOnce(&mut Context)>>>,
     handlers: RefCell<HashMap<u64, Rc<dyn Any>>>,
     rejections: RefCell<Vec<(Object, Value)>>,
     refs: Cell<usize>,
@@ -200,6 +201,7 @@ impl EventLoop {
             timer_order: RefCell::default(),
             immediates: RefCell::default(),
             ticks: RefCell::default(),
+            after: RefCell::default(),
             handlers: RefCell::default(),
             rejections: RefCell::default(),
             refs: Cell::new(0),
@@ -387,6 +389,11 @@ impl EventLoop {
         self.ticks.borrow_mut().push_back(Rc::new(f));
     }
 
+    /// Runs `f` when the current callback and all microtasks after it are over.
+    pub fn after_task(&self, f: impl FnOnce(&mut Context) + 'static) {
+        self.after.borrow_mut().push(Box::new(f));
+    }
+
     // ------------------------------------------------------------ running
 
     fn run_timers(&self, ctx: &mut Context) {
@@ -518,6 +525,9 @@ pub fn checkpoint(ctx: &mut Context) {
         }
     }
     l.checking.set(false);
+    for f in l.after.take() {
+        f(ctx);
+    }
 }
 
 /// Hands an error nobody caught to the loop's hook.

@@ -5,7 +5,8 @@ use crate::collection::{self, Query};
 use crate::node::parent_node_mixin;
 use crate::shared::*;
 use nw_dom::{Doctype, Document, LocalName, NodeId, QualName, ns};
-use nw_js::{Args, Context, JsResult, Object, Value};
+use nw_js::{Args, Context, Host, JsResult, Object, Value};
+use nw_node::events::{self, EventInit};
 use std::rc::Rc;
 
 fn this_document<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
@@ -15,44 +16,80 @@ fn this_document<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> 
     }
 }
 
+/// The wrapper of a node that a document just created.
+fn created(h: &NodeHost, id: NodeId) -> R {
+    h.s.set_owner(&[id], h.id);
+    Ok(h.s.wrap(id).into())
+}
+fn new_element(ctx: &mut Context, h: &NodeHost, name: QualName, options: &Value) -> R {
+    let is = if options.is_object() { opt(ctx, options, "is")? } else { U };
+    let is = if is.is_undefined() { None } else { Some(string(ctx, &is)?) };
+    if h.id == h.s.doc().root() {
+        return Ok(h.s.create_element(ctx, name, is.as_deref()).into());
+    }
+    // Only the page has custom elements.
+    let id = h.s.doc_mut().create_element_ns(name);
+    created(h, id)
+}
 fn create_element(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     let name = str_arg(ctx, args, 0)?;
-    let valid = name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == ':') && !crate::element::invalid_name(&name) && !name.contains('<');
-    if !valid {
+    if !crate::element::is_element_name(&name) {
         return Err(exception(ctx, "InvalidCharacterError", &format!("The tag name provided ('{name}') is not a valid name.")));
     }
-    let name = if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name };
-    Ok(h.s.create_element(ctx, QualName::new(None, ns!(html), LocalName::from(name))).into())
+    let xml = h.s.is_xml(h.id);
+    let ns = if !xml || h.s.info(h.id).mime == "application/xhtml+xml" { ns!(html) } else { ns!() };
+    let name = if !xml && name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name };
+    new_element(ctx, h, QualName::new(None, ns, LocalName::from(name)), args.at(1))
 }
 fn create_element_ns(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     need(ctx, args, 2)?;
     let ns = crate::element::ns_arg(ctx, &args[0])?;
     let name = string(ctx, &args[1])?;
-    let name = crate::element::qual_name(ctx, ns, &name)?;
-    Ok(h.s.create_element(ctx, name).into())
+    let name = crate::element::qual_name(ctx, ns, &name, crate::element::is_element_name)?;
+    new_element(ctx, h, name, args.at(2))
 }
 fn create_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     let text = str_arg(ctx, args, 0)?;
     let id = h.s.doc_mut().create_text(&text);
-    Ok(h.s.wrap(id).into())
+    created(h, id)
+}
+fn create_cdata(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    if !h.s.is_xml(h.id) {
+        return Err(exception(ctx, "NotSupportedError", "This operation is not supported for HTML documents."));
+    }
+    if str_arg(ctx, args, 0)?.contains("]]>") {
+        return Err(exception(ctx, "InvalidCharacterError", "String cannot contain ']]>' since that is the end delimiter of a CData section."));
+    }
+    create_text(ctx, this, args)
+}
+fn create_instruction(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let (target, data) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?);
+    if !nw_dom::xml::is_name(&target) || data.contains("?>") {
+        return Err(exception(ctx, "InvalidCharacterError", &format!("'{target}' with this data is not a valid processing instruction.")));
+    }
+    let id = h.s.doc_mut().create_instruction(&target, &data);
+    created(h, id)
 }
 fn create_comment(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     let text = str_arg(ctx, args, 0)?;
     let id = h.s.doc_mut().create_comment(&text);
-    Ok(h.s.wrap(id).into())
+    created(h, id)
 }
 fn create_fragment(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     let id = h.s.doc_mut().create_fragment();
-    Ok(h.s.wrap(id).into())
+    created(h, id)
 }
 fn create_attribute(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_document(ctx, this)?;
-    let name = str_arg(ctx, args, 0)?.to_ascii_lowercase();
+    let name = str_arg(ctx, args, 0)?;
+    let name = if h.s.is_xml(h.id) { name } else { name.to_ascii_lowercase() };
     if crate::element::invalid_name(&name) {
         return Err(exception(ctx, "InvalidCharacterError", &format!("'{name}' is not a valid attribute name.")));
     }
@@ -62,7 +99,7 @@ fn create_attribute_ns(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     let ns = crate::element::ns_arg(ctx, args.at(0))?;
     let name = str_arg(ctx, args, 1)?;
-    let name = crate::element::qual_name(ctx, ns, &name)?;
+    let name = crate::element::qual_name(ctx, ns, &name, |n| !crate::element::invalid_name(n))?;
     Ok(crate::element::new_attr(&h.s, name, None, String::new()).into())
 }
 /// `document.createEvent("MouseEvents")` and the like, to be followed by `initEvent`.
@@ -82,11 +119,11 @@ fn create_event(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         "dragevent" => "DragEvent",
         _ => return Err(exception(ctx, "NotSupportedError", &format!("The provided event type ('{name}') is invalid."))),
     };
-    let g = ctx.global();
-    match ctx.get(&g, class)? {
-        Value::Object(c) => ctx.construct(&c, &[js_str("")], None),
-        _ => Ok(U),
+    let e = events::new_event(ctx, class, "", EventInit::default(), &[]);
+    if let Some(e) = e.host::<events::Event>() {
+        e.blank.set(true);
     }
+    Ok(e.into())
 }
 
 fn import_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
@@ -100,16 +137,27 @@ fn import_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     }
     let id = if Rc::ptr_eq(&h.s, &node.s) { node.id } else { crate::frame::copy_foreign(ctx, &h.s, node) };
     let copy = h.s.doc_mut().clone_node(id, args.at(1).truthy());
-    h.s.upgrade_tree(ctx, copy);
-    Ok(h.s.wrap(copy).into())
+    if h.id == h.s.doc().root() {
+        h.s.upgrade_tree(ctx, copy);
+    }
+    created(h, copy)
 }
 fn adopt_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     if let Some(r) = elsewhere(ctx, this, args, adopt_node) {
         return r;
     }
     let h = this_document(ctx, this)?;
+    let kind = any_node_arg(ctx, args, 0).map(|n| match n.s.doc().node(n.id).kind {
+        nw_dom::NodeKind::Document => Some(("NotSupportedError", "The node provided is a document, which may not be adopted.")),
+        nw_dom::NodeKind::Shadow(_) => Some(("HierarchyRequestError", "The node provided is a shadow root, which may not be adopted.")),
+        _ => None,
+    })?;
+    if let Some((name, message)) = kind {
+        return Err(exception(ctx, name, message));
+    }
     let id = new_node_arg(ctx, args, 0)?;
     h.s.remove(ctx, id);
+    h.s.set_owner(&[id], h.id);
     Ok(args[0].clone())
 }
 
@@ -252,100 +300,104 @@ fn query_command(ctx: &mut Context, this: &Value, args: &[Value], value: bool) -
 }
 
 /// Parses a whole page into a new document node.
-fn parse_document(ctx: &mut Context, s: &Rc<Shared>, html: &str) -> NodeId {
+fn parse_document(ctx: &mut Context, s: &Rc<Shared>, text: &str, mime: &str, url: Option<&str>) -> NodeId {
     let id = s.doc_mut().create_document();
-    s.doc_mut().parse_into(id, html, false);
+    let quirks = if mime == "text/html" {
+        s.doc_mut().parse_into(id, text, false) == nw_dom::QuirksMode::Quirks
+    } else {
+        s.doc_mut().parse_xml_into(id, text);
+        false
+    };
+    s.infos.borrow_mut().insert(id, DocInfo { mime: mime.into(), url: url.map(str::to_owned), quirks });
     s.parsed(ctx, id);
     s.touch(ctx);
     id
 }
+/// `DOMImplementation`, for the document it is from.
+struct Implementation(Object);
+impl Host for Implementation {
+    fn trace(&self, t: &mut nw_js::heap::Tracer) {
+        t.object(&self.0);
+    }
+}
+fn implementation(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let known = h.extra().implementation.clone();
+    Ok(known
+        .unwrap_or_else(|| {
+            let o = Object::new_host(Implementation(h.s.wrap(h.id)), Some(h.s.proto("DOMImplementation")));
+            h.extra().implementation.insert(o).clone()
+        })
+        .into())
+}
 
 fn create_html_document(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let s = shared(ctx);
-    let id = parse_document(ctx, &s, "<!DOCTYPE html><html><head></head><body></body></html>");
-    let o: Value = s.wrap(id).into();
-    if !args.at(0).is_undefined() {
-        set_title(ctx, &o, args)?;
+    let title = if args.at(0).is_undefined() { None } else { Some(string(ctx, &args[0])?) };
+    let html = format!("<!DOCTYPE html><html><head>{}</head><body></body></html>", if title.is_some() { "<title></title>" } else { "" });
+    let id = parse_document(ctx, &s, &html, "text/html", Some("about:blank"));
+    if let Some(title) = title {
+        let mut doc = s.doc_mut();
+        let text = doc.create_text(&title);
+        if let Some(t) = title_element(&doc, id) {
+            doc.append(t, text);
+        }
     }
-    Ok(o)
+    Ok(s.wrap(id).into())
 }
 fn create_document(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let s = shared(ctx);
+    need(ctx, args, 2)?;
+    let ns = crate::element::ns_arg(ctx, &args[0])?;
+    let name = if args[1].is_null() { String::new() } else { string(ctx, &args[1])? };
+    let doctype = opt_node_arg(ctx, args, 2)?;
+    let mime = match &*ns {
+        "http://www.w3.org/1999/xhtml" => "application/xhtml+xml",
+        "http://www.w3.org/2000/svg" => "image/svg+xml",
+        _ => "application/xml",
+    };
+    let root = match name.as_str() {
+        "" => None,
+        name => Some(crate::element::qual_name(ctx, ns, name, crate::element::is_element_name)?),
+    };
     let id = s.doc_mut().create_document();
-    let o = s.wrap_with(id, s.proto("XMLDocument"), false);
-    let name = if args.at(1).is_nullish() { String::new() } else { string(ctx, &args[1])? };
-    if !name.is_empty() {
-        let ns = crate::element::ns_arg(ctx, args.at(0))?;
-        let name = crate::element::qual_name(ctx, ns, &name)?;
+    s.infos.borrow_mut().insert(id, DocInfo { mime: mime.into(), url: Some("about:blank".into()), quirks: false });
+    if let Some(d) = doctype {
+        s.insert(ctx, id, d, None)?;
+    }
+    if let Some(name) = root {
         let root = s.doc_mut().create_element_ns(name);
         s.insert(ctx, id, root, None)?;
     }
-    Ok(o.into())
+    Ok(s.wrap_with(id, s.proto("XMLDocument"), false).into())
 }
-fn create_doctype(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
-    let s = shared(ctx);
+fn create_doctype(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let Some(document) = this.as_object().and_then(|o| o.host::<Implementation>()) else { return Err(ctx.type_error("Illegal invocation")) };
     let d = Doctype { name: str_arg(ctx, args, 0)?, public_id: str_arg(ctx, args, 1)?, system_id: str_arg(ctx, args, 2)? };
-    let id = s.doc_mut().create_doctype(d);
-    Ok(s.wrap(id).into())
+    if d.name.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '\0')) {
+        return Err(exception(ctx, "InvalidCharacterError", &format!("'{}' is not a valid name.", d.name)));
+    }
+    let h = document.0.host::<NodeHost>().expect("a document is a node");
+    let id = h.s.doc_mut().create_doctype(d);
+    created(h, id)
 }
 
 fn parse_from_string(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let s = shared(ctx);
     let (text, ty) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?);
     match ty.as_str() {
-        "text/html" => {
-            let id = parse_document(ctx, &s, &text);
-            Ok(s.wrap(id).into())
-        }
-        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml" => {
-            // There is no XML parser. The HTML one gets SVG and simple documents right.
-            let id = s.doc_mut().create_document();
-            let context = s.doc_mut().create_element("body");
-            let body = text.trim_start();
-            let body = if body.starts_with("<?xml") { body.split_once("?>").map_or("", |b| b.1) } else { body };
-            let f = s.fragment(ctx, context, body, false);
-            let root = s.doc().child_elements(f).next();
-            if let Some(root) = root {
-                s.insert(ctx, id, root, None)?;
-            }
-            Ok(s.wrap_with(id, s.proto("XMLDocument"), false).into())
+        "text/html" | "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml" => {
+            let id = parse_document(ctx, &s, &text, &ty, None);
+            let class = if ty == "text/html" { "Document" } else { "XMLDocument" };
+            Ok(s.wrap_with(id, s.proto(class), false).into())
         }
         _ => Err(ctx.type_error(&format!("The provided value '{ty}' is not a valid enum value of type SupportedType."))),
     }
 }
 
-/// XML text: void elements self-close and the root declares its namespace.
-pub fn to_xml(doc: &Document, id: NodeId, parent_ns: &str, out: &mut String) {
-    let escape = |t: &str, attr: bool| {
-        let t = t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        if attr { t.replace('"', "&quot;").replace('\n', "&#xA;").replace('\t', "&#x9;") } else { t }
-    };
-    let Some(e) = doc.element(id) else {
-        match &doc.node(id).kind {
-            nw_dom::NodeKind::Text(t) => out.push_str(&escape(t, false)),
-            nw_dom::NodeKind::Document | nw_dom::NodeKind::Fragment { .. } => doc.children(id).for_each(|c| to_xml(doc, c, parent_ns, out)),
-            _ => out.push_str(&doc.outer_html(id)),
-        }
-        return;
-    };
-    let name = nw_dom::html::qualified(e.name());
-    out.push('<');
-    out.push_str(&name);
-    let ns = &**e.namespace();
-    if ns != parent_ns && e.prefix().is_none() {
-        out.push_str(&format!(" xmlns=\"{}\"", escape(ns, true)));
-    }
-    for a in e.attributes().iter().filter(|a| &*a.name.local != "xmlns") {
-        out.push_str(&format!(" {}=\"{}\"", nw_dom::html::qualified(&a.name), escape(&a.value, true)));
-    }
-    let content = e.template_content().unwrap_or(id);
-    if doc.node(content).first_child().is_none() && (!e.is_html() || nw_dom::html::is_void(e.local_name())) {
-        out.push_str(if e.is_html() { " />" } else { "/>" });
-        return;
-    }
-    out.push('>');
-    doc.children(content).for_each(|c| to_xml(doc, c, ns, out));
-    out.push_str(&format!("</{name}>"));
+fn document_url(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    Ok(js_str(&h.s.info(h.id).url.unwrap_or_else(|| h.s.location.href())))
 }
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
@@ -353,10 +405,12 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
         let proto = ctor_proto(ctx, nt)?;
         let s = shared(ctx);
         let id = s.doc_mut().create_document();
+        s.infos.borrow_mut().insert(id, DocInfo { mime: "application/xml".into(), url: Some("about:blank".into()), quirks: false });
         Ok(s.wrap_with(id, proto, false).into())
     });
     let p = &document.1;
     parent_node_mixin(ctx, p);
+    crate::node::unscopables(ctx, p, "append prepend replaceChildren");
     getters(
         ctx,
         p,
@@ -374,10 +428,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
                 drop(doc);
                 Ok(node_value(&h.s, found))
             }),
-            ("implementation", |ctx, this, _| {
-                let h = this_document(ctx, this)?;
-                Ok(ctx.new_object_with_proto(Some(h.s.proto("DOMImplementation"))).into())
-            }),
+            ("implementation", implementation),
             ("defaultView", |ctx, this, _| {
                 let h = this_document(ctx, this)?;
                 Ok(if h.id == h.s.doc().root() { ctx.global().into() } else { Value::Null })
@@ -391,18 +442,21 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
                 let h = this_document(ctx, this)?;
                 Ok(node_value(&h.s, h.s.loading.current_script.get()))
             }),
-            ("URL", |ctx, this, _| Ok(js_str(&this_document(ctx, this)?.s.location.href()))),
-            ("documentURI", |ctx, this, _| Ok(js_str(&this_document(ctx, this)?.s.location.href()))),
+            ("URL", document_url),
+            ("documentURI", document_url),
             ("domain", |ctx, this, _| Ok(js_str(this_document(ctx, this)?.s.location.url.borrow().host.as_deref().unwrap_or("")))),
             ("referrer", |_, _, _| Ok(js_str(""))),
             ("compatMode", |ctx, this, _| {
                 let h = this_document(ctx, this)?;
-                Ok(js_str(if h.s.doc().quirks_mode() == nw_dom::QuirksMode::Quirks { "BackCompat" } else { "CSS1Compat" }))
+                Ok(js_str(if h.s.info(h.id).quirks { "BackCompat" } else { "CSS1Compat" }))
             }),
             ("characterSet", |_, _, _| Ok(js_str("UTF-8"))),
             ("charset", |_, _, _| Ok(js_str("UTF-8"))),
             ("inputEncoding", |_, _, _| Ok(js_str("UTF-8"))),
-            ("contentType", |_, _, _| Ok(js_str("text/html"))),
+            ("contentType", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                Ok(js_str(&h.s.info(h.id).mime))
+            }),
             ("hidden", |ctx, this, _| Ok((!this_document(ctx, this)?.s.view.visible.get()).into())),
             ("visibilityState", |ctx, this, _| Ok(js_str(if this_document(ctx, this)?.s.view.visible.get() { "visible" } else { "hidden" }))),
             ("fullscreenElement", |_, _, _| Ok(Value::Null)),
@@ -465,7 +519,11 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ),
             (
                 "location",
-                |ctx, _, _| {
+                |ctx, this, _| {
+                    let h = this_document(ctx, this)?;
+                    if h.id != h.s.doc().root() {
+                        return Ok(Value::Null);
+                    }
                     let g = ctx.global();
                     ctx.get(&g, "location")
                 },
@@ -507,7 +565,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("createElementNS", 2, create_element_ns),
             ("createTextNode", 1, create_text),
             ("createComment", 1, create_comment),
-            ("createCDATASection", 1, create_text),
+            ("createCDATASection", 1, create_cdata),
+            ("createProcessingInstruction", 2, create_instruction),
             ("createDocumentFragment", 0, create_fragment),
             ("createAttribute", 1, create_attribute),
             ("createAttributeNS", 2, create_attribute_ns),
@@ -578,11 +637,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
         ctx,
         &serializer.1,
         &[("serializeToString", 1, |ctx, _, args| {
-            let id = node_arg(ctx, args, 0)?;
-            let s = shared(ctx);
-            let mut out = String::new();
-            to_xml(&s.doc(), id, "", &mut out);
-            Ok(js_str(&out))
+            let h = any_node_arg(ctx, args, 0)?;
+            Ok(js_str(&crate::xml::serialize(&h.s.doc(), h.id)))
         })],
     );
     let mut classes = s.classes.borrow_mut();

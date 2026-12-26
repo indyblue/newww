@@ -11,6 +11,7 @@ use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::matching::{ElementSelectorFlags, MatchingContext, matches_selector};
 use selectors::parser::{AncestorHashes, Combinator, Component};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// One selector with its declarations. A rule's position in `RuleSet::rules` is its cascade
@@ -51,7 +52,7 @@ struct Buckets {
 #[derive(Default)]
 struct Compiled {
     /// Rules for elements, then for each pseudo-element.
-    buckets: Vec<Buckets>,
+    buckets: FxHashMap<Option<PseudoElement>, Buckets>,
     keyframes: FxHashMap<Str, Rc<Keyframes>>,
 }
 /// Scopes that always exist.
@@ -67,7 +68,7 @@ pub(crate) struct RuleSet {
     by_sheets: FxHashMap<Vec<u64>, usize>,
     layers: u32,
     /// Pseudo-elements that some rule is for.
-    pseudos: u32,
+    pub pseudos: BTreeSet<PseudoElement>,
     pub font_faces: Vec<Rc<FontFace>>,
     pub properties: FxHashMap<Str, Rc<PropertyRule>>,
     /// Media queries met on the way with their result, to notice when one flips.
@@ -163,12 +164,11 @@ impl RuleSet {
     /// Indices of matching rules, in ascending priority among normal declarations.
     pub fn matching(&self, el: El, pseudo: Option<PseudoElement>, cx: &mut MatchingContext<Impl>) -> Vec<u32> {
         let mut out = Vec::new();
-        let at = pseudo.map_or(0, |p| p as usize + 1);
-        self.match_own(UA, at, el, cx, &mut out);
+        self.match_own(UA, pseudo, el, cx, &mut out);
         let (doc, id) = (el.doc, el.id);
         if self.trees.is_empty() {
             if doc.containing_shadow(id).is_none() {
-                self.match_own(DOCUMENT, at, el, cx, &mut out);
+                self.match_own(DOCUMENT, pseudo, el, cx, &mut out);
             }
             return out;
         }
@@ -176,8 +176,7 @@ impl RuleSet {
         let host_of = |root: Option<NodeId>| root.and_then(|r| doc.as_shadow(r)).map(|s| El::new(doc, s.host()));
         let scope_of = |root: Option<NodeId>| root.map_or(Some(DOCUMENT), |r| self.trees.get(&r).copied());
         let mut test = |root: Option<NodeId>, cx: &mut MatchingContext<Impl>, list: fn(&Buckets) -> &Vec<u32>| {
-            let Some(scope) = scope_of(root) else { return };
-            let list = list(&self.scopes[scope].buckets[at]);
+            let Some(list) = scope_of(root).and_then(|s| self.scopes[s].buckets.get(&pseudo)).map(list) else { return };
             if !list.is_empty() {
                 cx.with_shadow_host(host_of(root), |cx| self.test(list, el, cx, &mut out));
             }
@@ -195,15 +194,14 @@ impl RuleSet {
             test(own, cx, |b| &b.part);
         }
         if let Some(scope) = scope_of(own) {
-            cx.with_shadow_host(host_of(own), |cx| self.match_own(scope, at, el, cx, &mut out));
+            cx.with_shadow_host(host_of(own), |cx| self.match_own(scope, pseudo, el, cx, &mut out));
         }
         if el.data().has_attr("part") {
             let mut tree = own;
             while let Some(host) = host_of(tree) {
                 tree = doc.containing_shadow(host.id);
-                if let Some(scope) = scope_of(tree) {
-                    let list = &self.scopes[scope].buckets[at].part;
-                    cx.with_shadow_host(host_of(tree), |cx| self.test(list, el, cx, &mut out));
+                if let Some(buckets) = scope_of(tree).and_then(|s| self.scopes[s].buckets.get(&pseudo)) {
+                    cx.with_shadow_host(host_of(tree), |cx| self.test(&buckets.part, el, cx, &mut out));
                 }
             }
         }
@@ -221,8 +219,8 @@ impl RuleSet {
     }
 
     /// Rules of the tree the element is in.
-    fn match_own(&self, scope: usize, at: usize, el: El, cx: &mut MatchingContext<Impl>, out: &mut Vec<u32>) {
-        let Some(buckets) = self.scopes.get(scope).map(|s| &s.buckets[at]) else { return };
+    fn match_own(&self, scope: usize, pseudo: Option<PseudoElement>, el: El, cx: &mut MatchingContext<Impl>, out: &mut Vec<u32>) {
+        let Some(buckets) = self.scopes.get(scope).and_then(|s| s.buckets.get(&pseudo)) else { return };
         let start = out.len();
         let mut test = |list: &[u32]| self.test(list, el, cx, out);
         let e = el.data();
@@ -255,10 +253,6 @@ impl RuleSet {
             i += 1;
             i <= start || last.replace(r) != Some(r)
         });
-    }
-
-    pub fn has_pseudo(&self, pseudo: PseudoElement) -> bool {
-        self.pseudos & 1 << pseudo as u32 != 0
     }
 }
 
@@ -423,19 +417,16 @@ impl Flattener<'_> {
 
         let keyframes = self.keyframes.into_iter().map(|k| (k.1.name.clone(), k.1)).collect();
         let mut scope = Compiled { keyframes, ..Compiled::default() };
-        scope.buckets.resize_with(PseudoElement::Unknown as usize + 1, Buckets::default);
         for (_, rule) in rules {
             let i = self.set.rules.len() as u32;
             let pseudo = rule.selector.pseudo_element().copied();
-            if let Some(p) = pseudo {
-                self.set.pseudos |= 1 << p as u32;
-            }
             // Rules keep their numbers, so those that never match are stored as well.
             if pseudo == Some(PseudoElement::Unknown) {
                 self.set.rules.push(rule);
                 continue;
             }
-            let bucket = &mut scope.buckets[pseudo.map_or(0, |p| p as usize + 1)];
+            self.set.pseudos.extend(pseudo);
+            let bucket = scope.buckets.entry(pseudo).or_default();
             let lower = |a: Atom| if self.set.quirks { Atom::from(a.to_ascii_lowercase()) } else { a };
             let key = subject_key(&rule.selector);
             let (host, only) = names_host(&compounds(&rule.selector)[0].0);

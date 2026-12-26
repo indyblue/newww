@@ -10,10 +10,12 @@ const usable = native.listen((what, id, a, b) => {
   if (what === 'versionchange') {
     const db = connections.get(id);
     if (db && !db[S].closing) db.dispatchEvent(new IDBVersionChangeEvent(what, { oldVersion: a, newVersion: b || null }));
-  } else if (what === 'turn' || what === 'closed') requests.get(id)?.[what]?.();
+    native.answer(id);
+  } else if (what === 'turn' || what === 'closed' || what === 'blocked') requests.get(id)?.[what]?.();
   else {
     const tx = transactions.get(id);
-    if (tx) step(tx);
+    if (tx) tx[S].active = false;
+    if (tx && what !== 'idle') step(tx);
   }
 });
 
@@ -102,6 +104,15 @@ function keyAt(value, path) {
   const l = path.map(p => native.key(at(value, p)));
   return l.includes(undefined) ? undefined : l;
 }
+/** Whether a generated key can be stored at a path where there is none. */
+function takesKey(value, path) {
+  for (const p of path.split('.')) {
+    if (typeof value !== 'object' || value === null) return false;
+    if (!Object.hasOwn(value, p)) return true;
+    value = value[p];
+  }
+  return true;
+}
 function indexKeys(value, { keyPath, multiEntry }) {
   const found = multiEntry && !Array.isArray(keyPath) ? at(value, keyPath) : undefined;
   const keys = Array.isArray(found) ? found.map(v => native.key(v)) : [keyAt(value, keyPath)];
@@ -129,21 +140,30 @@ class IDBRequest extends EventTarget {
 }
 class IDBOpenDBRequest extends IDBRequest {}
 
-/** Fires the event for how a request ended. False if its error is to abort the transaction. */
+/** Dispatches an event. Returns why the transaction is to be aborted, if a listener failed. The
+ * transaction stays active until the task is over, as promise callbacks run after this. */
+function tell(target, event) {
+  const tx = target[S].tx?.[S];
+  if (tx) tx.active = !tx.over && !tx.ending;
+  target.dispatchEvent(event);
+  return native.failed(event) && !tx?.ending ? fail('AbortError', 'A listener ended with an exception.') : undefined;
+}
+/** Fires the event for how a request ended. Returns why the transaction is to be aborted, if so. */
 function settle(request, result, error) {
   Object.assign(request[S], { done: true, result: error ? undefined : result, error: error ?? null });
-  if (!error) return request.dispatchEvent(new Event('success'));
-  return !request.dispatchEvent(new Event('error', { bubbles: true, cancelable: true }));
+  const event = error ? new Event('error', { bubbles: true, cancelable: true }) : new Event('success');
+  return tell(request, event) ?? (event.defaultPrevented ? undefined : error);
 }
 
 // ---------------------------------------------------------------- transactions
 
+/** New requests are only taken while a transaction is active: in the task that made it, and in listeners of its requests. */
 class IDBTransaction extends EventTarget {
   constructor(token, db, names, mode, durability, begin) {
     super();
     const upgrade = mode === 'versionchange';
     const id = native.begin(db.name, upgrade ? undefined : names, mode !== 'readonly');
-    state(this, token, { id, db, names, mode, durability, begin, queue: [], stores: new Map(), error: null, ending: false, over: false });
+    state(this, token, { id, db, names, mode, durability, begin, queue: [], stores: new Map(), error: null, active: true, over: false });
     native.parent(this, db);
     db[S].live.add(this);
     transactions.set(id, this);
@@ -161,7 +181,8 @@ class IDBTransaction extends EventTarget {
     return t.stores.get(info);
   }
   commit() {
-    if (this[S].over || this[S].ending) throw fail('InvalidStateError', 'The transaction has finished.');
+    if (!this[S].active) throw fail('InvalidStateError', 'The transaction is not active.');
+    this[S].active = false;
     this[S].ending = true;
   }
   abort() {
@@ -177,7 +198,9 @@ function step(tx) {
     native.step(t.id);
     const { begin } = t;
     t.begin = null;
-    return begin();
+    const why = begin();
+    if (why && !t.over) abort(tx, why);
+    return;
   }
   while (t.queue.length) {
     const { request, op } = t.queue.shift();
@@ -192,10 +215,11 @@ function step(tx) {
       continue;
     }
     native.step(t.id);
-    if (!settle(request, result, error) && error && !t.over) abort(tx, error);
+    const why = settle(request, result, error);
+    if (why && !t.over) abort(tx, why);
     return;
   }
-  const why = native.end(t.id, true);
+  const why = native.end(t.id, true, t.durability === 'strict');
   if (why !== undefined) t.error = fail('QuotaExceededError', `The database could not be written: ${why}`);
   t.over = true;
   end(tx);
@@ -203,8 +227,10 @@ function step(tx) {
 function abort(tx, error) {
   const t = tx[S];
   t.over = true;
+  t.active = false;
   t.aborted = true;
   t.error = error;
+  t.undo?.();
   native.end(t.id, false);
   native.step(t.id);
 }
@@ -214,7 +240,10 @@ function end(tx) {
   if (!transactions.delete(t.id)) return;
   const failed = t.aborted || t.error;
   db[S].live.delete(tx);
-  if (failed && t.mode === 'versionchange') db[S].closing = true;
+  if (t.mode === 'versionchange') {
+    db[S].upgrade = null;
+    db[S].closing ||= !!failed;
+  }
   for (const { request } of t.queue.splice(0)) if (request) settle(request, undefined, fail('AbortError', 'The transaction was aborted, so the request cannot be fulfilled.'));
   tx.dispatchEvent(new Event(failed ? 'abort' : 'complete', { bubbles: !!failed }));
   release(db);
@@ -222,7 +251,7 @@ function end(tx) {
 }
 /** Puts something into the line of a transaction. */
 function ask(source, tx, op, request = new IDBRequest(secret, source, tx)) {
-  if (tx[S].over || tx[S].ending) throw inactive();
+  if (!tx[S].active) throw inactive();
   tx[S].queue.push({ request, op });
   return request;
 }
@@ -230,12 +259,28 @@ function ask(source, tx, op, request = new IDBRequest(secret, source, tx)) {
 // ---------------------------------------------------------------- stores and indexes
 
 function writable(tx) {
-  if (tx[S].over || tx[S].ending) throw inactive();
+  if (!tx[S].active) throw inactive();
   if (tx[S].mode === 'readonly') throw fail('ReadOnlyError', 'The transaction is read-only.');
 }
-function upgrading(tx) {
-  if (tx[S].mode !== 'versionchange') throw fail('InvalidStateError', 'The database is not running a version change transaction.');
-  if (tx[S].over) throw inactive();
+function upgrading(tx, gone) {
+  if (tx?.[S].mode !== 'versionchange') throw fail('InvalidStateError', 'The database is not running a version change transaction.');
+  if (gone?.()) throw deleted();
+  if (!tx[S].active) throw inactive();
+}
+const deleted = () => fail('InvalidStateError', 'It has been deleted.');
+/** What stores there are, or indexes of one, to go back to if a version change is aborted. */
+const remember = infos => [...infos].map(([name, info]) => [name, info, info.indexes && remember(info.indexes)]);
+function restore(infos, saved) {
+  for (const info of infos.values()) {
+    info.gone = true;
+    if (info.indexes) restore(info.indexes, []);
+  }
+  infos.clear();
+  for (const [name, info, indexes] of saved) {
+    infos.set(name, info);
+    Object.assign(info, { name, gone: false });
+    if (indexes) restore(info.indexes, indexes);
+  }
 }
 /** What stores and indexes have in common. */
 class Source {
@@ -246,8 +291,16 @@ class Source {
   }
   get(query) { return this._scan(true, query, true, 1, l => l[2]); }
   getKey(query) { return this._scan(true, query, false, 1, l => l[1]); }
-  getAll(query, count) { return this._scan(false, query, true, limit(count), l => l.filter((_, i) => i % 3 === 2)); }
-  getAllKeys(query, count) { return this._scan(false, query, false, limit(count), l => l.filter((_, i) => i % 2 === 1)); }
+  _all(what, values, count, pick) {
+    const { query, count: n, direction = 'next' } = isOptions(what) ? what : { query: what, count };
+    if (!DIRECTIONS.includes(direction)) throw badDirection(direction);
+    return this._scan(false, query, values, n === undefined ? 0 : whole(n, 0), pick, direction);
+  }
+  getAll(query, count) { return this._all(query, true, count, l => l.filter((_, i) => i % 3 === 2)); }
+  getAllKeys(query, count) { return this._all(query, false, count, l => l.filter((_, i) => i % 2 === 1)); }
+  getAllRecords(options = {}) {
+    return this._all(options, true, undefined, l => Array.from({ length: l.length / 3 }, (_, i) => new IDBRecord(secret, l.slice(i * 3, i * 3 + 3))));
+  }
   count(query) {
     const { tx } = known(this), r = range(query), names = place(this);
     return ask(this, tx, () => native.count(tx[S].id, ...names, ...r));
@@ -255,22 +308,36 @@ class Source {
   openCursor(query, direction = 'next') { return cursor(this, query, direction, true); }
   openKeyCursor(query, direction = 'next') { return cursor(this, query, direction, false); }
 }
-Object.defineProperty(Source.prototype, '_scan', { enumerable: false });
+for (const name of ['_scan', '_all']) Object.defineProperty(Source.prototype, name, { enumerable: false });
+class IDBRecord {
+  constructor(token, s) { state(this, token, s); }
+  get key() { return this[S][0]; }
+  get primaryKey() { return this[S][1]; }
+  get value() { return this[S][2]; }
+}
+const DIRECTIONS = ['next', 'nextunique', 'prev', 'prevunique'];
+const badDirection = d => new TypeError(`'${d}' is not a valid enum value of type IDBCursorDirection.`);
+/** Whether an argument is a dictionary and not a key, valid or not, or a range of them. */
+const isOptions = o => o !== null && typeof o === 'object' && !(o instanceof IDBKeyRange || o instanceof Date || o instanceof ArrayBuffer || ArrayBuffer.isView(o) || Array.isArray(o));
 function known(source) {
   const s = source[S];
-  if (s.gone()) throw fail('InvalidStateError', 'It has been deleted.');
-  if (s.tx[S].over) throw inactive();
+  if (s.gone()) throw deleted();
+  if (!s.tx[S].active) throw inactive();
   return s;
 }
 /** The names of a store and its index as they are now. They may change before a request is up. */
 const place = source => (source[S].store ? [source[S].store.name, source.name] : [source.name, undefined]);
-const limit = n => (n === undefined || n === null ? 0 : Number(n));
+function whole(n, least) {
+  n = Math.trunc(Number(n));
+  if (!(n >= least && n <= 0xffffffff)) throw new TypeError('The count is out of range.');
+  return n;
+}
 
 class IDBObjectStore extends Source {
   get name() { return this[S].info.name; }
   set name(to) {
-    const { tx, info } = known(this), { stores } = tx[S].db[S], from = info.name;
-    upgrading(tx);
+    const { tx, info, gone } = this[S], { stores } = tx[S].db[S], from = info.name;
+    upgrading(tx, gone);
     if ((to = String(to)) === from) return;
     if (stores.has(to)) throw fail('ConstraintError', `An object store named '${to}' exists already.`);
     ask(null, tx, () => native.renameStore(tx[S].id, from, to), null);
@@ -305,9 +372,8 @@ class IDBObjectStore extends Source {
     return made.get(i);
   }
   createIndex(name, path, { unique = false, multiEntry = false } = {}) {
-    const { tx, info } = this[S];
-    upgrading(tx);
-    known(this);
+    const { tx, info, gone } = this[S];
+    upgrading(tx, gone);
     name = String(name);
     if (info.indexes.has(name)) throw fail('ConstraintError', `An index named '${name}' exists already.`);
     path = keyPath(path);
@@ -326,9 +392,8 @@ class IDBObjectStore extends Source {
     return this.index(name);
   }
   deleteIndex(name) {
-    const { tx, info } = this[S];
-    upgrading(tx);
-    known(this);
+    const { tx, info, gone } = this[S];
+    upgrading(tx, gone);
     const i = info.indexes.get(name = String(name));
     if (!i) throw fail('NotFoundError', 'The specified index was not found.');
     const store = info.name;
@@ -347,7 +412,7 @@ function put(store, value, k, add, source) {
   let bytes = native.pack(value);
   if (inline) {
     k = keyAt(value, info.keyPath);
-    const missing = k === undefined && info.auto && at(value, info.keyPath) === undefined && value !== null && typeof value === 'object';
+    const missing = k === undefined && info.auto && at(value, info.keyPath) === undefined && takesKey(value, info.keyPath);
     if (k === undefined && !missing) throw fail('DataError', "Evaluating the object store's key path did not yield a value.");
   }
   const indexes = [...info.indexes.values()];
@@ -366,7 +431,7 @@ function put(store, value, k, add, source) {
           keys = allKeys(copy, indexes);
         }
       }
-      if (typeof k === 'number' && k >= next) native.generator(id, name, Math.min(Math.floor(k), 2 ** 53) + 1);
+      if (typeof k === 'number' && k >= next) native.generator(id, name, k < 2 ** 53 ? Math.floor(k) + 1 : Infinity);
     }
     const why = native.put(id, name, k, bytes, add, keys);
     if (why) throw fail(why, 'A record with the same key exists already.');
@@ -376,8 +441,8 @@ function put(store, value, k, add, source) {
 class IDBIndex extends Source {
   get name() { return this[S].info.name; }
   set name(to) {
-    const { tx, info, store } = known(this), { indexes } = store[S].info, from = info.name, name = store.name;
-    upgrading(tx);
+    const { tx, info, store, gone } = this[S], { indexes } = store[S].info, from = info.name, name = store.name;
+    upgrading(tx, gone);
     if ((to = String(to)) === from) return;
     if (indexes.has(to)) throw fail('ConstraintError', `An index named '${to}' exists already.`);
     ask(null, tx, () => native.renameIndex(tx[S].id, name, from, to), null);
@@ -400,27 +465,25 @@ class IDBCursor {
   get key() { return this[S].key; }
   get primaryKey() { return this[S].primaryKey; }
   get request() { return this[S].request; }
-  advance(n) {
-    n = Number(n);
-    if (!(n >= 1 && n <= 0xffffffff)) throw new TypeError('A count that is zero or negative is not allowed.');
-    move(this, n);
-  }
+  advance(n) { move(this, whole(n, 1)); }
   continue(k) {
     if (k === undefined) return move(this, 1);
-    const c = this[S], way = native.compare(k = key(k), c.key);
+    const c = ready(this), way = native.compare(k = key(k), c.key);
     if (c.back ? way >= 0 : way <= 0) throw fail('DataError', 'The key is not beyond the position of the cursor.');
     move(this, 1, [k]);
   }
   continuePrimaryKey(k, primary) {
     const c = this[S];
+    here(this);
     if (!(c.source instanceof IDBIndex) || c.unique) throw fail('InvalidAccessError', 'The cursor is not one of an index with a direction of next or prev.');
-    const way = native.compare(k = key(k), c.key) || native.compare(primary = key(primary), c.primaryKey);
+    ready(this);
+    [k, primary] = [key(k), key(primary)];
+    const way = native.compare(k, c.key) || native.compare(primary, c.primaryKey);
     if (c.back ? way >= 0 : way <= 0) throw fail('DataError', 'The key is not beyond the position of the cursor.');
     move(this, 1, [k, primary]);
   }
   update(value) {
-    const c = ready(this), store = c.source instanceof IDBIndex ? c.source.objectStore : c.source, { keyPath } = store;
-    writable(store.transaction);
+    const c = ready(this, true), store = c.source instanceof IDBIndex ? c.source.objectStore : c.source, { keyPath } = store;
     if (!(this instanceof IDBCursorWithValue)) throw fail('InvalidStateError', 'The cursor is a key cursor.');
     if (keyPath === null) return put(store, value, c.primaryKey, false, this);
     const k = keyAt(value, keyPath);
@@ -428,8 +491,7 @@ class IDBCursor {
     return put(store, value, undefined, false, this);
   }
   delete() {
-    const c = ready(this), store = c.source instanceof IDBIndex ? c.source.objectStore : c.source;
-    writable(store.transaction);
+    const c = ready(this, true), store = c.source instanceof IDBIndex ? c.source.objectStore : c.source;
     if (!(this instanceof IDBCursorWithValue)) throw fail('InvalidStateError', 'The cursor is a key cursor.');
     const { tx, info: { name } } = store[S], k = c.primaryKey;
     return ask(this, tx, () => native.remove(tx[S].id, name, [k], false, [k], false));
@@ -438,15 +500,22 @@ class IDBCursor {
 class IDBCursorWithValue extends IDBCursor {
   get value() { return this[S].value; }
 }
-function ready(cursor) {
+/** That the transaction is active, and the store or index still there. */
+function here(cursor, write) {
+  const { tx, gone } = cursor[S].source[S];
+  if (write) writable(tx);
+  else if (!tx[S].active) throw inactive();
+  if (gone()) throw deleted();
+}
+function ready(cursor, write) {
   const c = cursor[S];
-  if (known(c.source).tx[S].ending) throw inactive();
+  here(cursor, write);
   if (!c.got) throw fail('InvalidStateError', 'The cursor is being iterated or has iterated past its end.');
   return c;
 }
 function cursor(source, query, direction, values) {
   const { tx } = known(source), r = range(query);
-  if (!['next', 'nextunique', 'prev', 'prevunique'].includes(direction)) throw new TypeError(`'${direction}' is not a valid enum value of type IDBCursorDirection.`);
+  if (!DIRECTIONS.includes(direction)) throw badDirection(direction);
   const request = new IDBRequest(secret, source, tx);
   const c = { source, direction, range: r, back: direction.startsWith('prev'), unique: direction.endsWith('unique'), values, request, got: false };
   const cursor = new (values ? IDBCursorWithValue : IDBCursor)(secret, c);
@@ -485,7 +554,6 @@ class IDBDatabase extends EventTarget {
   get objectStoreNames() { return list(this[S].stores.keys()); }
   createObjectStore(name, options) {
     const d = this[S], tx = d.upgrade, auto = !!options?.autoIncrement;
-    if (!tx) throw fail('InvalidStateError', 'The database is not running a version change transaction.');
     upgrading(tx);
     name = String(name);
     const path = options?.keyPath === undefined || options.keyPath === null ? null : keyPath(options.keyPath);
@@ -497,13 +565,13 @@ class IDBDatabase extends EventTarget {
   }
   deleteObjectStore(name) {
     const d = this[S], tx = d.upgrade;
-    if (!tx) throw fail('InvalidStateError', 'The database is not running a version change transaction.');
     upgrading(tx);
     const info = d.stores.get(name = String(name));
     if (!info) throw fail('NotFoundError', 'The specified object store was not found.');
     ask(null, tx, () => native.deleteStore(tx[S].id, name), null);
     d.stores.delete(name);
     info.gone = true;
+    restore(info.indexes, []);
   }
   transaction(names, mode = 'readonly', { durability = 'default' } = {}) {
     const d = this[S];
@@ -512,6 +580,7 @@ class IDBDatabase extends EventTarget {
     if (!names.every(n => d.stores.has(n))) throw fail('NotFoundError', 'One of the specified object stores was not found.');
     if (!names.length) throw fail('InvalidAccessError', 'The storeNames parameter was empty.');
     if (mode !== 'readonly' && mode !== 'readwrite') throw new TypeError(`The provided value '${mode}' is not a valid enum value of type IDBTransactionMode.`);
+    if (!['default', 'strict', 'relaxed'].includes(durability)) throw new TypeError(`The provided value '${durability}' is not a valid enum value of type IDBTransactionDurability.`);
     return new IDBTransaction(secret, this, names, mode, durability);
   }
   close() {
@@ -528,12 +597,10 @@ function release(db) {
 function alone(request, wait, name, from, to, then) {
   if (!native.askClose(name, from, to)) return then();
   wait.closed = () => {
-    wait.closed = null;
+    wait.closed = wait.blocked = null;
     then();
   };
-  setTimeout(() => {
-    if (wait.closed && native.connections(name)) request.dispatchEvent(new IDBVersionChangeEvent('blocked', { oldVersion: from, newVersion: to || null }));
-  }, 20);
+  wait.blocked = () => request.dispatchEvent(new IDBVersionChangeEvent('blocked', { oldVersion: from, newVersion: to || null }));
 }
 function line(name, turn) {
   if (!usable) throw fail('SecurityError', 'Access to databases is denied in this context.');
@@ -570,15 +637,19 @@ class IDBFactory {
         return void settle(request, db);
       }
       alone(request, wait, name, old, to, () => {
-        const db = new IDBDatabase(secret, name), d = db[S], r = request[S];
+        const db = new IDBDatabase(secret, name), d = db[S], r = request[S], saved = remember(d.stores);
         const tx = r.tx = d.upgrade = new IDBTransaction(secret, db, null, 'versionchange', 'default', () => {
           native.setVersion(tx[S].id, to);
           d.version = to;
           Object.assign(r, { done: true, result: db });
-          request.dispatchEvent(new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old, newVersion: to }));
+          return tell(request, new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old, newVersion: to }));
         });
+        tx[S].undo = () => {
+          d.version = old;
+          restore(d.stores, saved);
+        };
         tx[S].after = failed => {
-          r.tx = d.upgrade = null;
+          r.tx = null;
           leave();
           settle(request, db, failed || d.closing ? fail('AbortError', failed ? 'Version change transaction was aborted in upgradeneeded event handler.' : 'The connection was closed.') : undefined);
         };
@@ -606,7 +677,7 @@ class IDBFactory {
 }
 
 const out = {
-  IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
+  IDBFactory, IDBDatabase, IDBTransaction, IDBObjectStore, IDBIndex, IDBCursor, IDBCursorWithValue, IDBKeyRange, IDBRecord, IDBRequest, IDBOpenDBRequest, IDBVersionChangeEvent, DOMStringList,
 };
 for (const [name, c] of Object.entries(out)) Object.defineProperty(c.prototype, Symbol.toStringTag, { value: name, configurable: true });
 native.handlers(IDBRequest.prototype, 'success error');

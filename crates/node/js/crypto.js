@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const n = native('crypto');
 const { Transform, Writable } = require('stream');
 const keys = require('internal/keys');

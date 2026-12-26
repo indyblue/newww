@@ -91,6 +91,47 @@ test('IndexedDB: cursors', async () => {
   eq(await result(s().index('g').count('z')), 2);
 });
 
+test('IndexedDB: a transaction is over with its task', async () => {
+  const db = await open('active', 1, db => db.createObjectStore('s'));
+  const tx = db.transaction('s', 'readwrite'), s = tx.objectStore('s');
+  await result(s.put(1, 1));
+  s.put(2, 2);
+  const next = new Promise(ok => (s.get(1).onsuccess = () => (setTimeout(() => ok(thrown(() => s.get(1)))), s.get(2))));
+  eq(await next, 'TransactionInactiveError');
+  // After commit() errors in listeners change nothing.
+  const other = db.transaction('s', 'readwrite'), done = new Promise(ok => (other.oncomplete = ok));
+  other.objectStore('s').put(3, 3);
+  other.commit();
+  await done;
+  eq(await result(db.transaction('s').objectStore('s').getAllKeys()), [1, 2, 3]);
+  db.close();
+});
+test('IndexedDB: an aborted upgrade takes everything back', async () => {
+  (await open('back', 1, db => db.createObjectStore('s').createIndex('i', 'a'))).close();
+  const r = indexedDB.open('back', 2), seen = [];
+  await new Promise(ok => {
+    r.onerror = ok;
+    r.onupgradeneeded = () => {
+      const db = r.result, tx = r.transaction, s = tx.objectStore('s'), i = s.index('i'), made = db.createObjectStore('new');
+      s.name = 'renamed';
+      s.deleteIndex('i');
+      seen.push(db.version, [...db.objectStoreNames], [...s.indexNames], thrown(() => i.get(1)));
+      tx.abort();
+      seen.push(db.version, [...db.objectStoreNames], [...s.indexNames], thrown(() => i.get(1)), thrown(() => made.get(1)));
+    };
+  });
+  eq(seen, [2, ['new', 'renamed'], [], 'InvalidStateError', 1, ['s'], ['i'], 'TransactionInactiveError', 'InvalidStateError']);
+});
+test('IndexedDB: getAllRecords and options', async () => {
+  const db = await open('records', 1, db => db.createObjectStore('s'));
+  const s = db.transaction('s', 'readwrite').objectStore('s');
+  for (const k of [1, 2, 3]) s.put('v' + k, k);
+  const l = await result(s.getAllRecords({ direction: 'prev', count: 2 }));
+  eq([l.map(r => [r.key, r.primaryKey, r.value]), l[0] instanceof IDBRecord], [[[3, 3, 'v3'], [2, 2, 'v2']], true]);
+  eq(await result(s.getAll({ query: IDBKeyRange.lowerBound(2), direction: 'prev' })), ['v3', 'v2']);
+  throws(() => s.getAll(null, -1), 'TypeError');
+  db.close();
+});
 test('IndexedDB: transactions', async () => {
   const db = await open('tx', 1, db => { db.createObjectStore('a'); db.createObjectStore('b', { autoIncrement: true }); });
   // An error that nobody prevents takes everything back.
@@ -126,6 +167,26 @@ test('IndexedDB: transactions', async () => {
   for (let i = 0; i < 20; i++) await result(s.put(i, i));
   eq((await result(s.getAll())).length, 20);
   db.close();
+});
+
+test('IndexedDB: an exception in a listener aborts', async () => {
+  const seen = [], report = e => { seen.push(e.error.message); e.preventDefault(); };
+  addEventListener('error', report);
+  const db = await open('throws', 1, db => db.createObjectStore('s'));
+  const read = () => result(db.transaction('s').objectStore('s').count());
+  let tx = db.transaction('s', 'readwrite');
+  tx.objectStore('s').put(1, 1).onsuccess = () => { throw new Error('success'); };
+  eq([await over(tx), await read()], ['abort AbortError', 0]);
+  tx = db.transaction('s', 'readwrite');
+  tx.objectStore('s').add(1, 1);
+  tx.objectStore('s').add(1, 1).onerror = e => { e.preventDefault(); throw new Error('error'); };
+  eq([await over(tx), await read()], ['abort AbortError', 0]);
+  db.close();
+  eq(await name(open('throws', 2, db => { db.createObjectStore('t'); throw new Error('upgrade'); })), 'AbortError');
+  const again = await open('throws');
+  eq([again.version, [...again.objectStoreNames]], [1, ['s']]);
+  eq(seen, ['success', 'error', 'upgrade']);
+  removeEventListener('error', report);
 });
 
 test('IndexedDB: upgrades wait for others', async () => {

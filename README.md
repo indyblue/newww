@@ -66,16 +66,16 @@ Breakpoints, stepping, exceptions, variables and the console work. Elements, sty
 | `crates/test262` | Conformance test runner |
 | `crates/wpt` | Runner for the CSS tests of web-platform-tests, [results](crates/wpt/README.md) |
 
-Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context.
+Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context; only the preload script, CommonJS or ES module, sees Node's globals.
 
 ## Limits
 
-- **For your own code only.** There is no sandbox. Do not open untrusted web pages.
+- **For your own code only.** There is no sandbox. Do not open untrusted web pages. Pages that are not files themselves cannot load `file:` URLs, unless `webSecurity` is `false`.
 - Linux is the only system tried so far.
 - No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.
 - `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools show their elements and requests, but the console and debugger do not look inside.
-- IndexedDB keeps a database in memory as a whole while it is open. File System Access handles stored in it do not survive a restart. `OffscreenCanvas` draws in 2D only.
+- IndexedDB keeps a database in memory as a whole while it is open. `OffscreenCanvas` draws in 2D only.
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
 - `Intl` knows 62 locales and the calendars that count months as the Gregorian does. Without a locale it formats like `en-US`, whatever the system's language. Words are split without a dictionary, which does not work for Thai, Chinese and Japanese, and Chinese is sorted by code point.
 - `Temporal` has the ISO calendar only, and takes time zones from the system (`/usr/share/zoneinfo`).

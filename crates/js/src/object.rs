@@ -320,6 +320,18 @@ impl Object {
             _ => None,
         }
     }
+    /// Whether there is an ordinary own property, apart from what `Exotic` adds.
+    pub fn has_stored(&self, key: &PropKey) -> bool {
+        self.raw_get(key).is_some()
+    }
+    /// Whether this is a function of a context that is gone.
+    pub fn is_from_closed_realm(&self) -> bool {
+        match &self.0.kind {
+            Kind::Function(c) => c.realm.is_closed(),
+            Kind::Native(n) => n.realm.is_closed(),
+            _ => false,
+        }
+    }
     #[inline]
     pub fn is_callable(&self) -> bool {
         match &self.0.kind {

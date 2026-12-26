@@ -95,15 +95,26 @@ pub fn named_item(h: &NodeHost, key: &PropKey) -> Option<Object> {
             match key {
                 PropKey::Index(i) => controls(&doc, h.id).get(*i as usize).copied()?,
                 PropKey::Atom(a) if a.is_string() && !a.as_str().is_empty() => {
-                    let name = a.as_str().to_string();
-                    let named = |n: NodeId| doc.element(n).is_some_and(|e| e.id().is_some_and(|i| **i == *name) || e.attr("name") == Some(&name));
-                    controls(&doc, h.id).into_iter().find(|&n| named(n))?
+                    drop(doc);
+                    return controls_named(&h.s, h.id, &a.as_str().to_string());
                 }
                 _ => return None,
             }
         }
     };
     Some(h.s.wrap(id))
+}
+pub fn is_named(doc: &Document, id: NodeId, name: &str) -> bool {
+    doc.element(id).is_some_and(|e| e.id().is_some_and(|i| **i == *name) || e.is_html() && e.attr("name") == Some(name))
+}
+/// The control with a name or ID, or a list of them if there are several.
+pub fn controls_named(s: &Rc<Shared>, owner: NodeId, name: &str) -> Option<Object> {
+    let found = Query::ControlsNamed(name.to_owned()).run(&s.doc(), owner);
+    match found[..] {
+        [] => None,
+        [one] => Some(s.wrap(one)),
+        _ => Some(collection::live(s, &s.wrap(owner).into(), Query::ControlsNamed(name.to_owned()))),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -482,18 +493,29 @@ fn post(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeI
 }
 /// Validates, fires `submit` and submits. `submitter` is the button used, if any.
 pub fn request_submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) {
+    let o = s.wrap(form);
+    let submitting = |on: bool| std::mem::replace(&mut o.host::<NodeHost>().expect("a form is a node").extra().submitting, on);
+    // Its own listeners asked for it again.
+    if submitting(true) {
+        return;
+    }
+    let sent = may_submit(ctx, s, form, submitter);
+    submitting(false);
+    if sent && s.doc().get(form).is_some() {
+        submit(ctx, s, form, submitter);
+    }
+}
+fn may_submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) -> bool {
     let validate = s.attr(form, "novalidate").is_none() && submitter.is_none_or(|b| s.attr(b, "formnovalidate").is_none());
     if validate {
         let invalid = invalid_controls(ctx, s, form);
         if !invalid.is_empty() {
             report(ctx, s, &invalid);
-            return;
+            return false;
         }
     }
     let by = node_value(s, submitter);
-    if fire(ctx, &s.wrap(form), "SubmitEvent", "submit", CANCELABLE, &[("submitter", by)]) && s.doc().get(form).is_some() {
-        submit(ctx, s, form, submitter);
-    }
+    fire(ctx, &s.wrap(form), "SubmitEvent", "submit", CANCELABLE, &[("submitter", by)])
 }
 /// Submits without an event, as `form.submit()` does.
 fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) {
@@ -531,6 +553,14 @@ fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<Nod
 
 fn get_value(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
+    let is_file = h.s.doc().element(h.id).is_some_and(|e| e.is("input") && control_type(e) == "file");
+    if is_file {
+        // All a page learns about the place of a file.
+        let files = crate::desktop::files(ctx, h)?;
+        let Some(first) = ctx.get(&files, 0u32)?.as_object().cloned() else { return Ok(js_str("")) };
+        let name = ctx.get(&first, "name")?;
+        return Ok(js_str(&format!("C:\\fakepath\\{}", string(ctx, &name)?)));
+    }
     Ok(js_str(&h.s.value(h.id)))
 }
 fn set_value(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
@@ -731,6 +761,13 @@ fn keyword(ctx: &mut Context, this: &Value, name: &str, known: &[&'static str]) 
     let h = this_element(ctx, this)?;
     let v = h.s.attr(h.id, name).unwrap_or_default();
     Ok(js_str(known.iter().copied().find(|k| k.eq_ignore_ascii_case(&v)).unwrap_or(known[0])))
+}
+
+/// Where a form or button sends to; the page itself if it does not say.
+fn target_url(ctx: &mut Context, this: &Value, attr: &str) -> R {
+    let h = this_element(ctx, this)?;
+    let url = h.s.attr(h.id, attr).filter(|u| !u.is_empty());
+    Ok(js_str(&url.map_or_else(|| h.s.location.href(), |u| h.s.resolve_at(h.id, &u))))
 }
 
 fn progress_value(h: &NodeHost) -> (Option<f64>, f64) {
@@ -1152,6 +1189,10 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     ctx.def(&ctor, nw_js::K::prototype, &option, 0);
     ctx.def(&ctx.global(), "Option", ctor, nw_js::HIDDEN);
 
+    for p in ["HTMLButtonElement", "HTMLInputElement"].map(|c| s.proto(c)) {
+        let set: nw_js::function::NativeFn = |ctx, this, args| crate::element::set_from(ctx, this, args, "formaction");
+        accessors(ctx, &p, &[("formAction", |ctx, this, _| target_url(ctx, this, "formaction"), set)]);
+    }
     for p in [&form, &fieldset] {
         getters(ctx, p, &[("elements", |ctx, this, _| Ok(collection::live(&this_element(ctx, this)?.s, this, Query::Controls).into()))]);
     }
@@ -1159,20 +1200,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         ctx,
         &form,
         &[
-            (
-                "action",
-                |ctx, this, _| {
-                    let h = this_element(ctx, this)?;
-                    let action = h.s.attr(h.id, "action").unwrap_or_default();
-                    Ok(js_str(&h.s.resolve_url(&action)))
-                },
-                |ctx, this, args| {
-                    let v = string(ctx, args.at(0))?;
-                    let h = this_element(ctx, this)?;
-                    h.s.set_attr(ctx, h.id, "action", Some(&v));
-                    Ok(U)
-                },
-            ),
+            ("action", |ctx, this, _| target_url(ctx, this, "action"), |ctx, this, args| crate::element::set_from(ctx, this, args, "action")),
             ("method", |ctx, this, _| keyword(ctx, this, "method", &["get", "post", "dialog"]), |ctx, this, args| {
                 let v = string(ctx, args.at(0))?;
                 let h = this_element(ctx, this)?;

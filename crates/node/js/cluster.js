@@ -1,5 +1,6 @@
 'use strict';
 // Every process is a primary one; there are no cluster workers.
+const process = require('process');
 const EventEmitter = require('events');
 const { codedError } = require('internal/errors');
 module.exports = Object.assign(new EventEmitter(), {

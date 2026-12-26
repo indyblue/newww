@@ -28,6 +28,7 @@ fn name(doc: &Document, id: NodeId) -> String {
         NodeKind::Element(e) => nw_dom::html::qualified(e.name()),
         NodeKind::Text(_) => "#text".into(),
         NodeKind::Comment(_) => "#comment".into(),
+        NodeKind::Instruction(target, _) => target.clone(),
         NodeKind::Doctype(d) => d.name.to_string(),
         NodeKind::Document => "#document".into(),
         NodeKind::Fragment { .. } | NodeKind::Shadow(_) => "#document-fragment".into(),
@@ -136,6 +137,7 @@ impl Writer<'_> {
             NodeKind::Element(_) => (1, ""),
             NodeKind::Text(t) => (3, &**t),
             NodeKind::Comment(t) => (8, &**t),
+            NodeKind::Instruction(_, t) => (7, &**t),
             NodeKind::Document => (9, ""),
             NodeKind::Doctype(_) => (10, ""),
             NodeKind::Fragment { .. } | NodeKind::Shadow(_) => (11, ""),
@@ -511,7 +513,7 @@ impl Devtools {
                 if s.doc().text(n).is_none() {
                     return Err("Can only set value of text nodes".into());
                 }
-                s.set_text(ctx, n, text(p, "value")?);
+                s.replace_text(ctx, n, 0, u32::MAX, text(p, "value")?);
                 done
             }
             "removeNode" => {

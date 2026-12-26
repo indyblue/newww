@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const native_ = native('url');
 const { codedError, invalidArgType, checkString } = require('internal/errors');
 const { URL, URLSearchParams } = require('internal/url');

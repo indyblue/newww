@@ -447,9 +447,12 @@ impl Layouter<'_> {
             }
         }
         let mut natural: Vec<(f32, f32)> = Vec::with_capacity(g.cells.len());
+        // Without lines, tables have no last baseline.
+        let mut has_lines = false;
         for c in &g.cells {
             let cw = span_w(c);
             let out = self.sized(c.bx, cw, None, (cw, None), false);
+            has_lines |= out.baselines.first.is_some();
             // Without text the baseline is the bottom of the content.
             let base = out.baselines.first.unwrap_or(out.size.height);
             natural.push((out.size.height, base));
@@ -545,14 +548,14 @@ impl Layouter<'_> {
         LayoutOutput::from_sizes_and_baselines(
             taffy::Size { width: w, height: total },
             ScrollableOverflow::ZERO,
-            Baselines { first: first_base, last: first_base },
+            Baselines { first: first_base, last: first_base.filter(|_| has_lines) },
         )
     }
 
     fn caption(&mut self, c: BoxId, w: f32, y: f32, perform: bool) -> f32 {
         let s = self.t[c].style.clone();
         let m = self.margins(&s, w);
-        let cw = self.used_width(c, w, None, w - m.w(), true);
+        let cw = self.used_width(c, w, None, w - m.w(), self.fills_line(c));
         let out = self.sized(c, cw, None, (w, None), perform);
         if perform {
             let rel = self.relative_offset(c, w, None);

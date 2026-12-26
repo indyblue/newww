@@ -570,6 +570,7 @@ fn network() {
         ("/m/late2.js", "log.push('late2')"),
         ("/pic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#),
         ("/two", "<title>two</title>"),
+        ("/old", "<meta charset=windows-1251><title>é</title>"),
     ]);
     let mut page = Page::new(Options::default());
     page.load(&format!("{base}/"));
@@ -607,6 +608,8 @@ fn network() {
         log.push(x.status, x.responseText, x.getResponseHeader('X-Test'));
         const s = new XMLHttpRequest(); s.open('GET', 'm/b.js', false); s.send(); log.push(s.responseText.length);
         const j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', 'data:application/json,{"a":1}'); j.send(); await new Promise(r => (j.onload = r)); log.push(j.response.a);
+        const p = new XMLHttpRequest(); p.upload.onprogress = e => log.push(e.loaded + '/' + e.total); p.open('POST', 'echo'); p.send(new URLSearchParams({ a: 1 }));
+        await new Promise(r => (p.onload = r)); log.push(p.responseText.slice(-3)); try { p.responseType = 'json'; } catch (e) { log.push(e.name); } p.abort(); log.push(p.status + p.responseText);
         log.push((await fetch('nothing')).status, await (await fetch('/one.js')).text().then(t => t.length));
         const u = URL.createObjectURL(new Blob(['log.push("blob")'], { type: 'text/javascript' })); await import(u); log.push(window.log.at(-1));
         out = log.join(' ');
@@ -617,7 +620,7 @@ fn network() {
             break;
         }
     }
-    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 404 38 blob");
+    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 3/3 a=1 InvalidStateError 0 404 38 blob");
 
     // Back and forward across documents.
     let title = |page: &mut Page, want: &str| {
@@ -644,6 +647,8 @@ fn network() {
     page.go(2);
     title(&mut page, "two");
     assert!(!page.can_go(1));
+    page.load(&format!("{base}/old"));
+    title(&mut page, "Г©");
 }
 
 #[test]
@@ -1062,6 +1067,39 @@ fn forms_are_sent() {
     wait_for(&mut page, "document.body.textContent.includes('a=%C3%A9')");
 }
 
+#[test]
+fn custom_highlights() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 400.0, height: 100.0, ..Default::default() }, ..Default::default() });
+    page.load_html(
+        "<style>body { margin: 0; font: 20px/40px sans-serif; background: white; color: black } a { color: rgb(0, 0, 255) }
+         ::highlight(find) { background: rgb(255, 255, 0) }
+         ::highlight(over) { background: rgb(0, 255, 0) }
+         ::highlight(error) { text-decoration: underline 4px rgb(255, 0, 0); text-underline-offset: 8px }</style>
+         <p id=p style='margin: 0'>████ ████ <a id=a href=x>████</a></p>
+         <script>const range = (n, a, z) => { const r = new Range(); r.setStart(n, a); r.setEnd(n, z); return r };
+         const box = r => { const b = r.getBoundingClientRect(); return b.x + b.width / 2 - 5 };
+         const first = range(p.firstChild, 0, 4), link = range(a.firstChild, 0, 4), h = new Highlight(first, link);
+         CSS.highlights.set('find', h); CSS.highlights.set('error', new Highlight(new StaticRange(link)));</script>",
+        "file:///highlights.html",
+    );
+    let mut look = |script: &str| {
+        page.eval(script).ok().unwrap();
+        settle(&mut page);
+        let mut canvas = nw_gfx::Canvas::new(400, 100);
+        page.frame(&mut canvas, true);
+        let [first, second, link] = ["first", "range(p.firstChild, 5, 9)", "link"].map(|r| page.eval(&format!("box({r})")).ok().and_then(|v| v.as_f64()).unwrap() as usize);
+        // Above the letters, in them, and below.
+        let at = |x: usize, y: usize| canvas.data[y * 400 + x] & 0xFFFFFF;
+        [at(first, 3), at(first, 22), at(second, 3), at(link, 3), at(link, 22), at(link, 37)]
+    };
+    // Blue comes first in the pixels.
+    let (white, yellow, green, red, blue) = (0xFFFFFF, 0x00FFFF, 0x00FF00, 0x0000FF, 0xFF0000);
+    assert_eq!(look("0"), [yellow, 0, white, yellow, blue, red]);
+    assert_eq!(look("CSS.highlights.set('over', new Highlight(first)); CSS.highlights.delete('error')"), [green, 0, white, yellow, blue, yellow]);
+    assert_eq!(look("h.priority = 1; first.setStart(p.firstChild, 5); first.setEnd(p.firstChild, 9)"), [yellow, 0, yellow, yellow, blue, yellow]);
+    assert_eq!(string(&mut page, "[CSS.highlights.size, h.size, getComputedStyle(a, '::highlight(find)').backgroundColor].join()"), "2,2,rgb(255, 255, 0)");
+}
+
 /// Chooses in a folder, and lets pages write.
 struct Picker(PathBuf);
 impl Shell for Picker {
@@ -1126,6 +1164,13 @@ fn databases_are_kept() {
     // Half a transaction at the end did not happen.
     std::fs::write(&file, &whole[..whole.len() - 3]).unwrap();
     assert_eq!(run(read), r#"3[{"x":1,"y":2,"z":"é中"}]"#);
+    // As if the program had just started: only the list of the origin leads to the file.
+    std::fs::write(dir.join("chosen.txt"), "text").unwrap();
+    let name = "0123456789abcdef0123456789abcdef";
+    std::fs::write(dir.join("IndexedDB/http-localhost/handles"), format!("{name} {}\n", dir.join("chosen.txt").display())).unwrap();
+    let clone = |name: &str| run(&format!("const o = {{ [Symbol.for('newww.clone')]: () => ['files', '{name}', 'chosen.txt', 'file'] }};
+        structuredClone(o).getFile().then(f => f.text()).then(say, e => say(e.name));"));
+    assert_eq!([clone(name), clone("0")], ["text", "NotFoundError"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1162,6 +1207,19 @@ fn pages_go_away() {
         let left = pages.iter().map(|p| (p.0, -count(&[*p]) + count(&[*p])));
         panic!("objects left: {:?}", left.collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn errors_in_error_handlers() {
+    let mut page = Page::new(Options::default());
+    page.load_html(
+        "<script>n = 0; onerror = () => { n++; throw new Error('again') }; addEventListener('error', () => { throw new Error('and again') });
+         dispatchEvent(new ErrorEvent('error', { message: 'first' })); setTimeout(() => { throw new Error('second') })</script>",
+        "file:///errors.html",
+    );
+    settle(&mut page);
+    let n = page.eval("n").ok().and_then(|v| v.as_f64()).unwrap();
+    assert!((2.0..6.0).contains(&n), "{n}");
 }
 
 #[test]

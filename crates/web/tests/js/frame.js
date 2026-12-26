@@ -125,6 +125,35 @@ test('sandbox and other sites', async () => {
   const e = await n;
   eq([e.data.reach, e.data.got, e.data.own, e.origin, e.source === g.contentWindow], ['undefined', 'hi', 'null', 'null', true]);
 });
+test('frames of other sites come and go', async () => {
+  const src = `data:text/html,<script>
+    addEventListener('message', e => parent.postMessage([e.data, parent.postMessage instanceof Function], '*'))</` + 'script>';
+  const root = mount(), frames = [1, 2].map(() => document.createElement('iframe'));
+  frames.forEach(f => (f.src = src, root.append(f)));
+  await Promise.all(frames.map(loaded));
+  for (const f of frames) {
+    const m = message();
+    f.contentWindow.postMessage(1, '*');
+    // The functions they get are not those of someone else.
+    eq((await m).data, [1, true]);
+    const next = message();
+    f.contentWindow.postMessage(2, '*');
+    await next;
+    f.remove();
+    await sleep(20);
+  }
+});
+test('frames hear of changes to storage', async () => {
+  const f = await open({ src: 'about:blank' }), heard = [];
+  f.contentWindow.addEventListener('storage', e => heard.push([e.key, e.newValue, e.storageArea === f.contentWindow[e.key]]));
+  addEventListener('storage', () => heard.push('self'));
+  sessionStorage.sessionStorage = 1;
+  localStorage.localStorage = 2;
+  await sleep(20);
+  sessionStorage.clear();
+  localStorage.clear();
+  eq(heard, [['sessionStorage', '1', true], ['localStorage', '2', true]]);
+});
 test('scripts as addresses', async () => {
   const f = await open({ src: `javascript:'<p id=p>' + (1 + 1)`, name: 'code' });
   eq(f.contentDocument.querySelector('#p').textContent, '2');
@@ -165,7 +194,13 @@ test('a page does not contain itself, nodes of other windows', async () => {
   s.textContent = 'body { color: rgb(1, 2, 3) }';
   f.contentDocument.head.append(s);
   eq(f.contentWindow.getComputedStyle(f.contentDocument.body).color, 'rgb(1, 2, 3)');
-  throws(() => new ResizeObserver(() => {}).observe(f.contentDocument.body), 'TypeError');
+  // Observers of this window watch elements there.
+  const box = f.contentDocument.createElement('div');
+  box.style.cssText = 'width: 30px; height: 40px';
+  f.contentDocument.body.append(box);
+  const size = await new Promise(done => new ResizeObserver((l, o) => { o.disconnect(); done(l.map(e => [e.target === box, e.contentRect.width, e.contentRect.height])); }).observe(box));
+  eq(size, [[true, 30, 40]]);
+  eq(await new Promise(done => new IntersectionObserver((l, o) => { o.disconnect(); done(l.map(e => [e.target === box, e.isIntersecting])); }).observe(box)), [[true, true]]);
 });
 test('size, mouse, wheel and keyboard', async () => {
   const f = document.createElement('iframe');

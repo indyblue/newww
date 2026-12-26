@@ -16,6 +16,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::bloom::BloomFilter;
 use selectors::context::{MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches};
 use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 
 /// How much work a style change causes, in increasing order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,6 +55,27 @@ pub enum PseudoElement {
     ProgressValue,
     /// A `::-webkit-` pseudo-element we do not know: valid in selectors, matches nothing.
     Unknown,
+    /// `::highlight(name)`, with the place of its name in [`HIGHLIGHTS`].
+    Highlight(u32),
+}
+/// Names of highlights, whichever page they are from.
+static HIGHLIGHTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+impl PseudoElement {
+    pub fn highlight(name: &str) -> Self {
+        let mut all = HIGHLIGHTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = all.iter().position(|n| n == name).unwrap_or_else(|| {
+            all.push(name.to_owned());
+            all.len() - 1
+        });
+        Self::Highlight(at as u32)
+    }
+    pub(crate) fn highlight_name(index: u32) -> String {
+        HIGHLIGHTS.lock().unwrap_or_else(PoisonError::into_inner).get(index as usize).cloned().unwrap_or_default()
+    }
+    /// Styles for a stretch of text. They change no boxes, and come from the highlight of the parent.
+    fn is_highlight(self) -> bool {
+        matches!(self, Self::Selection | Self::Highlight(_))
+    }
 }
 
 /// Everything media queries and viewport units can ask about.
@@ -245,7 +267,7 @@ pub(crate) const PSEUDOS: [PseudoElement; 18] = {
 fn has_pseudo(doc: &Document, id: NodeId, which: PseudoElement, style: &ComputedStyle) -> bool {
     let e = doc.element(id).unwrap();
     match which {
-        PseudoElement::Before | PseudoElement::After | PseudoElement::Selection => true,
+        PseudoElement::Before | PseudoElement::After | PseudoElement::Selection | PseudoElement::Highlight(_) => true,
         PseudoElement::FirstLetter | PseudoElement::FirstLine => !matches!(style.layout.display, Display::Inline | Display::Contents),
         PseudoElement::Placeholder => e.is("input") || e.is("textarea"),
         PseudoElement::FileSelectorButton => e.is("input") && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("file")),
@@ -927,37 +949,42 @@ impl StyleEngine {
             old_pseudos = o.pseudos;
         }
         let mut own_container = Vec::new();
-        for which in PSEUDOS {
-            if !rules.has_pseudo(which) || style.layout.display == Display::None || !has_pseudo(doc, id, which, &style) {
+        for &which in &rules.pseudos {
+            if style.layout.display == Display::None || !has_pseudo(doc, id, which, &style) {
                 continue;
             }
             let old = old_pseudos.iter().position(|p| p.which == which).map(|i| old_pseudos.swap_remove(i));
-            let matched = match &old {
+            let mut matched = match &old {
                 Some(o) if need < Need::Match => o.matched.clone(),
                 // Known not to match.
                 None if need < Need::Match
                     && old_style.as_ref().is_some_and(|s| has_pseudo(doc, id, which, s))
-                    && which != PseudoElement::Selection =>
+                    && !which.is_highlight() =>
                 {
                     continue;
                 }
                 _ => matcher.run(&rules, doc, id, Some(which)),
             };
             let generated = matches!(which, PseudoElement::Before | PseudoElement::After);
-            if generated && !matched.iter().any(|&r| rules.rules[r as usize].has_content) || matched.is_empty() && which != PseudoElement::Selection {
+            if generated && !matched.iter().any(|&r| rules.rules[r as usize].has_content) || matched.is_empty() && !which.is_highlight() {
                 old_pseudos.extend(old);
                 continue;
             }
-            if which == PseudoElement::Selection {
+            if which.is_highlight() {
                 // Highlights inherit from the parent's highlight.
-                let above = doc.flat_parent_element(id).and_then(|p| self.data(p)).and_then(|d| d.pseudos.iter().find(|p| p.which == which));
-                if let Some(above) = above.filter(|a| matched.is_empty() || a.matched == matched) {
-                    let p = Pseudo { which, matched: above.matched.clone(), base: above.base.clone(), style: above.style.clone() };
-                    if old.as_ref().is_none_or(|o| !Rc::ptr_eq(&o.style, &p.style)) {
-                        damage = damage.max(Damage::Repaint);
+                let parent = doc.flat_parent_element(id).and_then(|p| self.data(p));
+                let above = parent.and_then(|d| Some((d, d.pseudos.iter().find(|p| p.which == which)?)));
+                if let Some((parent, above)) = above.filter(|a| matched.is_empty() || a.1.matched == matched) {
+                    matched = above.matched.clone();
+                    // Without a color of its own the text keeps the one it has here.
+                    if parent.style.text.color == style.text.color {
+                        let p = Pseudo { which, matched, base: above.base.clone(), style: above.style.clone() };
+                        if old.as_ref().is_none_or(|o| !Rc::ptr_eq(&o.style, &p.style)) {
+                            damage = damage.max(Damage::Repaint);
+                        }
+                        pseudos.push(p);
+                        continue;
                     }
-                    pseudos.push(p);
-                    continue;
                 }
                 if matched.is_empty() {
                     old_pseudos.extend(old);
@@ -978,7 +1005,7 @@ impl StyleEngine {
             let pseudo_style = self.animate(&input, target, need, old.as_ref().map(|o| (&*o.base, &o.style)), &base, &matched);
             let change = match &old {
                 Some(o) => diff(&o.style, &pseudo_style),
-                None if which == PseudoElement::Selection => Damage::Repaint,
+                None if which.is_highlight() => Damage::Repaint,
                 None => Damage::Rebuild,
             };
             damage = damage.max(change);
@@ -987,7 +1014,7 @@ impl StyleEngine {
         // Whatever is left has disappeared.
         for p in old_pseudos {
             self.animations.remove_pseudo(AnimationTarget { node: id, pseudo: Some(p.which) });
-            damage = damage.max(if p.which == PseudoElement::Selection { Damage::Repaint } else { Damage::Rebuild });
+            damage = damage.max(if p.which.is_highlight() { Damage::Repaint } else { Damage::Rebuild });
         }
         self.data[id.index()] = Some(Box::new(Data { generation, matched, base, style, pseudos }));
         damage

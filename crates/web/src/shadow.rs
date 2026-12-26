@@ -196,9 +196,16 @@ fn set_html_unsafe(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     h.s.set_html(ctx, h.id, &html, true);
     Ok(U)
 }
-fn get_html(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+/// Shadow roots are left out unless they are listed, or are `serializable` and those are asked for.
+fn get_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    Ok(js_str(&h.s.doc().inner_html(h.id)))
+    let all = opt_bool(ctx, args.at(0), "serializableShadowRoots")?;
+    let listed = opt(ctx, args.at(0), "shadowRoots")?;
+    let listed = if listed.is_undefined() { vec![] } else { ctx.iterate_to_vec(&listed)? };
+    let listed: Vec<_> = listed.iter().filter_map(node_of).filter(|n| Rc::ptr_eq(&n.s, &h.s)).map(|n| n.id).collect();
+    let doc = h.s.doc();
+    let shown = |id| listed.contains(&id) || all && doc.as_shadow(id).is_some_and(|r| r.options().serializable);
+    Ok(js_str(&doc.html_with_shadows(h.id, &shown)))
 }
 
 /// What `js/shadow.js` cannot do itself.
@@ -213,10 +220,8 @@ pub const NATIVE: Methods = &[
     // if it cannot have any.
     ("internals", 1, |ctx, _, args| {
         let h = this_element(ctx, args.at(0))?;
-        let def = h.extra().custom.clone().or_else(|| {
-            let doc = h.s.doc();
-            h.s.custom.get(doc.element(h.id)?.local_name())
-        });
+        let known = h.extra().custom.clone();
+        let def = known.or_else(|| h.s.custom.find(h.s.doc().element(h.id)?)).filter(|d| d.is_autonomous());
         Ok(def.map_or(U, |d| d.form_associated.into()))
     }),
     ("shadow", 1, |ctx, _, args| {
@@ -261,6 +266,21 @@ pub fn form_callback(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, name: &str, 
         && let Err(e) = ctx.call(&f.into(), &o.into(), args)
     {
         nw_node::event_loop::report_uncaught(ctx, &e);
+    }
+}
+
+/// Tells a custom element which form it belongs to and whether it is disabled, if that changed.
+pub fn update_form_state(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
+    let Some(o) = s.doc().get(id).and_then(|_| s.existing(id)) else { return };
+    let control = s.doc().element(id).is_some_and(|e| e.state().contains(ElementState::FORM_CONTROL));
+    let Some(h) = o.host::<NodeHost>().filter(|_| control) else { return };
+    let now = (s.doc().form_owner(id), s.doc().is_disabled(id));
+    let was = std::mem::replace(&mut h.extra().form_state, now);
+    if was.0 != now.0 {
+        form_callback(ctx, s, id, "formAssociatedCallback", &[node_value(s, now.0)]);
+    }
+    if was.1 != now.1 {
+        form_callback(ctx, s, id, "formDisabledCallback", &[now.1.into()]);
     }
 }
 

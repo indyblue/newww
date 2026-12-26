@@ -54,6 +54,12 @@ fn parse_args() -> Result<Options, String> {
     Ok(o)
 }
 
+/// What is run without filters. Tests of the DOM get a server, see `worker.rs`.
+const FOLDERS: &[&str] = &[
+    "FileAPI", "IndexedDB", "css", "custom-elements", "dom", "domparsing", "encoding", "fetch", "html", "pointerevents", "selection", "shadow-dom", "uievents", "url", "web-animations",
+    "webstorage", "xhr",
+];
+
 /// Paths of possible tests below `dir`, relative to the root.
 fn find(root: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -63,7 +69,7 @@ fn find(root: &Path, dir: &Path, out: &mut Vec<String>) {
             if !matches!(name.as_str(), "support" | "reference" | "references" | "resources" | ".git") {
                 find(root, &path, out);
             }
-        } else if name.ends_with(".html") && !["-ref.", ".sub.", ".tentative.", "-manual.", ".https."].iter().any(|p| name.contains(p)) {
+        } else if [".html", ".any.js", ".window.js"].iter().any(|e| name.ends_with(e)) && !["-ref.", ".sub.", ".tentative.", "-manual.", ".https.", ".h2."].iter().any(|p| name.contains(p)) {
             out.extend(path.strip_prefix(root).ok().map(|p| p.to_string_lossy().into_owned()));
         }
     }
@@ -155,7 +161,7 @@ fn report(o: &Options, results: &BTreeMap<String, Outcome>) -> std::io::Result<(
     }
     let mut folders: BTreeMap<String, [u32; 4]> = BTreeMap::new();
     for (test, r) in results {
-        let folder = test.splitn(3, '/').take(2).collect::<Vec<_>>().join("/");
+        let folder = Path::new(test).parent().map(|p| p.iter().take(2).collect::<PathBuf>().to_string_lossy().into_owned()).unwrap_or_default();
         for name in [folder, "total".into()] {
             let f = folders.entry(name).or_default();
             *f = [f[0] + u32::from(r.failed == 0), f[1] + 1, f[2] + r.passed, f[3] + r.passed + r.failed];
@@ -191,7 +197,7 @@ fn main() -> ExitCode {
     let run = || -> Result<(), String> {
         let o = parse_args()?;
         let mut tests = Vec::new();
-        find(&o.root, &o.root.join("css"), &mut tests);
+        FOLDERS.iter().for_each(|f| find(&o.root, &o.root.join(f), &mut tests));
         tests.retain(|t| o.filters.is_empty() || o.filters.iter().any(|f| t.contains(f.as_str())));
         tests.sort();
         let start = Instant::now();

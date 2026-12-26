@@ -1,6 +1,7 @@
 'use strict';
 // Asymmetric keys: their encodings (PEM, DER, JWK) and signatures.
 // Inside, a key is { kind, curve?, pub, priv? }: PKCS#1 for RSA, point and scalar for EC, 32 bytes each for Ed25519 and X25519.
+const process = require('process');
 const n = native('crypto');
 const { Buffer } = require('buffer');
 const { codedError, invalidArgType, invalidArgValue } = require('internal/errors');

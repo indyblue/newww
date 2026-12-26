@@ -28,8 +28,11 @@ pub struct Extra {
     pub dataset: Option<Object>,
     pub style: Option<Object>,
     pub attributes: Option<Object>,
+    /// The `Attr` objects scripts asked for.
+    pub attrs: Vec<Object>,
     pub options: Option<Object>,
     pub sheet: Option<Object>,
+    pub implementation: Option<Object>,
     /// Chosen in an `<input type=file>`.
     pub files: Option<Object>,
     /// 2D context of a canvas.
@@ -38,21 +41,28 @@ pub struct Extra {
     pub refers: [Option<Object>; 2],
     /// Custom element state: set once the constructor ran.
     pub custom: Option<Rc<crate::custom::Definition>>,
+    /// Whether `connectedCallback` was the last to run, not `disconnectedCallback`.
+    pub custom_connected: bool,
+    /// The form a custom element knows it belongs to, and whether it is disabled.
+    pub form_state: (Option<NodeId>, bool),
     pub validity_message: String,
     /// `internals.setFormValue()`: names, unless that of the element, and values.
     pub form_value: Vec<(Option<String>, String)>,
     /// A script took over the shadow root.
     pub shadow_attached: bool,
+    /// Between the validation of a form and the end of its `submit` event.
+    pub submitting: bool,
     /// `returnValue` of a dialog.
     pub return_value: String,
 }
 
 impl Extra {
     fn objects(&self) -> impl Iterator<Item = &Object> {
-        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.options, &self.sheet, &self.files, &self.context]
+        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.options, &self.sheet, &self.implementation, &self.files, &self.context]
             .into_iter()
             .chain(&self.refers)
             .flatten()
+            .chain(&self.attrs)
     }
 }
 
@@ -86,6 +96,7 @@ impl NodeHost {
 pub struct Protos {
     pub text: Object,
     pub comment: Object,
+    pub instruction: Object,
     pub fragment: Object,
     pub shadow: Object,
     pub doctype: Object,
@@ -97,9 +108,22 @@ pub struct Protos {
     pub math: Object,
 }
 
+/// A document other than an ordinary HTML page: XHTML, or one that `DOMParser` and the like made.
+#[derive(Clone)]
+pub struct DocInfo {
+    pub mime: String,
+    /// None for the address of the page.
+    pub url: Option<String>,
+    pub quirks: bool,
+}
+
 /// State shared by all objects of a window.
 pub struct Shared {
+    /// The page, and all other documents its scripts make.
     pub doc: Rc<RefCell<Document>>,
+    pub infos: RefCell<FxHashMap<NodeId, DocInfo>>,
+    /// Which of those the top nodes of detached trees belong to, unless it is the page.
+    owners: RefCell<FxHashMap<NodeId, NodeId>>,
     /// By arena slot: generation and wrapper. Alive as long as the node's tree is, see
     /// `HostRoots`.
     wrappers: RefCell<Vec<Option<(u32, Object)>>>,
@@ -123,9 +147,11 @@ pub struct Shared {
     /// What scripts read as `origin`, and whose pages may use this one's objects.
     pub origin: String,
     pub site: String,
-    /// The global object, and what pages of other sites get instead.
+    /// May load `file:` URLs, see [`Shared::may_load`].
+    pub local: bool,
+    /// The global object, and what this page has instead of those of other sites.
     pub window: RefCell<Option<Object>>,
-    pub remote: RefCell<Option<Object>>,
+    pub remotes: RefCell<Vec<Object>>,
     pub realm: RefCell<Weak<Realm>>,
     pub frames: RefCell<Vec<Rc<crate::frame::Frame>>>,
     /// Frames that left the document, and those whose objects scripts may still use.
@@ -156,6 +182,7 @@ pub struct Shared {
 
 /// What a window needs from outside.
 pub struct Setup {
+    pub local: bool,
     pub hooks: Rc<Embedder>,
     pub resources: Rc<crate::layout::Resources>,
     pub url: crate::url::Url,
@@ -170,6 +197,8 @@ impl Shared {
     pub fn new(doc: Document, setup: Setup) -> Rc<Shared> {
         Rc::new(Shared {
             doc: Rc::new(RefCell::new(doc)),
+            infos: RefCell::default(),
+            owners: RefCell::default(),
             wrappers: RefCell::default(),
             protos: std::cell::OnceCell::new(),
             html_tags: RefCell::default(),
@@ -185,8 +214,9 @@ impl Shared {
             location: crate::location::Location::new(setup.url),
             origin: setup.origin,
             site: setup.site,
+            local: setup.local,
             window: RefCell::default(),
-            remote: RefCell::default(),
+            remotes: RefCell::default(),
             realm: RefCell::default(),
             frames: RefCell::default(),
             closing: RefCell::default(),
@@ -223,12 +253,14 @@ impl Shared {
         self.classes.borrow().get(class).cloned().unwrap_or_else(|| panic!("no class {class}"))
     }
 
-    fn proto_of(&self, id: NodeId) -> (Object, bool) {
+    /// The prototype of a node, and whether it has others as properties.
+    pub fn proto_of(&self, id: NodeId) -> (Object, bool) {
         let doc = self.doc.borrow();
         let p = self.protos.get().expect("classes are set up");
         let proto = match &doc.node(id).kind {
             NodeKind::Text(_) => &p.text,
             NodeKind::Comment(_) => &p.comment,
+            NodeKind::Instruction(..) => &p.instruction,
             NodeKind::Fragment { .. } => &p.fragment,
             NodeKind::Shadow(_) => &p.shadow,
             NodeKind::Doctype(_) => &p.doctype,
@@ -286,11 +318,35 @@ impl Shared {
         self.wrap(root)
     }
 
-    /// The document node a node belongs to; the main document for detached trees.
+    /// The document node a node belongs to.
     pub fn owner_document(&self, id: NodeId) -> NodeId {
         let doc = self.doc.borrow();
-        let root = doc.root_of(id);
-        if matches!(doc.node(root).kind, NodeKind::Document) { root } else { doc.root() }
+        let root = lifetime_root(&doc, id);
+        if matches!(doc.node(root).kind, NodeKind::Document) {
+            return root;
+        }
+        self.owners.borrow().get(&root).filter(|o| doc.get(**o).is_some()).copied().unwrap_or(doc.root())
+    }
+    /// Notes whose the top nodes of detached trees are.
+    pub fn set_owner(&self, nodes: &[NodeId], document: NodeId) {
+        let mut owners = self.owners.borrow_mut();
+        if document != self.doc.borrow().root() {
+            owners.extend(nodes.iter().map(|n| (*n, document)));
+        } else if !owners.is_empty() {
+            owners.retain(|n, _| !nodes.contains(n));
+        }
+    }
+    pub fn info(&self, document: NodeId) -> DocInfo {
+        let known = self.infos.borrow().get(&document).cloned();
+        known.unwrap_or_else(|| DocInfo { mime: "text/html".into(), url: None, quirks: self.doc.borrow().quirks_mode() == nw_dom::QuirksMode::Quirks })
+    }
+    /// Whether a document is one of XML, where names keep their case.
+    pub fn is_xml(&self, document: NodeId) -> bool {
+        self.infos.borrow().get(&document).is_some_and(|d| d.mime != "text/html")
+    }
+    /// As [`Self::is_xml`], for the document of a node.
+    pub fn in_xml(&self, id: NodeId) -> bool {
+        !self.infos.borrow().is_empty() && self.is_xml(self.owner_document(id))
     }
 
     /// Breaks the reference cycles through this struct.
@@ -302,7 +358,7 @@ impl Shared {
             }
         }
         drop(w);
-        drop((self.window.take(), self.remote.take()));
+        drop((self.window.take(), self.remotes.take()));
         self.html_tags.take();
         self.svg_tags.take();
         self.classes.take();
@@ -367,6 +423,8 @@ impl HostRoots for Shared {
                 doc.release(h.id);
             }
         }
+        self.infos.borrow_mut().retain(|id, _| doc.get(*id).is_some());
+        self.owners.borrow_mut().retain(|id, _| doc.get(*id).is_some());
     }
 }
 
@@ -398,11 +456,6 @@ pub fn elsewhere(ctx: &mut Context, this: &Value, args: &[Value], f: fn(&mut Con
 pub fn adopted(ctx: &mut Context, h: &NodeHost) -> NodeId {
     let s = shared(ctx);
     if Rc::ptr_eq(&h.s, &s) { h.id } else { crate::frame::import_foreign(ctx, &s, h) }
-}
-/// An element argument that has to belong to the window of `ctx`.
-pub fn own_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
-    let h = this_element(ctx, v)?;
-    if Rc::ptr_eq(&h.s, &shared(ctx)) { Ok(h) } else { Err(ctx.type_error("The element belongs to another window; use the class of that window")) }
 }
 /// A required `Node` argument, of any window.
 pub fn any_node_arg<'a>(ctx: &mut Context, args: &'a [Value], i: usize) -> JsResult<&'a NodeHost> {

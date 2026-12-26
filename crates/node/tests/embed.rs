@@ -65,3 +65,45 @@ fn window_keeps_its_globals() {
     assert_eq!(eval(&mut ctx, "api + typeof setTimeout(() => {}) + typeof require('fs').readFile + process.argv[0]"), "a/bnumberfunctionapp");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Runs a preload script in a window of its own.
+fn preload(file: &Path) -> Context {
+    let mut ctx = Context::new();
+    web_api::install(&mut ctx);
+    let g = ctx.global();
+    ctx.def(&g, "window", &g, nw_js::ALL);
+    ctx.loader = Some(std::rc::Rc::new(nw_node::modules::Loader { preload: true }));
+    nw_node::run_preload(&mut ctx, vec!["app".into()], &[file.to_owned()]);
+    ctx
+}
+#[test]
+fn preload_scripts_keep_node_from_the_page() {
+    let dir = scratch("preload", &[
+        ("a.cjs", "exports.late = () => [process.argv[0], Buffer.from('hi').toString('hex'), global === globalThis].join();
+            window.late = exports.late; window.process = 'own';"),
+        ("a.mjs", "import path, { join } from 'path'; import { late } from './b.mjs'; import cjs from './a.cjs';
+            const Buffer = 'shadowed';
+            window.late = () => [late(), cjs.late(), join('a', 'b'), Buffer, import.meta.filename.slice(-5)].join();"),
+        ("b.mjs", "import process from 'node:process'; export const late = () => typeof process.cwd() + typeof Buffer.from;"),
+    ]);
+    let node = "typeof require + typeof Buffer + typeof global + process";
+    let mut ctx = preload(&dir.join("a.cjs"));
+    assert_eq!(eval(&mut ctx, "late()"), "app,6869,true");
+    assert_eq!(eval(&mut ctx, node), "undefinedundefinedundefinedown");
+    let mut ctx = preload(&dir.join("a.mjs"));
+    assert_eq!(eval(&mut ctx, "late()"), "stringfunction,app,6869,true,a/b,shadowed,a.mjs");
+    assert_eq!(eval(&mut ctx, node), "undefinedundefinedundefinedown");
+    let _ = std::fs::remove_dir_all(dir);
+}
+#[test]
+fn every_builtin_loads_without_globals_of_node() {
+    let dir = scratch("builtins", &[("list.js", "window.list = require('module').builtinModules.join();"), ("one.js", "")]);
+    let mut ctx = preload(&dir.join("list.js"));
+    for name in eval(&mut ctx, "list").split(',') {
+        let one = dir.join("one.js");
+        std::fs::write(&one, format!("window.loaded = typeof require('{name}');")).unwrap();
+        let mut ctx = preload(&one);
+        assert!(matches!(&*eval(&mut ctx, "window.loaded"), "object" | "function"), "{name}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

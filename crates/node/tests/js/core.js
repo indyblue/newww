@@ -28,6 +28,7 @@ test('events', async () => {
 test('util', async () => {
   assert.strictEqual(util.format('%s %d %i %j %o %%', 'a', 1.5, 2.7, { a: 1 }, [1]), 'a 1.5 2 {"a":1} [ 1, [length]: 1 ] %');
   assert.strictEqual(util.format('a', { b: 'c' }, 'd'), "a { b: 'c' } d");
+  assert.deepStrictEqual([util.isDate(new Date()), util.isError(new TypeError()), util.isObject(null), util.isPrimitive(null), util.isRegExp(/a/)], [true, true, false, true, true]);
   assert.strictEqual(util.inspect({ a: { b: { c: {} } }, m: new Map([['k', [1]]]), s: new Set([1]), d: new Date(0), f() {}, r: /x/g, n: null }),
     "{\n  a: { b: { c: {} } },\n  m: Map(1) { 'k' => [ 1 ] },\n  s: Set(1) { 1 },\n  d: 1970-01-01T00:00:00.000Z,\n  f: [Function: f],\n  r: /x/g,\n  n: null\n}");
   const c = { x: 1 }; c.self = c;

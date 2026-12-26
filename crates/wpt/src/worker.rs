@@ -7,7 +7,8 @@ use nw_js::Value;
 use nw_web::{ConsoleLevel, Event, Options, Page, Shell};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -15,6 +16,8 @@ use std::time::{Duration, Instant};
 const SIZE: (u32, u32) = (800, 600);
 /// Then a test has to tell what it has so far. The parent waits longer before it kills us.
 const PATIENCE: Duration = Duration::from_secs(3);
+/// The same if nothing at all goes on in the page.
+const QUIET: Duration = Duration::from_millis(600);
 /// Answers for `/resources/testharnessreport.js`: sends the results with `alert`.
 const REPORT: &str = r#"
 setup({ output: false, explicit_timeout: true });
@@ -31,23 +34,96 @@ const READY: &str = "document.documentElement.offsetHeight >= 0 && document.read
 const LINKS: &str = "JSON.stringify([[...document.querySelectorAll('link[rel=match], link[rel=mismatch]')].map(l => l.rel + ' ' + l.href), \
     [...document.querySelectorAll('meta[name=fuzzy]')].map(m => m.content)].map(l => l.join('\\n')))";
 
-/// Serves the test suite as if its root were the root of the file system.
+/// The file at a path of the test suite.
+fn read(root: &Path, path: &str) -> Result<Vec<u8>, String> {
+    if path == "/resources/testharnessreport.js" {
+        return Ok(REPORT.into());
+    }
+    let file = root.join(path.trim_start_matches('/'));
+    if !file.exists() && let Some(script) = path.strip_suffix(".html").map(|p| format!("{p}.js")) {
+        return page_for(root, &script);
+    }
+    let data = std::fs::read(file).map_err(|e| e.to_string())?;
+    if !path.ends_with(".xht") {
+        return Ok(data);
+    }
+    // Read as HTML, which has no such sections.
+    Ok(String::from_utf8_lossy(&data).replace("<![CDATA[", "").replace("]]>", "").into())
+}
+/// The page of a test that is only a script. What it needs is in comments at its start.
+fn page_for(root: &Path, script: &str) -> Result<Vec<u8>, String> {
+    let text = std::fs::read(root.join(script.trim_start_matches('/'))).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&text);
+    let needed = text.lines().filter_map(|l| l.strip_prefix("// META: script=")).chain([script]);
+    let needed: String = needed.map(|s| format!("<script src=\"{s}\"></script>\n")).collect();
+    Ok(format!(
+        "<!doctype html><meta charset=utf-8>\n<script>self.GLOBAL = {{ isWindow: () => true, isWorker: () => false, isShadowRealm: () => false }}</script>\n\
+         <script src=/resources/testharness.js></script>\n<script src=/resources/testharnessreport.js></script>\n<div id=log></div>\n{needed}"
+    )
+    .into())
+}
+/// Serves the test suite on a port of this computer, for tests whose origin matters. Returns its address.
+fn serve(root: &Path) -> std::io::Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = format!("http://{}", listener.local_addr()?);
+    let root = root.to_owned();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let root = root.clone();
+            // A client that went away does not matter.
+            std::thread::spawn(move || answer(&root, stream));
+        }
+    });
+    Ok(address)
+}
+fn answer(root: &Path, mut stream: TcpStream) -> std::io::Result<()> {
+    let mut input = std::io::BufReader::new(stream.try_clone()?);
+    let mut first = String::new();
+    input.read_line(&mut first)?;
+    let mut length = 0;
+    loop {
+        let mut l = String::new();
+        if input.read_line(&mut l)? <= 2 {
+            break;
+        }
+        if let Some(n) = l.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse().unwrap_or(0);
+        }
+    }
+    // What is sent is of no interest, but has to be read before the answer.
+    std::io::copy(&mut input.take(length), &mut std::io::sink())?;
+    let target = first.split(' ').nth(1).unwrap_or("/");
+    let path = nw_node::url::file_url_to_path(&format!("file://{}", target.split('?').next().unwrap_or("/"))).unwrap_or_default();
+    // Needs Python on a real server.
+    let found = if path.ends_with(".py") { Err(String::new()) } else { read(root, &path) };
+    let (status, body) = found.map_or(("404 Not Found", Vec::new()), |b| ("200 OK", b));
+    let kind = match path.rsplit('.').next().unwrap_or("") {
+        "html" | "htm" => "text/html",
+        "js" => "text/javascript",
+        "css" => "text/css",
+        "json" => "application/json",
+        "xml" => "text/xml",
+        "xhtml" | "xht" => "application/xhtml+xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    };
+    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes())?;
+    if !first.starts_with("HEAD") {
+        stream.write_all(&body)?;
+    }
+    Ok(())
+}
+
+/// The test suite as if its root were the root of the file system.
 struct Server {
     root: PathBuf,
     result: RefCell<Option<String>>,
 }
 impl Shell for Server {
     fn load(&self, url: &str) -> Result<Vec<u8>, String> {
-        let path = nw_node::url::file_url_to_path(url).ok_or("unsupported URL scheme")?;
-        if path == "/resources/testharnessreport.js" {
-            return Ok(REPORT.into());
-        }
-        let data = std::fs::read(self.root.join(path.trim_start_matches('/'))).map_err(|e| e.to_string())?;
-        if !path.ends_with(".xht") {
-            return Ok(data);
-        }
-        // Read as HTML, which has no such sections.
-        Ok(String::from_utf8_lossy(&data).replace("<![CDATA[", "").replace("]]>", "").into())
+        read(&self.root, &nw_node::url::file_url_to_path(url).ok_or("unsupported URL scheme")?)
     }
     fn alert(&self, text: &str) {
         *self.result.borrow_mut() = Some(text.to_owned());
@@ -56,6 +132,8 @@ impl Shell for Server {
 
 struct Browser {
     server: Rc<Server>,
+    /// Of the server.
+    address: String,
     fonts: FontContext,
     /// Pictures of references, which many tests share.
     pictures: HashMap<String, Rc<Canvas>>,
@@ -71,8 +149,12 @@ impl Browser {
         let mut page = Page::new(Options { shell: self.server.clone(), fonts: self.fonts.separate(), media, ..Options::default() });
         page.load(url);
         let (start, mut errors) = (Instant::now(), String::new());
+        let mut busy = start;
         loop {
             let next = page.turn();
+            if next.is_some() || page.wants_frame() {
+                busy = Instant::now();
+            }
             if page.wants_frame() {
                 page.run_frame();
             }
@@ -83,7 +165,7 @@ impl Browser {
                 }
             }
             let finished = done(&mut page);
-            if finished || start.elapsed() > PATIENCE {
+            if finished || start.elapsed() > PATIENCE || busy.elapsed() > QUIET {
                 return (page, finished, errors);
             }
             if !page.wants_frame() {
@@ -171,12 +253,20 @@ impl Browser {
     fn run(&mut self, test: &str) -> Report {
         let text = std::fs::read(self.server.root.join(test)).unwrap_or_default();
         let text = String::from_utf8_lossy(&text);
-        let url = format!("file:///{test}");
+        let script = test.strip_suffix(".js");
+        // Style does not depend on the origin, and files are faster.
+        let base = if test.starts_with("css/") { "file://" } else { &self.address };
+        let url = format!("{base}/{}", script.map_or(test.to_owned(), |t| format!("{t}.html")));
         // Those need a browser that is driven from outside.
         if text.contains("/resources/testdriver.js") {
             return (0, 0, String::new());
         }
-        if text.contains("/resources/testharness.js") {
+        if let Some(l) = text.lines().find(|l| l.starts_with("// META: global=")).filter(|_| script.is_some())
+            && !l.split(['=', ',']).any(|g| g == "window")
+        {
+            return (0, 0, String::new());
+        }
+        if script.is_some() || text.contains("/resources/testharness.js") {
             return self.harness(&url);
         }
         if !["match", "mismatch"].iter().any(|r| ["", "\"", "'"].iter().any(|q| text.contains(&format!("rel={q}{r}")))) {
@@ -240,8 +330,12 @@ fn allows(hint: &str, href: &str, most: u32, count: u32) -> bool {
 }
 
 pub fn run(root: &Path, png: Option<&Path>) {
+    let address = match serve(root) {
+        Ok(a) => a,
+        Err(e) => return eprintln!("no server: {e}"),
+    };
     let server = Rc::new(Server { root: root.into(), result: RefCell::new(None) });
-    let mut browser = Browser { server, fonts: FontContext::new(), pictures: HashMap::new(), png: png.map(PathBuf::from) };
+    let mut browser = Browser { server, address, fonts: FontContext::new(), pictures: HashMap::new(), png: png.map(PathBuf::from) };
     for test in std::io::stdin().lock().lines().map_while(Result::ok) {
         let (passed, failed, message) = browser.run(&test);
         // `console.log` of a page must not get in the way, so there is one write for the line.

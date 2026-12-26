@@ -56,6 +56,14 @@ fn encode(ctx: &mut Context, v: &Value, out: &mut Vec<u8>, depth: u32) -> Result
         out.push(0);
         return Ok(true);
     }
+    let detached = match o.kind() {
+        Kind::ArrayBuffer(b) => b.detached.get(),
+        Kind::TypedArray(t) | Kind::DataView(t) => t.buf().detached.get(),
+        _ => false,
+    };
+    if detached {
+        return Ok(false);
+    }
     Ok(with_bytes(v, |b| {
         out.push(0x40);
         for &b in b {
@@ -344,11 +352,17 @@ impl File {
         }
         (File { path, size: bytes.len(), whole, broken: bytes.is_empty() || !rest.is_empty() }, c)
     }
-    fn save(&mut self, ops: &[Op], all: &Contents, new: bool) -> std::io::Result<()> {
+    /// Appends what a transaction did, or writes everything if it is time to. With `strict` it is
+    /// on the disk afterwards, whatever happens to the system.
+    fn save(&mut self, ops: &[Op], all: &Contents, new: bool, strict: bool) -> std::io::Result<()> {
         if !new && !self.broken && self.size < 2 * self.whole + (1 << 20) {
             let bytes = frame(ops);
             self.broken = true;
-            std::fs::OpenOptions::new().append(true).open(&self.path)?.write_all(&bytes)?;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+            file.write_all(&bytes)?;
+            if strict {
+                file.sync_data()?;
+            }
             self.size += bytes.len();
             self.broken = false;
             return Ok(());
@@ -358,19 +372,26 @@ impl File {
             std::fs::create_dir_all(dir)?;
         }
         let temporary = self.path.with_extension("tmp");
-        std::fs::write(&temporary, &bytes)?;
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        // It must be there before it takes the place of the old one.
+        file.sync_all()?;
         std::fs::rename(&temporary, &self.path)?;
         (self.size, self.whole, self.broken) = (bytes.len(), bytes.len(), false);
         Ok(())
     }
 }
-/// Names can be anything; files cannot.
+/// Names can be anything; files cannot, and may not tell capital letters from small ones.
 fn file_name(name: &str) -> String {
     let mut out = String::new();
     for b in name.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_ ".contains(&b) { out.push(b as char) } else { out += &format!("%{b:02X}") }
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_ ".contains(&b) { out.push(b as char) } else { out += &format!("%{b:02X}") }
     }
-    out.truncate(200);
+    if out.len() > 200 {
+        // Nothing leads back from this to the name, so `databases()` only has it while it is open.
+        out.truncate(180);
+        out += &format!("~{:08x}", checksum(name.as_bytes()));
+    }
     out + ".db"
 }
 fn name_of(file: &str) -> Option<String> {
@@ -452,6 +473,8 @@ struct Database {
     /// Requests to open or delete it, one after the other.
     queue: Vec<(u64, Party)>,
     connections: Vec<(u64, Party)>,
+    /// Connections that were asked to close and have not answered yet.
+    asked: Vec<u64>,
     transactions: Vec<Tx>,
 }
 static ALL: Mutex<Vec<Database>> = Mutex::new(Vec::new());
@@ -473,10 +496,14 @@ impl Database {
         let at = all.iter().position(|d| d.place == place && d.name == name).unwrap_or_else(|| {
             let read = Path::new(place).is_absolute().then(|| File::read(Path::new(place).join(file_name(name))));
             let (file, contents) = read.map_or((None, Contents::default()), |(f, c)| (Some(f), c));
-            all.push(Database { place: place.into(), name: name.into(), contents, file, queue: vec![], connections: vec![], transactions: vec![] });
+            all.push(Database { place: place.into(), name: name.into(), contents, file, queue: vec![], connections: vec![], asked: vec![], transactions: vec![] });
             all.len() - 1
         });
         &mut all[at]
+    }
+    fn committed_version(&self) -> f64 {
+        let before = self.transactions.iter().find_map(|t| t.before.as_ref());
+        before.unwrap_or(&self.contents).version
     }
     /// Starts transactions that nothing stands in the way of any more.
     fn schedule(&mut self) {
@@ -503,6 +530,19 @@ impl Database {
             && let Some((id, p)) = self.queue.first()
         {
             p.tell("closed", *id, [0.0; 2]);
+        }
+        self.answered(None);
+    }
+    /// A connection heard that it should close. If some are still open when all have, whoever waits is told.
+    fn answered(&mut self, connection: Option<u64>) {
+        if self.asked.is_empty() {
+            return;
+        }
+        self.asked.retain(|a| Some(*a) != connection && self.connections.iter().any(|c| c.0 == *a));
+        if self.asked.is_empty() && !self.connections.is_empty()
+            && let Some((id, p)) = self.queue.first()
+        {
+            p.tell("blocked", *id, [0.0; 2]);
         }
     }
     fn roll_back(&mut self, mut t: Tx) {
@@ -532,6 +572,13 @@ impl Database {
 
 fn client(ctx: &mut Context) -> Result<Rc<Client>, Value> {
     ctx.data::<Client>().ok_or_else(|| exception(ctx, "InvalidStateError", "The page is gone."))
+}
+/// Says that a transaction takes no more requests once the current task is over.
+fn rest(ctx: &mut Context, id: u64) {
+    EventLoop::of(ctx).after_task(move |ctx| {
+        let Some(c) = ctx.data::<Client>() else { return };
+        enter(ctx, |ctx| ctx.call(&c.listener, &U, &["idle".into(), Value::num(id as f64)]).map(drop));
+    });
 }
 fn id_arg(args: &[Value], i: usize) -> u64 {
     args.at(i).as_f64().unwrap_or(0.0) as u64
@@ -692,6 +739,9 @@ fn put_record(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 fn place(ctx: &mut Context) -> Option<String> {
     ctx.data::<Place>()?.0.clone()
 }
+pub fn folder(ctx: &mut Context) -> Option<PathBuf> {
+    place(ctx).map(PathBuf::from).filter(|p| p.is_absolute())
+}
 
 pub const NATIVE: Methods = &[
     // Whether there can be databases here. The function gets (what happened, id, …).
@@ -701,11 +751,7 @@ pub const NATIVE: Methods = &[
         ctx.set_data(Rc::new(Client { party, place, listener: args.at(0).clone() }));
         Ok(true.into())
     }),
-    ("handlers", 2, |ctx, _, args| {
-        let (Some(o), types) = (args.at(0).as_object().cloned(), str_arg(ctx, args, 1)?) else { return Ok(U) };
-        nw_node::events::define_handlers(ctx, &o, &types.split(' ').collect::<Vec<_>>());
-        Ok(U)
-    }),
+
     ("parent", 2, |_, _, args| {
         if let (Some(o), Some(p)) = (args.at(0).as_object(), args.at(1).as_object()) {
             nw_node::events::set_parent(o, p.clone());
@@ -737,7 +783,7 @@ pub const NATIVE: Methods = &[
         names.dedup();
         let mut out = Vec::new();
         for n in names {
-            let v = Database::find(&mut all(), &place, &n).contents.version;
+            let v = Database::find(&mut all(), &place, &n).committed_version();
             if v > 0.0 {
                 out.extend([js_str(&n), v.into()]);
             }
@@ -775,11 +821,14 @@ pub const NATIVE: Methods = &[
         let mut all = all();
         let db = Database::find(&mut all, &c.place, &name);
         db.connections.iter().for_each(|(id, p)| p.tell("versionchange", *id, more));
+        db.asked = db.connections.iter().map(|c| c.0).collect();
         number(db.connections.len() as u64)
     }),
-    ("connections", 1, |ctx, _, args| {
-        let (name, c) = (str_arg(ctx, args, 0)?, client(ctx)?);
-        number(Database::find(&mut all(), &c.place, &name).connections.len() as u64)
+    // A connection was told about the new version.
+    ("answer", 1, |_, _, args| {
+        let id = id_arg(args, 0);
+        all().iter_mut().for_each(|d| d.answered(Some(id)));
+        Ok(U)
     }),
     ("connect", 1, |ctx, _, args| {
         let (name, c, id) = (str_arg(ctx, args, 0)?, client(ctx)?, new_id());
@@ -817,7 +866,8 @@ pub const NATIVE: Methods = &[
         }
         Ok(ctx.new_array(out).into())
     }),
-    // (name, stores | undefined for all, write). Says "start" when it can begin.
+    // (name, stores | undefined for all, write). Says "idle" once the current task is over, and
+    // "start" when it can begin.
     ("begin", 3, |ctx, _, args| {
         let (name, c, id) = (str_arg(ctx, args, 0)?, client(ctx)?, new_id());
         let stores = if args.at(1).is_undefined() {
@@ -830,17 +880,25 @@ pub const NATIVE: Methods = &[
         let db = Database::find(&mut all, &c.place, &name);
         let tx = Tx { id, party: c.party.clone(), stores, write: args.at(2).truthy(), started: false, done: vec![], undo: vec![], before: None };
         db.transactions.push(tx);
+        rest(ctx, id);
         db.schedule();
         number(id)
     }),
-    // Lets the transaction go on after everything that is waiting now.
+    // Lets the transaction go on after everything that is waiting now. Says "idle" before.
     ("step", 1, |ctx, _, args| {
-        client(ctx)?.party.tell("step", id_arg(args, 0), [0.0; 2]);
+        let id = id_arg(args, 0);
+        client(ctx)?.party.tell("step", id, [0.0; 2]);
+        rest(ctx, id);
         Ok(U)
     }),
-    // (transaction, whether to keep what it did) -> why that failed
-    ("end", 2, |_, _, args| {
-        let (id, keep) = (id_arg(args, 0), args.at(1).truthy());
+    // Whether a listener of the event ended with an error.
+    ("failed", 1, |_, _, args| {
+        let event = args.at(0).as_object();
+        Ok(event.and_then(|e| e.host::<nw_node::events::Event>()).is_some_and(|e| e.failed.get()).into())
+    }),
+    // (transaction, whether to keep what it did, whether to wait for the disk) -> why that failed
+    ("end", 3, |_, _, args| {
+        let (id, keep, strict) = (id_arg(args, 0), args.at(1).truthy(), args.at(2).truthy());
         for db in all().iter_mut() {
             let Some(i) = db.transactions.iter().position(|t| t.id == id) else { continue };
             let t = db.transactions.remove(i);
@@ -848,7 +906,7 @@ pub const NATIVE: Methods = &[
             if !keep {
                 db.roll_back(t);
             } else if let Some(f) = db.file.as_mut().filter(|_| t.stores.is_none() || !t.done.is_empty())
-                && let Err(e) = f.save(&t.done, &db.contents, t.stores.is_none())
+                && let Err(e) = f.save(&t.done, &db.contents, t.stores.is_none(), strict)
             {
                 failed = js_str(&e.to_string());
                 db.roll_back(t);

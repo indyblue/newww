@@ -116,7 +116,28 @@ runAll({
     assert.strictEqual(await win.webContents.executeJavaScript(remote), 'GET /framed');
     assert.strictEqual(last().headers.extra, '2');
     assert.match(last().headers.cookie, /keep=2/);
+    // So are workers, and those they start.
+    const worker = `(() => {
+      const code = 'fetch("${url}/worked", { credentials: "include" }).then((r) => r.text(), String).then((t) => postMessage(t))';
+      const outer = 'const w = new Worker(URL.createObjectURL(new Blob([' + JSON.stringify(code) + ']))); w.onmessage = (e) => postMessage(e.data)';
+      const run = (code) => new Promise((resolve) => (new Worker(URL.createObjectURL(new Blob([code]))).onmessage = (e) => resolve(e.data)));
+      return run(code).then(async (first) => [first, await run(outer)]);
+    })()`;
+    assert.deepStrictEqual(await win.webContents.executeJavaScript(worker), ['GET /worked', 'GET /worked']);
+    assert.strictEqual(last().headers.extra, '2');
+    assert.match(last().headers.cookie, /keep=2/);
+    webRequest.onBeforeRequest((d, done) => done({ cancel: true }));
+    assert.deepStrictEqual(await win.webContents.executeJavaScript(worker), ['TypeError: Failed to fetch', 'TypeError: Failed to fetch']);
+    webRequest.onBeforeRequest(null);
     webRequest.onBeforeSendHeaders(null);
+    // A form can send something to a new window.
+    const [, opened] = await Promise.all([
+      win.webContents.executeJavaScript(`document.body.innerHTML = '<form method=post target=_blank action="${url}/form"><input name=a value=1></form>'; document.forms[0].submit()`),
+      new Promise((resolve) => win.webContents.once('did-create-window', (w, details) => w.webContents.once('did-finish-load', () => resolve([w, details])))),
+    ]);
+    assert.strictEqual(opened[1].postBody.contentType, 'application/x-www-form-urlencoded');
+    assert.strictEqual(await opened[0].webContents.executeJavaScript('document.body.textContent'), 'a=1POST /form');
+    opened[0].destroy();
     await net.fetch(`${url}/login`).then((r) => r.text());
     await win.loadURL(`${url}/a`);
     assert.strictEqual(await win.webContents.executeJavaScript('document.cookie = "mine=3"; document.cookie = "sid=9"; document.cookie'), 'old=1; keep=2; mine=3');
@@ -162,5 +183,56 @@ runAll({
     assert.match((await within(once(failing, 'error'), 'an error'))[0].message, /REFUSED/);
     server.close();
     server.closeAllConnections();
+  },
+
+  /** What websites could do to the user's files. */
+  async 'files are for files'() {
+    const secret = path.join(dir, 'secret.js');
+    fs.writeFileSync(secret, 'globalThis.got = 1; export default 1;');
+    fs.writeFileSync(path.join(dir, 'page.html'), '<title>Local</title>');
+    const at = `file://${secret}`;
+    const reads = `(async () => {
+      const tried = (p) => p.then(() => true, () => false);
+      const loads = (tag, set) => tried(new Promise((yes, no) => document.body.append(Object.assign(document.createElement(tag), { onload: yes, onerror: no, ...set }))));
+      const xhr = () => new Promise((yes, no) => { const x = new XMLHttpRequest(); x.onload = yes; x.onerror = no; x.open('GET', '${at}'); x.send(); });
+      const inWorker = (code, url = URL.createObjectURL(new Blob([code]))) => new Promise((yes, no) => { const w = new Worker(url); w.onmessage = (e) => (e.data ? yes() : no()); w.onerror = no; });
+      const inFrame = (sandbox) => new Promise((yes, no) => {
+        addEventListener('message', (e) => (e.data === 'read' ? yes() : no()), { once: true });
+        const frame = document.createElement('iframe');
+        if (sandbox) frame.sandbox = 'allow-scripts';
+        frame.srcdoc = '<script>fetch("${at}").then(() => parent.postMessage("read", "*"), () => parent.postMessage("no", "*"))</' + 'script>';
+        document.body.append(frame);
+      });
+      return {
+        fetch: await tried(fetch('${at}')), upper: await tried(fetch('FILE://${secret}')), xhr: await tried(xhr()), module: await tried(import('${at}')),
+        script: await loads('script', { src: '${at}', type: 'module' }), worker: await tried(inWorker('fetch("${at}").then(() => postMessage(1), () => postMessage(0))')),
+        nested: await tried(inWorker('import("${at}").then(() => postMessage(1), () => postMessage(0))')),
+        frame: await tried(inFrame(false)), sandboxed: await tried(inFrame(true)),
+      };
+    })()`;
+    const read = async (page, options) => {
+      const win = new BrowserWindow({ show: false, webPreferences: options });
+      await win.loadURL(page);
+      const got = await win.webContents.executeJavaScript(reads);
+      await win.webContents.executeJavaScript(`location.href = 'file://${dir}/page.html'; 0`);
+      await sleep(100);
+      got.navigation = win.webContents.getURL().startsWith('file:') && !page.startsWith('file:');
+      win.destroy();
+      return Object.keys(got).filter((k) => got[k]);
+    };
+    const all = ['fetch', 'upper', 'xhr', 'module', 'script', 'worker', 'nested', 'frame', 'sandboxed'];
+    const html = await new Promise((r) => { const s = http.createServer((_q, r) => r.writeHead(200, { 'content-type': 'text/html' }).end('<body>')).listen(0, 'localhost', () => r(s)); });
+    const site = `http://localhost:${html.address().port}/`;
+    assert.deepStrictEqual(await read(site), []);
+    assert.deepStrictEqual(await read('data:text/html,<body>'), []);
+    assert.deepStrictEqual(await read(site, { webSecurity: false }), [...all, 'navigation']);
+    assert.deepStrictEqual(await read(`file://${dir}/page.html`), all);
+    // The app itself may always go from one to the other.
+    const win = new BrowserWindow({ show: false });
+    await win.loadURL(site);
+    await win.loadFile(path.join(dir, 'page.html'));
+    assert.strictEqual(win.getTitle(), 'Local');
+    win.destroy();
+    html.close();
   },
 }).finally(() => fs.rmSync(dir, { recursive: true, force: true }));

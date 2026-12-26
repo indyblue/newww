@@ -14,9 +14,9 @@ use crate::layout::{PageLayout, Resources};
 use crate::view::{Layout, NoLayout};
 use nw_dom::{Document, MediaContext, NodeId};
 use nw_gfx::{Canvas, Color, DisplayList, FontContext, IRect, Rect};
-use nw_layout::{PaintOptions, TextRange};
+use nw_layout::{Mark, PaintOptions, TextRange};
 use nw_js::{Context, JsResult, Value};
-use nw_node::event_loop::{self, enter};
+use nw_node::event_loop::{self, LoopHandle, enter};
 use nw_node::events::{EventInit, fire};
 use rustc_hash::FxHashMap;
 pub use nw_node::web_api::ConsoleLevel;
@@ -116,7 +116,7 @@ pub enum Event {
     Title(String),
     Console(ConsoleLevel, String),
     Navigate(Navigation),
-    Open { url: String, target: String, features: String },
+    Open { url: String, target: String, features: String, post: Option<Post> },
     /// A link with `download` was followed. `content` is there if the URL is a blob's.
     Download { url: String, filename: String, content: Option<(std::sync::Arc<[u8]>, String)> },
     Close,
@@ -142,10 +142,12 @@ pub struct Embedder {
     frame: Cell<bool>,
     user_agent: RefCell<String>,
     pub session: Session,
-    /// `sessionStorage` by origin, shared with frames.
+    /// `sessionStorage` and `localStorage` that are not saved, by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
     storage: Option<PathBuf>,
+    web_security: bool,
     frame_preload: Option<Preload>,
+    pub worker_preload: Option<WorkerPreload>,
     /// The page around, if this one is in a frame.
     pub outer: Option<Outer>,
     /// The document of the page.
@@ -180,7 +182,9 @@ impl Embedder {
             session: Session::default(),
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
+            web_security: options.web_security,
             frame_preload: options.frame_preload.clone(),
+            worker_preload: options.worker_preload,
             outer: outer.map(|o| o.0),
             shown: RefCell::default(),
             reached: Cell::default(),
@@ -208,7 +212,7 @@ impl Embedder {
     pub fn navigate(&self, n: &Navigation) {
         self.emit(match n.target.as_str() {
             "" | "_self" | "_top" | "_parent" => Event::Navigate(n.clone()),
-            t => Event::Open { url: n.url.clone(), target: t.to_owned(), features: String::new() },
+            t => Event::Open { url: n.url.clone(), target: t.to_owned(), features: String::new(), post: n.post.clone() },
         });
     }
 }
@@ -217,6 +221,8 @@ impl Embedder {
 const MAX_RETIRED: usize = 8;
 
 type Preload = Rc<dyn Fn(&mut Context)>;
+/// Gets the loop of the page or worker that started the worker.
+pub type WorkerPreload = fn(&mut Context, LoopHandle);
 pub struct Options {
     pub shell: Rc<dyn Shell>,
     pub fonts: FontContext,
@@ -229,10 +235,14 @@ pub struct Options {
     /// File for `localStorage`.
     pub storage: Option<PathBuf>,
     pub user_agent: String,
+    /// Without it, pages from anywhere may load files.
+    pub web_security: bool,
     /// Runs in every new page after the globals exist and before its scripts.
     pub preload: Option<Preload>,
     /// The same for the pages of frames.
     pub frame_preload: Option<Preload>,
+    /// The same for workers, on their thread.
+    pub worker_preload: Option<WorkerPreload>,
     /// Answers questions of debuggers about the page.
     pub inspect: bool,
 }
@@ -246,8 +256,10 @@ impl Default for Options {
             media: MediaContext::default(),
             storage: None,
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
+            web_security: true,
             preload: None,
             frame_preload: None,
+            worker_preload: None,
             inspect: false,
         }
     }
@@ -282,7 +294,7 @@ struct Painted {
 #[derive(Clone, PartialEq)]
 struct Paint {
     selection: Option<TextRange>,
-    highlights: Vec<(TextRange, Option<Color>, Color)>,
+    highlights: Vec<(TextRange, Mark)>,
     caret: Option<(NodeId, u32)>,
     caret_visible: bool,
     background: Color,
@@ -300,6 +312,7 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
     let layout: Box<dyn Layout> =
         if options.headless { Box::new(NoLayout) } else { Box::new(PageLayout::new(options.fonts.clone(), resources.clone())) };
     let (origin, site) = crate::frame::identity(&url, hooks.outer.as_ref());
+    let local = !hooks.web_security || crate::frame::is_local(&url, hooks.outer.as_ref());
     // Remote pages do not see what the app stores, and pages without an origin store nothing.
     let storage = options.storage.as_ref().filter(|_| !site.starts_with("opaque:")).map(|p| match origin.split_once("://") {
         Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
@@ -314,15 +327,21 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         }
     });
     ctx.set_data(Rc::new(crate::indexeddb::Place(databases)));
-    let session_storage = hooks.session_storage.borrow_mut().entry(if site.starts_with("opaque:") { site.clone() } else { origin.clone() }).or_default().clone();
+    let who = if site.starts_with("opaque:") { &site } else { &origin };
+    let unsaved = |kind: &str| hooks.session_storage.borrow_mut().entry(format!("{kind} {who}")).or_default().clone();
+    let session_storage = unsaved("session");
+    let local_storage = storage.map_or_else(|| unsaved("local"), |path| Store::open(&mut ctx, path));
+    session_storage.join(&mut ctx);
+    local_storage.join(&mut ctx);
     let setup = Setup {
         hooks: hooks.clone(),
         resources,
         url,
         origin,
         site,
+        local,
         view: crate::view::State::new(layout, media),
-        local_storage: Store::open(&mut ctx, storage),
+        local_storage,
         session_storage,
     };
     let s = Shared::new(Document::new(), setup);
@@ -364,8 +383,10 @@ impl Page {
             media,
             storage: s.hooks.storage.clone(),
             user_agent: s.hooks.user_agent(),
+            web_security: s.hooks.web_security,
             preload: s.hooks.frame_preload.clone(),
             frame_preload: s.hooks.frame_preload.clone(),
+            worker_preload: s.hooks.worker_preload,
             inspect: s.devtools.get().is_some(),
         };
         let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
@@ -373,7 +394,7 @@ impl Page {
         page.focused = false;
         page.s.view.focused.set(false);
         let s = page.s.clone();
-        s.load_html(&mut page.ctx, "");
+        s.load_html(&mut page.ctx, "", false);
         page
     }
     fn with(ctx: Context, options: Options, hooks: Rc<Embedder>) -> Page {
@@ -496,7 +517,7 @@ impl Page {
             );
             return;
         }
-        let body = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
+        let body = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::open(&self.hooks, url) };
         if let (Some(_), Ok(b)) = (&request, &body) {
             self.hooks.request_ends(request, Ok(&Remote::local(url, b)));
         }
@@ -507,7 +528,7 @@ impl Page {
             _ if l.ticket != self.ticket => {}
             Ok(reply) => match reply.html() {
                 Some(html) => {
-                    self.show(&html, &reply.url, l.entry);
+                    self.show(&html, reply.is_xhtml(), &reply.url, l.entry);
                     self.status = reply.status;
                 }
                 None => {
@@ -524,9 +545,9 @@ impl Page {
             return self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: ABORTED.into() });
         }
         self.ticket += 1;
-        self.show(html, base_url, None);
+        self.show(html, false, base_url, None);
     }
-    fn show(&mut self, html: &str, base_url: &str, entry: Option<usize>) {
+    fn show(&mut self, html: &str, is_xhtml: bool, base_url: &str, entry: Option<usize>) {
         let Some(url) = Url::parse(base_url, None) else {
             self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: "invalid URL".into() });
             return;
@@ -540,8 +561,10 @@ impl Page {
         let old = std::mem::replace(&mut self.ctx, ctx);
         self.s = s;
         if self.hooks.reached.get() {
+            if self.retired.len() == MAX_RETIRED {
+                self.retired.pop_front();
+            }
             self.retired.push_back(old);
-            self.retired.truncate(MAX_RETIRED);
         }
         self.closed = false;
         self.routing = Routing::default();
@@ -553,7 +576,7 @@ impl Page {
             d.started(&self.ctx, &s, html);
         }
         self.guarded(|p| {
-            s.load_html(&mut p.ctx, html);
+            s.load_html(&mut p.ctx, html, is_xhtml);
             s.enter_entry(&mut p.ctx);
         });
         self.after();
@@ -699,7 +722,7 @@ impl Page {
         let caret = selection.filter(|(a, b)| a == b && doc.focused().is_some_and(|f| crate::editing::is_editable(&doc, f))).map(|p| p.0);
         let options = Paint {
             selection: selection.filter(|(a, b)| a != b).map(|(start, end)| TextRange { start, end }),
-            highlights: s.found_text(),
+            highlights: s.highlighted_text().into_iter().chain(s.found_text()).collect(),
             caret,
             caret_visible: self.focused && self.caret_phase().is_multiple_of(2),
             background: self.options.background,

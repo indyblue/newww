@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const n = native('dgram');
 const EventEmitter = require('events');
 const { Buffer } = require('buffer');

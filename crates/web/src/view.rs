@@ -779,15 +779,28 @@ fn scroll_into_view_if_needed(ctx: &mut Context, this: &Value, args: &[Value]) -
 }
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
-    let rect = class(ctx, "DOMRect", None, 0, |ctx, args, nt| {
-        ctor_proto(ctx, nt)?;
-        let mut v = [0.0; 4];
-        for (i, v) in v.iter_mut().enumerate() {
-            *v = if args.at(i).is_undefined() { 0.0 } else { num(ctx, &args[i])? as f32 };
+    let new: nw_js::function::NativeCtor = |ctx, args, nt| {
+        let o = ctor_proto(ctx, nt).map(|p| ctx.new_object_with_proto(Some(p)))?;
+        for (i, name) in ["x", "y", "width", "height"].into_iter().enumerate() {
+            let v = if args.at(i).is_undefined() { 0.0 } else { num(ctx, &args[i])? };
+            ctx.def(&o, name, v, nw_js::ALL);
         }
-        let s = shared(ctx);
-        Ok(rect_object(ctx, &s, Rect::new(v[0], v[1], v[2], v[3])))
-    });
+        Ok(o.into())
+    };
+    let base = class(ctx, "DOMRectReadOnly", None, 0, new);
+    methods(
+        ctx,
+        &base.0,
+        &[("fromRect", 0, |ctx, this, args| {
+            let mut v = Vec::new();
+            for name in ["x", "y", "width", "height"] {
+                v.push(opt(ctx, args.at(0), name)?);
+            }
+            let Some(class) = this.as_object() else { return Err(ctx.type_error("Illegal invocation")) };
+            ctx.construct(class, &v, None)
+        })],
+    );
+    let rect = class(ctx, "DOMRect", Some((&base.0, &base.1)), 0, new);
     fn edge(ctx: &mut Context, this: &Value, at: &str, size: Option<&str>) -> R {
         let a = ctx.get_v(this, at)?.as_f64().unwrap_or(0.0);
         let Some(size) = size else { return Ok(a.into()) };
@@ -795,7 +808,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     }
     getters(
         ctx,
-        &rect.1,
+        &base.1,
         &[
             ("left", |ctx, this, _| edge(ctx, this, "x", None)),
             ("top", |ctx, this, _| edge(ctx, this, "y", None)),
@@ -805,7 +818,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     );
     methods(
         ctx,
-        &rect.1,
+        &base.1,
         &[("toJSON", 0, |ctx, this, _| {
             let o = ctx.new_object();
             for name in ["x", "y", "width", "height", "top", "right", "bottom", "left"] {

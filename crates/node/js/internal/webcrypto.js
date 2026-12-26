@@ -1,4 +1,5 @@
 'use strict';
+const { Buffer } = require('buffer');
 const c = native('crypto');
 const { toBytes, concat } = require('internal/blob');
 const HASHES = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
