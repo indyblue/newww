@@ -773,16 +773,30 @@ impl<'a> Painter<'a> {
     fn column_rules(&mut self, b: &LBox, f: &Frame) {
         let (m, r) = (&b.style.misc, f.area(GeometryBox::ContentBox));
         let Some((n, w, gap)) = crate::columns::columns_of(b, r.w).filter(|_| m.column_rule_style.is_visible()) else { return };
-        // Only between columns that have something in them.
-        let right = b.children.iter().map(|&c| self.t[c].d.x).fold(b.d.lines.as_ref().map_or(0.0, |l| l.lines.iter().map(|l| l.x0).fold(0.0, f32::max)), f32::max);
-        for i in 1..n {
-            let x = i as f32 * (w + gap) - gap / 2.0;
-            if x > right.max(b.children.iter().filter_map(|&c| self.t[c].d.lines.as_ref()).map(|l| l.w).fold(0.0, f32::max)) {
-                break;
+        let c = convert::color(&b.style, m.column_rule_color);
+        let own = b.d.lines.as_ref().map_or(0.0, |l| l.lines.iter().map(|l| l.x0).fold(0.0, f32::max));
+        let top = f.rect.y;
+        let mut y0 = r.y;
+        let mut kids = &b.children[..];
+        loop {
+            // Up to the next element across all columns.
+            let k = kids.iter().position(|&c| self.t[c].spans_columns());
+            let group = &kids[..k.unwrap_or(kids.len())];
+            let span = k.map(|k| &self.t[kids[k]].d);
+            let y1 = span.map_or(r.bottom(), |d| top + d.y - d.margin.top);
+            // Only between columns that have something in them.
+            let right = group.iter().map(|&c| &self.t[c].d).map(|d| d.x.max(d.lines.as_ref().map_or(0.0, |l| l.w))).fold(own, f32::max);
+            for i in 1..n {
+                let x = i as f32 * (w + gap) - gap / 2.0;
+                if x > right {
+                    break;
+                }
+                let rule = Rect { x: r.x + x - m.column_rule_width / 2.0, y: y0, w: m.column_rule_width, h: y1 - y0 };
+                self.list.push(Cmd::Border(Box::new(gfx::Border { outer: rule.into(), widths: [0.0, 0.0, 0.0, rule.w], colors: [c; 4], styles: [border_style(m.column_rule_style); 4] })));
             }
-            let rule = Rect { x: r.x + x - m.column_rule_width / 2.0, y: r.y, w: m.column_rule_width, h: r.h };
-            let c = convert::color(&b.style, m.column_rule_color);
-            self.list.push(Cmd::Border(Box::new(gfx::Border { outer: rule.into(), widths: [0.0, 0.0, 0.0, rule.w], colors: [c; 4], styles: [border_style(m.column_rule_style); 4] })));
+            let (Some(k), Some(d)) = (k, span) else { return };
+            y0 = top + d.y + d.h + d.margin.bottom;
+            kids = &kids[k + 1..];
         }
     }
 

@@ -546,7 +546,7 @@ impl Layouter<'_> {
                 return self.table_layout(id, w, known, perform);
             }
             Kind::Control(c) => self.control_layout(id, &c.clone(), inner_w, content_h, perform),
-            _ if let Some(cols) = columns_of(&self.t[id], inner_w) => self.multicol(id, cols, content_h, (left, top)),
+            _ if let Some(cols) = columns_of(&self.t[id], inner_w) => self.multicol(id, cols, inner_w, content_h, (left, top)),
             _ => {
                 let bottom = !self.t[id].bfc_root() && border.bottom + padding.bottom == 0.0 && fixed.is_none() && l.min_height.length().is_none_or(|m| m.is_zero());
                 self.flow(id, inner_w, content_h, perform, bfc, bx, by, bottom)

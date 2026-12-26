@@ -96,6 +96,17 @@ fn pictures_fill_grid_tracks() {
 }
 
 #[test]
+fn columns_and_what_spans_them() {
+    let p = Page::new(
+        "<style>i{display:block;height:20px}</style><div id=c style='columns:2;column-gap:20px'><i id=a></i><i id=b></i><h1 id=h style='column-span:all;margin:5px 0;height:10px'></h1><i id=d></i><i id=e></i><i id=f></i></div>",
+    );
+    assert_eq!((p.rect("a"), p.rect("b")), ((0.0, 0.0, 190.0, 20.0), (210.0, 0.0, 190.0, 20.0)));
+    assert_eq!(p.rect("h"), (0.0, 25.0, 400.0, 10.0));
+    assert_eq!((p.rect("d"), p.rect("e"), p.rect("f")), ((0.0, 40.0, 190.0, 20.0), (0.0, 60.0, 190.0, 20.0), (210.0, 40.0, 190.0, 20.0)));
+    assert_eq!(p.rect("c"), (0.0, 0.0, 400.0, 80.0));
+}
+
+#[test]
 fn cards_flip() {
     let html = |turn: &str| {
         format!(
@@ -269,6 +280,7 @@ const PROPS: &[(&str, &[&str])] = &[
     ("grid-template-columns", &["1fr 2fr", "repeat(auto-fill, minmax(0, 1fr))", "repeat(auto-fit, 10px)", "auto min-content"]),
     ("grid-column", &["span 3", "2 / -1", "-5"]),
     ("columns", &["3", "20px", "2 50px"]),
+    ("column-span", &["all"]),
     ("line-height", &["0", "3", "1px"]),
     ("font-size", &["0", "1px", "40px"]),
     ("letter-spacing", &["-5px", "2px"]),

@@ -400,7 +400,7 @@ impl Layouter<'_> {
             Control::Checkbox | Control::Radio => plain(13.0),
             Control::Range => {
                 let h = self.t[id].natural.h.filter(|_| style.misc.appearance == Appearance::None).unwrap_or(16.0);
-                Flow { first: Some(h), last: Some(h), ..plain(h) }
+                plain(h)
             }
             Control::Progress | Control::Meter => plain(style.font.size),
             // The baseline is the bottom of the color swatch.

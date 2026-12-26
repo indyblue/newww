@@ -949,7 +949,7 @@ impl Layouter<'_> {
         let base = match self.t[id].kind {
             _ if clipped => None,
             Kind::Replaced(_) => None,
-            Kind::Control(crate::controls::Control::Checkbox | crate::controls::Control::Radio) => Some(out.size.height),
+            Kind::Control(crate::controls::Control::Checkbox | crate::controls::Control::Radio | crate::controls::Control::Range) => Some(out.size.height),
             Kind::Block => out.baselines.last.or(out.baselines.first),
             _ => out.baselines.first,
         };
