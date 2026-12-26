@@ -240,7 +240,11 @@ impl Shared {
     pub fn update_layout(&self) {
         let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
-        if self.view.stale.replace(false) || styles.needs_update(&doc) || doc.needs_relayout() {
+        if self.view.stale.replace(false) {
+            let root = doc.root();
+            doc.mark_layout_dirty(root);
+        }
+        if styles.needs_update(&doc) || doc.needs_relayout() {
             let mut layout = self.view.layout.borrow_mut();
             self.view.epoch.set(self.view.epoch.get() + 1);
             layout.update(&mut doc, &mut styles, &media);

@@ -942,6 +942,7 @@ impl StyleEngine {
         let style = self.animate(&input, target, need, old.as_ref().map(|o| (&*o.base, &o.style)), &base, &matched);
         let mut damage = match &old {
             Some(o) => diff(&o.style, &style),
+            None if style.layout.display == Display::None => Damage::None,
             None => Damage::Rebuild,
         };
 

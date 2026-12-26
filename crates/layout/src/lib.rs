@@ -299,11 +299,15 @@ impl LayoutEngine {
     }
 
     /// Bring geometry up to date. Styles must be current (`StyleEngine::update`). Unchanged parts
-    /// of the document keep their results, so calling this after every change is fine.
+    /// of the document keep their results, so calling this after every change is fine. After changes
+    /// of `res` the document has to be marked.
     pub fn layout(&mut self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, viewport: (f32, f32), scale: f32) {
         let lang = doc.document_element().and_then(|e| doc.attr(e, "lang")).unwrap_or("").to_string();
         if scale != self.scale || lang != self.lang {
             self.invalidate();
+        }
+        if !self.tree.boxes.is_empty() && viewport == self.viewport && !doc.needs_relayout() {
+            return;
         }
         (self.viewport, self.scale, self.lang) = (viewport, scale, lang);
         boxes::Builder::update(&mut self.tree, doc, styles, res);

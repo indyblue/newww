@@ -437,6 +437,12 @@ impl Document {
             self.set_connected(child, parent, true);
             self.children_changed(parent);
             self.mark_style_dirty(child, true);
+            // An element gets its boxes with its first style, unless that is `display: none`.
+            // Boxes of other parents are made from all of their children.
+            let is_box = |e: &Element| e.is_html() && !matches!(e.name.local, local_name!("select") | local_name!("optgroup") | local_name!("option"));
+            if self.element(child).is_none() || !self.element(parent).is_some_and(is_box) {
+                self.mark_boxes_dirty(parent);
+            }
         }
     }
 
@@ -457,6 +463,7 @@ impl Document {
             self.set_connected(id, parent, false);
             self.track.removed.push(id);
             self.children_changed(parent);
+            self.mark_boxes_dirty(parent);
         }
     }
 
@@ -552,7 +559,6 @@ impl Document {
 
     fn children_changed(&mut self, parent: NodeId) {
         self.track.style_changes.push(StyleChange::Children(parent));
-        self.mark_boxes_dirty(parent);
         self.sheet_content_changed(parent);
         self.auto_dir_changed(parent);
         if let Some(root) = self.shadow_root(parent) {
