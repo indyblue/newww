@@ -53,7 +53,11 @@ pub(crate) struct Scene {
     pub top_layer: Vec<BoxId>,
     /// Scroll containers whose scrollbars go on top of this box, the last of the listed ones they contain.
     pub late_bars: rustc_hash::FxHashMap<BoxId, Vec<BoxId>>,
+    /// Geometry inside `<svg>` boxes, filled on demand.
+    pub svg: std::cell::RefCell<rustc_hash::FxHashMap<BoxId, SvgShapes>>,
 }
+
+pub(crate) type SvgShapes = std::rc::Rc<Vec<(nw_dom::NodeId, nw_gfx::SvgShape)>>;
 
 /// Current scroll offset of a box, clamped to what its content allows.
 pub(crate) fn scroll_of(t: &Tree, doc: &Document, id: BoxId, viewport: (f32, f32)) -> (f32, f32) {
@@ -93,6 +97,7 @@ impl Scene {
             lists: Default::default(),
             top_layer: Vec::new(),
             late_bars: Default::default(),
+            svg: Default::default(),
         };
         if t.boxes.is_empty() {
             return s;

@@ -18,7 +18,7 @@ mod table;
 mod widgets;
 
 pub use paint::{Hit, PaintOptions, Position, ScrollbarHit, TextRange};
-pub use query::Used;
+pub use query::{SvgBox, Used};
 
 use nw_dom::values::ContainerType;
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};

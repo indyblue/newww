@@ -4,12 +4,13 @@ use crate::boxes::*;
 use crate::geometry::inset;
 use crate::inline::{Frag, FragKind, Line};
 use crate::paint::{Hit, PaintOptions, Painter, Position, TextRange, caret_rect, selected_text, text_node};
-use crate::scene::{Geo, Scene};
+use crate::scene::{Geo, Scene, SvgShapes};
 use crate::{LayoutEngine, Resources};
 use nw_dom::values::*;
 use nw_dom::{Document, NodeId, StyleEngine};
-use nw_gfx::{DisplayList, Rect};
+use nw_gfx::{Affine, DisplayList, Path, Rect};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Used values for `getComputedStyle`, in CSS px.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -23,7 +24,74 @@ pub struct Used {
     pub padding: [f32; 4],
 }
 
+/// An element inside an inline `<svg>`.
+pub struct SvgBox {
+    /// In the element's own coordinates, without strokes.
+    pub bbox: Rect,
+    /// From there to CSS px of the `<svg>`'s content box, and to those of the viewport.
+    pub ctm: Affine,
+    pub screen: Affine,
+    /// In the viewport, with strokes.
+    pub rect: Rect,
+    /// Outline of basic shapes.
+    pub path: Option<Arc<Path>>,
+}
+
 impl LayoutEngine {
+    fn svg_content(&self, s: &Scene, id: BoxId) -> Rect {
+        let (b, g) = (&self.tree[id], &s.geo[id.ix()]);
+        inset(Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h }, &b.d.border.plus(&b.d.padding))
+    }
+    fn svg_shapes(&self, s: &Scene, doc: &Document, styles: &StyleEngine, id: BoxId) -> SvgShapes {
+        if let Some(v) = s.svg.borrow().get(&id) {
+            return v.clone();
+        }
+        let b = &self.tree[id];
+        let (svg, base, keys) = crate::svgdom::build(doc, styles, b.node, &b.style);
+        let shapes = svg.shapes(self.svg_content(s, id), &base, &self.fonts);
+        let v = Rc::new(shapes.into_iter().map(|x| (keys[x.key as usize - 1], x)).collect::<Vec<_>>());
+        s.svg.borrow_mut().insert(id, v.clone());
+        v
+    }
+
+    /// Geometry of an `<svg>` element or one inside it, if it is rendered.
+    pub fn svg_box(&self, doc: &Document, styles: &StyleEngine, node: NodeId) -> Option<SvgBox> {
+        let id = doc.ancestors_or_self(node).find_map(|n| self.tree.by_node.get(&n))?;
+        if self.tree[*id].kind != Kind::Replaced(Replaced::Svg) {
+            return None;
+        }
+        let s = self.scene(doc);
+        let all = self.svg_shapes(&s, doc, styles, *id);
+        let shape = &all.iter().rev().find(|x| x.0 == node)?.1;
+        let content = self.svg_content(&s, *id);
+        let screen = s.to_view(s.geo[id.ix()].inner).then(&shape.ctm);
+        Some(SvgBox {
+            bbox: shape.bbox,
+            ctm: Affine::translate(-content.x, -content.y).then(&shape.ctm),
+            screen,
+            rect: screen.map_rect(&shape.stroke_box),
+            path: shape.path.clone(),
+        })
+    }
+
+    /// The shape at a point given in the coordinates around the `<svg>`'s content.
+    fn svg_hit(&self, s: &Scene, doc: &Document, styles: &StyleEngine, id: BoxId, (x, y): (f32, f32)) -> Option<NodeId> {
+        let all = self.svg_shapes(s, doc, styles, id);
+        let hit = all.iter().rev().find(|(n, shape)| {
+            use PointerEvents as P;
+            let p = styles.style_of(*n).map_or(P::Auto, |s| s.inherited.pointer_events);
+            let (fill, stroke) = match p {
+                P::None => return false,
+                P::Auto | P::VisiblePainted | P::Painted => (shape.filled, shape.stroke.is_some()),
+                P::VisibleFill | P::Fill => (true, false),
+                P::VisibleStroke | P::Stroke => (false, true),
+                P::Visible | P::All | P::BoundingBox => (true, true),
+            };
+            (shape.visible || matches!(p, P::Painted | P::Fill | P::Stroke | P::All)) && shape.hit(x, y, fill, stroke)
+        });
+        hit.map(|h| h.0)
+    }
+
     pub(crate) fn scene(&self, doc: &Document) -> Rc<Scene> {
         let mut c = self.scene.borrow_mut();
         match &*c {
@@ -68,6 +136,8 @@ impl LayoutEngine {
         }
         let g = s.geo.get(bx.ix()).copied().unwrap_or_default();
         let (px, py) = unclipped(&s, g.own, x, y);
+        let svg = self.tree[bx].kind == Kind::Replaced(Replaced::Svg);
+        let node = Some(bx).filter(|_| svg).and_then(|b| self.svg_hit(&s, doc, styles, b, unclipped(&s, g.inner, x, y))).unwrap_or(node);
         Some(Hit { node, x: px - g.x, y: py - g.y, text, scrollbar })
     }
 
