@@ -1,0 +1,71 @@
+//! Binding for `vm`: scripts in this realm or in another one.
+
+use crate::util::{coded_error, functions, string_arg, utf8};
+use nw_js::{Args, Context, Host, I, JsResult, Object, Realm, Value};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+struct RealmHandle(Rc<Realm>);
+impl Host for RealmHandle {}
+
+fn realm(ctx: &mut Context, v: &Value) -> JsResult<Rc<Realm>> {
+    match v.as_object().and_then(|o| o.host::<RealmHandle>()) {
+        Some(r) => Ok(r.0.clone()),
+        None => Err(ctx.type_error("not a realm")),
+    }
+}
+/// Runs `f`, stopping scripts after `ms`.
+fn with_timeout(ctx: &mut Context, ms: f64, f: impl FnOnce(&mut Context) -> JsResult<Value>) -> JsResult<Value> {
+    if ms.is_nan() || ms <= 0.0 {
+        return f(ctx);
+    }
+    let deadline = Instant::now() + Duration::from_secs_f64(ms / 1000.0);
+    let outer = ctx.interrupt.take();
+    let before = outer.clone();
+    ctx.interrupt = Some(Rc::new(move || Instant::now() >= deadline || before.as_ref().is_some_and(|f| f())));
+    let r = f(ctx);
+    ctx.interrupt = outer;
+    // Stopped from further out, it stays stopped.
+    if r.is_err() && ctx.is_terminated() && !ctx.interrupt.clone().is_some_and(|f| f()) {
+        ctx.reset_termination();
+        return Err(coded_error(ctx, "ERR_SCRIPT_EXECUTION_TIMEOUT", &format!("Script execution timed out after {ms}ms")));
+    }
+    r
+}
+
+pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
+    Ok(functions(ctx, &[
+        ("newRealm", 0, |ctx, _, _| {
+            let r = ctx.new_realm();
+            Ok(ctx.new_host(RealmHandle(r), ctx.intr(I::ObjectP)).into())
+        }),
+        ("global", 1, |ctx, _, args| {
+            let r = realm(ctx, args.at(0))?;
+            Ok(ctx.with_realm(&r, |ctx| ctx.global()).into())
+        }),
+        // (code, file name, realm | undefined, timeout)
+        ("run", 4, |ctx, _, args| {
+            let Value::String(code) = args.at(0) else { return Err(ctx.type_error("code must be a string")) };
+            let (code, name) = (utf8(code), string_arg(ctx, args.at(1))?);
+            let ms = ctx.to_number(args.at(3))?;
+            if args.at(2).is_undefined() {
+                return with_timeout(ctx, ms, |ctx| ctx.eval(&code, &name));
+            }
+            let r = realm(ctx, args.at(2))?;
+            with_timeout(ctx, ms, |ctx| ctx.with_realm(&r, |ctx| ctx.eval(&code, &name)))
+        }),
+        // Throws if the code does not parse.
+        ("check", 1, |ctx, _, args| {
+            let code = string_arg(ctx, args.at(0))?;
+            ctx.parse_only(code.as_bytes(), false)?;
+            Ok(Value::Undefined)
+        }),
+        // (parameter names, body, file name)
+        ("compileFunction", 3, |ctx, _, args| {
+            let params: Vec<String> = ctx.list_from_array_like(args.at(0))?.iter().map(|v| string_arg(ctx, v)).collect::<JsResult<_>>()?;
+            let params: Vec<&str> = params.iter().map(String::as_str).collect();
+            let (code, name) = (string_arg(ctx, args.at(1))?, string_arg(ctx, args.at(2))?);
+            Ok(ctx.compile_function(&params, code.as_bytes(), &name)?.into())
+        }),
+    ]))
+}

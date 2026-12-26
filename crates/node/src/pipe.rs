@@ -2,11 +2,13 @@
 //! are read one chunk per request, so a stream nobody reads fills up and stops its writer.
 
 use crate::event_loop::{EventLoop, Pending, enter};
-use crate::util::{functions, io_error, uint8_array, with_bytes};
+use crate::util::{functions, io_error, string_arg, uint8_array, with_bytes};
 use nw_js::{Args, Context, Host, I, JsResult, Object, Value};
 use std::cell::{Cell, RefCell};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 /// One end of a pipe, or of anything else with a descriptor.
@@ -77,6 +79,20 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
                     enter(ctx, |ctx| ctx.call(&cb, &Value::Undefined, &[e]));
                 });
             }))
+        }),
+        // Waits until everything is written, even when the process ends right after.
+        ("writeSync", 2, |ctx, _, args| {
+            let file = args.at(0).as_object().and_then(|o| o.host::<Pipe>()).and_then(|p| p.file.borrow().clone());
+            let Some(f) = file else { return Ok(Value::Undefined) };
+            let r = with_bytes(args.at(1), |b| (&*f).write_all(b));
+            r.unwrap_or(Ok(())).map_err(|e| io_error(ctx, &e, "write", None))?;
+            Ok(Value::Undefined)
+        }),
+        // Connects to a Unix socket.
+        ("connect", 1, |ctx, _, args| {
+            let path = string_arg(ctx, args.at(0))?;
+            let s = UnixStream::connect(&path).map_err(|e| io_error(ctx, &e, "connect", Some(&path)))?;
+            Ok(wrap(ctx, Pipe::from_file(Arc::new(File::from(OwnedFd::from(s))))))
         }),
         ("close", 1, |_, _, args| Ok(with(args.at(0), |p| drop(p.file.take())))),
         ("setRef", 2, |ctx, _, args| {

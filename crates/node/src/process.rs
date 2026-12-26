@@ -235,8 +235,8 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         ("exit", 1, |ctx, _, args| {
             let code = ctx.to_number(args.at(0))? as i32;
             exit(ctx, code);
-            // Only reached with a hook, which has stopped the context or will soon.
-            Ok(Value::Undefined)
+            // Only reached with a hook. Nothing after `process.exit()` may run.
+            Err(ctx.terminate())
         }),
         ("setExitCode", 1, |ctx, _, args| {
             let code = ctx.to_number(args.at(0))? as i32;

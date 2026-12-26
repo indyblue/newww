@@ -56,6 +56,11 @@ pub fn run_main(ctx: &mut Context, path: &Path) {
 /// Runs the event loop until nothing is left to do, with `beforeExit` and `exit` events.
 /// Returns the exit code.
 pub fn run(ctx: &mut Context) -> i32 {
+    let code = run_loop(ctx);
+    process::restore_terminal();
+    code
+}
+pub(crate) fn run_loop(ctx: &mut Context) -> i32 {
     loop {
         event_loop::run(ctx);
         let l = EventLoop::of(ctx);
@@ -68,7 +73,6 @@ pub fn run(ctx: &mut Context) -> i32 {
             break;
         }
     }
-    process::restore_terminal();
     exit_code(ctx)
 }
 /// `process.exitCode`, or what a fatal error made of it.

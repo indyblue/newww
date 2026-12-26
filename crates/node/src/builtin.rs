@@ -42,6 +42,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/fs_streams",
     "internal/glob",
     "internal/inspect",
+    "internal/ipc",
     "internal/mime",
     "internal/npm",
     "internal/performance",
@@ -78,6 +79,8 @@ static SOURCES: &[(&str, &str)] = sources![
     "util",
     "util/types",
     "v8",
+    "vm",
+    "worker_threads",
     "zlib",
 ];
 

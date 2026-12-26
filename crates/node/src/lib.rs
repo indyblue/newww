@@ -25,7 +25,9 @@ pub mod tls;
 pub mod url;
 pub mod util;
 pub mod web_api;
+mod vm;
 mod websocket;
+mod worker;
 mod zlib;
 
 pub use runtime::{eval, exit_code, install, install_node, require_from, run, run_main};
@@ -49,7 +51,9 @@ fn native_init(name: &str) -> Option<builtin::NativeInit> {
         "stdio" => process::stdio_native,
         "timers" => web_api::timers_native,
         "url" => url::native,
+        "vm" => vm::native,
         "websocket" => websocket::native,
+        "worker" => worker::native,
         "zlib" => zlib::native,
         _ => return None,
     })

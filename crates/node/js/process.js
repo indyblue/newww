@@ -137,6 +137,13 @@ self.on('removeListener', (name) => {
   if (watched.has(name) && self.listenerCount(name) === 0) { p.unwatchSignal(watched.get(name)); watched.delete(name); }
 });
 
+// Started by `fork`. Children of this process must not find it.
+if (env.NEWWW_IPC) {
+  const file = env.NEWWW_IPC;
+  delete env.NEWWW_IPC;
+  require('internal/ipc').child(self, file);
+}
+
 /** Called by the event loop. Returns true when the error was dealt with. */
 p.setHooks((error, isRejection, promise) => {
   if (isRejection) {
@@ -149,9 +156,9 @@ p.setHooks((error, isRejection, promise) => {
   self.emit('uncaughtExceptionMonitor', error, origin);
   if (capture) { capture(error); return true; }
   if (self.emit('uncaughtException', error, origin)) return true;
-  // Fatal: print it like Node does.
-  const { inspect } = require('internal/inspect');
-  console.error(`Uncaught ${inspect(error)}`);
+  // Fatal: print it like Node does. A worker tells its parent.
+  if (self._fatal) self._fatal(error);
+  else console.error(`Uncaught ${require('internal/inspect').inspect(error)}`);
   self.exitCode = 1;
   self.exit();
   return false;

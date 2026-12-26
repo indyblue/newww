@@ -29,16 +29,18 @@ function normalize(file, args, options) {
   let stdio = o.stdio ?? 'pipe';
   if (typeof stdio === 'string') stdio = [stdio, stdio, stdio];
   else if (!Array.isArray(stdio)) throw invalidArgValue('stdio', stdio);
+  const ipc = stdio.includes('ipc');
+  if (ipc && o.serialization === 'advanced') throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', "serialization: 'advanced' is not supported");
   stdio = [0, 1, 2].map((i) => {
     const s = stdio[i];
     if (s == null || s === 'pipe' || s === 'overlapped') return 'pipe';
-    if (s === 'ignore') return s;
+    if (s === 'ignore' || s === 'ipc') return 'ignore';
     if (s === 'inherit') return i;
     if (typeof s === 'number') return s;
     if (typeof s?.fd === 'number') return s.fd;
     throw invalidArgValue('stdio', s);
   });
-  return { ...o, native: { file, args, argv0: o.argv0, cwd: o.cwd, env: o.env ?? { ...process.env }, uid: o.uid, gid: o.gid, detached: !!o.detached, stdio } };
+  return { ...o, ipc, native: { file, args, argv0: o.argv0, cwd: o.cwd, env: { ...(o.env ?? process.env) }, uid: o.uid, gid: o.gid, detached: !!o.detached, stdio } };
 }
 
 class ChildProcess extends EventEmitter {
@@ -51,6 +53,7 @@ class ChildProcess extends EventEmitter {
     this.spawnfile = opt.file;
     this.spawnargs = [opt.argv0 ?? opt.file, ...opt.args];
     let open = 1;
+    const afterMessages = o.ipc ? require('internal/ipc').parent(this, opt.env) : (f) => f();
     const closed = () => { if (--open === 0) this.emit('close', this.exitCode, this.signalCode); };
     try {
       this._handle = n.spawn(opt, (code, signal) => {
@@ -58,12 +61,15 @@ class ChildProcess extends EventEmitter {
         this.signalCode = signalName(signal);
         this.stdin?.destroy();
         this._handle = null;
-        this.emit('exit', this.exitCode, this.signalCode);
-        // Nobody will read these; without this, `close` would never come.
-        process.nextTick(() => { for (const s of [this.stdout, this.stderr]) if (s && !s.readableFlowing && s.listenerCount('readable') === 0 && !s.readableDidRead) s.resume(); });
-        closed();
+        afterMessages(() => {
+          this.emit('exit', this.exitCode, this.signalCode);
+          // Nobody will read these; without this, `close` would never come.
+          process.nextTick(() => { for (const s of [this.stdout, this.stderr]) if (s && !s.readableFlowing && s.listenerCount('readable') === 0 && !s.readableDidRead) s.resume(); });
+          closed();
+        });
       });
     } catch (e) {
+      afterMessages(() => {});
       if (e.syscall === undefined) throw e;
       this.exitCode = e.errno;
       this._failed = true;
@@ -211,8 +217,10 @@ const execSync = (command, options) => checkSync(spawnSync(command, [], { ...opt
 function fork(file, args, options) {
   if (args != null && !Array.isArray(args)) { options = args; args = undefined; }
   const o = { ...options };
-  const child = spawn(o.execPath ?? process.execPath, [...(o.execArgv ?? process.execArgv), String(file), ...(args ?? [])], { ...o, shell: false, stdio: o.stdio ?? (o.silent ? 'pipe' : 'inherit') });
-  child.send = () => { throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'fork() has no message channel yet'); };
-  return child;
+  let stdio = o.stdio ?? (o.silent ? 'pipe' : 'inherit');
+  if (typeof stdio === 'string') stdio = [stdio, stdio, stdio, 'ipc'];
+  else if (!stdio.includes('ipc')) throw codedError(Error, 'ERR_CHILD_PROCESS_IPC_REQUIRED', "Forked processes must have an IPC channel, missing value 'ipc' in options.stdio");
+  if (file instanceof URL) file = require('url').fileURLToPath(file);
+  return spawn(o.execPath ?? process.execPath, [...(o.execArgv ?? process.execArgv), String(file), ...(args ?? [])], { ...o, shell: false, stdio });
 }
 module.exports = { ChildProcess, spawn, exec, execFile, spawnSync, execSync, execFileSync, fork, _forkChild() {} };
