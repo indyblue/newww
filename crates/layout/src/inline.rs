@@ -1041,7 +1041,7 @@ impl Layouter<'_> {
         }
         let margin = self.margins(&style, l.width);
         let avail = l.width - margin.w();
-        let w = self.used_width(id, l.width, h, avail, block);
+        let w = self.used_width(id, l.width, h, avail, block && self.fills_line(id));
         // Measuring alone gives no baseline for flex and grid containers, not even nested ones.
         let full = perform || !matches!(self.t[id].kind, Kind::Replaced(_) | Kind::Control(_));
         let out = self.sized(id, w, None, (l.width, h), full);
@@ -1050,7 +1050,7 @@ impl Layouter<'_> {
             _ if clipped => None,
             Kind::Replaced(_) => None,
             Kind::Control(crate::controls::Control::Checkbox | crate::controls::Control::Radio | crate::controls::Control::Range) => Some(out.size.height),
-            Kind::Block => out.baselines.last.or(out.baselines.first),
+            Kind::Block => out.baselines.last,
             _ => out.baselines.first,
         };
         let a = Atom { w, h: out.size.height, margin, base: base.unwrap_or(out.size.height + margin.bottom), trailing: out.bottom_margin };

@@ -3,6 +3,7 @@
 
 use crate::boxes::*;
 use crate::columns::columns_of;
+use crate::controls::Control;
 use crate::convert;
 use nw_dom::style::{BoxStyle, ComputedStyle, FontStyleGroup};
 use nw_dom::values::*;
@@ -319,7 +320,13 @@ impl Layouter<'_> {
         (min.max(floor.0) + m, max.max(floor.1) + m)
     }
 
-    /// Used border-box width of a box in a containing block `cb_w` wide with `avail` room.
+    /// Whether a block takes all the room of its line. Tables, buttons and form controls do not.
+    pub(crate) fn fills_line(&self, id: BoxId) -> bool {
+        !self.t[id].center && !matches!(self.t[id].kind, Kind::Table | Kind::Control(_))
+    }
+
+    /// Used border-box width of a box in a containing block `cb_w` wide with `avail` room, which it
+    /// fills with `stretch` if its width is `auto`.
     pub(crate) fn used_width(&mut self, id: BoxId, cb_w: f32, cb_h: Option<f32>, avail: f32, stretch: bool) -> f32 {
         let s = self.t[id].style.clone();
         let l = &s.layout;
@@ -347,7 +354,7 @@ impl Layouter<'_> {
             Some(w) => w,
             None => {
                 let from_height = inner.is_some() && convert::ratio(&self.t[id]).is_some();
-                let w = if stretch && !from_height && !self.t[id].center && !matches!(self.t[id].kind, Kind::Table | Kind::Control(_)) {
+                let w = if stretch && !from_height {
                     avail
                 } else {
                     let (a, b) = self.min_max(id, inner);
@@ -491,6 +498,9 @@ impl Layouter<'_> {
             Kind::Grid => taffy::compute_grid_layout(self, taffy::NodeId::from(id.ix()), i),
             _ => self.compute_block(id, i, bfc),
         };
+        if matches!(self.t[id].kind, Kind::Flex | Kind::Grid) {
+            out.baselines.last = out.baselines.last.or(out.baselines.first);
+        }
         self.content_offset = saved;
         for c in &out.oof_candidates.take() {
             let b = BoxId(u64::from(c.node) as u32);
@@ -584,7 +594,7 @@ impl Layouter<'_> {
                 min_w = Some(min_w.unwrap_or(given).max(min));
             }
             let height = limits[2..].iter().any(|v| v.is_intrinsic()).then(|| {
-                let w = room.map_or(max, |r| self.used_width(c, r, None, r, true));
+                let w = room.map_or(max, |r| self.used_width(c, r, None, r, self.fills_line(c)));
                 self.compute(c, LayoutInput { sizing_mode: SizingMode::ContentSize, ..self.input(w, None, (w, None), false) }).size.height
             });
             let (border, padding) = self.frame(c, room.unwrap_or(0.0));
@@ -870,7 +880,7 @@ impl Layouter<'_> {
                     let (a, b) = bfc.band(by + cy, 1.0, bx, bx + w);
                     (left, room) = (a - bx, b - a);
                 }
-                cw = self.used_width(c, w, h, room - m.w(), true);
+                cw = self.used_width(c, w, h, room - m.w(), self.fills_line(c));
                 if root && cw + m.w() > room + 0.01 && room < w
                     && let Some(ny) = bfc.next_bottom(by + cy)
                 {
@@ -919,8 +929,7 @@ impl Layouter<'_> {
             if first.is_none() {
                 first = out.baselines.first.map(|b| b + cy);
             }
-            // Tables have no last one if there is no line in them.
-            if let Some(b) = out.baselines.last.or(out.baselines.first.filter(|_| self.t[c].kind != Kind::Table)) {
+            if let Some(b) = out.baselines.last {
                 last = Some(b + cy);
             }
             y = cy + out.size.height;
@@ -1152,18 +1161,17 @@ impl Layouter<'_> {
                 StaticAlign::Center => cw,
             },
         } - m.w();
-        let stretch = left.is_some() && right.is_some() && align_x.is_none();
+        let own_size = matches!(self.t[id].kind, Kind::Table | Kind::Replaced(_) | Kind::Control(Control::Progress | Control::Meter));
+        let stretch = left.is_some() && right.is_some() && align_x.is_none() && !own_size;
         let w = self.used_width(id, cw, Some(ch), avail.max(0.0), stretch);
 
         let vpb = border.h() + padding.h();
-        let replaced = matches!(self.t[id].kind, Kind::Replaced(_));
         let mut known = None;
         if let (Some(top), Some(bottom)) = (top, bottom)
             && l.height.is_auto()
             && align_y.is_none()
-            && !replaced
+            && !own_size
             && l.aspect_ratio.ratio.is_none()
-            && !matches!(self.t[id].kind, Kind::Control(_) | Kind::Table)
         {
             let len = |v: &Size| v.length().map(|v| v.resolve(ch) + if l.box_sizing == BoxSizing::ContentBox { vpb } else { 0.0 });
             let h = ch - top - bottom - m.h();

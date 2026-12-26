@@ -447,6 +447,7 @@ impl Layouter<'_> {
             }
         }
         let mut natural: Vec<(f32, f32)> = Vec::with_capacity(g.cells.len());
+        // Without lines, tables have no last baseline.
         let mut has_lines = false;
         for c in &g.cells {
             let cw = span_w(c);
@@ -554,7 +555,7 @@ impl Layouter<'_> {
     fn caption(&mut self, c: BoxId, w: f32, y: f32, perform: bool) -> f32 {
         let s = self.t[c].style.clone();
         let m = self.margins(&s, w);
-        let cw = self.used_width(c, w, None, w - m.w(), true);
+        let cw = self.used_width(c, w, None, w - m.w(), self.fills_line(c));
         let out = self.sized(c, cw, None, (w, None), perform);
         if perform {
             let rel = self.relative_offset(c, w, None);
