@@ -1,0 +1,246 @@
+//! `MessagePort` and `MessageChannel`. A [`PortCore`] can move to another thread and be wrapped
+//! there; messages are structured clones.
+
+use crate::clone::{self, Message};
+use crate::event_loop::{EventLoop, Sender};
+use crate::events::{self, EventInit};
+use nw_js::{Args, CONFIG, Context, HIDDEN, Host, JsResult, Object, Sym, Value};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+#[derive(Default)]
+struct Inbox {
+    queue: VecDeque<Message>,
+    /// Told once per message, and once on closing, while the owner is listening.
+    wake: Option<Sender<()>>,
+    closed: bool,
+}
+type Side = Arc<Mutex<Inbox>>;
+fn lock(s: &Side) -> MutexGuard<'_, Inbox> {
+    s.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One end of a channel, not tied to a context.
+pub struct PortCore {
+    mine: Side,
+    peer: Side,
+}
+
+/// Two connected ports.
+pub fn pair() -> (PortCore, PortCore) {
+    let (a, b) = (Side::default(), Side::default());
+    (PortCore { mine: a.clone(), peer: b.clone() }, PortCore { mine: b, peer: a })
+}
+
+impl PortCore {
+    pub fn post(&self, m: Message) {
+        let mut q = lock(&self.peer);
+        if !q.closed {
+            q.queue.push_back(m);
+            if let Some(w) = &q.wake {
+                w.send(());
+            }
+        }
+    }
+    pub fn close(&self) {
+        for side in [&self.mine, &self.peer] {
+            let mut q = lock(side);
+            q.closed = true;
+            if let Some(w) = &q.wake {
+                w.send(());
+            }
+        }
+    }
+}
+
+/// Payload of a JS `MessagePort`. The core is None once transferred or closed.
+struct Port {
+    core: RefCell<Option<PortCore>>,
+    started: Cell<Option<u64>>,
+    refed: Cell<bool>,
+}
+impl Host for Port {
+    fn class_name(&self) -> &'static str {
+        "MessagePort"
+    }
+}
+impl Drop for Port {
+    fn drop(&mut self) {
+        if let Some(c) = self.core.take() {
+            c.close();
+        }
+    }
+}
+
+struct PortProto(Object);
+
+pub fn is_port(o: &Object) -> bool {
+    o.host::<Port>().is_some_and(|p| p.core.borrow().is_some())
+}
+/// Takes the core out for a transfer.
+pub(crate) fn take(o: &Object) -> Option<PortCore> {
+    let core = o.host::<Port>()?.core.take()?;
+    lock(&core.mine).wake = None;
+    Some(core)
+}
+/// JS object for a port.
+pub fn wrap(ctx: &mut Context, core: PortCore) -> Object {
+    let proto = proto(ctx);
+    ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), refed: Cell::new(false) }, proto)
+}
+
+fn set_ref(ctx: &mut Context, p: &Port, on: bool) {
+    if p.refed.replace(on) != on {
+        let l = EventLoop::of(ctx);
+        if on { l.add_ref() } else { l.drop_ref() }
+    }
+}
+fn this_port<'a>(ctx: &mut Context, this: &'a Value) -> JsResult<(&'a Object, &'a Port)> {
+    match this.as_object().and_then(|o| Some((o, o.host::<Port>()?))) {
+        Some(p) => Ok(p),
+        None => Err(ctx.type_error("Illegal invocation: not a MessagePort")),
+    }
+}
+fn start(ctx: &mut Context, o: &Object, p: &Port) {
+    if p.started.get().is_some() || p.core.borrow().is_none() {
+        return;
+    }
+    let l = EventLoop::of(ctx);
+    let port = o.clone();
+    // The handler keeps the port alive until it is closed or transferred.
+    let tx = l.channel(move |ctx, ()| receive(ctx, &port));
+    p.started.set(Some(tx.id()));
+    set_ref(ctx, p, true);
+    if let Some(core) = &*p.core.borrow() {
+        let mut q = lock(&core.mine);
+        (0..q.queue.len() + q.closed as usize).for_each(|_| tx.send(()));
+        q.wake = Some(tx);
+    }
+}
+fn stop(ctx: &mut Context, p: &Port) {
+    set_ref(ctx, p, false);
+    if let Some(id) = p.started.take() {
+        EventLoop::of(ctx).close(id);
+    }
+}
+fn receive(ctx: &mut Context, o: &Object) {
+    let Some(p) = o.host::<Port>() else { return };
+    let next = p.core.borrow().as_ref().map(|c| {
+        let mut q = lock(&c.mine);
+        (q.queue.pop_front(), q.closed)
+    });
+    let msg = match next {
+        Some((Some(m), _)) => m,
+        Some((None, false)) => return,
+        // Closed by the other side, or transferred away.
+        gone => {
+            stop(ctx, p);
+            drop(p.core.take());
+            if gone.is_some() {
+                events::fire(ctx, o, "Event", "close", EventInit::default(), &[]);
+            }
+            return;
+        }
+    };
+    match msg.deserialize(ctx) {
+        Ok((data, ports)) => {
+            let ports = ctx.new_array(ports);
+            events::fire(ctx, o, "MessageEvent", "message", EventInit::default(), &[("data", data), ("ports", ports.into())]);
+        }
+        Err(e) => {
+            events::fire(ctx, o, "MessageEvent", "messageerror", EventInit::default(), &[("data", e)]);
+        }
+    }
+}
+
+/// The transfer list of `postMessage(v, [..])` or `postMessage(v, { transfer: [..] })`.
+pub fn transfer_arg(ctx: &mut Context, v: &Value) -> JsResult<Vec<Value>> {
+    let list = match v {
+        Value::Object(o) if !o.is_array() => ctx.get(o, "transfer")?,
+        v => v.clone(),
+    };
+    if list.is_nullish() { Ok(Vec::new()) } else { ctx.iterate_to_vec(&list) }
+}
+
+fn proto(ctx: &mut Context) -> Object {
+    if let Some(p) = ctx.data::<PortProto>() {
+        return p.0.clone();
+    }
+    let parent = events::event_target_proto(ctx);
+    let proto = ctx.new_object_with_proto(Some(parent));
+    ctx.set_data(std::rc::Rc::new(PortProto(proto.clone())));
+    let ctor = ctx.new_ctor("MessagePort", 0, |ctx, _, _| Err(ctx.type_error("Illegal constructor")));
+    ctx.link_class(&ctor, &proto);
+    ctx.def(&proto, Sym::ToStringTag, "MessagePort", CONFIG);
+    ctx.def(&ctx.global(), "MessagePort", &ctor, HIDDEN);
+    ctx.methods(&proto, &[
+        ("postMessage", 1, |ctx, this, args| {
+            let (o, p) = this_port(ctx, this)?;
+            let transfer = transfer_arg(ctx, args.at(1))?;
+            if transfer.iter().any(|t| t.as_object() == Some(o)) {
+                return Err(crate::util::dom_exception(ctx, "DataCloneError", "Transfer list contains source port"));
+            }
+            let m = clone::serialize(ctx, args.at(0), &transfer)?;
+            if let Some(c) = &*p.core.borrow() {
+                c.post(m);
+            }
+            Ok(Value::Undefined)
+        }),
+        ("start", 0, |ctx, this, _| {
+            let (o, p) = this_port(ctx, this)?;
+            start(ctx, o, p);
+            Ok(Value::Undefined)
+        }),
+        ("close", 0, |ctx, this, _| {
+            let (_, p) = this_port(ctx, this)?;
+            if let Some(c) = &*p.core.borrow() {
+                c.close();
+            }
+            // Without a listener there is no wake-up to clean up on.
+            if p.started.get().is_none() {
+                drop(p.core.take());
+            }
+            Ok(Value::Undefined)
+        }),
+        ("ref", 0, |ctx, this, _| {
+            let (_, p) = this_port(ctx, this)?;
+            set_ref(ctx, p, p.started.get().is_some());
+            Ok(Value::Undefined)
+        }),
+        ("unref", 0, |ctx, this, _| {
+            let (_, p) = this_port(ctx, this)?;
+            set_ref(ctx, p, false);
+            Ok(Value::Undefined)
+        }),
+    ]);
+    events::define_handlers(ctx, &proto, &["messageerror", "close"]);
+    ctx.accessor(&proto, "onmessage",
+        Some(|ctx, this, _| {
+            let (o, _) = this_port(ctx, this)?;
+            Ok(events::handler(ctx, o, "message"))
+        }),
+        Some(|ctx, this, args| {
+            let (o, p) = this_port(ctx, this)?;
+            events::set_handler(ctx, o, "message", args.at(0));
+            start(ctx, o, p);
+            Ok(Value::Undefined)
+        }),
+        CONFIG | nw_js::ENUMERABLE);
+    proto
+}
+
+pub(crate) fn install(ctx: &mut Context) {
+    proto(ctx);
+    let (_, p) = ctx.new_class("MessageChannel", 0, |ctx, _, nt| {
+        let proto = ctx.proto_from_ctor(nt, nw_js::I::ObjectP)?;
+        let o = ctx.new_object_with_proto(Some(proto));
+        let (a, b) = pair();
+        for (name, core) in [("port1", a), ("port2", b)] {
+            let port = wrap(ctx, core);
+            ctx.def(&o, name, port, nw_js::ALL);
+        }
+        Ok(o.into())
+    }, nw_js::I::ObjectP, None);
+    ctx.def(&p, Sym::ToStringTag, "MessageChannel", CONFIG);
+}

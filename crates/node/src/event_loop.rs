@@ -1,0 +1,491 @@
+//! The event loop: one per [`Context`], shared by Node-style and window contexts.
+//!
+//! [`run`] blocks until nothing is left to do; [`turn`] never blocks and suits a UI loop. Other
+//! threads talk to a loop through its [`LoopHandle`].
+
+use nw_js::{Context, JsResult, Object, RejectionEvent, Value};
+use std::any::Any;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+type Task = Box<dyn FnOnce(&mut Context) + Send>;
+type Waker = Arc<dyn Fn() + Send + Sync>;
+type TimerFn = Rc<dyn Fn(&mut Context) -> JsResult<()>>;
+
+#[derive(Default)]
+struct Queue {
+    tasks: VecDeque<Task>,
+    waker: Option<Waker>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Shared {
+    queue: Mutex<Queue>,
+    wake: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Posts work to a loop from any thread.
+#[derive(Clone)]
+pub struct LoopHandle(Arc<Shared>);
+
+impl LoopHandle {
+    /// Runs `task` on the loop's thread. Dropped silently once the loop is gone. A posted task
+    /// does not keep [`run`] going by itself; see [`EventLoop::add_ref`].
+    pub fn post(&self, task: impl FnOnce(&mut Context) + Send + 'static) {
+        let mut q = self.0.lock();
+        if q.closed {
+            return;
+        }
+        q.tasks.push_back(Box::new(task));
+        let waker = q.waker.clone();
+        drop(q);
+        self.0.wake.notify_one();
+        if let Some(w) = waker {
+            w();
+        }
+    }
+    /// Whether the loop no longer exists.
+    pub fn is_closed(&self) -> bool {
+        self.0.lock().closed
+    }
+}
+
+/// Sends values from any thread to a handler on the loop's thread; see [`EventLoop::channel`].
+pub struct Sender<T> {
+    handle: LoopHandle,
+    id: u64,
+    _t: std::marker::PhantomData<fn(T)>,
+}
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        Sender { handle: self.handle.clone(), id: self.id, _t: self._t }
+    }
+}
+impl<T: Send + 'static> Sender<T> {
+    pub fn send(&self, v: T) {
+        let id = self.id;
+        self.handle.post(move |ctx| {
+            let h = EventLoop::of(ctx).handlers.borrow().get(&id).cloned();
+            if let Some(h) = h
+                && let Some(f) = h.downcast_ref::<Handler<T>>()
+            {
+                f.0(ctx, v);
+            }
+        });
+    }
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+type ReceiveFn<T> = Box<dyn Fn(&mut Context, T)>;
+struct Handler<T>(ReceiveFn<T>);
+
+struct Timer {
+    key: (Instant, u64),
+    f: TimerFn,
+    delay: Duration,
+    repeat: bool,
+    refed: bool,
+}
+
+/// What an error passed to the uncaught hook was.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Uncaught {
+    /// Thrown out of a callback.
+    Exception,
+    /// A promise rejected without a handler.
+    Rejection,
+}
+
+/// `(ctx, error, kind, promise)`; the promise is set for rejections.
+type UncaughtHook = Rc<dyn Fn(&mut Context, &Value, Uncaught, Option<&Object>)>;
+
+pub struct EventLoop {
+    shared: Arc<Shared>,
+    timers: RefCell<HashMap<u64, Timer>>,
+    timer_order: RefCell<BTreeMap<(Instant, u64), u64>>,
+    immediates: RefCell<VecDeque<(u64, TimerFn)>>,
+    ticks: RefCell<VecDeque<TimerFn>>,
+    handlers: RefCell<HashMap<u64, Rc<dyn Any>>>,
+    rejections: RefCell<Vec<(Object, Value)>>,
+    refs: Cell<usize>,
+    next_id: Cell<u64>,
+    depth: Cell<u32>,
+    stopped: Cell<bool>,
+    on_uncaught: RefCell<Option<UncaughtHook>>,
+}
+
+impl Drop for EventLoop {
+    fn drop(&mut self) {
+        let mut q = self.shared.lock();
+        q.closed = true;
+        q.waker = None;
+        let tasks = std::mem::take(&mut q.tasks);
+        drop(q);
+        drop(tasks);
+    }
+}
+
+impl EventLoop {
+    /// The context's loop, created on first use.
+    pub fn of(ctx: &mut Context) -> Rc<EventLoop> {
+        if let Some(l) = ctx.data::<EventLoop>() {
+            return l;
+        }
+        let l = Rc::new(EventLoop {
+            shared: Arc::default(),
+            timers: RefCell::default(),
+            timer_order: RefCell::default(),
+            immediates: RefCell::default(),
+            ticks: RefCell::default(),
+            handlers: RefCell::default(),
+            rejections: RefCell::default(),
+            refs: Cell::new(0),
+            next_id: Cell::new(1),
+            depth: Cell::new(0),
+            stopped: Cell::new(false),
+            on_uncaught: RefCell::default(),
+        });
+        ctx.set_data(l.clone());
+        ctx.on_rejection = Some(Rc::new(|ctx, p, v, ev| {
+            let l = EventLoop::of(ctx);
+            let mut list = l.rejections.borrow_mut();
+            match ev {
+                RejectionEvent::Reject => list.push((p.clone(), v.clone())),
+                RejectionEvent::Handle => list.retain(|(q, _)| q != p),
+            }
+        }));
+        l
+    }
+
+    pub fn handle(&self) -> LoopHandle {
+        LoopHandle(self.shared.clone())
+    }
+    /// Called, from any thread, whenever a task is posted. A UI loop uses it to wake up and
+    /// call [`turn`].
+    pub fn set_waker(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.shared.lock().waker = Some(Arc::new(f));
+    }
+    /// Receives uncaught exceptions and unhandled rejections. Without a hook they go to stderr.
+    pub fn set_uncaught_hook(&self, f: impl Fn(&mut Context, &Value, Uncaught, Option<&Object>) + 'static) {
+        *self.on_uncaught.borrow_mut() = Some(Rc::new(f));
+    }
+
+    fn fresh_id(&self) -> u64 {
+        self.next_id.replace(self.next_id.get() + 1)
+    }
+
+    // ------------------------------------------------------------ keeping the loop alive
+
+    /// Counts one pending operation, which keeps [`run`] going until [`EventLoop::drop_ref`].
+    pub fn add_ref(&self) {
+        self.refs.set(self.refs.get() + 1);
+    }
+    pub fn drop_ref(&self) {
+        self.refs.set(self.refs.get().saturating_sub(1));
+    }
+    /// Whether [`run`] still has something to wait for.
+    pub fn is_alive(&self) -> bool {
+        self.refs.get() > 0
+            || !self.immediates.borrow().is_empty()
+            || !self.ticks.borrow().is_empty()
+            || self.timers.borrow().values().any(|t| t.refed)
+    }
+    /// Makes [`run`] return after the current callback.
+    pub fn stop(&self) {
+        self.stopped.set(true);
+        self.shared.wake.notify_one();
+    }
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.get()
+    }
+
+    // ------------------------------------------------------------ work from other threads
+
+    /// Registers `f` to receive values sent from other threads, until [`EventLoop::close`].
+    /// Does not keep the loop alive.
+    pub fn channel<T: Send + 'static>(&self, f: impl Fn(&mut Context, T) + 'static) -> Sender<T> {
+        let id = self.fresh_id();
+        self.handlers.borrow_mut().insert(id, Rc::new(Handler(Box::new(f))));
+        Sender { handle: self.handle(), id, _t: std::marker::PhantomData }
+    }
+    /// Drops a channel's handler; later values are ignored.
+    pub fn close(&self, id: u64) {
+        let old = self.handlers.borrow_mut().remove(&id);
+        drop(old);
+    }
+    /// Runs `work` on the thread pool, then `done` with its result on this loop. Keeps the loop
+    /// alive meanwhile.
+    pub fn spawn_blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Context, T) + 'static,
+    ) {
+        self.add_ref();
+        let id = Rc::new(Cell::new(0));
+        let id2 = id.clone();
+        let done = Cell::new(Some(done));
+        let tx = self.channel(move |ctx, v: T| {
+            let l = EventLoop::of(ctx);
+            l.drop_ref();
+            l.close(id2.get());
+            if let Some(d) = done.take() {
+                enter(ctx, |ctx| {
+                    d(ctx, v);
+                    Ok(())
+                });
+            }
+        });
+        id.set(tx.id);
+        crate::pool::submit(move || tx.send(work()));
+    }
+
+    // ------------------------------------------------------------ timers
+
+    pub fn add_timer(&self, delay: Duration, repeat: bool, f: impl Fn(&mut Context) -> JsResult<()> + 'static) -> u64 {
+        let id = self.fresh_id();
+        let key = (Instant::now() + delay, id);
+        self.timer_order.borrow_mut().insert(key, id);
+        self.timers.borrow_mut().insert(id, Timer { key, f: Rc::new(f), delay, repeat, refed: true });
+        id
+    }
+    pub fn clear_timer(&self, id: u64) {
+        let old = self.timers.borrow_mut().remove(&id);
+        if let Some(t) = &old {
+            self.timer_order.borrow_mut().remove(&t.key);
+        }
+        drop(old);
+    }
+    /// Restarts a timer's countdown. False if it is gone.
+    pub fn refresh_timer(&self, id: u64) -> bool {
+        let mut timers = self.timers.borrow_mut();
+        let Some(t) = timers.get_mut(&id) else { return false };
+        let mut order = self.timer_order.borrow_mut();
+        order.remove(&t.key);
+        t.key = (Instant::now() + t.delay, self.fresh_id());
+        order.insert(t.key, id);
+        true
+    }
+    /// Whether the timer keeps [`run`] going.
+    pub fn set_timer_ref(&self, id: u64, refed: bool) {
+        if let Some(t) = self.timers.borrow_mut().get_mut(&id) {
+            t.refed = refed;
+        }
+    }
+    pub fn add_immediate(&self, f: impl Fn(&mut Context) -> JsResult<()> + 'static) -> u64 {
+        let id = self.fresh_id();
+        self.immediates.borrow_mut().push_back((id, Rc::new(f)));
+        id
+    }
+    pub fn clear_immediate(&self, id: u64) {
+        let old = {
+            let mut q = self.immediates.borrow_mut();
+            q.iter().position(|(i, _)| *i == id).and_then(|i| q.remove(i))
+        };
+        drop(old);
+    }
+    /// `process.nextTick`: runs before promise reactions once the current callback returns.
+    pub fn next_tick(&self, f: impl Fn(&mut Context) -> JsResult<()> + 'static) {
+        self.ticks.borrow_mut().push_back(Rc::new(f));
+    }
+
+    // ------------------------------------------------------------ running
+
+    fn run_timers(&self, ctx: &mut Context) {
+        let now = Instant::now();
+        while !self.stopped.get() {
+            let Some((&key, &id)) = self.timer_order.borrow().iter().next() else { break };
+            if key.0 > now {
+                break;
+            }
+            self.timer_order.borrow_mut().remove(&key);
+            let f = {
+                let mut timers = self.timers.borrow_mut();
+                let Some(t) = timers.get_mut(&id) else { continue };
+                if t.repeat {
+                    t.key = (Instant::now() + t.delay, self.fresh_id());
+                    self.timer_order.borrow_mut().insert(t.key, id);
+                    t.f.clone()
+                } else {
+                    let f = t.f.clone();
+                    let old = timers.remove(&id);
+                    drop(timers);
+                    drop(old);
+                    f
+                }
+            };
+            enter(ctx, |ctx| f(ctx));
+        }
+    }
+    fn run_tasks(&self, ctx: &mut Context) {
+        // Only what is there now, so that busy threads cannot starve timers.
+        let tasks = std::mem::take(&mut self.shared.lock().tasks);
+        let mut tasks = tasks.into_iter();
+        for t in tasks.by_ref() {
+            enter(ctx, |ctx| {
+                t(ctx);
+                Ok(())
+            });
+            if self.stopped.get() {
+                break;
+            }
+        }
+        let rest: Vec<_> = tasks.collect();
+        if !rest.is_empty() {
+            let mut q = self.shared.lock();
+            rest.into_iter().rev().for_each(|t| q.tasks.push_front(t));
+        }
+    }
+    fn run_immediates(&self, ctx: &mut Context) {
+        let n = self.immediates.borrow().len();
+        for _ in 0..n {
+            let Some((_, f)) = self.immediates.borrow_mut().pop_front() else { break };
+            enter(ctx, |ctx| f(ctx));
+            if self.stopped.get() {
+                break;
+            }
+        }
+    }
+    fn next_deadline(&self, ctx: &Context) -> Option<Instant> {
+        if !self.immediates.borrow().is_empty() || !self.shared.lock().tasks.is_empty() {
+            return Some(Instant::now());
+        }
+        let timer = self.timer_order.borrow().keys().next().map(|k| k.0);
+        // `Atomics.waitAsync` can only be polled.
+        let poll = ctx.has_async_waits().then(|| Instant::now() + Duration::from_millis(2));
+        timer.into_iter().chain(poll).min()
+    }
+    fn wait(&self, until: Option<Instant>) {
+        let mut q = self.shared.lock();
+        while q.tasks.is_empty() && !self.stopped.get() {
+            let Some(t) = until else {
+                q = self.shared.wake.wait(q).unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            let left = t.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            q = self.shared.wake.wait_timeout(q, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+    /// Runs `f` as part of a running script, so that microtasks wait for the caller.
+    pub(crate) fn nested<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.depth.set(self.depth.get() + 1);
+        let r = f();
+        self.depth.set(self.depth.get() - 1);
+        r
+    }
+    fn is_calling(&self) -> bool {
+        self.depth.get() > 0
+    }
+}
+
+/// Runs JS or anything that may call JS as one task: errors are reported as uncaught, and when
+/// this is the outermost call, ticks and microtasks run afterwards. Every call from Rust into a
+/// context should go through here.
+pub fn enter<R: Default>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> JsResult<R>) -> R {
+    let l = EventLoop::of(ctx);
+    l.depth.set(l.depth.get() + 1);
+    let r = f(ctx);
+    let r = r.unwrap_or_else(|e| {
+        report_uncaught(ctx, &e);
+        R::default()
+    });
+    l.depth.set(l.depth.get() - 1);
+    checkpoint(ctx);
+    r
+}
+
+/// Runs `nextTick` callbacks, then microtasks, until none are left, and reports unhandled
+/// rejections. Does nothing inside [`enter`].
+pub fn checkpoint(ctx: &mut Context) {
+    let l = EventLoop::of(ctx);
+    if l.is_calling() {
+        return;
+    }
+    l.depth.set(1);
+    loop {
+        while !l.stopped.get() {
+            let Some(f) = l.ticks.borrow_mut().pop_front() else { break };
+            if let Err(e) = f(ctx) {
+                report_uncaught(ctx, &e);
+            }
+        }
+        if ctx.is_terminated() || l.stopped.get() {
+            break;
+        }
+        if let Err(e) = ctx.run_jobs() {
+            report_uncaught(ctx, &e);
+        }
+        if !l.ticks.borrow().is_empty() {
+            continue;
+        }
+        let failed = l.rejections.take();
+        if failed.is_empty() {
+            break;
+        }
+        for (p, e) in failed {
+            report(ctx, &e, Uncaught::Rejection, Some(&p));
+        }
+    }
+    l.depth.set(0);
+}
+
+/// Hands an error nobody caught to the loop's hook.
+pub fn report_uncaught(ctx: &mut Context, e: &Value) {
+    report(ctx, e, Uncaught::Exception, None);
+}
+fn report(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>) {
+    if ctx.is_terminated() {
+        EventLoop::of(ctx).stop();
+        return;
+    }
+    let hook = EventLoop::of(ctx).on_uncaught.borrow().clone();
+    match hook {
+        Some(h) => h(ctx, e, kind, promise),
+        None => eprintln!("Uncaught {}", ctx.describe_error(e)),
+    }
+}
+
+/// Runs everything that is due without blocking. Returns when to call again at the latest;
+/// None means only a posted task (announced by the waker) can bring more work.
+pub fn turn(ctx: &mut Context) -> Option<Instant> {
+    let l = EventLoop::of(ctx);
+    checkpoint(ctx);
+    l.run_timers(ctx);
+    l.run_tasks(ctx);
+    l.run_immediates(ctx);
+    l.next_deadline(ctx)
+}
+
+/// Runs until nothing is left to wait for, or [`EventLoop::stop`].
+pub fn run(ctx: &mut Context) {
+    let l = EventLoop::of(ctx);
+    checkpoint(ctx);
+    while !l.stopped.get() && !ctx.is_terminated() && (l.is_alive() || ctx.has_async_waits()) {
+        l.wait(l.next_deadline(ctx));
+        turn(ctx);
+    }
+}
+
+/// Runs until `done` returns true, as if blocking, for synchronous waits on async work.
+pub fn run_until(ctx: &mut Context, mut done: impl FnMut(&mut Context) -> bool) {
+    let l = EventLoop::of(ctx);
+    checkpoint(ctx);
+    while !done(ctx) && !l.stopped.get() && !ctx.is_terminated() && l.is_alive() {
+        l.wait(l.next_deadline(ctx));
+        turn(ctx);
+    }
+}
