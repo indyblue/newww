@@ -1,5 +1,5 @@
 // The shell's own features, each as one test. Run by tests/js.rs.
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut, shell, MessageChannelMain, MessagePortMain, utilityProcess } = require('electron');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const assert = require('assert');
@@ -11,7 +11,8 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'newww-shell-'));
 app.setPath('userData', path.join(dir, 'data'));
 app.on('window-all-closed', () => {});
 const write = (name, text) => (fs.writeFileSync(path.join(dir, name), text), path.join(dir, name));
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const { sleep, within } = require('./harness.js');
+const { once } = require('events');
 
 async function open(html, options = {}, preload) {
   const webPreferences = { ...options.webPreferences };
@@ -60,6 +61,70 @@ const tests = {
     assert.strictEqual(await win.js('api.silent()'), null);
     const got = await win.js(`api.ping({ map: new Map([[1, new Date(5)]]), bytes: new Uint8Array([1, 2]) })`);
     assert.deepStrictEqual(got, { map: new Map([[1, new Date(5)]]), bytes: new Uint8Array([1, 2]) });
+  },
+  async 'message ports'() {
+    const { port1, port2 } = new MessageChannelMain();
+    const win = await open('<script>onmessage = (e) => { [window.port] = e.ports; port.onmessage = (m) => port.postMessage([e.data, e.origin === origin, m.data, m.ports.length]); }</script>', {}, `
+      const { ipcRenderer } = require('electron');
+      ipcRenderer.on('port', (e, message) => window.postMessage(message, '*', e.ports));
+      ipcRenderer.on('make', () => { const { port1, port2 } = new MessageChannel(); port1.onmessage = (e) => port1.postMessage(e.data + 1); ipcRenderer.postMessage('made', { a: 1 }, [port2]); });`);
+    const next = (port, event = 'message') => within(once(port, event), event);
+    win.webContents.postMessage('port', 'hello', [port1]);
+    // Waits until the port is started.
+    port2.postMessage(new Map([[1, 2]]));
+    port2.postMessage('more', [new MessageChannelMain().port1]);
+    port2.start();
+    assert.deepStrictEqual((await next(port2))[0].data, ['hello', true, new Map([[1, 2]]), 0]);
+    assert.deepStrictEqual((await next(port2))[0].data, ['hello', true, 'more', 1]);
+    assert.throws(() => win.webContents.postMessage('port', '', [{}]), /Port at index 0 is not a valid port/);
+
+    const made = within(once(ipcMain, 'made'), 'the port');
+    win.webContents.send('make');
+    const [event, message] = await made;
+    assert.deepStrictEqual([message, event.ports.length, event.ports[0] instanceof MessagePortMain], [{ a: 1 }, 1, true]);
+    event.ports[0].start();
+    event.ports[0].postMessage(41);
+    assert.strictEqual((await next(event.ports[0]))[0].data, 42);
+    const closed = next(port2, 'close');
+    win.destroy();
+    await closed;
+  },
+  async 'utility processes'() {
+    const script = write('helper.js', `
+      const { parentPort } = process;
+      parentPort.on('message', ({ data, ports: [port] }) => {
+        if (data === 'leave') process.exit(3);
+        if (!port) return parentPort.postMessage([data, process.argv.slice(2), process.env.A, process.type, typeof process.send]);
+        port.on('message', (e) => { port.postMessage([data, e.data, e.ports.length]); e.ports[0]?.postMessage('nested'); });
+        port.start();
+      });`);
+    const child = utilityProcess.fork(script, ['x'], { env: { A: '1' }, serviceName: 'helper' });
+    child.postMessage(new Set([1n]));
+    await within(once(child, 'spawn'), 'the start');
+    assert.ok(child.pid > 0);
+    assert.deepStrictEqual((await within(once(child, 'message'), 'an answer'))[0], [new Set([1n]), ['x'], '1', 'utility', 'undefined']);
+
+    // A window talks with the process directly.
+    const { port1, port2 } = new MessageChannelMain();
+    const win = await open('', {}, `require('electron').ipcRenderer.on('port', (e) => {
+      const { port1, port2 } = new MessageChannel();
+      window.got = []; port1.onmessage = (m) => got.push(m.data);
+      e.ports[0].onmessage = (m) => got.push(m.data);
+      e.ports[0].postMessage('from the page', [port2]);
+    });`);
+    child.postMessage('hello', [port1]);
+    win.webContents.postMessage('port', null, [port2]);
+    for (let i = 0; i < 100 && (await win.js('window.got?.length ?? 0')) < 2; i++) await sleep(10);
+    assert.deepStrictEqual(await win.js('got'), [['hello', 'from the page', 1], 'nested']);
+
+    const gone = once(app, 'child-process-gone');
+    child.postMessage('leave');
+    assert.deepStrictEqual(await within(once(child, 'exit'), 'the end'), [3]);
+    assert.strictEqual((await gone)[1].name, 'helper');
+    assert.strictEqual(child.pid, undefined);
+    // Our own program as Node.
+    const node = require('child_process').fork(write('plain.js', 'process.send([process.argv.length, process.type])'), { serialization: 'advanced' });
+    assert.deepStrictEqual((await within(once(node, 'message'), 'fork'))[0], [2, undefined]);
   },
   async 'remote'() {
     globalThis.shared = { list: [1, 2], later: async (x) => x * 2, fail() { throw new RangeError('no'); } };
@@ -313,6 +378,139 @@ const tests = {
     await sleep(20);
     assert.strictEqual(await win.js(dark), true);
     nativeTheme.themeSource = 'system';
+  },
+  async 'find in page'() {
+    const win = await open('<p>One fish, two FISH<p>red fi<b>sh</b><p>blue');
+    const find = (...args) => new Promise((resolve) => {
+      win.webContents.once('found-in-page', (_e, r) => resolve(r));
+      win.webContents.findInPage(...args);
+    });
+    const first = await find('fish');
+    assert.deepStrictEqual([first.matches, first.activeMatchOrdinal], [3, 1]);
+    assert.strictEqual((await find('fish')).activeMatchOrdinal, 2);
+    assert.strictEqual((await find('fish', { forward: false })).activeMatchOrdinal, 1);
+    assert.strictEqual((await find('FISH', { matchCase: true })).matches, 1);
+    win.webContents.stopFindInPage('keepSelection');
+    assert.strictEqual(await win.js('String(getSelection())'), 'FISH');
+  },
+  async 'downloads'() {
+    const session = require('electron').session.defaultSession;
+    const next = (setUp) => new Promise((resolve) => session.once('will-download', (event, item) => {
+      item.once('done', (_e, state) => resolve({ item, state }));
+      setUp(item, event);
+    }));
+    const to = path.join(dir, 'saved.csv');
+    const win = await open('<a id=a download="a/b.csv">x</a>');
+    let done = next((item) => item.setSavePath(to));
+    await win.js(`a.href = URL.createObjectURL(new Blob(['1,2'], { type: 'text/csv' })); a.click(); URL.revokeObjectURL(a.href)`);
+    const { item, state } = await done;
+    assert.deepStrictEqual([state, item.getFilename(), item.getMimeType(), item.getReceivedBytes(), item.getTotalBytes()], ['completed', 'a_b.csv', 'text/csv', 3, 3]);
+    assert.strictEqual(fs.readFileSync(to, 'utf8'), '1,2');
+
+    // From a server, slowly, and given up on.
+    const server = require('http').createServer((req, res) => {
+      res.setHeader('content-disposition', `attachment; filename="x.txt"; filename*=UTF-8''%C3%A4.txt`);
+      res.write('part');
+      if (req.url === '/all') res.end(' and rest');
+    }).listen(0, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    done = next((item) => item.setSavePath(to));
+    win.webContents.downloadURL(url + '/all');
+    assert.strictEqual((await done).item.getFilename(), 'ä.txt');
+    assert.strictEqual(fs.readFileSync(to, 'utf8'), 'part and rest');
+    done = next((item) => (item.setSavePath(to), setTimeout(() => item.cancel(), 50)));
+    session.downloadURL(url + '/some');
+    assert.strictEqual((await done).state, 'cancelled');
+    await sleep(20);
+    assert.strictEqual(fs.readFileSync(to, 'utf8'), 'part and rest');
+    assert.strictEqual(fs.existsSync(to + '.part'), false);
+    server.closeAllConnections();
+    server.close();
+
+    // Without a path, the user is asked.
+    app.once('dialog-created', (_e, box) => box.webContents.once('did-finish-load', async () => {
+      await box.webContents.settle();
+      box.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    }));
+    done = next(() => {});
+    await win.js(`a.href = 'data:text/plain,hi'; a.click()`);
+    assert.strictEqual((await done).state, 'cancelled');
+  },
+  async 'history'() {
+    const win = await open('one');
+    const page = win.webContents;
+    const entries = [];
+    page.on('did-navigate-in-page', (_e, url) => entries.push(url.split('#')[1] ?? url));
+    assert.deepStrictEqual([page.canGoBack(), page.canGoForward()], [false, false]);
+    await win.loadFile(write('two.html', '<title>Two</title>two'));
+    await win.js(`history.pushState(null, '', '#there')`);
+    await sleep(30);
+    assert.deepStrictEqual(entries, ['there']);
+    assert.match(page.getURL(), /two\.html#there$/);
+    assert.strictEqual(page.navigationHistory.length(), 3);
+    assert.strictEqual(page.navigationHistory.getActiveIndex(), 2);
+    const loaded = new Promise((resolve) => page.once('did-finish-load', resolve));
+    page.navigationHistory.goToIndex(0);
+    await loaded;
+    assert.strictEqual(await win.js('document.body.textContent'), 'one');
+    await sleep(30);
+    assert.deepStrictEqual([page.canGoBack(), page.canGoForward()], [false, true]);
+    page.clearHistory();
+    await sleep(30);
+    assert.strictEqual(page.navigationHistory.length(), 1);
+  },
+  async 'context menu'() {
+    const win = await open('<a href="https://example.com/a" style="display:block">A <b>link</b></a><input value=text>');
+    const click = (y) => new Promise((resolve) => {
+      win.webContents.once('context-menu', (_e, params) => resolve(params));
+      for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: 20, y, button: 'right' });
+    });
+    const link = await click(15);
+    assert.deepStrictEqual([link.linkURL, link.linkText, link.mediaType, link.isEditable], ['https://example.com/a', 'A link', 'none', false]);
+    const y = await win.js(`document.querySelector('input').getBoundingClientRect().y`);
+    const field = await click(y + 8);
+    assert.deepStrictEqual([field.linkURL, field.isEditable, field.editFlags.canPaste], ['', true, true]);
+  },
+  async 'modal windows'() {
+    const win = await open('<button style="position:fixed;inset:0;width:100%" onclick="window.n = (window.n ?? 0) + 1">');
+    const click = async () => {
+      for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: 50, y: 50, button: 'left' });
+      await sleep(30);
+      return win.js('window.n ?? 0');
+    };
+    const child = new BrowserWindow({ parent: win, modal: true });
+    await sleep(30);
+    assert.strictEqual(await click(), 0);
+    win.close();
+    assert.strictEqual(win.isDestroyed(), false);
+    child.destroy();
+    assert.strictEqual(await click(), 1);
+    win.setEnabled(false);
+    assert.strictEqual(await click(), 1);
+    win.setEnabled(true);
+    const other = new BrowserWindow({ parent: win });
+    win.close();
+    assert.strictEqual(other.isDestroyed(), true);
+  },
+  /** What apps for Electron call without checking. */
+  async 'small things from Electron'() {
+    const win = await open('<title>T</title>');
+    const page = win.webContents;
+    assert.match(win.title, /^t$/i);
+    const dot = nativeImage.createFromBitmap(Buffer.from([255, 0, 0, 255, 0, 0, 255, 255]), { width: 2, height: 1 });
+    assert.deepStrictEqual([dot.getSize(), dot.isEmpty()], [{ width: 2, height: 1 }, false]);
+    assert.strictEqual(win.isNormal(), true);
+    assert.strictEqual(page.mainFrame.url, page.getURL());
+    assert.match(page.getUserAgent(), /Electron\//);
+    assert.strictEqual(app.getAppMetrics()[0].pid, process.pid);
+    assert.deepStrictEqual(app.getRecentDocuments(), []);
+    win.setThumbarButtons([]);
+    page.setAudioMuted(true);
+    page.zoomLevel = 1;
+    assert.strictEqual(page.zoomLevel, 1);
+    await page.savePage(path.join(dir, 'saved.html'));
+    assert.match(fs.readFileSync(path.join(dir, 'saved.html'), 'utf8'), /^<!DOCTYPE html><html>.*<title>T/s);
   },
   async 'storage survives windows'() {
     await (await open('')).js(`localStorage.setItem('a', '1')`);

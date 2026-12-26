@@ -100,3 +100,6 @@ matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => requ
 
 store.load().then(show);
 store.onChange(show);
+
+// The link gets its content right before it is followed; the app then asks where to save it.
+document.getElementById('save').addEventListener('click', (e) => (e.currentTarget.href = canvas.toDataURL()));

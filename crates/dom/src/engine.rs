@@ -8,7 +8,7 @@ use crate::rules::{RuleSet, ancestor_hashes};
 use crate::selector::El;
 use crate::shadow::FlatCursor;
 use crate::style::ComputedStyle;
-use crate::stylesheet::{DeclarationBlock, FontFace, Keyframe, Keyframes, Origin, Rule, StyleSheet, join_url};
+use crate::stylesheet::{DeclarationBlock, FontFace, Keyframe, Keyframes, Origin, PageRule, Rule, StyleSheet, join_url};
 use crate::tree::{Document, ElementState, NodeFlags, NodeId, QuirksMode};
 use crate::values::{ContainerType, Content, Display, Overflow, Str};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -389,6 +389,15 @@ impl StyleEngine {
     /// `@font-face` rules in effect.
     pub fn font_faces(&self) -> &[Rc<FontFace>] {
         &self.rules.font_faces
+    }
+
+    /// What the `@page` rules say about paper, in the given medium.
+    pub fn page_rule(&self, context: &MediaContext) -> PageRule {
+        let mut page = PageRule::default();
+        for s in &self.sheets {
+            crate::rules::pages(&s.sheet, context, &mut page);
+        }
+        page
     }
 
     fn push_sheet(&mut self, owner: Option<NodeId>, tree: Option<NodeId>, key: String, sheet: Rc<StyleSheet>) -> SheetId {

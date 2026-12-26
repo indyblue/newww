@@ -109,6 +109,13 @@ declare module 'newww' {
     close(): void;
     destroy(): void;
     isDestroyed(): boolean;
+    /** Windows with `modal: true` keep their parent from taking input. A window closes its children. */
+    getParentWindow(): BrowserWindow | null;
+    setParentWindow(parent: BrowserWindow | null): void;
+    getChildWindows(): BrowserWindow[];
+    isModal(): boolean;
+    setEnabled(on: boolean): void;
+    isEnabled(): boolean;
     show(): void;
     hide(): void;
     focus(): void;
@@ -205,7 +212,13 @@ declare module 'newww' {
     loadURL: BrowserWindow['loadURL'];
     loadHTML: BrowserWindow['loadHTML'];
     reload(): void;
+    /** Marks the text in the page and goes to it. The same text again goes to the next place. Answered by `found-in-page`. */
+    findInPage(text: string, options?: { forward?: boolean; matchCase?: boolean }): number;
+    stopFindInPage(action: 'clearSelection' | 'keepSelection' | 'activateSelection'): void;
+    readonly navigationHistory: NavigationHistory;
     send(channel: string, ...args: any[]): void;
+    /** The ports arrive as `event.ports`. */
+    postMessage(channel: string, message: any, transfer?: MessagePortMain[]): void;
     /** The result must be cloneable; promises are awaited. */
     executeJavaScript(code: string): Promise<any>;
     /** Resolves with a key for `removeInsertedCSS`. */
@@ -226,6 +239,7 @@ declare module 'newww' {
     getZoomFactor(): number;
     setZoomLevel(level: number): void;
     getZoomLevel(): number;
+    downloadURL(url: string, options?: { headers?: Record<string, string> }): void;
     isLoading(): boolean;
     focus(): void;
     undo(): void;
@@ -252,9 +266,50 @@ declare module 'newww' {
     on(event: 'render-process-gone', listener: (event: object, details: { reason: 'crashed'; exitCode: number }) => void): this;
     /** Before the page sees a key, unless prevented. */
     on(event: 'before-input-event', listener: (event: Preventable, input: KeyInput) => void): this;
+    on(event: 'found-in-page', listener: (event: object, result: FoundInPageResult) => void): this;
+    /** Without a listener, right clicks on editable or selected text show a menu for editing. */
+    on(event: 'context-menu', listener: (event: object, params: ContextMenuParams) => void): this;
+    /** The address changed without another document, by `history.pushState()` or a fragment. */
+    on(event: 'did-navigate-in-page', listener: (event: object, url: string, isMainFrame: boolean) => void): this;
+    on(event: 'did-navigate', listener: (event: object, url: string) => void): this;
     on(event: 'will-navigate', listener: (event: Preventable, url: string) => void): this;
     on(event: 'console-message', listener: (event: { level: string; message: string }) => void): this;
     on(event: 'destroyed', listener: () => void): this;
+  }
+  export interface NavigationHistory {
+    canGoBack(): boolean;
+    canGoForward(): boolean;
+    canGoToOffset(offset: number): boolean;
+    goBack(): void;
+    goForward(): void;
+    goToOffset(offset: number): void;
+    goToIndex(index: number): void;
+    getActiveIndex(): number;
+    length(): number;
+    getEntryAtIndex(index: number): { url: string; title: string } | null;
+    getAllEntries(): { url: string; title: string }[];
+    clear(): void;
+  }
+  export interface FoundInPageResult {
+    requestId: number;
+    matches: number;
+    /** Counts from 1. */
+    activeMatchOrdinal: number;
+    selectionArea: Rectangle;
+    finalUpdate: boolean;
+  }
+  export interface ContextMenuParams {
+    x: number;
+    y: number;
+    linkURL: string;
+    linkText: string;
+    srcURL: string;
+    pageURL: string;
+    mediaType: 'none' | 'image' | 'audio' | 'video' | 'canvas';
+    hasImageContents: boolean;
+    selectionText: string;
+    isEditable: boolean;
+    editFlags: Record<'canUndo' | 'canRedo' | 'canCut' | 'canCopy' | 'canPaste' | 'canDelete' | 'canSelectAll', boolean>;
   }
   export interface NativeImage {
     toPNG(): Buffer;
@@ -269,6 +324,9 @@ declare module 'newww' {
     createEmpty(): NativeImage;
     /** Empty if the file cannot be read. */
     createFromPath(path: string): NativeImage;
+    /** Rows of BGRA pixels. */
+    createFromBitmap(buffer: Uint8Array, options: { width: number; height: number }): NativeImage;
+    createThumbnailFromPath(path: string, size: { width: number; height: number }): Promise<NativeImage>;
     createFromBuffer(buffer: Uint8Array): NativeImage;
     createFromDataURL(url: string): NativeImage;
   };
@@ -284,13 +342,149 @@ declare module 'newww' {
   export const net: {
     /** `fetch` that also knows `file:` and handled schemes. */
     fetch(input: string | URL | Request, options?: RequestInit): Promise<Response>;
+    /** Older form of `fetch`. Without `credentials` or `useSessionCookies` it knows no cookies. */
+    request(options: string | ClientRequestOptions, listener?: (response: IncomingMessage) => void): ClientRequest;
     isOnline(): boolean;
   };
+  export interface ClientRequestOptions {
+    url?: string;
+    method?: string;
+    headers?: Record<string, string | string[]>;
+    credentials?: 'include' | 'omit' | 'same-origin';
+    useSessionCookies?: boolean;
+    redirect?: 'follow' | 'manual' | 'error';
+    protocol?: string;
+    host?: string;
+    hostname?: string;
+    port?: number;
+    path?: string;
+  }
+  export interface IncomingMessage extends import('stream').Readable {
+    statusCode: number;
+    statusMessage: string;
+    headers: Record<string, string | string[]>;
+    rawHeaders: string[];
+    httpVersion: string;
+  }
+  export interface ClientRequest extends import('stream').Writable {
+    setHeader(name: string, value: string): void;
+    getHeader(name: string): string | undefined;
+    removeHeader(name: string): void;
+    /** Only while `redirect` is emitted. */
+    followRedirect(): void;
+    abort(): void;
+    on(event: 'response', listener: (response: IncomingMessage) => void): this;
+    on(event: 'redirect', listener: (statusCode: number, method: string, url: string, headers: Record<string, string[]>) => void): this;
+    on(event: string, listener: (...args: any[]) => void): this;
+  }
+
+  export interface Cookie {
+    name: string;
+    value: string;
+    /** With a dot in front unless `hostOnly`. */
+    domain?: string;
+    hostOnly?: boolean;
+    path?: string;
+    secure?: boolean;
+    httpOnly?: boolean;
+    session?: boolean;
+    /** In seconds since 1970. */
+    expirationDate?: number;
+    /** Kept, but not enforced. */
+    sameSite: 'unspecified' | 'no_restriction' | 'lax' | 'strict';
+  }
+  /** Those of `net.fetch` and of `fetch` and `WebSocket` in windows. Not of `document.cookie`, nor of Node's `fetch`. */
+  export interface Cookies extends EventEmitter {
+    get(filter: { url?: string; name?: string; domain?: string; path?: string; secure?: boolean; session?: boolean; httpOnly?: boolean }): Promise<Cookie[]>;
+    set(details: Partial<Omit<Cookie, 'hostOnly' | 'session'>> & { url: string }): Promise<void>;
+    remove(url: string, name: string): Promise<void>;
+    flushStore(): Promise<void>;
+    on(event: 'changed', listener: (event: object, cookie: Cookie, cause: string, removed: boolean) => void): this;
+  }
+  export interface RequestFilter {
+    /** Patterns such as `https://*.example.com/*`. */
+    urls: string[];
+    excludeUrls?: string[];
+    types?: string[];
+  }
+  export interface RequestDetails {
+    id: number;
+    url: string;
+    method: string;
+    resourceType: 'xhr';
+    timestamp: number;
+    /** Missing for requests of the main process. */
+    webContentsId?: number;
+    webContents?: WebContents;
+  }
+  type RequestEvent<Details, Answer> = {
+    (filter: RequestFilter, listener: ((details: RequestDetails & Details, callback: (answer: Answer) => void) => void) | null): void;
+    (listener: ((details: RequestDetails & Details, callback: (answer: Answer) => void) => void) | null): void;
+  };
+  type RequestNews<Details> = {
+    (filter: RequestFilter, listener: ((details: RequestDetails & Details) => void) | null): void;
+    (listener: ((details: RequestDetails & Details) => void) | null): void;
+  };
+  type ResponseDetails = { statusCode: number; statusLine: string; responseHeaders: Record<string, string[]> };
+  /** For `fetch` in windows and `net`: once for each request, not for each redirect. */
+  export interface WebRequest {
+    onBeforeRequest: RequestEvent<{ uploadData?: { type: 'rawData'; bytes: Buffer }[] }, { cancel?: boolean; redirectURL?: string }>;
+    onBeforeSendHeaders: RequestEvent<{ requestHeaders: Record<string, string> }, { cancel?: boolean; requestHeaders?: Record<string, string | string[]> }>;
+    onSendHeaders: RequestNews<{ requestHeaders: Record<string, string | string[]> }>;
+    /** The status cannot be changed. */
+    onHeadersReceived: RequestEvent<ResponseDetails, { cancel?: boolean; responseHeaders?: Record<string, string | string[]> }>;
+    onResponseStarted: RequestNews<ResponseDetails>;
+    /** Once the headers are there. */
+    onCompleted: RequestNews<ResponseDetails>;
+    onErrorOccurred: RequestNews<{ error: string }>;
+  }
+  /** Without a save path by the end of `will-download`, the user is asked for one. */
+  export interface DownloadItem extends EventEmitter {
+    getURL(): string;
+    getFilename(): string;
+    getMimeType(): string;
+    /** 0 if unknown. */
+    getTotalBytes(): number;
+    getReceivedBytes(): number;
+    /** -1 if the size is unknown. */
+    getPercentComplete(): number;
+    getState(): 'progressing' | 'completed' | 'cancelled' | 'interrupted';
+    setSavePath(path: string): void;
+    getSavePath(): string;
+    setSaveDialogOptions(options: FileDialogOptions): void;
+    pause(): void;
+    isPaused(): boolean;
+    resume(): void;
+    cancel(): void;
+    on(event: 'updated', listener: (event: object, state: 'progressing') => void): this;
+    on(event: 'done', listener: (event: object, state: 'completed' | 'cancelled' | 'interrupted') => void): this;
+  }
   export interface Session extends EventEmitter {
+    downloadURL(url: string, options?: { headers?: Record<string, string> }): void;
+    /** A link with `download` was clicked, or `downloadURL` called. `webContents` is null for downloads of the session. */
+    on(event: 'will-download', listener: (event: Preventable, item: DownloadItem, webContents: WebContents | null) => void): this;
+    readonly cookies: Cookies;
+    readonly webRequest: WebRequest;
     protocol: typeof protocol;
     fetch: (typeof net)['fetch'];
+    readonly storagePath: string;
+    getUserAgent(): string;
+    /** For `net` and windows opened from now on. */
+    setUserAgent(userAgent: string): void;
+    /** Cookies and `localStorage`; with an `origin` only cookies. */
+    clearStorageData(options?: { origin?: string; storages?: string[] }): Promise<void>;
+    clearData(options?: { origins?: string[]; dataTypes?: string[] }): Promise<void>;
+    /** Nothing is cached, so this only answers. */
+    clearCache(): Promise<void>;
+    getCacheSize(): Promise<number>;
+    /** Rejects proxies: there is no support for them. */
+    setProxy(config: { mode?: string; proxyRules?: string; pacScript?: string }): Promise<void>;
+    resolveProxy(url: string): Promise<string>;
+    flushStorageData(): void;
+    isPersistent(): boolean;
   }
-  export const session: { defaultSession: Session };
+  /** There is only one session. */
+  export const session: { defaultSession: Session; fromPartition(partition: string): Session };
   /** On X11 these work in all programs, elsewhere only in the app's own windows. */
   export const globalShortcut: {
     /** False if another program has the keys. */
@@ -303,6 +497,8 @@ declare module 'newww' {
   export interface IpcMainEvent {
     readonly sender: WebContents;
     readonly senderId: number;
+    /** From `ipcRenderer.postMessage`. */
+    readonly ports: MessagePortMain[];
     reply(channel: string, ...args: any[]): void;
     /** Answers `ipcRenderer.sendSync`. */
     returnValue: any;
@@ -452,6 +648,108 @@ declare module 'newww' {
     themeSource: 'system' | 'light' | 'dark';
   };
 
+  /** One end of a channel. Messages wait until `start()`. Send ports with the `postMessage` methods. */
+  export class MessagePortMain extends EventEmitter {
+    postMessage(message: any, transfer?: MessagePortMain[]): void;
+    start(): void;
+    close(): void;
+    on(event: 'message', listener: (event: { data: any; ports: MessagePortMain[] }) => void): this;
+    on(event: 'close', listener: () => void): this;
+  }
+  export class MessageChannelMain {
+    readonly port1: MessagePortMain;
+    readonly port2: MessagePortMain;
+  }
+
+  // These exist so that apps start. They reject, or send `error`, with `ERR_NOT_SUPPORTED`.
+
+  /** Collects nothing; `start` warns about that. */
+  export const crashReporter: {
+    start(options?: { submitURL?: string; uploadToServer?: boolean; extra?: Record<string, string> }): void;
+    getLastCrashReport(): null;
+    getUploadedReports(): never[];
+    getUploadToServer(): boolean;
+    setUploadToServer(upload: boolean): void;
+    addExtraParameter(key: string, value: string): void;
+    removeExtraParameter(key: string): void;
+    getParameters(): Record<string, string>;
+  };
+  /** `checkForUpdates` always ends with `error`. */
+  export const autoUpdater: EventEmitter & {
+    setFeedURL(options: { url: string } | string): void;
+    getFeedURL(): string;
+    checkForUpdates(): void;
+    quitAndInstall(): void;
+  };
+  export const systemPreferences: EventEmitter & {
+    getAnimationSettings(): { shouldRenderRichAnimation: boolean; scrollAnimationsEnabledBySystem: boolean; prefersReducedMotion: boolean };
+  };
+  export const desktopCapturer: { getSources(options: object): Promise<never> };
+  export const netLog: { readonly currentlyLogging: boolean; startLogging(path: string): Promise<never>; stopLogging(): Promise<never> };
+  export const contentTracing: { getCategories(): Promise<string[]>; startRecording(options: object): Promise<never>; stopRecording(path?: string): Promise<never> };
+
+  /** A script of the app in a process of its own, with all of Node. */
+  export class UtilityProcess extends EventEmitter {
+    /** Undefined before `spawn` and after `exit`. */
+    readonly pid: number | undefined;
+    /** With `stdio: 'pipe'`. */
+    readonly stdout: import('stream').Readable | null;
+    readonly stderr: import('stream').Readable | null;
+    postMessage(message: any, transfer?: MessagePortMain[]): void;
+    /** With SIGTERM. */
+    kill(): boolean;
+    on(event: 'spawn', listener: () => void): this;
+    on(event: 'message', listener: (message: any) => void): this;
+    on(event: 'exit', listener: (code: number) => void): this;
+  }
+  export const utilityProcess: {
+    /** After `ready`. The script talks through `process.parentPort`. */
+    fork(
+      modulePath: string,
+      args?: string[],
+      options?: {
+        env?: Record<string, string | undefined>;
+        execArgv?: string[];
+        cwd?: string;
+        stdio?: 'pipe' | 'ignore' | 'inherit' | ('pipe' | 'ignore' | 'inherit')[];
+        serviceName?: string;
+      },
+    ): UtilityProcess;
+  };
+  /** `process.parentPort` in a script of `utilityProcess.fork`. */
+  export interface ParentPort extends EventEmitter {
+    postMessage(message: any, transfer?: MessagePortMain[]): void;
+    on(event: 'message', listener: (event: { data: any; ports: MessagePortMain[] }) => void): this;
+  }
+
+  /** Encryption with a key kept by the desktop's keyring (Secret Service). Calls may wait for the user to unlock it. */
+  export const safeStorage: {
+    /** False before `ready` and where there is no keyring. */
+    isEncryptionAvailable(): boolean;
+    encryptString(plainText: string): Buffer;
+    decryptString(encrypted: Buffer): string;
+    /** Without a keyring, lets `encryptString` pass text through. Nothing is encrypted then. */
+    setUsePlainTextEncryption(usePlainText: boolean): void;
+    /** `basic_text` means that there is no keyring. */
+    getSelectedStorageBackend(): 'unknown' | 'basic_text' | 'gnome_libsecret';
+  };
+  /** Events come from logind and UPower. */
+  export const powerMonitor: EventEmitter & {
+    on(event: 'suspend' | 'resume' | 'on-ac' | 'on-battery' | 'shutdown' | 'lock-screen' | 'unlock-screen', listener: () => void): EventEmitter;
+    readonly onBatteryPower: boolean;
+    isOnBatteryPower(): boolean;
+    /** In seconds. Known on X11 and GNOME; elsewhere 0 until the desktop itself takes the session for idle. */
+    getSystemIdleTime(): number;
+    getSystemIdleState(idleThreshold: number): 'active' | 'idle' | 'locked';
+    getCurrentThermalState(): 'unknown';
+  };
+  export const powerSaveBlocker: {
+    start(type: 'prevent-app-suspension' | 'prevent-display-sleep'): number;
+    stop(id: number): boolean;
+    /** Turns false if the desktop has no service for it. */
+    isStarted(id: number): boolean;
+  };
+
   // ------------------------------------------------------------ both sides
 
   export const clipboard: {
@@ -483,8 +781,9 @@ declare module 'newww' {
     /** Blocks the window until the main process sets `event.returnValue`. */
     sendSync(channel: string, ...args: any[]): any;
     invoke(channel: string, ...args: any[]): Promise<any>;
-    on(channel: string, listener: (event: object, ...args: any[]) => void): EventEmitter;
-    once(channel: string, listener: (event: object, ...args: any[]) => void): EventEmitter;
+    postMessage(channel: string, message: any, transfer?: (MessagePort | ArrayBuffer)[]): void;
+    on(channel: string, listener: (event: { ports: MessagePort[] }, ...args: any[]) => void): EventEmitter;
+    once(channel: string, listener: (event: { ports: MessagePort[] }, ...args: any[]) => void): EventEmitter;
   };
   export const contextBridge: {
     /** Defines a frozen global for the page. Preload and page share one JS context. */

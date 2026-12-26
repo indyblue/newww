@@ -76,7 +76,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     this.#run(body, this.#id, body !== null);
   }
   #sync(body) {
-    const [status, statusText, headers, url, bytes] = native.request(this.#method, this.#url, [...this.#headers].flat(), body === null ? null : bytesOf(new Blob([body]))) ?? [];
+    const [status, statusText, headers, url, bytes] = native.request(this.#method, this.#url, [...this.#headers].flat(), body === null ? null : bytesOf(new Blob([body])), this.withCredentials || new URL(this.#url).origin === location.origin) ?? [];
     if (status === undefined) { this.#error = true; this.#state = 4; throw new DOMException(`Failed to load '${this.#url}'.`, 'NetworkError'); }
     const h = new Headers();
     for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
@@ -93,7 +93,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     this.#progress(this, 'loadstart');
     if (upload) this.#progress(this.upload, 'loadstart');
     try {
-      const r = await fetch(this.#url, { method: this.#method, headers: this.#headers, body, signal: abort.signal });
+      const r = await fetch(this.#url, { method: this.#method, headers: this.#headers, body, signal: abort.signal, credentials: this.withCredentials ? 'include' : 'same-origin' });
       if (!live()) return;
       if (upload) for (const e of ['progress', 'load', 'loadend']) this.#progress(this.upload, e, 1, 1);
       this.#response = r;

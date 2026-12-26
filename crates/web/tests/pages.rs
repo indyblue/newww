@@ -692,6 +692,26 @@ fn animated_gif() {
     assert_eq!(page.turn(), None);
 }
 
+/// `@page` and `break-*` in PDFs.
+#[test]
+fn pages_on_paper() {
+    let mut page = Page::new(Options::default());
+    page.load_html(
+        "<style>@page { size: A5 landscape; margin: 0 1in } @media screen { @page { size: 1in } } body { margin: 0 } p { height: 200px; margin: 0; background: red }
+         .new { break-before: page } .whole { break-inside: avoid }</style><p></p><p class=new></p><div class=whole><p></p><p></p></div>",
+        "file:///",
+    );
+    let (width, height) = page.css_page_size((816.0, 1056.0));
+    assert_eq!((width.round(), height.round()), (794.0, 559.0));
+    let pdf = page.pdf(nw_gfx::PdfOptions { width, height, ..Default::default() }, true);
+    std::fs::write(Path::new(env!("CARGO_TARGET_TMPDIR")).join("paper.pdf"), &pdf).unwrap();
+    let text = String::from_utf8_lossy(&pdf);
+    // Two paragraphs would fit below the first of the second page, but not the whole box.
+    assert!(text.contains("/Count 3"), "{text}");
+    assert!(text.contains("MediaBox[0 0 595.28 419.53]"));
+    assert_eq!(string(&mut page, "const r = document.styleSheets[0].cssRules[0]; r.constructor.name + r.type"), "CSSPageRule6");
+}
+
 /// One canvas pixel per device pixel, as charts do it.
 #[test]
 fn canvas_at_device_scale() {
@@ -784,4 +804,36 @@ fn windows_of_one_app() {
     string(&mut b, "c.close(), c.name + (() => { try { c.postMessage(1) } catch (e) { return e.name } })()");
     drop((a, b, other));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn finds_text() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 400.0, height: 300.0, ..Default::default() }, ..Default::default() });
+    page.load_html(
+        "<p>One f<b>is</b>h, two\n  FISH</p><div>fi</div><div>sh</div><p style='display:none'>fish</p><p style='visibility:hidden'>fish</p>
+         <div style='height:2000px'></div><script>var a = 'fish'</script><p id=last>😀fish😀</p>",
+        "file:///find.html",
+    );
+    page.turn();
+    let mut find = |text: &str, forward: bool, case: bool| {
+        let f = page.find(text, forward, case);
+        page.turn();
+        (f.matches, f.active, f.area)
+    };
+    let (n, active, first) = find("fish", true, false);
+    assert_eq!((n, active), (3, 1));
+    assert!(first.w > 10.0 && first.y > 0.0, "{first:?}");
+    assert_eq!(find("fish", true, false).1, 2);
+    let (_, active, last) = find("fish", true, false);
+    assert_eq!(active, 3);
+    assert!(last.y > 50.0 && last.bottom() <= 300.0, "scrolled there: {last:?}");
+    assert_eq!(find("fish", true, false).1, 1, "starts over");
+    assert_eq!(find("fish", false, false).1, 3);
+    assert_eq!(find("two fish", true, false).0, 1);
+    assert_eq!(find("FISH", true, true).0, 1);
+    assert_eq!(find("sharks", true, false), (0, 0, Default::default()));
+    find("sh😀", true, false);
+    page.stop_find(true);
+    let v = page.eval("getSelection() + '|' + (scrollY > 1000)").ok().unwrap();
+    assert_eq!(page.context().to_string(&v).ok().unwrap().to_string(), "sh😀|true");
 }

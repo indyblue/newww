@@ -24,7 +24,7 @@ const { app, BrowserWindow } = require('newww');
 app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFile('index.html'));
 ```
 
-Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell` and `screen`. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it.
+Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it.
 
 - `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `--prod` leaves out `devDependencies`, and `electron` is always skipped.
 - `newww types` writes `newww.d.ts` for editors.

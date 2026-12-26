@@ -183,3 +183,28 @@ test('semver', () => {
   assert.strictEqual(maxSatisfying(['1.0.0', '1.10.0', '1.9.0', '2.0.0'], '^1'), '1.10.0');
   assert.ok(compare('1.0.0-alpha.1', '1.0.0-alpha.beta') < 0 && compare('1.0.0-rc.1', '1.0.0') < 0);
 });
+
+test('v8.serialize', () => {
+  const { serialize, deserialize } = require('v8');
+  // Bytes as Node writes them.
+  assert.equal(serialize({ a: 1 }).toString('hex'), 'ff0f6f22016149027b01');
+  assert.equal(serialize([1.5, 'é', '€']).toString('hex'), 'ff0f41034e000000000000f83f2201e96302ac20240003');
+  assert.equal(serialize(Buffer.from('a')).toString('hex'), 'ff0f5c0a0161');
+  const self = { list: [1, , 3], big: [2n ** 70n, -5n, 0n], when: new Date(5), re: /a\/b/giu, 7: -0, none: undefined };
+  self.self = self;
+  self.map = new Map([[self, new Set([null, true])]]);
+  self.long = Object.assign([], { length: 1000, 999: 'x', extra: 1 });
+  const v = deserialize(serialize(self));
+  assert.equal(v.self, v);
+  assert.deepStrictEqual([...v.map.get(v)], [null, true]);
+  for (const k of ['list', 'big', 'when', 're', '7', 'none', 'long']) assert.deepStrictEqual(v[k], self[k]);
+  assert.equal(1 in v.list, false);
+  const views = [new Uint8Array([1, 2, 3]).subarray(1), new Float64Array([0.1]), new DataView(new ArrayBuffer(3), 1), Buffer.from('hey'), new ArrayBuffer(2), new BigInt64Array([-1n])];
+  const back = deserialize(serialize(views));
+  assert.deepStrictEqual(back.map((x) => [x.constructor.name, x.byteLength]), views.map((x) => [x.constructor.name, x.byteLength]));
+  assert.deepStrictEqual([back[0], back[3].toString(), back[5][0]], [new Uint8Array([2, 3]), 'hey', -1n]);
+  const e = deserialize(serialize(new RangeError('no', { cause: { x: 1 } })));
+  assert.deepStrictEqual([e.name, e.message, e.cause, e instanceof RangeError], ['RangeError', 'no', { x: 1 }, true]);
+  assert.throws(() => serialize({ f() {} }), { name: 'DataCloneError' });
+  for (const bad of ['', 'ff', 'ff0f6f', 'ff0f4110', 'ff0f5e05']) assert.throws(() => deserialize(Buffer.from(bad, 'hex')));
+});

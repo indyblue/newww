@@ -1,19 +1,59 @@
 'use strict';
-// Messages between `child_process.fork` and its child: lines of JSON over a Unix socket, whose
-// path the child finds in its environment.
+// Messages between `child_process.fork` and its child, over a Unix socket whose path the child
+// finds in its environment. They are lines of JSON, or with `serialization: 'advanced'`, structured
+// clones after their length. A path for those starts with `ADVANCED`.
 const { codedError, invalidArgType, checkFunction } = require('internal/errors');
-const VARIABLE = 'NEWWW_IPC';
+const VARIABLE = 'NEWWW_IPC', ADVANCED = 'advanced:';
 const nextTick = (f, ...a) => native('timers').nextTick(f, ...a);
 
-function setup(target, write, close, setRef) {
+/** Turns messages into bytes, and bytes, as they come, into lists of messages. */
+function json() {
   let rest = '';
   const { StringDecoder } = require('string_decoder'), decoder = new StringDecoder('utf8');
+  return {
+    encode: (message) => `${JSON.stringify(message)}\n`,
+    decode(b) {
+      const lines = (rest + decoder.write(b)).split('\n');
+      rest = lines.pop();
+      return lines.filter(Boolean).map((l) => JSON.parse(l));
+    },
+  };
+}
+function clones() {
+  const { serialize, deserialize } = require('internal/serialize');
+  let parts = [], size = 0;
+  return {
+    encode(message) {
+      const b = serialize(message), head = Buffer.alloc(4);
+      head.writeUInt32LE(b.length);
+      return Buffer.concat([head, b]);
+    },
+    decode(b) {
+      parts.push(b);
+      size += b.length;
+      const out = [];
+      while (size >= 4) {
+        if (parts[0].length < 4) parts = [Buffer.concat(parts)];
+        const n = 4 + parts[0].readUInt32LE(0);
+        if (size < n) break;
+        const all = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+        out.push(deserialize(all.subarray(4, n)));
+        parts = [all.subarray(n)];
+        size -= n;
+      }
+      return out;
+    },
+  };
+}
+
+function setup(target, advanced, write, close, setRef) {
+  const format = advanced ? clones() : json();
   target.connected = true;
   target.channel = target._channel = { ref: () => setRef(true), unref: () => setRef(false) };
   target.send = (message, handle, options, cb) => {
     if (typeof handle === 'function') { cb = handle; handle = undefined; } else if (typeof options === 'function') { cb = options; options = undefined; }
     if (message === undefined) throw codedError(TypeError, 'ERR_MISSING_ARGS', 'The "message" argument must be specified');
-    if (!['string', 'object', 'number', 'boolean'].includes(typeof message)) throw invalidArgType('message', ['string', 'object', 'number', 'boolean'], message);
+    if (!['string', 'object', 'number', 'boolean', ...(advanced ? ['bigint'] : [])].includes(typeof message)) throw invalidArgType('message', ['string', 'object', 'number', 'boolean'], message);
     if (handle != null) throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'Sending handles is not supported');
     if (cb !== undefined) checkFunction(cb);
     if (!target.connected) {
@@ -21,7 +61,7 @@ function setup(target, write, close, setRef) {
       if (cb) nextTick(cb, e); else nextTick(() => target.emit('error', e));
       return false;
     }
-    return write(`${JSON.stringify(message)}\n`, cb ?? (() => {}));
+    return write(format.encode(message), cb ?? (() => {}));
   };
   target.disconnect = () => {
     if (!target.connected) { target.emit('error', codedError(Error, 'ERR_IPC_DISCONNECTED', 'IPC channel is already disconnected')); return; }
@@ -30,11 +70,7 @@ function setup(target, write, close, setRef) {
   };
   let over = false;
   return {
-    data(b) {
-      const lines = (rest + decoder.write(b)).split('\n');
-      rest = lines.pop();
-      for (const l of lines) if (l) target.emit('message', JSON.parse(l), undefined);
-    },
+    data(b) { for (const m of format.decode(b)) target.emit('message', m, undefined); },
     end() {
       if (over) return;
       over = true;
@@ -46,7 +82,7 @@ function setup(target, write, close, setRef) {
 }
 
 /** In the parent, before the child starts: listens, and returns what to do when it has ended. */
-function parent(child, env) {
+function parent(child, env, advanced) {
   const net = require('net'), fs = require('fs'), path = require('path');
   const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'ipc-')), file = path.join(dir, 's');
   let socket = null, refed = true, onEnd = null, waiting = [];
@@ -65,8 +101,8 @@ function parent(child, env) {
   server.listen(file);
   // The child itself keeps the process waiting.
   server.unref();
-  env[VARIABLE] = file;
-  const channel = setup(child, (text, cb) => (socket ? socket.write(text, cb) : waiting.push([text, cb]) < 1000),
+  env[VARIABLE] = (advanced ? ADVANCED : '') + file;
+  const channel = setup(child, advanced, (text, cb) => (socket ? socket.write(text, cb) : waiting.push([text, cb]) < 1000),
     () => { if (socket) socket.end(); }, (on) => { refed = on; if (on) socket?.ref(); else socket?.unref(); });
   return (done) => {
     if (socket && !socket.closed) { onEnd = done; return; }
@@ -77,16 +113,17 @@ function parent(child, env) {
 
 /** In the child, when `process` is set up. */
 function child(process, file) {
-  const p = native('pipe'), pipe = p.connect(file);
+  const advanced = file.startsWith(ADVANCED);
+  const p = native('pipe'), pipe = p.connect(advanced ? file.slice(ADVANCED.length) : file);
   let reading = false;
-  const channel = setup(process, (text, cb) => {
+  const channel = setup(process, advanced, (text, cb) => {
     let e = null;
     // Not later: the process may exit right after sending.
     try { p.writeSync(pipe, Buffer.from(text)); } catch (x) { e = x; }
     nextTick(cb, e);
     return !e;
   }, () => { p.hangUp(pipe); if (!reading) { p.close(pipe); nextTick(channel.end); } }, (on) => p.setRef(pipe, on));
-  const read = () => p.read(pipe, (e, b) => { if (e || !b) { p.close(pipe); channel.end(); } else { read(); channel.data(b); } });
+  const read = () => p.read(pipe, (e, b) => { if (e || !b) { p.close(pipe); channel.end(); } else { read(); channel.data(Buffer.from(b.buffer, b.byteOffset, b.length)); } });
   // Only a child that wants messages is kept waiting for them. Until then they stay in the pipe.
   const wanted = (name) => name === 'message' || name === 'disconnect';
   process.on('newListener', (name) => {

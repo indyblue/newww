@@ -189,7 +189,7 @@ fn outline(s: &Shared, id: nw_dom::NodeId) -> Option<Path> {
     nw_gfx::svg::parse_path(&d)
 }
 
-/// A synchronous request: (method, url, [name, value, …], body) -> [status, text, headers, url, bytes]
+/// A synchronous request: (method, url, [name, value, …], body, with cookies) -> [status, text, headers, url, bytes]
 fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     use nw_node::http_client::{Cancel, Redirect, Request, send};
     let (method, url) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?);
@@ -200,7 +200,7 @@ fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let headers = headers.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
     let (status, text, headers, url, body) = if crate::loader::is_remote(&url) {
         let Some(url) = nw_node::url::Url::parse(&url, None) else { return Ok(U) };
-        let r = Request { method, url, headers, body: nw_node::util::with_bytes(args.at(3), <[u8]>::to_vec) };
+        let r = Request { method, url, headers, body: nw_node::util::with_bytes(args.at(3), <[u8]>::to_vec), cookies: args.at(4).truthy() };
         let Ok(mut r) = send(r, Redirect::Follow, &Cancel::default()) else { return Ok(U) };
         let mut body = Vec::new();
         if std::io::Read::read_to_end(&mut r.body, &mut body).is_err() {
@@ -228,7 +228,7 @@ const NATIVE: Methods = &[
         let bytes = crate::loader::read(ctx, &url).map_err(|e| ctx.error(&e))?;
         Ok(nw_node::util::uint8_array(ctx, bytes))
     }),
-    ("request", 4, request),
+    ("request", 5, request),
     ("startWorker", 4, crate::worker::start),
     ("closeWorker", 0, |ctx, _, _| {
         nw_node::event_loop::EventLoop::of(ctx).stop();

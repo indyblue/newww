@@ -40,6 +40,8 @@ pub enum PageEvent {
     Console(&'static str, String),
     Navigate(String),
     Open(String, String),
+    /// URL, suggested file name, and content and type if it is a blob.
+    Download(String, String, Data),
     /// Channel, arguments, and the id of the call when an answer is expected.
     Message(String, Message, Option<u64>),
     Close,
@@ -48,7 +50,8 @@ pub enum PageEvent {
     Zoom(f32),
     Caret(Rect),
     Select { rect: Rect, options: Vec<(String, bool)>, selected: Option<usize> },
-    EditMenu { can_copy: bool, can_edit: bool },
+    /// Where, and what is there.
+    ContextMenu(f32, f32, Box<nw_web::MenuTarget>),
     Notify(nw_web::Notification),
     CloseNotification(u32),
 }
@@ -142,6 +145,13 @@ pub struct Page {
     debug: Option<Rc<nw_inspect::Target>>,
 }
 
+impl Drop for Page {
+    fn drop(&mut self) {
+        // They would keep the page's objects alive, open message ports among them.
+        self.bridge.on_message.take();
+        self.bridge.on_reply.take();
+    }
+}
 impl Page {
     pub fn new(o: PageOptions) -> Page {
         let bridge = Rc::new(Bridge {
@@ -160,6 +170,7 @@ impl Page {
             fonts: o.fonts,
             media: nw_dom::MediaContext { dark: o.dark, ..Default::default() },
             background: o.background,
+            user_agent: crate::session::user_agent(),
             storage: o.storage.map(|d| d.join("localStorage.json")),
             preload: Some(Rc::new(move |ctx: &mut Context| {
                 let wake = wake.clone();
@@ -176,6 +187,9 @@ impl Page {
                 nw_node::builtin::register_module(ctx, "newww/remote", include_str!("../../js/remote.js"));
                 nw_node::builtin::register_module(ctx, "@electron/remote", "module.exports = require('newww').remote;");
                 nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
+                nw_node::builtin::register_module(ctx, "newww/request", include_str!("../../js/request.js"));
+                nw_node::builtin::register_module(ctx, "newww/page-request", include_str!("../../js/page_request.js"));
+                ctx.set_data(Rc::new(nw_node::fetch::Policy("newww/page-request")));
                 nw_node::builtin::register_native(ctx, "page", native);
                 if production {
                     nw_node::modules::modules(ctx).node_env.replace("production".into());
@@ -238,6 +252,24 @@ impl Page {
         if let Some(id) = self.sheets.get_mut(key).and_then(Option::take) {
             self.page.remove_css(id);
         }
+    }
+    pub fn history(&self) -> nw_web::HistoryPosition {
+        self.page.history()
+    }
+    pub fn history_urls(&self) -> Vec<Data> {
+        (0..).map_while(|i| self.page.history_url(i)).map(Data::from).collect()
+    }
+    pub fn go(&mut self, delta: i64) {
+        self.page.go(delta);
+    }
+    pub fn clear_history(&mut self) {
+        self.page.clear_history();
+    }
+    pub fn find(&mut self, text: &str, forward: bool, match_case: bool) -> nw_web::Found {
+        self.page.find(text, forward, match_case)
+    }
+    pub fn stop_find(&mut self, select: bool) {
+        self.page.stop_find(select);
     }
     pub fn pdf(&mut self, options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
         self.page.pdf(options, backgrounds)
@@ -379,6 +411,10 @@ impl Page {
                     PageEvent::Console(name, text)
                 }
                 Event::Navigate(n) => PageEvent::Navigate(n.url),
+                Event::Download { url, filename, content } => {
+                    let content = content.map_or(Data::Null, |(bytes, ty)| Data::List(vec![Data::Bytes(bytes.to_vec()), ty.into()]));
+                    PageEvent::Download(url, filename, content)
+                }
                 Event::Open { url, target, .. } => PageEvent::Open(url, target),
                 Event::Close => PageEvent::Close,
                 Event::Print => PageEvent::Print,
@@ -390,7 +426,7 @@ impl Page {
                     let options = options.into_iter().map(|o| (o.label, o.enabled)).collect();
                     PageEvent::Select { rect, options, selected }
                 }
-                Event::EditMenu { can_copy, can_edit, .. } => PageEvent::EditMenu { can_copy, can_edit },
+                Event::EditMenu { x, y, target, .. } => PageEvent::ContextMenu(x as f32, y as f32, target),
             });
         }
         out
@@ -436,6 +472,7 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
     ctx.methods(
         &o,
         &[
+            ("requestHandlers", 0, crate::session::get_handlers),
             ("send", 3, |ctx, _, args| {
                 let b = bridge(ctx)?;
                 let channel = ctx.to_string(args.at(0))?.to_string();
