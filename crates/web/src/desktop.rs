@@ -118,29 +118,35 @@ fn mime(path: &Path) -> &'static str {
         _ => "",
     }
 }
-/// A list of `File`s with their content. As in Electron, each has a `path`.
-fn file_list(ctx: &mut Context, paths: &[PathBuf]) -> JsResult<Object> {
+/// `new File([bytes], name, { type, lastModified })`
+pub fn new_file(ctx: &mut Context, name: &str, mime: &str, bytes: Vec<u8>, modified: f64) -> JsResult<Value> {
     let g = ctx.global();
-    let class = ctx.get(&g, "File")?;
+    let Value::Object(class) = ctx.get(&g, "File")? else { return Ok(Value::Null) };
+    let part = ctx.new_array_buffer(bytes);
+    let options = ctx.new_object();
+    ctx.def(&options, "type", js_str(mime), nw_js::ALL);
+    ctx.def(&options, "lastModified", modified, nw_js::ALL);
+    let parts = ctx.new_array(vec![part.into()]);
+    ctx.construct(&class, &[parts.into(), js_str(name), options.into()], None)
+}
+/// `File`s with their content. As in Electron, each has a `path`.
+fn files_at(ctx: &mut Context, paths: &[PathBuf]) -> JsResult<Vec<Value>> {
     let mut files = Vec::new();
     for p in paths {
-        let Value::Object(class) = &class else { break };
         // Folders have no content.
         let bytes = std::fs::read(p).unwrap_or_default();
         let modified = std::fs::metadata(p).and_then(|m| m.modified()).ok();
         let modified = modified.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0.0, |d| d.as_millis() as f64);
-        let part = ctx.new_array_buffer(bytes);
-        let options = ctx.new_object();
-        ctx.def(&options, "type", js_str(mime(p)), nw_js::ALL);
-        ctx.def(&options, "lastModified", modified, nw_js::ALL);
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
-        let parts = ctx.new_array(vec![part.into()]);
-        let file = ctx.construct(class, &[parts.into(), js_str(&name), options.into()], None)?;
+        let file = new_file(ctx, &p.file_name().unwrap_or_default().to_string_lossy(), mime(p), bytes, modified)?;
         if let Value::Object(f) = &file {
             ctx.def(f, "path", js_str(&p.to_string_lossy()), nw_js::ENUMERABLE);
         }
         files.push(file);
     }
+    Ok(files)
+}
+/// A `FileList`.
+pub fn file_list(ctx: &mut Context, files: Vec<Value>) -> JsResult<Object> {
     let list = ctx.new_array(files);
     let item = ctx.get(&list, "at")?;
     ctx.def(&list, "item", item, nw_js::HIDDEN);
@@ -149,22 +155,10 @@ fn file_list(ctx: &mut Context, paths: &[PathBuf]) -> JsResult<Object> {
 
 /// `dataTransfer` for files. Their content is only there once they are dropped.
 fn transfer(ctx: &mut Context, s: &Shared, paths: &[PathBuf], dropped: bool) -> JsResult<Object> {
-    let t = crate::editing::new_transfer(ctx, s, None);
-    let files = file_list(ctx, if dropped { paths } else { &[] })?;
-    let mut items = Vec::new();
-    for (i, p) in paths.iter().enumerate() {
-        let item = ctx.new_object();
-        ctx.def(&item, "kind", js_str("file"), nw_js::ENUMERABLE);
-        ctx.def(&item, "type", js_str(mime(p)), nw_js::ENUMERABLE);
-        let file = ctx.get(&files, i as u32)?;
-        let get = ctx.new_data_function("getAsFile", 0, |_, _, _, d| Ok(if d[0].is_undefined() { Value::Null } else { d[0].clone() }), vec![file]);
-        ctx.def(&item, "getAsFile", get, nw_js::HIDDEN);
-        items.push(item.into());
-    }
-    let (items, types) = (ctx.new_array(items), ctx.new_array(vec![js_str("Files")]));
-    ctx.def(&t, "files", files, nw_js::ENUMERABLE);
-    ctx.def(&t, "items", items, nw_js::ENUMERABLE);
-    ctx.def(&t, "types", types, nw_js::ENUMERABLE);
+    let mut files = files_at(ctx, if dropped { paths } else { &[] })?;
+    files.resize(paths.len(), Value::Null);
+    let files = paths.iter().zip(files).map(|(p, f)| (mime(p).to_owned(), f)).collect();
+    let t = crate::editing::new_transfer(ctx, s, vec![], files);
     ctx.def(&t, "effectAllowed", js_str("all"), nw_js::ALL);
     Ok(t)
 }
@@ -219,7 +213,8 @@ pub fn choose_files(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> JsResult<(
     let o = s.wrap(id);
     match s.hooks.shell.choose_files(&request) {
         Some(paths) => {
-            let list = file_list(ctx, &paths)?;
+            let files = files_at(ctx, &paths)?;
+            let list = file_list(ctx, files)?;
             set_files(&o, Some(list));
             fire(ctx, &o, "Event", "input", EventInit { bubbles: true, composed: true, ..Default::default() }, &[]);
             fire(ctx, &o, "Event", "change", crate::forms::BUBBLE, &[]);
@@ -242,7 +237,7 @@ pub fn files(ctx: &mut Context, h: &NodeHost) -> JsResult<Object> {
     if let Some(f) = known {
         return Ok(f);
     }
-    let list = file_list(ctx, &[])?;
+    let list = file_list(ctx, vec![])?;
     h.extra().files = Some(list.clone());
     Ok(list)
 }

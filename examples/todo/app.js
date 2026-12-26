@@ -75,16 +75,26 @@ function Progress({ done, total }) {
   </svg>`;
 }
 
+/** The items of a list in plain text, without bullets. */
+const linesOf = (text) => text.split('\n').map((l) => l.replace(/^\s*[-*]\s+(\[.\]\s*)?/, '').trim()).filter(Boolean);
+
 function Composer({ onAdd, inputRef }) {
   const [text, setText] = useState('');
   const submit = (e) => {
     e.preventDefault();
     if (!text.trim()) return;
-    onAdd(text.trim());
+    onAdd([text.trim()]);
     setText('');
   };
+  /** Several lines become several todos. */
+  const paste = (e) => {
+    const lines = linesOf(e.clipboardData.getData('text/plain'));
+    if (lines.length < 2) return;
+    e.preventDefault();
+    onAdd(lines);
+  };
   return html`<form class="composer" onSubmit=${submit}>
-    <input ref=${inputRef} value=${text} onInput=${(e) => setText(e.target.value)} placeholder="What needs doing?" autofocus aria-label="New todo" />
+    <input ref=${inputRef} value=${text} onInput=${(e) => setText(e.target.value)} onPaste=${paste} placeholder="What needs doing?" autofocus aria-label="New todo" />
     <button disabled=${!text.trim()}>Add</button>
   </form>`;
 }
@@ -164,8 +174,8 @@ function DropZone({ onLines }) {
         e.preventDefault();
         setOver(false);
         const texts = await Promise.all([...e.dataTransfer.files].map((f) => f.text()));
-        const lines = texts.join('\n').split('\n').map((l) => l.replace(/^\s*[-*]\s+(\[.\]\s*)?/, '').trim());
-        onLines(lines.filter(Boolean));
+        const lines = linesOf(texts.join('\n'));
+        onLines(lines);
       },
     };
     for (const type in listeners) addEventListener(type, listeners[type]);
@@ -239,7 +249,7 @@ function App({ initial }) {
       </div>
       <${Progress} done=${done} total=${todos.length} />
     </header>
-    <${Composer} inputRef=${input} onAdd=${(text) => dispatch({ type: 'add', texts: [text] })} />
+    <${Composer} inputRef=${input} onAdd=${(texts) => dispatch({ type: 'add', texts })} />
     <div class="tools">
       <nav>
         ${Object.entries(FILTERS).map(

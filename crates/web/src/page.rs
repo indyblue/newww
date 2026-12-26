@@ -36,10 +36,15 @@ pub trait Shell {
     fn prompt(&self, _text: &str, _default: &str) -> Option<String> {
         None
     }
-    fn clipboard_read(&self) -> String {
-        String::new()
+    /// What the clipboard has, as MIME types.
+    fn clipboard_formats(&self) -> Vec<String> {
+        vec![]
     }
-    fn clipboard_write(&self, _text: &str) {}
+    fn clipboard_get(&self, _mime: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// Replaces the clipboard with several forms of the same thing.
+    fn clipboard_set(&self, _contents: Vec<(String, Vec<u8>)>) {}
     /// Tell clicks and closing with [`Page::notification`].
     fn notify(&self, _n: &Notification) {}
     fn close_notification(&self, _id: u32) {}

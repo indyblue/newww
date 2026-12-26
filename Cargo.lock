@@ -96,7 +96,6 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "windows-sys 0.61.2",
- "wl-clipboard-rs",
  "x11rb",
 ]
 
@@ -1290,6 +1289,7 @@ dependencies = [
  "nw-web",
  "softbuffer",
  "winit",
+ "wl-clipboard-rs",
  "x11rb",
 ]
 

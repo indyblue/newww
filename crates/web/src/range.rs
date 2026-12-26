@@ -336,6 +336,11 @@ pub fn selected_text(s: &Rc<Shared>) -> String {
     let scope = if doc.text(scope).is_some() { doc.parent(scope).unwrap_or(scope) } else { scope };
     crate::html::inner_text(&doc, scope, Some((a, b)))
 }
+/// The selection as HTML, for the clipboard.
+pub fn selected_html(ctx: &mut Context, s: &Rc<Shared>) -> String {
+    let Some((a, b)) = s.selected_range() else { return String::new() };
+    take(ctx, s, a, b, false).map_or(String::new(), |f| s.doc().inner_html(f))
+}
 pub fn select_all(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
     let scope = {
         let doc = s.doc();
