@@ -260,6 +260,12 @@ impl Layout for PageLayout {
     fn bounding_rect(&self, doc: &Document, node: NodeId) -> Rect {
         self.engine.bounding_rect(doc, node)
     }
+    fn quads(&self, doc: &Document, node: NodeId) -> Option<[[(f32, f32); 4]; 4]> {
+        self.engine.quads(doc, node)
+    }
+    fn fonts_for(&self, style: &nw_dom::ComputedStyle, text: &str) -> Vec<(String, usize)> {
+        self.engine.fonts_for(style, text).into_iter().map(|(f, n)| (f.family.clone(), n)).collect()
+    }
     fn svg_box(&self, doc: &Document, styles: &StyleEngine, node: NodeId) -> Option<nw_layout::SvgBox> {
         self.engine.svg_box(doc, styles, node)
     }

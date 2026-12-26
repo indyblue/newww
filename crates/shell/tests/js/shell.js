@@ -334,9 +334,12 @@ const tests = {
     assert.strictEqual(all.streams.filter((s) => s.includes('0 0 1 rg')).length, 2);
     assert.strictEqual(all.streams.join().match(/<0057>/g).length, 1, 'W can be found as text');
     assert.strictEqual(read(await win.webContents.printToPDF({ pageSize: 'A4', pageRanges: '2' })).pages, 1);
+    await win.js(`document.head.insertAdjacentHTML('beforeend', '<style>@page { size: 100px 200px; margin: 0 }</style>')`);
+    const small = await win.webContents.printToPDF({ preferCSSPageSize: true });
+    assert.match(small.toString('latin1'), /MediaBox\[0 0 75\.0+ 150\.0+\]/);
     await assert.rejects(win.webContents.printToPDF({ pageSize: 'B9' }), /pageSize/);
     await win.webContents.settle();
-    assert.deepStrictEqual(await win.js('told'), ['before', 'after', 'before', 'after']);
+    assert.deepStrictEqual(await win.js('told'), ['before', 'after', 'before', 'after', 'before', 'after']);
     assert.strictEqual(await win.js(`getComputedStyle(document.querySelector('p')).display + getComputedStyle(document.querySelector('p:last-of-type')).color`), 'blockrgb(0, 0, 0)');
     const key = await win.webContents.insertCSS('p { color: red }');
     assert.strictEqual(await win.js(`getComputedStyle(document.querySelector('p')).color`), 'rgb(255, 0, 0)');
@@ -516,6 +519,10 @@ const tests = {
     await view.webContents.settle();
     await sleep(40);
     assert.deepStrictEqual([await pixel(10, 10), await pixel(110, 60), await pixel(299, 149), await pixel(301, 149)], ['0,0,255', '255,0,0', '255,0,0', '0,0,255']);
+    view.setBorderRadius(20);
+    await sleep(40);
+    assert.deepStrictEqual([await pixel(101, 51), await pixel(298, 148), await pixel(120, 51), await pixel(108, 58)], ['0,0,255', '0,0,255', '255,0,0', '255,0,0']);
+    view.setBorderRadius(0);
     const cover = new View();
     cover.setBackgroundColor('#00ff00');
     cover.setBounds({ x: 0, y: 0, width: 150, height: 300 });

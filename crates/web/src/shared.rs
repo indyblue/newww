@@ -144,6 +144,8 @@ pub struct Shared {
     /// Open popovers, topmost last.
     pub popovers: RefCell<Vec<crate::popover::Popover>>,
     pub desktop: crate::desktop::State,
+    /// Only if a debugger may attach.
+    pub devtools: std::cell::OnceCell<Rc<crate::devtools::Devtools>>,
 }
 
 /// What a window needs from outside.
@@ -197,6 +199,7 @@ impl Shared {
             dialogs: RefCell::default(),
             popovers: RefCell::default(),
             desktop: Default::default(),
+            devtools: Default::default(),
         })
     }
 

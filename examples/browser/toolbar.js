@@ -37,10 +37,8 @@ $('find').addEventListener('keydown', (e) => {
   else if (e.key === 'Escape') (e.target.hidden = true), send('stop-find');
 });
 
-function focus(field) {
-  field.hidden = false;
-  field.focus();
-  field.select();
-}
-on('focus-address', () => focus($('address')));
-on('focus-find', () => focus($('find')));
+on('focus', (id) => {
+  $(id).hidden = false;
+  $(id).focus();
+  $(id).select();
+});

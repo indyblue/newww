@@ -390,7 +390,17 @@ fn dragged(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, b
     true
 }
 
-/// Mouse input with the target already known. See `Window::dispatch_mouse`.
+/// Finds out what is under the pointer.
+pub fn mouse_at(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers) {
+    if s.devtools.get().is_some_and(|d| d.mouse(ctx, s, kind, x, y)) {
+        return;
+    }
+    s.input.inside.set(kind != MouseKind::Leave);
+    let hit = if kind == MouseKind::Leave { None } else { s.hit_test(x, y) };
+    mouse(ctx, s, kind, x, y, button, modifiers, hit);
+}
+
+/// Mouse input with the target already known.
 #[allow(clippy::too_many_arguments)]
 pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers, hit: Option<Hit>) {
     let old_pos = s.input.pos.replace((x, y));

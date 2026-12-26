@@ -54,6 +54,11 @@ fn inspect() {
 }
 
 #[test]
+fn elements() {
+    run_alone("elements");
+}
+
+#[test]
 fn todo() {
     run("examples/todo/test.js", "examples/todo");
 }

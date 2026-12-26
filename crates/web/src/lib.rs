@@ -8,6 +8,7 @@ mod collection;
 mod cssom;
 mod custom;
 mod desktop;
+mod devtools;
 mod document;
 mod drag;
 mod editing;

@@ -7,7 +7,7 @@ use crate::shadow::Slots;
 use crate::stylesheet::DeclarationBlock;
 use crate::tree::*;
 use html5ever::{LocalName, QualName, local_name, ns};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -35,6 +35,8 @@ pub(crate) enum StyleChange {
 pub(crate) struct Tracking {
     pub record_mutations: bool,
     pub mutations: Vec<MutationRecord>,
+    /// See `Document::force_state`.
+    pub forced: FxHashMap<NodeId, ElementState>,
     pub style_changes: Vec<StyleChange>,
     /// Bumped by every change that can affect style, layout or painting.
     pub version: u64,
@@ -869,9 +871,10 @@ impl Document {
 
     /// Turn state bits on or off for one element.
     pub fn set_state(&mut self, id: NodeId, bits: ElementState, on: bool) {
+        let forced = if on { None } else { self.track.forced.get(&id).copied() };
         let e = self.element_mut(id);
         let old = e.state;
-        e.state.set(bits, on);
+        e.state.set(bits - forced.unwrap_or_default(), on);
         let changed = old ^ e.state;
         if !changed.is_empty() && self.is_connected(id) {
             self.track.style_changes.push(StyleChange::State(id, changed));
@@ -881,6 +884,19 @@ impl Document {
                 self.track.version += 1;
             }
         }
+    }
+
+    /// Keeps `:hover`, `:active` and the `:focus` family on for an element, whatever the user does.
+    pub fn force_state(&mut self, id: NodeId, bits: ElementState) {
+        let old = if bits.is_empty() { self.track.forced.remove(&id) } else { self.track.forced.insert(id, bits) };
+        let inside = |n: Option<NodeId>| n.is_some_and(|n| self.flat_ancestors(n).any(|a| a == id));
+        let mut real = ElementState::empty();
+        real.set(ElementState::HOVER, inside(self.hovered()));
+        real.set(ElementState::ACTIVE, inside(self.active()));
+        real.set(ElementState::FOCUS_WITHIN, inside(self.focused()));
+        real.set(ElementState::FOCUS, self.focused() == Some(id));
+        self.set_state(id, old.unwrap_or_default() - bits - real, false);
+        self.set_state(id, bits, true);
     }
 
     /// `internals.states`, for `:state(name)`.

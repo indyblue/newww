@@ -8,17 +8,19 @@
 mod agent;
 mod console;
 mod debugger;
+mod domains;
 mod remote;
 mod server;
 
 use agent::Agent;
+pub use domains::{Client, Domains, Handler};
 use nw_js::Context;
 use nw_node::event_loop::{EventLoop, LoopHandle};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde_json::{Value as Json, json};
+pub use serde_json::{Value as Json, json};
 use server::{In, Out};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::rc::Rc;
@@ -73,6 +75,8 @@ pub(crate) struct TargetState {
 #[derive(Default)]
 pub(crate) struct Session {
     pub client: Option<(u64, std::sync::mpsc::Sender<Out>)>,
+    /// Those that got `enable`
+    pub domains: BTreeSet<String>,
     pub runtime: bool,
     pub debugger: bool,
     pub breakpoints: BTreeMap<String, debugger::Breakpoint>,

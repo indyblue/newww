@@ -18,6 +18,7 @@ mod rules;
 pub mod selector;
 mod shadow;
 pub mod shorthand;
+pub mod source;
 pub mod style;
 pub mod stylesheet;
 mod tree;

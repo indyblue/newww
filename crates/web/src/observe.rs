@@ -81,6 +81,9 @@ pub fn queue_mutations(s: &Rc<Shared>, ctx: &mut Context) {
         return;
     }
     crate::range::adjust(s, &records);
+    if let Some(d) = s.devtools.get() {
+        d.note(&records);
+    }
     let observers = s.observers.mutation.borrow().clone();
     if observers.is_empty() {
         return;

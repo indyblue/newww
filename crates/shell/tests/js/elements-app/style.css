@@ -1,0 +1,7 @@
+@media (min-width: 100px) {
+  #box,
+  p.none { color: red; margin: 10px 20px; /* width: 5px; */ colr: blue }
+}
+.item:hover { color: rgb(0, 0, 255) }
+.item::before { content: "x" }
+@keyframes spin { from { opacity: 0 } to { opacity: 1 } }

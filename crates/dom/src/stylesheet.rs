@@ -412,6 +412,8 @@ pub enum Rule {
 #[derive(Clone, Debug)]
 pub struct StyleRule {
     pub(crate) selectors: SelectorList,
+    /// Line and column (from 0, in UTF-16) in the source it was parsed from.
+    pub place: Option<(u32, u32)>,
     pub style: Rc<DeclarationBlock>,
     /// Nested rules.
     pub rules: Vec<Rule>,
@@ -630,6 +632,8 @@ pub struct StyleSheet {
     /// URL it was loaded from; `None` for inline sheets.
     pub href: Option<Str>,
     pub rules: Vec<Rule>,
+    /// What it was parsed from, if a `StyleEngine` was asked to keep that.
+    pub(crate) source: Option<Str>,
 }
 
 /// Why `insertRule`/`deleteRule` failed.
@@ -661,6 +665,11 @@ impl StyleSheet {
     pub fn parse_from(css: &str, href: &str, origin: Origin) -> Self {
         let css = absolutize(css, href);
         Self { href: Some(href.into()), ..Self::parse(&css, origin) }
+    }
+    /// As `parse_from`, remembering the source.
+    pub(crate) fn parse_kept(css: &str, href: &str, origin: Origin) -> Self {
+        let css = absolutize(css, href);
+        Self { href: Some(href.into()), source: Some((&*css).into()), ..Self::parse(&css, origin) }
     }
 
     /// Rule addressed by indices through nested `cssRules`.
@@ -760,7 +769,7 @@ fn body(p: &mut Parser, nested: bool) -> (Vec<Declaration>, Vec<Rule>) {
             Item::Declarations(d) if rules.is_empty() => own.extend(d),
             // Declarations after a nested rule act as a nested `& { ... }` rule.
             Item::Declarations(d) => match rules.last_mut() {
-                Some(Rule::Style(StyleRule { style, rules: r, selectors })) if r.is_empty() && is_parent_only(selectors) => {
+                Some(Rule::Style(StyleRule { style, rules: r, selectors, .. })) if r.is_empty() && is_parent_only(selectors) => {
                     Rc::make_mut(style).extend(d)
                 }
                 _ => rules.push(implicit(d)),
@@ -777,7 +786,7 @@ fn is_parent_only(s: &SelectorList) -> bool {
 /// `& { declarations }`
 fn implicit(declarations: Vec<Declaration>) -> Rule {
     let selectors = parse_list(&mut Parser::new("&"), true).expect("& is a valid selector");
-    Rule::Style(StyleRule { selectors, style: Rc::new(DeclarationBlock { declarations }), rules: Vec::new() })
+    Rule::Style(StyleRule { selectors, place: None, style: Rc::new(DeclarationBlock { declarations }), rules: Vec::new() })
 }
 
 /// Contents of a conditional group rule.
@@ -820,9 +829,11 @@ impl<'i> QualifiedRuleParser<'i> for BodyParser {
     fn parse_prelude(&mut self, p: &mut Parser<'i>) -> Result<SelectorList, Err> {
         parse_list(p, self.nested).or_else(|_| bad())
     }
-    fn parse_block(&mut self, selectors: SelectorList, _: &ParserState, p: &mut Parser<'i>) -> Result<Item, Err> {
+    fn parse_block(&mut self, selectors: SelectorList, start: &ParserState, p: &mut Parser<'i>) -> Result<Item, Err> {
+        let start = start.source_location();
+        let place = Some((start.line, start.column.saturating_sub(1)));
         let (declarations, rules) = body(p, true);
-        Ok(Item::Rule(Rule::Style(StyleRule { selectors, style: Rc::new(DeclarationBlock { declarations }), rules })))
+        Ok(Item::Rule(Rule::Style(StyleRule { selectors, place, style: Rc::new(DeclarationBlock { declarations }), rules })))
     }
 }
 

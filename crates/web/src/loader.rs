@@ -286,6 +286,9 @@ impl Shared {
             Ok(())
         });
         self.reached(ctx);
+        if let Some(d) = self.devtools.get() {
+            d.reached(ctx, self, false);
+        }
     }
     fn finish_document(self: &Rc<Self>, ctx: &mut Context) {
         let root = self.doc().root();
@@ -343,6 +346,9 @@ impl Shared {
             s.reached(ctx);
             fire(ctx, &g, "Event", "pageshow", EventInit::default(), &[]);
             s.hooks.emit(Event::Loaded { url: s.location.href() });
+            if let Some(d) = s.devtools.get() {
+                d.reached(ctx, &s, true);
+            }
             Ok(())
         });
     }

@@ -63,8 +63,13 @@ function open(url = HOME, background = false) {
   if (background) layout();
   else select(tab);
   page.loadURL(url).catch(() => {});
-  if (url === HOME) win.webContents.send('focus-address');
+  if (url === HOME) focusBar('address');
   return tab;
+}
+/** Puts the keyboard into a field of the toolbar instead of the page. */
+function focusBar(field) {
+  win.webContents.focus();
+  win.webContents.send('focus', field);
 }
 function select(tab) {
   active = tab;
@@ -123,8 +128,8 @@ Menu.setApplicationMenu(
         { label: 'Next Tab', accelerator: 'Ctrl+Tab', click: step(1) },
         { label: 'Previous Tab', accelerator: 'Ctrl+Shift+Tab', click: step(-1) },
         { type: 'separator' },
-        { label: 'Address', accelerator: 'CmdOrCtrl+L', click: () => win.webContents.send('focus-address') },
-        { label: 'Find…', accelerator: 'CmdOrCtrl+F', click: () => win.webContents.send('focus-find') },
+        { label: 'Address', accelerator: 'CmdOrCtrl+L', click: () => focusBar('address') },
+        { label: 'Find…', accelerator: 'CmdOrCtrl+F', click: () => focusBar('find') },
         { label: 'Print…', accelerator: 'CmdOrCtrl+P', click: () => page().print() },
         { type: 'separator' },
         { role: 'quit' },
