@@ -1,5 +1,6 @@
 'use strict';
 const { Buffer } = require('buffer');
+const process = require('process');
 const n = native('http');
 const net = require('net');
 const EE = require('events');
