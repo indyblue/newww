@@ -645,9 +645,10 @@ impl Canvas2d {
         self.shot.get_or_insert_with(|| Arc::new(Image::from_premul(c.w, c.h, c.data.clone()))).clone()
     }
 
-    pub fn to_png(&mut self) -> Vec<u8> {
+    /// What is drawn, for encoding.
+    pub fn finished(&mut self) -> &Canvas {
         self.flush();
-        self.canvas.to_png()
+        &self.canvas
     }
 
     /// Rasterizes what is pending.

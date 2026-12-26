@@ -110,7 +110,7 @@ impl Resources {
         }
         self.images.borrow_mut().insert(url.to_owned(), Picture::Loading);
         let bytes = if is_remote(url) { None } else { Some(fetch(&self.hooks, url)) };
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
         let u = url.clone();
         self.event_loop.spawn_blocking(
             move || bytes.unwrap_or_else(|| read_remote(&u, &agent).map(|r| r.0)).and_then(|b| decode(&b)),
@@ -189,7 +189,7 @@ impl nw_layout::Resources for Resources {
         if !is_remote(&absolute) {
             return fetch(&self.hooks, &absolute).ok();
         }
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
         self.event_loop.spawn_blocking(
             move || read_remote(&absolute, &agent),
             move |ctx, r| {

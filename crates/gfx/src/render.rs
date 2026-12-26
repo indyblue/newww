@@ -39,6 +39,9 @@ impl Canvas {
     pub fn to_png(&self) -> Vec<u8> {
         crate::image::encode_png(self.w, self.h, &self.data)
     }
+    pub fn to_jpeg(&self, quality: f32) -> Vec<u8> {
+        crate::image::encode_jpeg(self.w, self.h, &self.data, quality)
+    }
     /// Copies a region into a `0RGB` buffer of the same size, the layout softbuffer wants.
     pub fn copy_to_0rgb(&self, out: &mut [u32], r: IRect) {
         let r = r.intersect(&self.rect());

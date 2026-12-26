@@ -129,7 +129,7 @@ pub struct Embedder {
     pub shell: Rc<dyn Shell>,
     events: RefCell<Vec<Event>>,
     frame: Cell<bool>,
-    pub user_agent: String,
+    user_agent: RefCell<String>,
     pub session: Session,
     /// `sessionStorage` by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
@@ -154,12 +154,15 @@ struct Landing {
     result: Result<(Vec<u8>, String), String>,
 }
 impl Embedder {
+    pub fn user_agent(&self) -> String {
+        self.user_agent.borrow().clone()
+    }
     fn new(options: &Options, outer: Option<(Outer, &Embedder)>) -> Embedder {
         Embedder {
             shell: options.shell.clone(),
             events: RefCell::default(),
             frame: Cell::new(true),
-            user_agent: options.user_agent.clone(),
+            user_agent: options.user_agent.clone().into(),
             session: Session::default(),
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
@@ -312,7 +315,7 @@ impl Page {
             headless: s.view.layout.borrow().is_none(),
             media,
             storage: s.hooks.storage.clone(),
-            user_agent: s.hooks.user_agent.clone(),
+            user_agent: s.hooks.user_agent(),
             preload: None,
         };
         let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
@@ -368,6 +371,12 @@ impl Page {
         &self.cursor
     }
 
+    /// For requests from now on, and scripts of the next page.
+    pub fn set_user_agent(&mut self, s: &str) {
+        self.hooks.user_agent.replace(s.into());
+        self.options.user_agent = s.into();
+    }
+
     // ------------------------------------------------------------------------------ loading
 
     /// Replaces the page with the one at `url`. The old one stays until a remote one is there.
@@ -397,7 +406,7 @@ impl Page {
         let ticket = self.ticket;
         let landing = move |url: String, result| Landing { ticket, url, entry, result };
         if crate::loader::is_remote(url) {
-            let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent.clone(), self.hooks.clone());
+            let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
                 move || crate::loader::read_remote(&u, &agent),
