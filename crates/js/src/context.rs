@@ -1,0 +1,615 @@
+//! Execution context, realms, and the embedding API.
+
+use crate::atom::{Atom, PropKey};
+use crate::bytecode::FunctionCode;
+use crate::function::*;
+use crate::heap::CellRef;
+use crate::module::{Module, ModuleLoader};
+use crate::object::*;
+use crate::shape::{CONFIG, HIDDEN, Shape};
+use crate::string::JsStr;
+use crate::value::{JsResult, Value};
+use std::any::{Any, TypeId};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+
+macro_rules! common_names {
+    ($($name:ident $(= $text:literal)?),* $(,)?) => {
+        /// Frequently used property names, usable as keys without hashing.
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum K { $($name),* }
+        fn common_names() -> Vec<Atom> {
+            vec![$(Atom::from(common_names!(@ $name $($text)?))),*]
+        }
+    };
+    (@ $name:ident) => { stringify!($name) };
+    (@ $name:ident $text:literal) => { $text };
+}
+common_names! {
+    length, prototype, constructor, name, message, stack, cause, errors, value, done, next,
+    r#return = "return", throw, get, set, writable, enumerable, configurable, toString, valueOf,
+    toJSON, index, input, groups, indices, lastIndex, source, flags, exec, callee, caller,
+    arguments, raw, then, resolve, reject, promise, proxy, revoke, eval, undefined, NaN, Infinity,
+    globalThis, default, proto = "__proto__", join, has, add, delete, size, keys, status, reason,
+    global, ignoreCase, multiline, dotAll, unicode, unicodeSets, sticky, hasIndices, concat,
+    fulfilled, rejected, empty = "", async_ = "async", anonymous, object, function, number, string,
+    boolean, symbol, bigint, with,
+}
+
+/// Well-known symbols.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sym {
+    Iterator,
+    AsyncIterator,
+    HasInstance,
+    ToPrimitive,
+    ToStringTag,
+    Species,
+    IsConcatSpreadable,
+    Unscopables,
+    Match,
+    MatchAll,
+    Replace,
+    Search,
+    Split,
+}
+pub const SYMBOL_NAMES: [&str; 13] = [
+    "iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species",
+    "isConcatSpreadable", "unscopables", "match", "matchAll", "replace", "search", "split",
+];
+
+/// Intrinsic objects of a realm. Prototypes end in `P`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(usize)]
+pub enum I {
+    ObjectP,
+    FunctionP,
+    ArrayP,
+    StringP,
+    NumberP,
+    BooleanP,
+    SymbolP,
+    BigIntP,
+    DateP,
+    RegExpP,
+    PromiseP,
+    ErrorP,
+    TypeErrorP,
+    RangeErrorP,
+    SyntaxErrorP,
+    ReferenceErrorP,
+    EvalErrorP,
+    UriErrorP,
+    AggregateErrorP,
+    IteratorP,
+    AsyncIteratorP,
+    ArrayIteratorP,
+    StringIteratorP,
+    RegExpStringIteratorP,
+    MapIteratorP,
+    SetIteratorP,
+    IteratorHelperP,
+    WrapForValidIteratorP,
+    AsyncFromSyncIteratorP,
+    /// `%GeneratorFunction.prototype%`
+    GeneratorFunctionP,
+    /// `%GeneratorFunction.prototype.prototype%`
+    GeneratorP,
+    AsyncFunctionP,
+    AsyncGeneratorFunctionP,
+    AsyncGeneratorP,
+    MapP,
+    SetP,
+    WeakMapP,
+    WeakSetP,
+    WeakRefP,
+    FinalizationRegistryP,
+    ArrayBufferP,
+    SharedArrayBufferP,
+    DataViewP,
+    TypedArrayP,
+    Int8ArrayP,
+    Uint8ArrayP,
+    Uint8ClampedArrayP,
+    Int16ArrayP,
+    Uint16ArrayP,
+    Int32ArrayP,
+    Uint32ArrayP,
+    Float16ArrayP,
+    Float32ArrayP,
+    Float64ArrayP,
+    BigInt64ArrayP,
+    BigUint64ArrayP,
+    // Constructors and functions other code needs.
+    Object,
+    Function,
+    Array,
+    Promise,
+    RegExp,
+    TypedArray,
+    ArrayBuffer,
+    SharedArrayBuffer,
+    Map,
+    Set,
+    Eval,
+    ThrowTypeError,
+    /// `Array.prototype.values`
+    ArrayValues,
+    ArrayIteratorNext,
+    PromiseThen,
+    PromiseResolve,
+    RegExpExec,
+    ObjectToString,
+    Count,
+}
+
+/// A global environment with its own set of intrinsics.
+pub struct Realm {
+    pub(crate) global: RefCell<Option<Object>>,
+    intrinsics: RefCell<Vec<Option<Object>>>,
+    /// Top-level let/const/class of scripts. The flag marks constants.
+    pub(crate) lexicals: RefCell<HashMap<Atom, (CellRef, bool)>>,
+    pub(crate) modules: RefCell<HashMap<JsStr, Rc<Module>>>,
+    pub(crate) fn_shapes: [Rc<Shape>; 2],
+    /// Embedder data for this realm.
+    pub host: RefCell<Option<Rc<dyn Any>>>,
+}
+
+impl Realm {
+    /// Panics if the intrinsic has not been created; only possible during startup.
+    pub fn intr(&self, i: I) -> Object {
+        match &self.intrinsics.borrow()[i as usize] {
+            Some(o) => o.clone(),
+            None => panic!("intrinsic {i:?} used before setup"),
+        }
+    }
+    pub fn try_intr(&self, i: I) -> Option<Object> {
+        self.intrinsics.borrow()[i as usize].clone()
+    }
+    pub fn set_intr(&self, i: I, o: &Object) {
+        self.intrinsics.borrow_mut()[i as usize] = Some(o.clone());
+    }
+    pub fn global(&self) -> Object {
+        self.global.borrow().clone().unwrap_or_else(|| panic!("realm without global"))
+    }
+}
+
+pub(crate) type Job = Box<dyn FnOnce(&mut Context) -> JsResult<()>>;
+
+/// One active call, for stack traces.
+pub(crate) struct Activation {
+    pub code: Rc<FunctionCode>,
+    pub pc: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RejectionEvent {
+    /// Rejected with no handler.
+    Reject,
+    /// A handler was added later.
+    Handle,
+}
+
+type RejectionHook = Rc<dyn Fn(&mut Context, &Object, &Value, RejectionEvent)>;
+
+/// A JS runtime: job queue, realms and embedder state. Values can move between contexts on
+/// the same thread, but normally there is one per thread.
+pub struct Context {
+    pub realm: Rc<Realm>,
+    names: Rc<[Atom]>,
+    symbols: Rc<[Atom]>,
+    pub(crate) jobs: VecDeque<Job>,
+    pub(crate) activations: Vec<Activation>,
+    /// Lowest stack address JS may reach.
+    stack_limit: usize,
+    pub(crate) symbol_registry: HashMap<JsStr, Atom>,
+    /// Objects a `WeakRef` returned during this job.
+    pub(crate) kept_alive: Vec<Value>,
+    pub loader: Option<Rc<dyn ModuleLoader>>,
+    /// Called for unhandled promise rejections.
+    pub on_rejection: Option<RejectionHook>,
+    /// Polled during long loops and regex matches; true aborts with an uncatchable error.
+    pub interrupt: Option<Rc<dyn Fn() -> bool>>,
+    pub(crate) interrupt_count: u32,
+    pub(crate) terminated: bool,
+    pub(crate) frame_pool: Vec<Vec<Value>>,
+    pub(crate) async_ids: Cell<u64>,
+    data: HashMap<TypeId, Rc<dyn Any>>,
+}
+
+fn stack_pointer() -> usize {
+    let here = 0u8;
+    std::hint::black_box(&here) as *const u8 as usize
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Context::new()
+    }
+}
+
+impl Context {
+    /// Context with a full realm. Assumes the current thread has at least 6 MB of stack left;
+    /// see [`Context::set_stack_size`].
+    pub fn new() -> Context {
+        let symbols: Rc<[Atom]> = SYMBOL_NAMES
+            .iter()
+            .map(|n| Atom::new_symbol(Some(&JsStr::from(format!("Symbol.{n}")))))
+            .collect();
+        let mut ctx = Context {
+            realm: Context::empty_realm(),
+            names: common_names().into(),
+            symbols,
+            jobs: VecDeque::new(),
+            activations: Vec::new(),
+            stack_limit: 0,
+            symbol_registry: HashMap::new(),
+            kept_alive: Vec::new(),
+            loader: None,
+            on_rejection: None,
+            interrupt: None,
+            interrupt_count: 0,
+            terminated: false,
+            frame_pool: Vec::new(),
+            async_ids: Cell::new(1),
+            data: HashMap::new(),
+        };
+        ctx.set_stack_size(6 << 20);
+        ctx.init_realm();
+        ctx
+    }
+
+    fn empty_realm() -> Rc<Realm> {
+        // Functions carry `length`, `name` and lazily `prototype`, so preset their layouts.
+        let mut plain = Shape::root();
+        Shape::add(&mut plain, &Atom::from("length"), CONFIG);
+        Shape::add(&mut plain, &Atom::from("name"), CONFIG);
+        let mut ctor = plain.clone();
+        Shape::add(&mut ctor, &Atom::from("prototype"), crate::shape::WRITABLE);
+        Rc::new(Realm {
+            global: RefCell::new(None),
+            intrinsics: RefCell::new(vec![None; I::Count as usize]),
+            lexicals: RefCell::new(HashMap::new()),
+            modules: RefCell::new(HashMap::new()),
+            fn_shapes: [plain, ctor],
+            host: RefCell::new(None),
+        })
+    }
+
+    fn init_realm(&mut self) {
+        let object_p = Object::new(Kind::Ordinary, None);
+        self.realm.set_intr(I::ObjectP, &object_p);
+        let global = Object::new(Kind::Ordinary, Some(object_p));
+        *self.realm.global.borrow_mut() = Some(global);
+        crate::builtins::init(self);
+    }
+
+    /// Creates another realm sharing this context's jobs and symbols.
+    pub fn new_realm(&mut self) -> Rc<Realm> {
+        let old = std::mem::replace(&mut self.realm, Context::empty_realm());
+        self.init_realm();
+        std::mem::replace(&mut self.realm, old)
+    }
+
+    /// Runs `f` with `realm` current.
+    pub fn with_realm<R>(&mut self, realm: &Rc<Realm>, f: impl FnOnce(&mut Context) -> R) -> R {
+        let old = std::mem::replace(&mut self.realm, realm.clone());
+        let r = f(self);
+        self.realm = old;
+        r
+    }
+
+    /// Stack bytes JS may use, counted from the caller's frame.
+    pub fn set_stack_size(&mut self, bytes: usize) {
+        self.stack_limit = stack_pointer().saturating_sub(bytes);
+    }
+    #[inline]
+    pub(crate) fn check_stack(&mut self) -> JsResult<()> {
+        if stack_pointer() < self.stack_limit {
+            return Err(self.stack_overflow());
+        }
+        Ok(())
+    }
+    #[cold]
+    fn stack_overflow(&mut self) -> Value {
+        // Leave room to build the error.
+        let limit = std::mem::replace(&mut self.stack_limit, 0);
+        let e = self.range_error("Maximum call stack size exceeded");
+        self.stack_limit = limit;
+        e
+    }
+
+    // ------------------------------------------------------------ embedder data
+
+    pub fn set_data<T: Any>(&mut self, v: Rc<T>) {
+        self.data.insert(TypeId::of::<T>(), v);
+    }
+    pub fn data<T: Any>(&self) -> Option<Rc<T>> {
+        self.data.get(&TypeId::of::<T>())?.clone().downcast().ok()
+    }
+
+    // ------------------------------------------------------------ names
+
+    #[inline]
+    pub fn atom(&self, k: K) -> &Atom {
+        &self.names[k as usize]
+    }
+    #[inline]
+    pub fn sym(&self, s: Sym) -> &Atom {
+        &self.symbols[s as usize]
+    }
+    #[inline]
+    pub fn intr(&self, i: I) -> Object {
+        self.realm.intr(i)
+    }
+    pub fn global(&self) -> Object {
+        self.realm.global()
+    }
+
+    // ------------------------------------------------------------ object creation
+
+    /// `{}`
+    pub fn new_object(&self) -> Object {
+        Object::new(Kind::Ordinary, Some(self.intr(I::ObjectP)))
+    }
+    pub fn new_object_with_proto(&self, proto: Option<Object>) -> Object {
+        Object::new(Kind::Ordinary, proto)
+    }
+    pub fn new_array(&self, elems: Vec<Value>) -> Object {
+        let len = ArrayLen { len: Cell::new(elems.len() as u32), writable: Cell::new(true) };
+        Object::with_layout(
+            Kind::Array(len),
+            Some(self.intr(I::ArrayP)),
+            Shape::root(),
+            Vec::new(),
+            elems,
+        )
+    }
+    /// Host object with a class prototype.
+    pub fn new_host(&self, host: impl Host, proto: Object) -> Object {
+        Object::new(Kind::Host(Box::new(host)), Some(proto))
+    }
+    /// `{ value, done }`
+    pub fn iter_result(&self, value: Value, done: bool) -> Object {
+        thread_local! {
+            static SHAPE: Rc<Shape> = {
+                let mut s = Shape::root();
+                Shape::add(&mut s, &Atom::from("value"), crate::shape::ALL);
+                Shape::add(&mut s, &Atom::from("done"), crate::shape::ALL);
+                s
+            };
+        }
+        Object::with_layout(
+            Kind::Ordinary,
+            Some(self.intr(I::ObjectP)),
+            SHAPE.with(|s| s.clone()),
+            vec![Slot::Value(value), Slot::Value(Value::Bool(done))],
+            Vec::new(),
+        )
+    }
+
+    fn native(&self, f: NativeKind, data: Box<[Value]>, name: JsStr, len: u32) -> Object {
+        Object::with_layout(
+            Kind::Native(Box::new(NativeFunc { f, data, realm: self.realm.clone() })),
+            Some(self.intr(I::FunctionP)),
+            self.realm.fn_shapes[0].clone(),
+            vec![Slot::Value(Value::from(len)), Slot::Value(Value::String(name))],
+            Vec::new(),
+        )
+    }
+    pub fn new_function(&self, name: &str, len: u32, f: NativeFn) -> Object {
+        self.native(NativeKind::Fn(f), Box::new([]), JsStr::from(name), len)
+    }
+    /// Function with traced data, for resolvers and other functions that must be collectable.
+    pub fn new_data_function(&self, name: &str, len: u32, f: NativeDataFn, data: Vec<Value>) -> Object {
+        self.native(NativeKind::Data(f), data.into(), JsStr::from(name), len)
+    }
+    pub fn new_closure(
+        &self,
+        name: &str,
+        len: u32,
+        f: impl Fn(&mut Context, &Value, &[Value]) -> JsResult<Value> + 'static,
+    ) -> Object {
+        self.native(NativeKind::Closure(Rc::new(f)), Box::new([]), JsStr::from(name), len)
+    }
+    /// Constructor function without a `prototype` property; see [`Context::link_class`].
+    pub fn new_ctor(&self, name: &str, len: u32, f: NativeCtor) -> Object {
+        self.native(NativeKind::Ctor(f), Box::new([]), JsStr::from(name), len)
+    }
+    pub fn new_ctor_closure(&self, name: &str, len: u32, f: NativeCtorClosure) -> Object {
+        self.native(NativeKind::CtorClosure(f), Box::new([]), JsStr::from(name), len)
+    }
+
+    // ------------------------------------------------------------ class setup helpers
+
+    /// Connects `ctor.prototype` (fixed) and `proto.constructor`.
+    pub fn link_class(&self, ctor: &Object, proto: &Object) {
+        self.def(ctor, K::prototype, proto, 0);
+        self.def(proto, K::constructor, ctor, HIDDEN);
+    }
+    /// Defines a built-in class: a constructor linked with a new prototype (inheriting from
+    /// `parent`, usually `I::ObjectP`), exposed as a global. Returns `(ctor, proto)`.
+    pub fn new_class(&self, name: &str, len: u32, f: NativeCtor, parent: I, proto_id: Option<I>) -> (Object, Object) {
+        let proto = Object::new(Kind::Ordinary, Some(self.intr(parent)));
+        if let Some(i) = proto_id {
+            self.realm.set_intr(i, &proto);
+        }
+        let ctor = self.new_ctor(name, len, f);
+        self.link_class(&ctor, &proto);
+        self.def(&self.global(), name, &ctor, HIDDEN);
+        (ctor, proto)
+    }
+    /// Defines a data property directly, bypassing setters and checks.
+    pub fn def(&self, o: &Object, key: impl ToKey, v: impl Into<Value>, flags: u8) {
+        o.raw_put(&key.to_key(self), Slot::Value(v.into()), flags);
+    }
+    /// Defines a hidden method. The key may be a symbol, giving the name `[Symbol.x]`.
+    pub fn method(&self, o: &Object, key: impl ToKey, len: u32, f: NativeFn) -> Object {
+        let key = key.to_key(self);
+        let func = self.native(NativeKind::Fn(f), Box::new([]), fn_name(&key, ""), len);
+        o.raw_put(&key, Slot::Value(Value::Object(func.clone())), HIDDEN);
+        func
+    }
+    /// Defines several methods given as `(name, length, function)`.
+    pub fn methods(&self, o: &Object, list: &[(&str, u32, NativeFn)]) {
+        for (name, len, f) in list {
+            self.method(o, *name, *len, *f);
+        }
+    }
+    /// Defines a hidden accessor.
+    pub fn getter(&self, o: &Object, key: impl ToKey, get: NativeFn) {
+        self.accessor(o, key, Some(get), None, CONFIG);
+    }
+    pub fn accessor(&self, o: &Object, key: impl ToKey, get: Option<NativeFn>, set: Option<NativeFn>, flags: u8) {
+        let key = key.to_key(self);
+        let mk = |f: Option<NativeFn>, p: &str, n| {
+            f.map(|f| self.native(NativeKind::Fn(f), Box::new([]), fn_name(&key, p), n))
+        };
+        let a = Accessor { get: mk(get, "get ", 0), set: mk(set, "set ", 1) };
+        o.raw_put(&key, Slot::Accessor(Rc::new(a)), flags | crate::shape::ACCESSOR);
+    }
+
+    // ------------------------------------------------------------ jobs
+
+    pub fn enqueue_job(&mut self, job: impl FnOnce(&mut Context) -> JsResult<()> + 'static) {
+        self.jobs.push_back(Box::new(job));
+    }
+    pub fn has_jobs(&self) -> bool {
+        !self.jobs.is_empty()
+    }
+    /// Runs promise jobs until none are left. Returns the first error thrown by a job itself
+    /// (promise reactions never throw here).
+    pub fn run_jobs(&mut self) -> JsResult<()> {
+        let mut first = Ok(());
+        loop {
+            while let Some(job) = self.jobs.pop_front() {
+                let r = job(self);
+                self.kept_alive.clear();
+                if self.terminated {
+                    self.jobs.clear();
+                    return r;
+                }
+                if first.is_ok() {
+                    first = r;
+                }
+            }
+            self.kept_alive.clear();
+            for (registry, held) in crate::heap::take_finalized() {
+                self.enqueue_job(move |ctx| crate::builtins::run_finalizer(ctx, &registry, held));
+            }
+            if self.jobs.is_empty() {
+                break;
+            }
+        }
+        if crate::heap::gc_due() {
+            crate::heap::collect();
+        }
+        first
+    }
+
+    /// True once `interrupt` asked to stop. The pending `Err` must propagate to the embedder.
+    pub fn is_terminated(&self) -> bool {
+        self.terminated
+    }
+    /// Clears the terminated state so the context can be used again.
+    pub fn reset_termination(&mut self) {
+        self.terminated = false;
+    }
+    #[cold]
+    pub(crate) fn poll_interrupt(&mut self) -> JsResult<()> {
+        self.interrupt_count = 10_000;
+        if crate::heap::gc_due() {
+            crate::heap::collect();
+        }
+        if self.interrupt.as_ref().is_some_and(|f| f()) {
+            self.terminated = true;
+            return Err(self.new_error(I::ErrorP, "interrupted").into());
+        }
+        Ok(())
+    }
+}
+
+/// Function name for a property key, with a `get `/`set ` prefix.
+pub(crate) fn fn_name(key: &PropKey, prefix: &str) -> JsStr {
+    let base = match key {
+        PropKey::Atom(a) if a.is_symbol() => match a.description() {
+            Some(d) => JsStr::from("[").concat(&d).concat(&JsStr::from("]")),
+            None => JsStr::empty(),
+        },
+        PropKey::Atom(a) if a.is_private() => JsStr::from("#").concat(a.as_str()),
+        k => k.to_js_str(),
+    };
+    JsStr::from(prefix).concat(&base)
+}
+
+/// Anything usable as a property key: strings, [`K`], [`Sym`], indexes, atoms.
+pub trait ToKey {
+    fn to_key(&self, ctx: &Context) -> PropKey;
+}
+impl ToKey for K {
+    #[inline]
+    fn to_key(&self, ctx: &Context) -> PropKey {
+        PropKey::Atom(ctx.atom(*self).clone())
+    }
+}
+impl ToKey for Sym {
+    fn to_key(&self, ctx: &Context) -> PropKey {
+        PropKey::Atom(ctx.sym(*self).clone())
+    }
+}
+impl ToKey for str {
+    fn to_key(&self, _: &Context) -> PropKey {
+        PropKey::from(self)
+    }
+}
+impl ToKey for PropKey {
+    #[inline]
+    fn to_key(&self, _: &Context) -> PropKey {
+        self.clone()
+    }
+}
+impl ToKey for Atom {
+    fn to_key(&self, _: &Context) -> PropKey {
+        PropKey::Atom(self.clone())
+    }
+}
+impl ToKey for JsStr {
+    fn to_key(&self, _: &Context) -> PropKey {
+        PropKey::from_js(self)
+    }
+}
+impl ToKey for u32 {
+    #[inline]
+    fn to_key(&self, _: &Context) -> PropKey {
+        PropKey::from(*self)
+    }
+}
+impl ToKey for usize {
+    /// Indexes past the array range become string keys.
+    #[inline]
+    fn to_key(&self, _: &Context) -> PropKey {
+        if *self < u32::MAX as usize {
+            PropKey::Index(*self as u32)
+        } else {
+            PropKey::from(self.to_string().as_str())
+        }
+    }
+}
+impl ToKey for f64 {
+    /// For array-like lengths up to 2^53 - 1.
+    fn to_key(&self, _: &Context) -> PropKey {
+        if *self >= 0.0 && *self < u32::MAX as f64 && self.fract() == 0.0 {
+            PropKey::Index(*self as u32)
+        } else {
+            PropKey::from_js(&crate::convert::number_to_js(*self))
+        }
+    }
+}
+impl<T: ToKey + ?Sized> ToKey for &T {
+    #[inline]
+    fn to_key(&self, ctx: &Context) -> PropKey {
+        (**self).to_key(ctx)
+    }
+}

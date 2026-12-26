@@ -1,0 +1,444 @@
+//! Memory management: reference counting plus a cycle collector, as in QuickJS.
+//!
+//! Every object is an `Rc`. The collector finds garbage cycles by trial deletion: for each live
+//! object it counts the references coming from other traced heap nodes. A node whose reference
+//! count exceeds that number is held from outside (the Rust stack, a frame, the embedder) and is
+//! a root. Whatever is unreachable from roots is only kept alive by cycles, and is cleared.
+//!
+//! This needs no `unsafe` and no root registration: an untraced reference can only make the
+//! collector keep something too long, never free it too early.
+
+use crate::object::{Kind, ObjData, ObjInner, Object};
+use crate::value::Value;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+
+/// A heap-allocated variable captured by closures.
+pub struct VarCell {
+    pub(crate) v: RefCell<Value>,
+    refs: Cell<u32>,
+    epoch: Cell<u32>,
+}
+
+pub type CellRef = Rc<VarCell>;
+
+impl VarCell {
+    pub fn new(v: Value) -> CellRef {
+        Rc::new(VarCell { v: RefCell::new(v), refs: Cell::new(0), epoch: Cell::new(0) })
+    }
+    #[inline]
+    pub fn get(&self) -> Value {
+        self.v.borrow().clone()
+    }
+    #[inline]
+    pub fn set(&self, v: Value) {
+        let old = self.v.replace(v);
+        drop(old);
+    }
+}
+
+/// GC bookkeeping in every object header.
+#[derive(Default)]
+pub(crate) struct Header {
+    slot: Cell<u32>,
+    refs: Cell<u32>,
+    epoch: Cell<u32>,
+    /// Entry in `Heap::weak` (weak collection values or finalizers).
+    has_weak: Cell<bool>,
+}
+
+/// Values keyed weakly by an object, stored with the key so that ephemeron semantics follow
+/// from ordinary tracing.
+#[derive(Default)]
+struct WeakInfo {
+    /// Weak map or set id -> value.
+    values: HashMap<u64, Value>,
+    /// (registry, held value, unregister token).
+    finalizers: Vec<(Weak<ObjInner>, Value, Option<WeakObject>)>,
+}
+
+/// Weak reference to an object.
+#[derive(Clone)]
+pub struct WeakObject(Weak<ObjInner>);
+
+impl WeakObject {
+    pub fn upgrade(&self) -> Option<Object> {
+        self.0.upgrade().map(Object)
+    }
+    pub fn is(&self, o: &Object) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Rc::as_ptr(&o.0))
+    }
+}
+
+type Garbage = (ObjData, Kind);
+type HostHook = Rc<dyn HostRoots>;
+
+/// Lets an embedder with its own object graph (a DOM tree) take part in cycle collection. The
+/// embedder holds strong `Object` references that are only as alive as something else is.
+pub trait HostRoots {
+    /// Report every strong reference held by the graph, so that it does not count as a root.
+    fn count(&self, t: &mut Tracer);
+    /// Mark objects that are alive given `Tracer::is_marked`. Return true if anything was
+    /// newly marked; called until it returns false.
+    fn mark(&self, t: &mut Tracer) -> bool;
+    /// Drop references to objects that are not marked.
+    fn sweep(&self, t: &Tracer);
+}
+
+struct Heap {
+    objects: RefCell<Vec<Weak<ObjInner>>>,
+    free: RefCell<Vec<u32>>,
+    live: Cell<usize>,
+    threshold: Cell<usize>,
+    epoch: Cell<u32>,
+    weak: RefCell<HashMap<usize, WeakInfo>>,
+    dropping: Cell<bool>,
+    queue: RefCell<Vec<Garbage>>,
+    /// (registry, held value) pairs whose target died.
+    finalized: RefCell<Vec<(Object, Value)>>,
+    hosts: RefCell<Vec<Weak<dyn HostRoots>>>,
+    next_weak_id: Cell<u64>,
+    collecting: Cell<bool>,
+}
+
+thread_local! {
+    static HEAP: Heap = Heap {
+        objects: RefCell::new(Vec::new()),
+        free: RefCell::new(Vec::new()),
+        live: Cell::new(0),
+        threshold: Cell::new(20_000),
+        epoch: Cell::new(0),
+        weak: RefCell::new(HashMap::new()),
+        dropping: Cell::new(false),
+        queue: RefCell::new(Vec::new()),
+        finalized: RefCell::new(Vec::new()),
+        hosts: RefCell::new(Vec::new()),
+        next_weak_id: Cell::new(1),
+        collecting: Cell::new(false),
+    };
+}
+
+/// Registers a new object with the collector.
+#[inline]
+pub(crate) fn register(o: &Object) {
+    HEAP.with(|h| {
+        let w = Rc::downgrade(&o.0);
+        let mut objects = h.objects.borrow_mut();
+        let slot = match h.free.borrow_mut().pop() {
+            Some(i) => {
+                objects[i as usize] = w;
+                i
+            }
+            None => {
+                objects.push(w);
+                (objects.len() - 1) as u32
+            }
+        };
+        o.0.header.slot.set(slot);
+        h.live.set(h.live.get() + 1);
+    });
+}
+
+impl Drop for ObjInner {
+    fn drop(&mut self) {
+        let _ = HEAP.try_with(|h| {
+            let slot = self.header.slot.get();
+            if let Some(w) = h.objects.borrow_mut().get_mut(slot as usize) {
+                *w = Weak::new();
+            }
+            h.free.borrow_mut().push(slot);
+            h.live.set(h.live.get().saturating_sub(1));
+            if self.header.has_weak.get() {
+                let info = h.weak.borrow_mut().remove(&(self as *const ObjInner as usize));
+                if let Some(info) = info {
+                    let mut out = h.finalized.borrow_mut();
+                    for (reg, held, _) in info.finalizers {
+                        if let Some(reg) = reg.upgrade() {
+                            out.push((Object(reg), held));
+                        }
+                    }
+                    drop(out);
+                    drop(info.values);
+                }
+            }
+            // Free children through a queue, so that long chains do not recurse.
+            let data = std::mem::take(self.d.get_mut());
+            let kind = std::mem::replace(&mut self.kind, Kind::Ordinary);
+            if h.dropping.get() {
+                h.queue.borrow_mut().push((data, kind));
+            } else {
+                h.dropping.set(true);
+                drop(data);
+                drop(kind);
+                loop {
+                    let next = h.queue.borrow_mut().pop();
+                    match next {
+                        Some(g) => drop(g),
+                        None => break,
+                    }
+                }
+                h.dropping.set(false);
+            }
+        });
+    }
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Count,
+    Mark,
+}
+
+/// Visits references held by a heap node. Implementors of `trace` must report each strong
+/// reference they own exactly once.
+pub struct Tracer {
+    mode: Mode,
+    epoch: u32,
+    work: Vec<Object>,
+    cells: Vec<CellRef>,
+    marked_any: bool,
+}
+
+impl Tracer {
+    pub fn value(&mut self, v: &Value) {
+        if let Value::Object(o) = v {
+            self.object(o);
+        }
+    }
+    pub fn values(&mut self, vs: &[Value]) {
+        vs.iter().for_each(|v| self.value(v));
+    }
+    pub fn object(&mut self, o: &Object) {
+        let h = &o.0.header;
+        match self.mode {
+            Mode::Count => h.refs.set(h.refs.get() + 1),
+            Mode::Mark => {
+                if h.epoch.get() != self.epoch {
+                    h.epoch.set(self.epoch);
+                    self.marked_any = true;
+                    self.work.push(o.clone());
+                }
+            }
+        }
+    }
+    pub fn cell(&mut self, c: &CellRef) {
+        match self.mode {
+            Mode::Count => {
+                // Cells are not registered; they are discovered here.
+                if c.epoch.get() != self.epoch {
+                    c.epoch.set(self.epoch);
+                    c.refs.set(0);
+                    self.cells.push(c.clone());
+                    self.value(&c.v.borrow());
+                }
+                c.refs.set(c.refs.get() + 1);
+            }
+            Mode::Mark => {
+                if c.epoch.get() != self.epoch {
+                    c.epoch.set(self.epoch);
+                    self.value(&c.v.borrow());
+                }
+            }
+        }
+    }
+    /// During `HostRoots::mark` and `sweep`: whether the object is known to be alive.
+    pub fn is_marked(&self, o: &Object) -> bool {
+        o.0.header.epoch.get() == self.epoch
+    }
+    fn drain(&mut self) {
+        while let Some(o) = self.work.pop() {
+            o.trace(self);
+            trace_weak(&o, self);
+        }
+    }
+}
+
+fn trace_weak(o: &Object, t: &mut Tracer) {
+    if o.0.header.has_weak.get() {
+        HEAP.with(|h| {
+            if let Some(info) = h.weak.borrow().get(&o.addr()) {
+                info.values.values().for_each(|v| t.value(v));
+                info.finalizers.iter().for_each(|(_, held, _)| t.value(held));
+            }
+        });
+    }
+}
+
+/// True when enough objects were allocated to make a collection worthwhile.
+#[inline]
+pub fn gc_due() -> bool {
+    HEAP.with(|h| h.live.get() > h.threshold.get())
+}
+
+/// Number of live objects on this thread.
+pub fn live_objects() -> usize {
+    HEAP.with(|h| h.live.get())
+}
+
+/// Registers an embedder graph. Dropped automatically with the `Rc`.
+pub fn add_host_roots(h: &HostHook) {
+    HEAP.with(|heap| heap.hosts.borrow_mut().push(Rc::downgrade(h)));
+}
+
+/// Collects garbage cycles now. Must not run while an object is mutably borrowed.
+pub fn collect() {
+    if HEAP.with(|h| h.collecting.replace(true) || h.dropping.get()) {
+        HEAP.with(|h| h.collecting.set(false));
+        return;
+    }
+    let objs: Vec<Object> = HEAP.with(|h| {
+        h.objects.borrow().iter().filter_map(|w| w.upgrade().map(Object)).collect()
+    });
+    let hosts: Vec<HostHook> = HEAP.with(|h| {
+        h.hosts.borrow_mut().retain(|w| w.strong_count() > 0);
+        h.hosts.borrow().iter().filter_map(|w| w.upgrade()).collect()
+    });
+    let next_epoch = || {
+        HEAP.with(|h| {
+            h.epoch.set(h.epoch.get().wrapping_add(1).max(1));
+            h.epoch.get()
+        })
+    };
+    let mut t = Tracer {
+        mode: Mode::Count,
+        epoch: next_epoch(),
+        work: Vec::new(),
+        cells: Vec::new(),
+        marked_any: false,
+    };
+    objs.iter().for_each(|o| o.0.header.refs.set(0));
+    for o in &objs {
+        o.trace(&mut t);
+        trace_weak(o, &mut t);
+    }
+    hosts.iter().for_each(|h| h.count(&mut t));
+
+    t.mode = Mode::Mark;
+    t.epoch = next_epoch();
+    let cells = std::mem::take(&mut t.cells);
+    for o in &objs {
+        // One reference is ours.
+        if Rc::strong_count(&o.0) - 1 > o.0.header.refs.get() as usize {
+            t.object(o);
+        }
+    }
+    for c in &cells {
+        if Rc::strong_count(c) - 1 > c.refs.get() as usize {
+            t.cell(c);
+        }
+    }
+    t.drain();
+    loop {
+        let mut again = false;
+        for h in &hosts {
+            t.marked_any = false;
+            again |= h.mark(&mut t) && t.marked_any;
+            t.drain();
+        }
+        if !again {
+            break;
+        }
+    }
+    hosts.iter().for_each(|h| h.sweep(&t));
+    for c in &cells {
+        if c.epoch.get() != t.epoch {
+            c.set(Value::Undefined);
+        }
+    }
+    // Hold everything until all garbage is cleared, then let reference counts do the rest.
+    let (alive, dead): (Vec<_>, Vec<_>) =
+        objs.into_iter().partition(|o| o.0.header.epoch.get() == t.epoch);
+    let live = alive.len();
+    drop(alive);
+    for o in &dead {
+        o.clear();
+    }
+    drop(cells);
+    drop(dead);
+    crate::shape::sweep_shapes();
+    crate::atom::sweep_atoms();
+    HEAP.with(|h| {
+        h.threshold.set((live * 2).max(20_000));
+        h.collecting.set(false);
+    });
+}
+
+// ------------------------------------------------- weak collections, refs and finalizers
+
+impl Object {
+    pub fn downgrade(&self) -> WeakObject {
+        WeakObject(Rc::downgrade(&self.0))
+    }
+
+    /// Stores `v` under this object for the weak collection `id` (see [`new_weak_id`]).
+    pub fn weak_set(&self, id: u64, v: Value) {
+        self.0.header.has_weak.set(true);
+        let old = HEAP
+            .with(|h| h.weak.borrow_mut().entry(self.addr()).or_default().values.insert(id, v));
+        drop(old);
+    }
+    pub fn weak_get(&self, id: u64) -> Option<Value> {
+        if !self.0.header.has_weak.get() {
+            return None;
+        }
+        HEAP.with(|h| h.weak.borrow().get(&self.addr())?.values.get(&id).cloned())
+    }
+    pub fn weak_remove(&self, id: u64) -> bool {
+        if !self.0.header.has_weak.get() {
+            return false;
+        }
+        let old = HEAP.with(|h| h.weak.borrow_mut().get_mut(&self.addr())?.values.remove(&id));
+        old.is_some()
+    }
+
+    /// When this object dies, `(registry, held)` shows up in [`take_finalized`].
+    pub fn add_finalizer(&self, registry: &Object, held: Value, token: Option<&Object>) {
+        self.0.header.has_weak.set(true);
+        HEAP.with(|h| {
+            h.weak.borrow_mut().entry(self.addr()).or_default().finalizers.push((
+                Rc::downgrade(&registry.0),
+                held,
+                token.map(|t| t.downgrade()),
+            ))
+        });
+    }
+}
+
+/// Fresh id for a weak map or set.
+pub fn new_weak_id() -> u64 {
+    HEAP.with(|h| h.next_weak_id.replace(h.next_weak_id.get() + 1))
+}
+
+/// Removes a dead weak collection's values from all keys.
+pub fn drop_weak_id(id: u64) {
+    let mut dead = Vec::new();
+    let _ = HEAP.try_with(|h| {
+        if let Ok(mut w) = h.weak.try_borrow_mut() {
+            w.values_mut().for_each(|i| dead.extend(i.values.remove(&id)));
+        }
+    });
+}
+
+/// `FinalizationRegistry.prototype.unregister`.
+pub fn remove_finalizers(registry: &Object, token: &Object) -> bool {
+    let mut dead = Vec::new();
+    HEAP.with(|h| {
+        for info in h.weak.borrow_mut().values_mut() {
+            let (gone, keep) = std::mem::take(&mut info.finalizers).into_iter().partition(
+                |(r, _, t)| {
+                    std::ptr::eq(r.as_ptr(), Rc::as_ptr(&registry.0))
+                        && t.as_ref().is_some_and(|t| t.is(token))
+                },
+            );
+            info.finalizers = keep;
+            dead.push(gone);
+        }
+    });
+    dead.iter().any(|d: &Vec<_>| !d.is_empty())
+}
+
+/// Finalization callbacks that are due.
+pub fn take_finalized() -> Vec<(Object, Value)> {
+    HEAP.with(|h| std::mem::take(&mut *h.finalized.borrow_mut()))
+}
