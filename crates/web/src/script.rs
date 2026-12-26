@@ -15,15 +15,27 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/animate.js"),
         "Animation AnimationEffect KeyframeEffect DocumentTimeline AnimationPlaybackEvent CSSTransition CSSAnimation",
     ),
-    ("bitmap", include_str!("js/bitmap.js"), "OffscreenCanvas createImageBitmap"),
+    ("bitmap", include_str!("js/bitmap.js"), "OffscreenCanvas OffscreenCanvasRenderingContext2D ImageBitmapRenderingContext createImageBitmap"),
+    (
+        "files",
+        include_str!("js/files.js"),
+        "FileSystemHandle FileSystemFileHandle FileSystemDirectoryHandle FileSystemWritableFileStream FileSystemSyncAccessHandle StorageManager showOpenFilePicker showSaveFilePicker showDirectoryPicker",
+    ),
+    ("fonts", include_str!("js/fonts.js"), "FontFace FontFaceSet FontFaceSetLoadEvent"),
     ("format", include_str!("js/format.js"), ""),
     (
         "geometry",
         include_str!("js/geometry.js"),
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
+    (
+        "indexeddb",
+        include_str!("js/indexeddb.js"),
+        "indexedDB IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList",
+    ),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
-    ("platform", include_str!("js/platform.js"), "ViewTransition PermissionStatus TextTrack TextTrackList TimeRanges"),
+    ("transition", include_str!("js/transition.js"), "ViewTransition"),
+    ("platform", include_str!("js/platform.js"), "PermissionStatus TextTrack TextTrackList TimeRanges"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
     // Only for pages that are debugged.
     ("socket", include_str!("js/socket.js"), "WebSocket"),
@@ -37,6 +49,10 @@ const PARTS: &[(&str, &str, &str)] = &[
 #[derive(Default)]
 struct Parts(RefCell<FxHashMap<&'static str, Object>>);
 
+/// A part, if the page has touched it.
+pub fn used_part(ctx: &Context, name: &str) -> Option<Object> {
+    ctx.data::<Parts>()?.0.borrow().get(name).cloned()
+}
 /// What a part exports.
 pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     let Some(parts) = ctx.data::<Parts>() else { return Err(ctx.type_error("The page is gone")) };
@@ -52,8 +68,12 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     match *name {
         "animate" => methods(ctx, &native, crate::animate::NATIVE),
         "bitmap" => methods(ctx, &native, crate::canvas::BITMAP),
+        "files" => methods(ctx, &native, crate::files::NATIVE),
+        "fonts" => methods(ctx, &native, crate::fonts::NATIVE),
         "format" => methods(ctx, &native, crate::rich::NATIVE),
+        "indexeddb" => methods(ctx, &native, crate::indexeddb::NATIVE),
         "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
+        "transition" => methods(ctx, &native, crate::transition::NATIVE),
         _ => {}
     }
     let exports = ctx.call(&f.into(), &U, &[native.into()])?;
@@ -83,6 +103,10 @@ pub fn members(ctx: &mut Context, proto: &Object, part: &str, methods: &str, get
 /// real thing when first read.
 pub fn globals(ctx: &mut Context, without: &[&str]) {
     ctx.set_data(Rc::new(Parts::default()));
+    ctx.set_data(Rc::new(nw_node::clone::Revivers(|ctx, name| {
+        let o = part(ctx, name)?;
+        ctx.get(&o, "revive")
+    })));
     let g = ctx.global();
     for (part_name, _, names) in PARTS.iter().filter(|p| !without.contains(&p.0)) {
         for name in names.split_ascii_whitespace() {
@@ -230,6 +254,10 @@ const NATIVE: Methods = &[
         let name = str_arg(ctx, args, 0)?;
         nw_node::builtin::require(ctx, &name)
     }),
+    ("part", 1, |ctx, _, args| {
+        let name = str_arg(ctx, args, 0)?;
+        Ok(part(ctx, &name)?.into())
+    }),
     ("load", 1, |ctx, _, args| {
         let url = str_arg(ctx, args, 0)?;
         let bytes = crate::loader::read(ctx, &url).map_err(|e| ctx.error(&e))?;
@@ -311,5 +339,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     globals(ctx, if s.hooks.network.get().is_some() { &[] } else { &["socket"] });
     members(ctx, &s.proto("Document"), "xpath", "createExpression createNSResolver evaluate", "");
     members(ctx, &s.proto("Document"), "animate", "getAnimations", "timeline");
-    members(ctx, &s.proto("Document"), "platform", "startViewTransition", "");
+    members(ctx, &s.proto("HTMLCanvasElement"), "bitmap", "transferControlToOffscreen", "");
+    members(ctx, &s.proto("Document"), "transition", "startViewTransition", "");
 }

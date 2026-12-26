@@ -126,6 +126,9 @@ impl Edges {
     }
 }
 
+/// Sizes of the columns and rows of a grid.
+pub type Tracks = Rc<[Vec<f32>; 2]>;
+
 /// Everything layout computes for a box. Moved between trees when a subtree is unchanged.
 #[derive(Default)]
 pub(crate) struct Data {
@@ -155,6 +158,7 @@ pub(crate) struct Data {
     pub first: Option<Rc<FirstLine>>,
     pub lines: Option<Rc<Lines>>,
     pub table: Option<Rc<TableInfo>>,
+    pub tracks: Option<Tracks>,
     pub cache: crate::cache::Cache,
 }
 
@@ -333,6 +337,8 @@ impl LBox {
             || e.opacity < 1.0
             || e.mix_blend_mode != BlendMode::Normal
             || e.isolation == Isolation::Isolate
+            // The root is one in any case.
+            || e.transition_name.first().is_some_and(|n| **n != *"root")
             || e.clip_path != ClipPath::None
             || e.mask_images.iter().any(|i| *i != Image::None)
             || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER | WillChange::OPACITY)

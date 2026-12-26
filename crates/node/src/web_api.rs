@@ -318,6 +318,7 @@ fn structured_clone(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Va
 const LAZY: &[(&str, &[&str])] = &[
     ("internal/abort", &["AbortController", "AbortSignal"]),
     ("internal/blob", &["Blob", "File", "FormData"]),
+    ("internal/compression", &["CompressionStream", "DecompressionStream"]),
     ("internal/dom_exception", &["DOMException"]),
     ("internal/fetch", &["fetch", "Headers", "Request", "Response"]),
     ("internal/performance", &["PerformanceEntry", "PerformanceMark", "PerformanceMeasure", "PerformanceObserver"]),

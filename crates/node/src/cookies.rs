@@ -330,11 +330,25 @@ pub fn flush() {
         eprintln!("The cookies were not saved: {e}");
     }
 }
+fn joined<'a>(l: impl Iterator<Item = &'a Cookie>) -> String {
+    let pair = |c: &Cookie| if c.name.is_empty() { c.value.clone() } else { format!("{}={}", c.name, c.value) };
+    l.map(pair).collect::<Vec<_>>().join("; ")
+}
 /// Value of the `Cookie` header for `url`.
 pub fn header(url: &Url) -> Option<String> {
-    let pair = |c: &Cookie| if c.name.is_empty() { c.value.clone() } else { format!("{}={}", c.name, c.value) };
-    let l: Vec<String> = jar().matching(url).iter().map(pair).collect();
-    (!l.is_empty()).then(|| l.join("; "))
+    let l = jar().matching(url);
+    (!l.is_empty()).then(|| joined(l.iter()))
+}
+/// `document.cookie` of a page at `url`: those not hidden from scripts.
+pub fn for_script(url: &Url) -> String {
+    joined(jar().matching(url).iter().filter(|c| !c.http_only))
+}
+/// Takes what a page at `url` assigned to `document.cookie`.
+pub fn set_by_script(url: &Url, text: &str) {
+    let (c, mut jar) = (Cookie::parse(text, url), jar());
+    if !c.http_only && c.check(url).is_ok() && !jar.list.iter().any(|o| o.http_only && o.is_same(&c)) {
+        jar.put(c);
+    }
 }
 /// Takes the cookies of a response.
 pub fn store(url: &Url, headers: &crate::http_client::Headers) {
@@ -440,6 +454,17 @@ mod tests {
         assert_eq!(parse_date("Sun Nov  6 08:49:37 1994"), Some(784_111_777.0));
         assert_eq!(parse_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0.0));
         assert_eq!(parse_date("tomorrow"), None);
+    }
+    #[test]
+    fn scripts() {
+        let page = url("http://scripts.example.com/a/b");
+        store(&page, &vec![("set-cookie".into(), "hidden=1; HttpOnly".into())]);
+        for text in ["a=1; path=/", "b", "hidden=2", "more=1; HttpOnly", "gone=1; Domain=other.com", "c=3", "c=; Max-Age=0"] {
+            set_by_script(&page, text);
+        }
+        assert_eq!(for_script(&page), "b; a=1");
+        assert_eq!(header(&page).unwrap(), "hidden=1; b; a=1");
+        assert_eq!(for_script(&url("http://scripts.example.com/")), "a=1");
     }
     #[test]
     fn where_cookies_go() {

@@ -101,6 +101,11 @@ fn style(s: &ComputedStyle, transform: Option<&str>, root: bool) -> SvgStyle {
             Some(Image::Url(u)) if !root => u.trim_start_matches('#').to_string(),
             _ => String::new(),
         },
+        filter: match e.filter.last() {
+            Some(FilterOp::Url(u)) if !root => u.trim_start_matches('#').to_string(),
+            _ => String::new(),
+        },
+        filters: if root { vec![] } else { crate::paint::filters(s, &e.filter, |_| None) },
         stop_color: SvgPaint::Color(convert::color(s, s.misc.stop_color)),
         stop_opacity: s.misc.stop_opacity,
         non_scaling: s.misc.vector_effect == VectorEffect::NonScalingStroke,
@@ -144,6 +149,7 @@ fn node(doc: &Document, styles: &StyleEngine, id: NodeId, inherited: &Rc<Compute
     }
     note(&st.clip_path);
     note(&st.mask);
+    note(&st.filter);
     let children = doc
         .children(id)
         .filter(|c| matches!(doc.node(*c).kind, NodeKind::Element(_) | NodeKind::Text(_)))

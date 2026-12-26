@@ -12,20 +12,10 @@ use nw_layout::PaintOptions;
 use nw_js::{Args, Context, Host, Object, Value};
 use nw_node::event_loop::{EventLoop, report_uncaught};
 use nw_node::events::{EventInit, fire, has_listeners};
+pub use nw_layout::Used;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-
-/// Used values of a box in CSS px. Edges are top, right, bottom, left.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Used {
-    /// Border box size.
-    pub width: f32,
-    pub height: f32,
-    pub margin: [f32; 4],
-    pub border: [f32; 4],
-    pub padding: [f32; 4],
-}
 
 /// What a point landed on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +43,14 @@ pub trait Layout {
         styles.update(doc, media);
         doc.clear_all_layout_flags();
     }
+    /// The `@font-face` rules in effect.
+    fn font_faces(&self) -> Vec<(Rc<nw_dom::stylesheet::FontFace>, nw_layout::FaceState)> {
+        Vec::new()
+    }
+    /// Loads the font of such a rule even if no text needs it.
+    fn want_font(&self, _index: usize) {}
+    /// Fonts were registered or removed.
+    fn fonts_changed(&mut self) {}
     /// Whether geometry is real.
     fn works(&self) -> bool {
         false
@@ -157,7 +155,6 @@ pub struct State {
     pub focused: Cell<bool>,
     pub screen_position: Cell<(f64, f64)>,
     pub screen_size: Cell<(f64, f64)>,
-    pub fonts: RefCell<Option<Object>>,
     callbacks: RefCell<Vec<(u32, Value)>>,
     next_id: Cell<u32>,
     queries: RefCell<Vec<Object>>,
@@ -182,7 +179,6 @@ impl State {
             focused: Cell::new(true),
             screen_position: Cell::default(),
             screen_size: Cell::new((1920.0, 1080.0)),
-            fonts: RefCell::default(),
             callbacks: RefCell::default(),
             next_id: Cell::new(1),
             queries: RefCell::default(),
@@ -193,7 +189,6 @@ impl State {
         }
     }
     pub fn clear(&self) {
-        self.fonts.take();
         self.callbacks.take();
         self.queries.take();
     }
@@ -207,6 +202,10 @@ impl Shared {
     pub fn restyle_soon(&self) {
         self.view.stale.set(true);
         self.hooks.request_frame();
+    }
+    pub fn fonts_changed(&self) {
+        self.view.layout.borrow_mut().fonts_changed();
+        self.restyle_soon();
     }
     fn update_styles(&self) {
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
@@ -273,7 +272,8 @@ impl Shared {
 pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>, name: &str) -> String {
     s.update_styles();
     let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|x| *x == n);
-    let sized = matches!(name, "width" | "height" | "transform" | "perspective-origin" | "transform-origin");
+    let tracks = ["grid-template-columns", "grid-template-rows"].iter().position(|n| *n == name);
+    let sized = tracks.is_some() || matches!(name, "width" | "height" | "transform" | "perspective-origin" | "transform-origin");
     let edge = name.strip_prefix("margin-").or(name.strip_prefix("padding-")).and_then(side);
     let used = if pseudo.is_none() && (sized || edge.is_some()) { s.with_layout(|l, _| l.used(id)) } else { None };
     let doc = s.doc();
@@ -281,9 +281,15 @@ pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>,
         return String::new();
     }
     let style = s.styles.borrow_mut().computed_style(&doc, id, pseudo);
-    let value = nw_dom::get_resolved_value(&style, name, used.map_or((0.0, 0.0), |u| (u.width, u.height)));
+    let value = nw_dom::get_resolved_value(&style, name, used.as_ref().map_or((0.0, 0.0), |u| (u.width, u.height)));
     let Some(u) = used else { return value };
     let px = |v: f32| format!("{}px", nw_js::convert::number_to_string((v as f64 * 1000.0).round() / 1000.0));
+    if let Some(sizes) = tracks {
+        return match u.tracks.as_ref().map(|t| &t[sizes]).filter(|t| !t.is_empty()) {
+            Some(t) => t.iter().map(|v| px(*v)).collect::<Vec<_>>().join(" "),
+            None => value,
+        };
+    }
     if let Some(i) = edge {
         // Layout also puts what is left of a line into the right margin, which is not wanted here.
         if value.ends_with("px") {

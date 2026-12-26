@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 /// Used values for `getComputedStyle`, in CSS px.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Used {
     /// Border box size.
     pub width: f32,
@@ -23,6 +23,7 @@ pub struct Used {
     pub margin: [f32; 4],
     pub border: [f32; 4],
     pub padding: [f32; 4],
+    pub tracks: Option<crate::boxes::Tracks>,
 }
 
 /// An element inside an inline `<svg>`.
@@ -382,7 +383,7 @@ impl LayoutEngine {
     pub fn used(&self, node: NodeId) -> Option<Used> {
         let b = &self.tree[*self.tree.by_node.get(&node)?];
         let e = |e: &Edges| [e.top, e.right, e.bottom, e.left];
-        Some(Used { width: b.d.w, height: b.d.h, margin: e(&b.d.margin), border: e(&b.d.border), padding: e(&b.d.padding) })
+        Some(Used { width: b.d.w, height: b.d.h, margin: e(&b.d.margin), border: e(&b.d.border), padding: e(&b.d.padding), tracks: b.d.tracks.clone() })
     }
 
     /// Scroll offsets, innermost first, that bring `rect` (in viewport coordinates, belonging to

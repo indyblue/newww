@@ -142,3 +142,54 @@ test('ImageBitmap and OffscreenCanvas', async () => {
   await createImageBitmap(new Blob(['x'])).catch(x => e = x.name);
   eq(e, 'InvalidStateError');
 });
+test('canvases in workers', async () => {
+  const code = `onmessage = async e => {
+    const { canvas, bitmap, data } = e.data, g = canvas.getContext('2d');
+    const own = new OffscreenCanvas(9, 9), o = own.getContext('2d');
+    o.fillStyle = 'blue';
+    o.fill(new Path2D('M0 0H9V9H0Z'));
+    g.drawImage(bitmap, 0, 0);
+    g.putImageData(data, 1, 0);
+    const n = await new Promise(requestAnimationFrame);
+    g.drawImage(own, 2, 0, 1, 1);
+    const made = own.transferToImageBitmap(), file = await createImageBitmap(await own.convertToBlob());
+    postMessage([typeof n, data instanceof ImageData, bitmap instanceof ImageBitmap, o.measureText('abc').width > 5, o instanceof OffscreenCanvasRenderingContext2D, file.width, canvas.width].join());
+    postMessage(made, [made]);
+  };`;
+  const c = document.createElement('canvas');
+  c.width = 5;
+  c.height = 2;
+  const off = c.transferControlToOffscreen();
+  throws(() => c.getContext('2d'), 'InvalidStateError');
+  throws(() => structuredClone(off), 'DataCloneError');
+  const data = new ImageData(new Uint8ClampedArray([0, 255, 0, 255]), 1);
+  eq(structuredClone(data).data.join(), '0,255,0,255');
+  const [, s] = make(1, 1);
+  s.fillStyle = 'red';
+  s.fillRect(0, 0, 1, 1);
+  const bitmap = await createImageBitmap(s.canvas);
+  const w = new Worker(URL.createObjectURL(new Blob([code])));
+  const got = [];
+  const done = new Promise((yes, no) => { w.onmessage = e => got.push(e.data) === 2 && yes(); w.onerror = e => no(new Error(e.message)); });
+  w.postMessage({ canvas: off, bitmap, data }, [off, bitmap]);
+  eq(bitmap.width, 0);
+  await done;
+  eq(got[0], 'number,true,true,true,true,9,5');
+  const [, seen] = make(5, 2);
+  let l;
+  for (let i = 0; i < 200 && l !== '255,0,0,255 0,255,0,255 0,0,255,255 0,0,0,0'; i++) {
+    await new Promise(r => setTimeout(r, 5));
+    seen.reset();
+    seen.drawImage(c, 0, 0);
+    l = [0, 1, 2, 3].map(x => px(seen, x, 0)).join(' ');
+  }
+  eq(l, '255,0,0,255 0,255,0,255 0,0,255,255 0,0,0,0');
+  const to = document.createElement('canvas');
+  const r = to.getContext('bitmaprenderer');
+  r.transferFromImageBitmap(got[1]);
+  eq([to.getContext('2d'), to.getContext('bitmaprenderer') === r, to.width, got[1].width], [null, true, 9, 0]);
+  seen.reset();
+  seen.drawImage(to, 0, 0);
+  eq(px(seen, 1, 1), '0,0,255,255');
+  w.terminate();
+});

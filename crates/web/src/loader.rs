@@ -21,14 +21,16 @@ use std::time::Duration;
 pub fn is_remote(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
-/// Sends a GET request, following redirects. Blocks, so this is for pool threads.
-pub fn request(url: &str, user_agent: &str) -> Result<nw_node::http_client::Response, String> {
+/// Sends a request, following redirects. Blocks, so this is for pool threads.
+pub fn request(url: &str, user_agent: &str, accept: &str, post: Option<crate::Post>) -> Result<nw_node::http_client::Response, String> {
     use nw_node::http_client::{Cancel, Redirect, Request, send};
+    let mut headers = vec![("user-agent".into(), user_agent.into()), ("accept".into(), accept.into())];
+    headers.extend(post.as_ref().map(|p| ("content-type".into(), p.content_type.clone())));
     let request = Request {
-        method: "GET".into(),
+        method: if post.is_some() { "POST" } else { "GET" }.into(),
         url: nw_node::url::Url::parse(url, None).ok_or("invalid URL")?,
-        headers: vec![("user-agent".into(), user_agent.into())],
-        body: None,
+        headers,
+        body: post.map(|p| p.body),
         cookies: true,
     };
     send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())
@@ -59,7 +61,7 @@ impl Remote {
 }
 /// Reads over HTTP. Blocks as well.
 pub fn read_remote(url: &str, user_agent: &str) -> Result<Remote, String> {
-    let mut r = request(url, user_agent)?;
+    let mut r = request(url, user_agent, "*/*", None)?;
     let mut body = Vec::new();
     std::io::Read::read_to_end(&mut r.body, &mut body).map_err(|e| e.to_string())?;
     Ok(Remote { head: r.head, url: r.url.href(), body })
@@ -465,7 +467,7 @@ impl Shared {
         let src = {
             let doc = self.doc();
             let e = doc.element(id)?;
-            e.attr("src").filter(|_| script_kind(e.attr("type")) == Some(Kind::Classic))?.to_owned()
+            e.attr("src").filter(|s| !s.trim().is_empty() && script_kind(e.attr("type")) == Some(Kind::Classic))?.to_owned()
         };
         Some(self.resolve_url(&src))
     }
@@ -485,6 +487,7 @@ impl Shared {
         let page = self.location.href();
         let known = self.loading.inline.borrow().get(&id).cloned();
         let ready = match (src, known) {
+            (Some(src), _) if src.trim().is_empty() => return Ready::Yes,
             (Some(src), _) => ctx.module_ready(&self.resolve_url(&src), &page),
             (None, Some(name)) => ctx.module_ready(&name, &page),
             (None, None) if text.is_empty() => return Ready::Yes,
@@ -537,11 +540,11 @@ impl Shared {
         self.parsed_handlers(ctx, root);
     }
 
-    /// Runs a script unless it ran before. External scripts are loaded first.
     /// Whether scripts are allowed; a `sandbox` may forbid them.
     pub fn runs_scripts(&self) -> bool {
         self.hooks.outer.as_ref().is_none_or(|o| o.allows("allow-scripts"))
     }
+    /// Runs a script unless it ran before. External scripts are loaded first.
     fn run_script(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
         let (kind, src, text) = {
             let doc = self.doc();
@@ -551,6 +554,9 @@ impl Shared {
         };
         if !self.runs_scripts() || src.is_none() && text.is_empty() || !self.loading.started.borrow_mut().insert(id) {
             return;
+        }
+        if src.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return fire_later(ctx, self, id, "error");
         }
         let page = self.location.href();
         let (url, code) = match src {

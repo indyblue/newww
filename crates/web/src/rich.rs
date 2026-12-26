@@ -576,7 +576,7 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, k: &Key) -> bool {
         "Backspace" => delete(ctx, s, host, true, m.ctrl),
         "Delete" => delete(ctx, s, host, false, m.ctrl),
         "Enter" if m.shift => insert(ctx, s, host, "\n", "insertLineBreak"),
-        "Enter" => split(ctx, s, host),
+        "Enter" if !m.ctrl && !m.meta => split(ctx, s, host),
         "ArrowUp" | "ArrowDown" => {
             if let Some(from) = s.anchor_focus()
                 && let Some(to) = vertical(s, host, from.1, k.key == "ArrowUp")

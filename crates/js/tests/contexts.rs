@@ -67,3 +67,13 @@ fn realms_go_when_unused() {
     let left = live_objects() - before;
     assert!(with_one > 500 && left < 10, "{with_one} objects with one realm, {left} without");
 }
+
+#[test]
+fn positions_in_long_lines() {
+    let mut ctx = Context::new();
+    // A pad of 2 units and 4 bytes per character
+    let code = format!("\n/*{}*/ new Error('x').stack", "\u{1F600}".repeat(5000));
+    let v = ctx.eval(code.as_bytes(), "a.js").unwrap();
+    let s = ctx.to_string(&v).unwrap().to_string();
+    assert!(s.contains("a.js:2:10006"), "{s}");
+}

@@ -200,3 +200,9 @@ test('buttons leave the selection alone', async () => {
   eq(e.innerHTML, '<b>some</b> text');
   eq(String(getSelection()), 'some');
 });
+test('Computed grid tracks are sizes', () => {
+  const g = mount('<div style="display:grid;width:300px;gap:10px;grid-template-columns:repeat(2,1fr) 50px"><i>a</i><i style="height:20px">b</i></div>').firstChild;
+  eq([getComputedStyle(g).gridTemplateColumns, getComputedStyle(g).gridTemplateRows], ['115px 115px 50px', '20px']);
+  g.style.display = 'block';
+  eq(getComputedStyle(g).gridTemplateColumns, 'repeat(2, 1fr) 50px');
+});

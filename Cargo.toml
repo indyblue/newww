@@ -45,3 +45,20 @@ opt-level = 1
 strip = true
 debug = false
 panic = "unwind"
+# One unit per crate: 17% less to compile than with 16, and faster and smaller code.
+codegen-units = 1
+
+# Window system bindings: large, mostly generated, and hardly ever running. Without optimization they
+# take 10% off a clean build.
+[profile.release.package]
+rustix.opt-level = 0
+tree_magic_mini.opt-level = 0
+wayland-client.opt-level = 0
+wayland-protocols.opt-level = 0
+wayland-protocols-plasma.opt-level = 0
+wayland-protocols-wlr.opt-level = 0
+winit.opt-level = 0
+wl-clipboard-rs.opt-level = 0
+x11-dl.opt-level = 0
+x11rb-protocol.opt-level = 0
+xkeysym.opt-level = 0

@@ -7,7 +7,7 @@ mod cli;
 pub mod clone;
 mod child;
 pub mod cookies;
-mod crypto;
+pub mod crypto;
 mod dgram;
 pub mod encoding;
 pub mod event_loop;

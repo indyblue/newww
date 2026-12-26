@@ -154,6 +154,11 @@ fn preserves(s: &ComputedStyle) -> bool {
     matches!(s.text.white_space_collapse, WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces | WhiteSpaceCollapse::PreserveSpaces)
 }
 
+/// Whether spaces at the end of a line do not count.
+fn may_hang(s: &ComputedStyle) -> bool {
+    s.text.white_space_collapse != WhiteSpaceCollapse::BreakSpaces && !(preserves(s) && no_wrap(s))
+}
+
 pub(crate) fn no_wrap(s: &ComputedStyle) -> bool {
     s.text.wrap_mode == TextWrapMode::NoWrap
 }
@@ -555,7 +560,7 @@ impl Layouter<'_> {
                     let break_all = tx.word_break == WordBreak::BreakAll || tx.line_break == LineBreak::Anywhere;
                     let emergency = wrap
                         && (tx.overflow_wrap != OverflowWrap::Normal || tx.word_break == WordBreak::BreakWord || break_all);
-                    let hang = tx.white_space_collapse != WhiteSpaceCollapse::BreakSpaces;
+                    let hang = may_hang(style);
                     let mut cut = |s: u32, e: u32, brk: Brk| {
                         let t = &text[s as usize..e as usize];
                         let ws = if hang { s + t.trim_end_matches(' ').len() as u32 } else { e };
@@ -635,7 +640,7 @@ impl Layouter<'_> {
                         }
                         (unit, unit_first) = (0.0, None);
                         line += w;
-                        hang = trail;
+                        hang = if preserves(&self.t[boxes[p.bx as usize]].style) { 0.0 } else { trail };
                         max = max.max(line - hang);
                         continue;
                     }
@@ -674,7 +679,8 @@ impl Layouter<'_> {
             unit += unit_w;
             line += w;
             if w > 0.0 {
-                hang = trail;
+                // Preserved spaces have a place unless the line is too short for them.
+                hang = if p.kind == ItemKind::Text && preserves(&self.t[boxes[p.bx as usize]].style) { 0.0 } else { trail };
             }
             min = min.max(unit - unit_trail);
             max = max.max(line - hang);
@@ -1391,7 +1397,7 @@ impl Layouter<'_> {
                 ItemKind::Close | ItemKind::Open | ItemKind::Abs | ItemKind::Newline => continue,
                 ItemKind::Text => {
                     let s = &self.t[boxes[q.bx as usize]].style;
-                    if s.text.white_space_collapse == WhiteSpaceCollapse::BreakSpaces {
+                    if !may_hang(s) {
                         break;
                     }
                     let t = &c.text[q.start as usize..q.end as usize];
@@ -1732,7 +1738,8 @@ impl Layouter<'_> {
             }
             let ff = out.frags.len() as u32;
             for o in cells.iter().filter(|q| q.kind == ItemKind::Open) {
-                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x, y, w: a.w, h: a.h, base });
+                // The line is as wide as the block around, whatever the margins of the one in it.
+                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x: 0.0, y, w: l.width, h: a.h, base });
             }
             out.frags.push(Frag { kind: FragKind::Atomic, bx: q.bx, x, y, w: a.w, h: a.h, base });
             out.lines.push(Line { y, h: a.h, x0: x, x1: x + a.w, frags: ff..out.frags.len() as u32 });

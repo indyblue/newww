@@ -263,8 +263,10 @@ class WebContents extends EventEmitter {
     if (this.#win.isDestroyed()) return Promise.reject(new TypeError('Object has been destroyed'));
     return ui.ask(this.id, name, ...args);
   }
-  loadURL(url) {
-    return this.#load('load', String(url));
+  loadURL(url, { postData, extraHeaders = '' } = {}) {
+    const bytes = postData?.filter((d) => d.type === 'rawData').map((d) => d.bytes);
+    const type = /^content-type:\s*(.*)$/im.exec(extraHeaders)?.[1] ?? 'application/x-www-form-urlencoded';
+    return this.#load('load', String(url), ...(bytes ? [type, Buffer.concat(bytes)] : []));
   }
   loadFile(file, options = {}) {
     const url = require('url').pathToFileURL(path.resolve(info.path, String(file)));
@@ -544,7 +546,10 @@ class WebContents extends EventEmitter {
         this.#notifications.get(args[0])?.close();
         break;
       case 'navigate':
-        if (emitCancelable(this, 'will-navigate', args[0])) this.loadURL(args[0]).catch(() => {});
+        if (emitCancelable(this, 'will-navigate', args[0])) {
+          const [url, type, bytes] = args;
+          this.loadURL(url, type && { extraHeaders: `Content-Type: ${type}`, postData: [{ type: 'rawData', bytes }] }).catch(() => {});
+        }
         break;
       case 'open': {
         const answer = this.#openHandler?.({ url: args[0], frameName: args[1] }) ?? { action: 'allow' };
@@ -660,8 +665,8 @@ class BrowserWindow extends EventEmitter {
     ui.op(this.id, name, ...args);
   }
 
-  loadURL(url) {
-    return this.webContents.loadURL(url);
+  loadURL(url, options) {
+    return this.webContents.loadURL(url, options);
   }
   loadFile(file, options) {
     return this.webContents.loadFile(file, options);

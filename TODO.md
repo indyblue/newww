@@ -54,6 +54,9 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Workers, BroadcastChannel, dragging, lazy images and `srcset`
 - [x] Rich text commands (`document.execCommand`)
 - [x] `<iframe>` with `src`, `srcdoc`, `sandbox` and messages
+- [x] `document.cookie` and frames share the session, forms with files are sent with POST
+- [x] IndexedDB, File System Access, canvas in workers, view transitions
+- [x] About 40 public websites look and work much as in browsers
 - [x] 22 groups of npm packages checked in throwaway apps: Vue, Svelte, SolidJS, Lit, Alpine, htmx, Radix UI, Headless UI, CodeMirror, ProseMirror, TipTap, Monaco, Chart.js, D3 and more
 
 ## 5. App shell

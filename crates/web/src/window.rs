@@ -42,7 +42,7 @@ fn open(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let url = if url.is_empty() { "about:blank".to_owned() } else { s.resolve_url(&url) };
     let inside = s.frame_window(ctx, None, &target);
     match inside {
-        Some(_) => s.navigate(&crate::Navigation { url, target, post_body: None }),
+        Some(_) => s.navigate(&crate::Navigation { url, target, post: None }),
         None => s.hooks.emit(Event::Open { url, target, features }),
     }
     Ok(inside.unwrap_or(Value::Null))
@@ -190,6 +190,7 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
         crate::script::members(ctx, &p, "platform", "", "timing navigation");
     }
     crate::script::members(ctx, &n.1, "platform", "sendBeacon", "locks permissions");
+    crate::script::members(ctx, &n.1, "files", "", "storage");
     let c = class(ctx, "Clipboard", None, 0, illegal);
     methods(
         ctx,
@@ -219,33 +220,6 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
     let clipboard = ctx.new_object_with_proto(Some(c.1));
     ctx.def(&o, "clipboard", clipboard, ALL);
     ctx.def(&ctx.global(), "navigator", o, ALL);
-}
-
-/// `document.fonts`: everything counts as loaded.
-fn font_set(ctx: &mut Context, s: &Shared) {
-    let target = events::event_target_proto(ctx);
-    let o = ctx.new_object_with_proto(Some(target));
-    let ready = ctx.new_promise();
-    ctx.resolve_promise(&ready, (&o).into());
-    ctx.def(&o, "ready", ready, ALL);
-    ctx.def(&o, "status", "loaded", ALL);
-    methods(
-        ctx,
-        &o,
-        &[
-            ("check", 1, |_, _, _| Ok(true.into())),
-            ("load", 1, |ctx, _, _| {
-                let p = ctx.new_promise();
-                let list = ctx.new_array(vec![]);
-                ctx.resolve_promise(&p, list.into());
-                Ok(p.into())
-            }),
-            ("add", 1, |_, this, _| Ok(this.clone())),
-            ("delete", 1, |_, _, _| Ok(false.into())),
-            ("forEach", 1, |_, _, _| Ok(U)),
-        ],
-    );
-    *s.view.fonts.borrow_mut() = Some(o);
 }
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
@@ -313,5 +287,4 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
         ],
     );
     navigator(ctx, user_agent);
-    font_set(ctx, s);
 }

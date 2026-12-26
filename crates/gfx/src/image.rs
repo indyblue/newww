@@ -288,6 +288,11 @@ fn decode_gif(bytes: &[u8], max: usize) -> Result<Frames, String> {
     while frames.len() < max {
         let f = match d.read_next_frame() {
             Ok(Some(f)) => f,
+            // Tracking pixels without colors: nothing to see, but no error either.
+            Err(e) if frames.is_empty() && e.to_string().contains("no color table") => {
+                frames.push((Arc::new(Image::from_premul(w as u32, h as u32, canvas)), 100));
+                break;
+            }
             // A truncated file still shows what was decoded.
             Err(e) if frames.is_empty() => return Err(err(e)),
             _ => break,
@@ -461,6 +466,11 @@ mod tests {
         let [r, g, b, a] = pixel::unpremul(img.data[20]);
         assert!((img.w, img.h, a) == (16, 8, 255) && r > 250 && g.abs_diff(128) < 4 && b < 5, "{r} {g} {b}");
         assert!(encode_jpeg(0, 0, &[], 0.9).is_empty());
+    }
+    #[test]
+    fn gif_without_colors() {
+        let img = decode(b"GIF89a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;").unwrap();
+        assert_eq!((img.w, img.h, img.data[0]), (1, 1, 0));
     }
     #[test]
     fn png_roundtrip_and_resize() {

@@ -154,7 +154,9 @@ function keydown(e, cell, area) {
   const before = area.value.slice(0, area.selectionStart);
   if (e.key === 'Enter' && e.shiftKey && !e.ctrlKey) {
     run(cell);
-    edit(cell.nextElementSibling ?? create('js'));
+    let next = cell.nextElementSibling;
+    while (next?.matches('.markdown')) next = next.nextElementSibling;
+    edit(next ?? create('js'));
   } else if (e.key === 'Enter' && e.ctrlKey && !e.shiftKey) run(cell);
   else if (e.key === 'Enter' && !e.ctrlKey) {
     // Goes on where the line began, or further in after a bracket.

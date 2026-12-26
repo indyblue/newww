@@ -44,7 +44,7 @@ async function run(win) {
   const lastOutput = () => page(`[...document.querySelectorAll('.js .output')].pop().textContent`);
 
   await until('tour', () => page(`document.querySelectorAll('section').length`), 8);
-  await page(`document.getElementById('run-all').click()`);
+  key('Enter', 'control', 'shift');
   await until('started', async () => !(await idle()));
   await until('ran', idle);
   assert.strictEqual(await page(`[...document.querySelectorAll('.failed, .error')].map((e) => e.textContent).join()`), '');

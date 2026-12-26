@@ -88,6 +88,26 @@ test('sandbox and other sites', async () => {
   const e = await n;
   eq([e.data.reach, e.data.got, e.data.own, e.origin, e.source === g.contentWindow], ['undefined', 'hi', 'null', 'null', true]);
 });
+test('scripts as addresses', async () => {
+  const f = await open({ src: `javascript:'<p id=p>' + (1 + 1)`, name: 'code' });
+  eq(f.contentDocument.querySelector('#p').textContent, '2');
+  const again = loaded(f);
+  f.src = 'javascript:void(window.ran = 3)';
+  await again;
+  eq([f.contentWindow.ran, f.contentDocument.querySelector('#p').textContent, window.ran], [3, '2', undefined]);
+  document.getElementById('root').insertAdjacentHTML('beforeend', '<a id=a target=code href="javascript:void(ran = name)">x</a><form id=form action="javascript:void(sent = 1)" method=post></form>');
+  a.click();
+  form.submit();
+  for (let i = 0; i < 100 && !window.sent; i++) await sleep(10);
+  eq([f.contentWindow.ran, window.sent], ['code', 1]);
+  // Code of a page does not run in one of another site.
+  const g = await open({ sandbox: 'allow-scripts', srcdoc: '<script>window.a = 1</' + 'script>' });
+  g.src = 'javascript:parent.postMessage("in", "*")';
+  let heard = false;
+  onmessage = () => (heard = true);
+  await sleep(50);
+  eq(heard, false);
+});
 test('load waits for frames, document.write', async () => {
   window.order = [];
   const f = await open({ srcdoc: `<iframe srcdoc="<script>top.order.push('in')</` + `script>" onload="top.order.push('frame')"></iframe><script>onload = () => top.order.push('load')</` + `script>` });

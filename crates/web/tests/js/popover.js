@@ -33,6 +33,28 @@ test('popover', async () => {
   eq(root.lastChild.matches(':popover-open'), false, 'closed by removal');
   throws(() => o.showPopover(), 'NotSupportedError');
 });
+test('commands', async () => {
+  mount('<button id=b commandfor=d command=show-modal>x</button><dialog id=d><button id=c commandfor=d command=close>y</button></dialog><button id=e>z</button><div id=p popover>menu</div>');
+  const log = [];
+  for (const x of [d, p]) x.addEventListener('command', e => { log.push(e.command + ' ' + e.source.id); if (e.command === 'toggle-popover' && log.length > 4) e.preventDefault(); });
+  await input.click(b);
+  eq([d.matches(':modal'), b.commandForElement === d, b.command], [true, true, 'show-modal']);
+  await input.click(c);
+  eq(d.open, false);
+  e.commandForElement = p;
+  e.command = '--mine';
+  await input.click(e);
+  eq([p.matches(':popover-open'), e.getAttribute('commandfor')], [false, '']);
+  e.command = 'toggle-popover';
+  await input.click(e);
+  await input.click(e);
+  eq(log.join(), 'show-modal b,close c,--mine e,toggle-popover e,toggle-popover e');
+  e.commandForElement = null;
+  e.popoverTargetElement = p;
+  p.hidePopover();
+  await input.click(e);
+  eq([p.matches(':popover-open'), e.popoverTargetElement === p, e.commandForElement], [true, true, null]);
+});
 test('dialog', async () => {
   mount('<button id=b>x</button><dialog id=d><form method=dialog><input id=i><button id=y value=yes>ok</button></form></dialog>');
   b.focus();

@@ -440,7 +440,7 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, k: &Key) -> bool {
         "PageDown" => (0..10).fold(caret, |c, _| (line_end(&u, c) + 1).min(u.len())),
         "Backspace" => return delete(ctx, s, id, true, word),
         "Delete" => return delete(ctx, s, id, false, word),
-        "Enter" if multiline => {
+        "Enter" if multiline && !command => {
             edit(ctx, s, id, start, end, "\n", "insertLineBreak");
             return true;
         }
@@ -463,11 +463,13 @@ pub struct DataTransfer {
     /// Text by format.
     items: RefCell<Vec<(String, String)>>,
     /// Type and `File`, which is null while it is still being dragged.
-    files: Vec<(String, Value)>,
+    files: RefCell<Vec<(String, Value)>>,
+    /// Where the files were dropped from.
+    paths: Vec<std::path::PathBuf>,
 }
 impl Host for DataTransfer {}
-pub fn new_transfer(ctx: &mut Context, s: &Shared, items: Vec<(String, String)>, files: Vec<(String, Value)>) -> Object {
-    let t = DataTransfer { items: RefCell::new(items), files };
+pub fn new_transfer(ctx: &mut Context, s: &Shared, items: Vec<(String, String)>, files: Vec<(String, Value)>, paths: &[std::path::PathBuf]) -> Object {
+    let t = DataTransfer { items: items.into(), files: files.into(), paths: paths.to_vec() };
     ctx.new_host(t, s.proto("DataTransfer"))
 }
 fn format(name: &str) -> String {
@@ -571,7 +573,7 @@ fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
             let (texts, files) = if pastes { pasted(ctx, s) } else { Default::default() };
             let find = |f: &str| texts.iter().find(|t| t.0 == f).map(|t| t.1.replace("\r\n", "\n")).filter(|t| !t.is_empty());
             let (plain, html) = (find("text/plain"), find("text/html"));
-            let transfer = new_transfer(ctx, s, texts, files);
+            let transfer = new_transfer(ctx, s, texts, files, &[]);
             let init = EventInit { bubbles: true, cancelable: true, composed: true };
             let go = fire(ctx, &s.wrap(id), "ClipboardEvent", event, init, &[("clipboardData", (&transfer).into())]);
             if pastes {
@@ -630,6 +632,34 @@ pub fn command(ctx: &mut Context, s: &Rc<Shared>, cmd: &str, value: &str) -> boo
     }
 }
 
+/// `items.add(file)` and `items.add(text, type)`
+fn add_item(ctx: &mut Context, _: &Value, args: &[Value], d: &[Value]) -> R {
+    if args.at(0).as_object().is_some() {
+        let ty = opt(ctx, args.at(0), "type")?;
+        let ty = string(ctx, &ty)?;
+        this_transfer(ctx, &d[0])?.files.borrow_mut().push((ty, args[0].clone()));
+        return Ok(U);
+    }
+    let (text, ty) = (str_arg(ctx, args, 0)?, format(&str_arg(ctx, args, 1)?));
+    this_transfer(ctx, &d[0])?.items.borrow_mut().push((ty, text));
+    Ok(U)
+}
+/// `items.remove(index)` and `items.clear()`
+fn remove_item(ctx: &mut Context, _: &Value, args: &[Value], d: &[Value]) -> R {
+    let index = args.at(0).as_f64().map(|n| n as usize);
+    let t = this_transfer(ctx, &d[0])?;
+    let (mut items, mut files) = (t.items.borrow_mut(), t.files.borrow_mut());
+    match index {
+        None => {
+            items.clear();
+            files.clear();
+        }
+        Some(i) if i < items.len() => drop(items.remove(i)),
+        Some(i) if i - items.len() < files.len() => drop(files.remove(i - items.len())),
+        _ => {}
+    }
+    Ok(U)
+}
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let c = class(ctx, "DataTransfer", None, 0, |ctx, _, nt| {
         let proto = ctor_proto(ctx, nt)?;
@@ -666,20 +696,21 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("types", |ctx, this, _| {
                 let t = this_transfer(ctx, this)?;
                 let mut types: Vec<Value> = t.items.borrow().iter().map(|i| js_str(&i.0)).collect();
-                if !t.files.is_empty() {
+                if !t.files.borrow().is_empty() {
                     types.push(js_str("Files"));
                 }
                 Ok(ctx.new_array(types).into())
             }),
             ("files", |ctx, this, _| {
-                let files = this_transfer(ctx, this)?.files.iter().filter(|f| !f.1.is_null()).map(|f| f.1.clone()).collect();
+                let files = this_transfer(ctx, this)?.files.borrow().iter().filter(|f| !f.1.is_null()).map(|f| f.1.clone()).collect();
                 Ok(crate::desktop::file_list(ctx, files)?.into())
             }),
             ("items", |ctx, this, _| {
                 let t = this_transfer(ctx, this)?;
                 let texts = t.items.borrow().iter().map(|(f, t)| (f.clone(), js_str(t))).collect::<Vec<_>>();
                 let mut out = Vec::new();
-                for (i, (ty, v)) in texts.iter().chain(&t.files).enumerate() {
+                let files = t.files.borrow().clone();
+                for (i, (ty, v)) in texts.iter().chain(&files).enumerate() {
                     let o = ctx.new_object();
                     let text = i < texts.len();
                     ctx.def(&o, "kind", js_str(if text { "string" } else { "file" }), nw_js::ENUMERABLE);
@@ -696,9 +727,23 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                     };
                     let f = ctx.new_data_function("getAsString", 1, f, vec![if text { v.clone() } else { Value::Null }]);
                     ctx.def(&o, "getAsString", f, nw_js::HIDDEN);
+                    if let Some(p) = i.checked_sub(texts.len()).and_then(|i| t.paths.get(i)) {
+                        let entry = crate::files::dropped(ctx, p);
+                        let f = |ctx: &mut Context, _: &Value, _: &[Value], d: &[Value]| {
+                            let files = crate::script::part(ctx, "files")?;
+                            ctx.invoke(&files.into(), "dropped", d)
+                        };
+                        let f = ctx.new_data_function("getAsFileSystemHandle", 0, f, vec![entry]);
+                        ctx.def(&o, "getAsFileSystemHandle", f, nw_js::HIDDEN);
+                    }
                     out.push(o.into());
                 }
-                Ok(ctx.new_array(out).into())
+                let list = ctx.new_array(out);
+                for (name, f) in [("add", add_item as nw_js::function::NativeDataFn), ("remove", remove_item), ("clear", remove_item)] {
+                    let f = ctx.new_data_function(name, 0, f, vec![this.clone()]);
+                    ctx.def(&list, name, f, nw_js::HIDDEN);
+                }
+                Ok(list.into())
             }),
         ],
     );

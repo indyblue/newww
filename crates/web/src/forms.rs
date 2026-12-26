@@ -461,6 +461,25 @@ fn urlencode(entries: &[(String, String)]) -> String {
     entries.iter().map(|(k, v)| format!("{}={}", enc(k), enc(v))).collect::<Vec<_>>().join("&")
 }
 
+/// The body of a form that is sent with POST.
+fn post(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>, enctype: &str) -> JsResult<crate::Post> {
+    if enctype.eq_ignore_ascii_case("multipart/form-data") {
+        let g = ctx.global();
+        let Value::Object(class) = ctx.get(&g, "FormData")? else { return Err(ctx.type_error("FormData is no class")) };
+        let by = node_value(s, submitter);
+        let data = ctx.construct(&class, &[s.wrap(form).into(), if by.is_null() { U } else { by }], None)?;
+        let encode = nw_node::builtin::require_member(ctx, "internal/blob", "encodeForm")?;
+        let encoded = ctx.call(&encode, &U, &[data])?;
+        let (body, content_type) = (ctx.get_v(&encoded, 0u32)?, ctx.get_v(&encoded, 1u32)?);
+        return Ok(crate::Post { content_type: string(ctx, &content_type)?, body: nw_node::util::bytes_arg(ctx, &body)? });
+    }
+    let entries = entries(s, form, submitter);
+    Ok(if enctype.eq_ignore_ascii_case("text/plain") {
+        crate::Post { content_type: "text/plain".into(), body: entries.iter().map(|(k, v)| format!("{k}={v}\r\n")).collect::<String>().into_bytes() }
+    } else {
+        crate::Post { content_type: "application/x-www-form-urlencoded".into(), body: urlencode(&entries).into_bytes() }
+    })
+}
 /// Validates, fires `submit` and submits. `submitter` is the button used, if any.
 pub fn request_submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) {
     let validate = s.attr(form, "novalidate").is_none() && submitter.is_none_or(|b| s.attr(b, "formnovalidate").is_none());
@@ -488,18 +507,23 @@ fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<Nod
         }
         return;
     }
-    let body = urlencode(&entries(s, form, submitter));
-    let action = setting("action");
-    let mut url = s.resolve_url(&action);
-    let post = method == "post";
-    if !post {
-        let base = url.split(['?', '#']).next().unwrap_or("").to_owned();
-        url = format!("{base}?{body}");
-    }
     if s.hooks.outer.as_ref().is_some_and(|o| !o.allows("allow-forms")) {
         return;
     }
-    s.navigate(&crate::Navigation { url, target: setting("target"), post_body: post.then_some(body) });
+    let mut url = s.resolve_url(&setting("action"));
+    let post = if url.starts_with("javascript:") {
+        None
+    } else if method == "post" {
+        match post(ctx, s, form, submitter, &setting("enctype")) {
+            Ok(p) => Some(p),
+            Err(e) => return nw_node::event_loop::report_uncaught(ctx, &e),
+        }
+    } else {
+        let base = url.split(['?', '#']).next().unwrap_or("").to_owned();
+        url = format!("{base}?{}", urlencode(&entries(s, form, submitter)));
+        None
+    };
+    s.navigate(&crate::Navigation { url, target: setting("target"), post });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -733,7 +757,16 @@ fn fill_form_data(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     for (name, c) in files {
         let input = h.s.wrap(c);
         let list = ctx.get(&input, "files")?;
-        for f in ctx.iterate_to_vec(&list)? {
+        let mut list = ctx.iterate_to_vec(&list)?;
+        // Something is sent for an input without files too.
+        if list.is_empty() {
+            let g = ctx.global();
+            let Value::Object(class) = ctx.get(&g, "File")? else { continue };
+            let (parts, options) = (ctx.new_array(vec![]), ctx.new_object());
+            ctx.def(&options, "type", js_str("application/octet-stream"), nw_js::ALL);
+            list.push(ctx.construct(&class, &[parts.into(), js_str(""), options.into()], None)?);
+        }
+        for f in list {
             ctx.invoke(o, "append", &[js_str(&name), f])?;
         }
     }
@@ -815,19 +848,35 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         ctx,
         &input,
         &[
-            ("files", |ctx, this, _| {
-                let h = this_element(ctx, this)?;
-                if control_type(h.s.doc().element(h.id).unwrap()) != "file" {
-                    return Ok(Value::Null);
-                }
-                Ok(crate::desktop::files(ctx, h)?.into())
-            }),
             ("list", |ctx, this, _| {
                 let h = this_element(ctx, this)?;
                 let list = h.s.attr(h.id, "list").and_then(|l| h.s.doc().element_by_id_near(h.id, &l));
                 Ok(node_value(&h.s, list))
             }),
         ],
+    );
+    accessors(
+        ctx,
+        &input,
+        &[(
+            "files",
+            |ctx, this, _| {
+                let h = this_element(ctx, this)?;
+                if control_type(h.s.doc().element(h.id).unwrap()) != "file" {
+                    return Ok(Value::Null);
+                }
+                Ok(crate::desktop::files(ctx, h)?.into())
+            },
+            |ctx, this, args| {
+                let h = this_element(ctx, this)?;
+                let Some(list) = args.at(0).as_object().filter(|_| control_type(h.s.doc().element(h.id).unwrap()) == "file") else { return Ok(U) };
+                // A copy, as a `DataTransfer` changes its list.
+                let list = ctx.iterate_to_vec(&list.into())?;
+                let list = crate::desktop::file_list(ctx, list)?;
+                crate::desktop::set_files(this.as_object().expect("an element"), Some(list));
+                Ok(U)
+            },
+        )],
     );
     methods(
         ctx,

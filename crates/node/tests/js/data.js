@@ -121,6 +121,18 @@ test('keys, random and ciphers', async () => {
   assert.strictEqual(open(tag), 'gcm!');
   assert.throws(() => open(Buffer.alloc(16)), /unable to authenticate/);
 });
+test('compression streams', async () => {
+  const through = async (data, stream) => new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(stream)).arrayBuffer());
+  for (const format of ['gzip', 'deflate', 'deflate-raw']) {
+    const packed = await through('hello '.repeat(1000), new CompressionStream(format));
+    assert.ok(packed.length < 200);
+    assert.strictEqual(Buffer.from(await through(packed, new DecompressionStream(format))).toString(), 'hello '.repeat(1000));
+  }
+  assert.strictEqual(zlib.gunzipSync(await through('x', new CompressionStream('gzip'))).toString(), 'x');
+  await assert.rejects(through('not packed', new DecompressionStream('gzip')), TypeError);
+  assert.throws(() => new CompressionStream('zip'), TypeError);
+});
+
 test('zlib', async () => {
   const data = Buffer.from('hello zlib '.repeat(5000));
   for (const [c, d] of [['gzip', 'gunzip'], ['deflate', 'inflate'], ['deflateRaw', 'inflateRaw'], ['gzip', 'unzip'], ['deflate', 'unzip']]) {

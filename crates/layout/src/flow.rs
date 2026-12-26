@@ -4,7 +4,7 @@
 use crate::boxes::*;
 use crate::columns::columns_of;
 use crate::convert;
-use nw_dom::style::{ComputedStyle, FontStyleGroup};
+use nw_dom::style::{BoxStyle, ComputedStyle, FontStyleGroup};
 use nw_dom::values::*;
 use nw_gfx::{FontContext, FontSet, Rect};
 use rustc_hash::FxHashMap;
@@ -97,6 +97,12 @@ fn definite(a: AvailableSpace) -> Option<f32> {
         AvailableSpace::Definite(v) => Some(v),
         _ => None,
     }
+}
+
+/// A picture or form control with a width in percent can shrink to nothing for the smallest size
+/// of its container.
+fn shrinks_away(l: &BoxStyle) -> bool {
+    [&l.width, &l.max_width].into_iter().any(|v| v.length().is_some_and(|v| v.has_percent()))
 }
 
 fn clamp(v: f32, min: f32, max: f32) -> f32 {
@@ -230,12 +236,11 @@ impl Layouter<'_> {
             (w, w)
         } else if let Kind::Replaced(_) = self.t[id].kind {
             let w = self.replaced_size(id, None, None, None).0;
-            // Percentages let replaced content shrink away.
-            let soft = matches!(&l.width, Size::Length(_)) || matches!(&l.max_width, Size::Length(p) if p.has_percent());
-            (if soft { 0.0 } else { w }, w)
+            (if shrinks_away(l) { 0.0 } else { w }, w)
         } else {
             let mm = self.min_max(id);
             match (&l.width, &l.height, convert::ratio(&self.t[id])) {
+                _ if matches!(self.t[id].kind, Kind::Control(_)) && shrinks_away(l) => (0.0, mm.1),
                 (Size::MinContent, ..) => (mm.0, mm.0),
                 (Size::MaxContent, ..) => (mm.1, mm.1),
                 (Size::Auto, Size::Length(LengthPercentage::Px(h)), Some(r)) => (h * r, h * r),
@@ -400,9 +405,18 @@ impl Layouter<'_> {
         out
     }
 
-    fn compute_uncached(&mut self, id: BoxId, i: LayoutInput, bfc: Option<(&mut Bfc, f32, f32)>) -> LayoutOutput {
+    fn compute_uncached(&mut self, id: BoxId, mut i: LayoutInput, bfc: Option<(&mut Bfc, f32, f32)>) -> LayoutOutput {
         let perform = i.run_mode == RunMode::PerformLayout;
         let saved = self.content_offset;
+        if let (Kind::Flex | Kind::Grid, None, AvailableSpace::Definite(a), SizingMode::InherentSize) =
+            (&self.t[id].kind, i.known_dimensions.width, i.available_space.width, i.sizing_mode)
+        {
+            // Taffy would take the width of the content even if there is less room.
+            i.known_dimensions.width = Some(self.used_width(id, i.parent_size.width.unwrap_or(a), i.parent_size.height, a, false));
+        }
+        if matches!(self.t[id].kind, Kind::Flex | Kind::Grid) {
+            self.limit_items(id);
+        }
         let mut out = match self.t[id].kind {
             Kind::Flex => taffy::compute_flexbox_layout(self, taffy::NodeId::from(id.ix()), i),
             Kind::Grid => taffy::compute_grid_layout(self, taffy::NodeId::from(id.ix()), i),
@@ -455,6 +469,11 @@ impl Layouter<'_> {
         let kind = self.t[id].kind.clone();
 
         if let Kind::Replaced(_) = kind {
+            // Grids do not know yet what widths in percent refer to.
+            let open = cb_w.is_none() || self.t[self.t[id].parent].kind == Kind::Grid;
+            if shrinks_away(l) && open && !perform && i.known_dimensions.width.is_none() && i.available_space.width == AvailableSpace::MinContent {
+                return LayoutOutput::from_outer_size(taffy::Size { width: pbw, height: i.known_dimensions.height.unwrap_or(0.0) });
+            }
             let (mut w, mut h) = self.replaced_size(id, cb_w, cb_h, definite(i.available_space.width));
             let r = convert::ratio(&self.t[id]);
             match (i.known_dimensions.width, i.known_dimensions.height) {
@@ -866,13 +885,14 @@ impl Layouter<'_> {
         let (_, w) = self.min_max(m);
         let out = self.sized(m, w, None, (w, None), true);
         let base = self.t[id].d.baseline.unwrap_or_else(|| self.t[id].d.border.top + self.t[id].d.padding.top + out.baselines.first.unwrap_or(0.0));
-        let gap = match self.t[self.t[m].children[0]].kind {
+        // `content: ""` leaves an empty marker.
+        let gap = match self.t[m].children.first().map(|&c| &self.t[c].kind) {
             // As Chrome: the bullet keeps a fixed distance to the text.
-            Kind::Bullet(_) => {
+            Some(Kind::Bullet(_)) => {
                 let a = self.font(&style).metrics.ascent.round();
                 ((a * 2.0 / 3.0).floor() + 7.0 - w).max(4.0)
             }
-            Kind::Replaced(_) => 7.0,
+            Some(Kind::Replaced(_)) => 7.0,
             _ => 0.0,
         };
         let li = &self.t[id].d;
@@ -1099,6 +1119,29 @@ fn constrain(w: f32, h: f32, ratio: Option<f32>, (min_w, max_w): (f32, f32), (mi
 type TStyle = taffy::Style<Rc<str>>;
 
 impl Layouter<'_> {
+    /// Taffy knows no `min-width: max-content` and the like, so items get these as lengths.
+    fn limit_items(&mut self, id: BoxId) {
+        let keyword = |v: &Size| matches!(v, Size::MinContent | Size::MaxContent);
+        for c in self.t[id].children.clone() {
+            let s = self.t[c].style.clone();
+            let l = &s.layout;
+            if !keyword(&l.min_width) && !keyword(&l.max_width) {
+                continue;
+            }
+            let (min, max) = self.min_max(c);
+            let (border, padding) = self.frame(c, 0.0);
+            let less = if l.box_sizing == BoxSizing::ContentBox { border.w() + padding.w() } else { 0.0 };
+            let mut style = self.style(taffy::NodeId::from(c.ix())).clone();
+            for (from, to) in [(&l.min_width, &mut style.min_size.width), (&l.max_width, &mut style.max_size.width)] {
+                match from {
+                    Size::MinContent => *to = taffy::style::LengthPercentageAuto::length(min - less),
+                    Size::MaxContent => *to = taffy::style::LengthPercentageAuto::length(max - less),
+                    _ => {}
+                }
+            }
+            self.t[c].taffy = Box::new(style).into();
+        }
+    }
     fn style(&self, n: taffy::NodeId) -> &TStyle {
         let b = &self.t[BoxId(u64::from(n) as u32)];
         b.taffy.get_or_init(|| {
@@ -1200,5 +1243,8 @@ impl taffy::LayoutGridContainer for Layouter<'_> {
     }
     fn get_grid_child_style(&self, n: taffy::NodeId) -> &TStyle {
         self.style(n)
+    }
+    fn set_detailed_grid_info(&mut self, n: taffy::NodeId, info: taffy::DetailedGridInfo<Self::CustomIdent>) {
+        self.t[bid(n)].d.tracks = Some(Rc::new([&info.columns, &info.rows].map(|a| a.positions.iter().map(|l| (l.end - l.start).abs()).collect())));
     }
 }
