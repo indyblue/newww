@@ -149,11 +149,16 @@ impl Context {
 
     /// Runs `f` with the realm of the function being called.
     #[inline]
-    fn in_realm<R>(&mut self, realm: &Rc<Realm>, f: impl FnOnce(&mut Context) -> R) -> R {
+    fn in_realm<R>(&mut self, realm: &Rc<Realm>, f: impl FnOnce(&mut Context) -> JsResult<R>) -> JsResult<R> {
         if Rc::ptr_eq(&self.realm, realm) {
             return f(self);
         }
+        self.check_realm(realm)?;
         self.with_realm(realm, f)
+    }
+    /// Functions can outlive the context they are from, for example those of a page in a frame.
+    fn check_realm(&mut self, realm: &Realm) -> JsResult<()> {
+        if realm.is_closed() { Err(self.type_error("This function is from a window or context that is gone")) } else { Ok(()) }
     }
 
     /// Runs `f` with at least `need` fresh registers.
@@ -211,6 +216,10 @@ impl Context {
     #[inline(never)]
     fn enter_other(&mut self, o: &Object, c: &Closure, regs: &mut [Value], argc: usize) -> End {
         if !Rc::ptr_eq(&self.realm, &c.realm) {
+            if let Err(e) = self.check_realm(&c.realm) {
+                regs[..ARGS + argc].iter_mut().for_each(Value::release);
+                return self.throw(e);
+            }
             return self.with_realm(&c.realm, |ctx| ctx.enter_other(o, c, regs, argc));
         }
         let short = regs.len() < c.code.frame_size as usize;

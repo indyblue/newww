@@ -212,6 +212,10 @@ impl Realm {
         drop(self.global.take());
         drop(self.host.take());
     }
+    /// Whether the context it is of was dropped.
+    pub fn is_closed(&self) -> bool {
+        self.global.borrow().is_none()
+    }
     /// Makes `o`, which may have behaviour of its own, the global object. It gets the properties
     /// of the old one.
     pub fn set_global(&self, o: Object) {
