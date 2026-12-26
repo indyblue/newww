@@ -163,6 +163,7 @@ pub enum I {
     Float64Array,
     BigInt64Array,
     BigUint64Array,
+    Intl,
     IntlNumberFormatP,
     IntlDateTimeFormatP,
     IntlCollatorP,
@@ -195,7 +196,16 @@ pub struct Realm {
 }
 type Data = Rc<RefCell<HashMap<TypeId, Rc<dyn Any>>>>;
 
+thread_local! {
+    /// Of all contexts, for globals that are made when first read.
+    static REALMS: RefCell<Vec<std::rc::Weak<Realm>>> = const { RefCell::new(Vec::new()) };
+}
+
 impl Realm {
+    /// The realm that `o` is the global object of.
+    pub(crate) fn with_global(o: &Object) -> Option<Rc<Realm>> {
+        REALMS.with_borrow(|l| l.iter().filter_map(|r| r.upgrade()).find(|r| r.global.borrow().as_ref() == Some(o)))
+    }
     /// Modules and embedder data are left out. If they refer to objects, those count as in use.
     pub(crate) fn trace(&self, t: &mut Tracer) {
         self.intrinsics.borrow().iter().chain([&*self.global.borrow()]).flatten().for_each(|o| t.object(o));
@@ -236,7 +246,7 @@ impl Realm {
         }
     }
     pub fn try_intr(&self, i: I) -> Option<Object> {
-        self.intrinsics.borrow()[i as usize].clone()
+        self.intrinsics.borrow().get(i as usize)?.clone()
     }
     pub fn set_intr(&self, i: I, o: &Object) {
         self.intrinsics.borrow_mut()[i as usize] = Some(o.clone());
@@ -405,6 +415,10 @@ impl Context {
     fn init_realm(&mut self) {
         self.realms.retain(|r| r.strong_count() > 0);
         self.realms.push(Rc::downgrade(&self.realm));
+        REALMS.with_borrow_mut(|l| {
+            l.retain(|r| r.strong_count() > 0);
+            l.push(Rc::downgrade(&self.realm));
+        });
         let object_p = Object::new(Kind::Ordinary, None);
         self.realm.set_intr(I::ObjectP, &object_p);
         let global = Object::new(Kind::Ordinary, Some(object_p));

@@ -185,11 +185,7 @@ Object.defineProperty(self, 'exitCode', {
     p.setExitCode(Number(v ?? 0));
   },
 });
-const lazy = (name, make) => Object.defineProperty(self, name, {
-  enumerable: true, configurable: true,
-  get() { const value = make(); Object.defineProperty(self, name, { value, writable: true, enumerable: true, configurable: true }); return value; },
-  set(value) { Object.defineProperty(self, name, { value, writable: true, enumerable: true, configurable: true }); },
-});
+const lazy = (name, make) => require('internal/lazy')(self, name, make);
 lazy('stdout', () => { const s = require('internal/stdio').output(1); p.setStdio(1, s); return s; });
 lazy('stderr', () => { const s = require('internal/stdio').output(2); p.setStdio(2, s); return s; });
 lazy('stdin', () => require('internal/stdio').input());

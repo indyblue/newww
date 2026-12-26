@@ -1,11 +1,12 @@
 // The `newww` module of the main process (also available as `electron`).
 'use strict';
 
+// First, because it starts the UI thread, which connects to the display while the rest here loads.
+const ui = native('ui');
 const EventEmitter = require('events');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
-const ui = native('ui');
 const { protocol, net, load, preloads } = require('newww/net');
 process._become('browser');
 
@@ -454,8 +455,8 @@ class WebContents extends EventEmitter {
       case 'loaded': {
         this.#url = args[0];
         const loads = this.#loads.splice(0);
-        this.emit('did-frame-navigate', {}, args[0], args[1], require('http').STATUS_CODES[args[1]] ?? '', true, this.id, 1);
-        this.emit('did-navigate', {}, args[0], args[1], require('http').STATUS_CODES[args[1]] ?? '');
+        this.emit('did-frame-navigate', {}, args[0], args[1], require('internal/status_codes')[args[1]] ?? '', true, this.id, 1);
+        this.emit('did-navigate', {}, args[0], args[1], require('internal/status_codes')[args[1]] ?? '');
         this.emit('dom-ready', {});
         this.emit('did-frame-finish-load', {}, true, this.id, 1);
         this.emit('did-finish-load', {});
@@ -1460,4 +1461,7 @@ for (const [file, names] of Object.entries({
   views: ['View', 'WebContentsView', 'BrowserView'],
   stubs: ['crashReporter', 'autoUpdater', 'systemPreferences', 'desktopCapturer', 'netLog', 'contentTracing'],
 })) for (const name of names) Object.defineProperty(module.exports, name, { get: () => require('newww/' + file)[name], enumerable: true });
-require('newww/remote').serve(ipcMain, module.exports);
+ipcMain.once('newww:remote', (...message) => {
+  require('newww/remote').serve(ipcMain, module.exports);
+  ipcMain.emit('newww:remote', ...message);
+});

@@ -45,12 +45,21 @@ opt-level = 1
 strip = true
 debug = false
 panic = "unwind"
-# One unit per crate: 17% less to compile than with 16, and faster and smaller code.
+# Few units: with 16 a clean build compiles a quarter more, and the code gets slower and larger. Our own
+# crates have two, so that rebuilding after an edit is as fast as with 16.
+codegen-units = 2
+[profile.release.package."*"]
 codegen-units = 1
 
+[profile.release.package]
+# Drawing gets 2% slower in two units.
+nw-gfx.codegen-units = 1
+# Much code that waits for others most of the time: small instead of fast.
+nw-inspect.opt-level = "s"
+nw-web.opt-level = "s"
+newww.opt-level = "s"
 # Window system bindings: large, mostly generated, and hardly ever running. Without optimization they
 # take 10% off a clean build.
-[profile.release.package]
 rustix.opt-level = 0
 tree_magic_mini.opt-level = 0
 wayland-client.opt-level = 0
