@@ -22,6 +22,7 @@ const PARTS: &[(&str, &str, &str)] = &[
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
+    ("platform", include_str!("js/platform.js"), "ViewTransition PermissionStatus"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
     ("svg", include_str!("js/svg.js"), "SVGLength SVGTransform SVGTransformList"),
     ("worker", include_str!("js/worker.js"), "Worker"),
@@ -277,4 +278,5 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     globals(ctx, &[]);
     members(ctx, &s.proto("Document"), "xpath", "createExpression createNSResolver evaluate", "");
     members(ctx, &s.proto("Document"), "animate", "getAnimations", "timeline");
+    members(ctx, &s.proto("Document"), "platform", "startViewTransition", "");
 }

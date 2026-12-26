@@ -52,8 +52,10 @@ pub const NATIVE: Methods = &[
     ("running", 1, |ctx, _, args| {
         let h = this_element(ctx, args.at(0))?;
         h.s.update_layout();
+        let now = nw_node::events::now(ctx) / 1000.0;
+        let late = now - h.s.styles.borrow().animations().now();
         let list = h.s.styles.borrow().animations().running_on(h.id);
-        let list = list.into_iter().map(|(transition, name, left)| ctx.new_array(vec![transition.into(), js_str(&name), left.into()]).into()).collect();
+        let list = list.into_iter().map(|(t, n, left)| (t, n, left - late)).filter(|a| a.2 > 0.0).map(|(transition, name, left)| ctx.new_array(vec![transition.into(), js_str(&name), left.into()]).into()).collect();
         Ok(ctx.new_array(list).into())
     }),
     // Calls `tick` before the next frame.

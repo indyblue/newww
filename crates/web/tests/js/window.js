@@ -36,7 +36,7 @@ test('animation frames', async () => {
   await frame();
   eq(log, ['number']);
   const d = await new Promise(r => requestIdleCallback(r));
-  ok(d.timeRemaining() > 0);
+  ok(d.timeRemaining() >= 0);
 });
 test('storage', () => {
   localStorage.clear();

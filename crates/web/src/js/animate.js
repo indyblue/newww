@@ -193,6 +193,8 @@ class Animation extends EventTarget {
   _attach() {
     const e = this.#effect;
     if (!e?.target || this.currentTime === null) return;
+    // View transitions show no pseudo-elements here, so these only take their time.
+    if (e.pseudoElement?.startsWith('::view-transition')) return this.#refresh();
     native.setEffect(e.target, e.pseudoElement, this.#id, e._css(), String(e.getTiming().easing));
     if (!onElement.has(e.target)) onElement.set(e.target, new Set());
     onElement.get(e.target).add(this);
@@ -201,7 +203,7 @@ class Animation extends EventTarget {
   _detach() {
     active.delete(this);
     const e = this.#effect;
-    if (!e?.target) return;
+    if (!e?.target || !onElement.get(e.target)?.has(this)) return;
     native.removeEffect(e.target, e.pseudoElement, this.#id);
     onElement.get(e.target)?.delete(this);
   }
@@ -216,7 +218,7 @@ class Animation extends EventTarget {
     const over = !this.#paused && this.#over(t);
     if (over) this.#hold = this.#rate > 0 ? Math.max(t, this.#end) === Infinity ? t : this.#end : 0;
     const phase = e?._phase(over ? this.#hold : t);
-    if (e?.target) native.setProgress(e.target, e.pseudoElement, this.#id, phase ? phase.progress : null);
+    if (onElement.get(e?.target)?.has(this)) native.setProgress(e.target, e.pseudoElement, this.#id, phase ? phase.progress : null);
     if (this.#paused || over) active.delete(this);
     if (over && !this.#done) {
       this.#done = true;
