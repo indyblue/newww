@@ -400,6 +400,8 @@ const n = new Notification('Hi', { body: 'there', tag: 't', data: 5 }); for (con
     *shell.files.borrow_mut() = Some(vec![path]);
     page.eval("f.click()").ok().unwrap();
     assert_eq!(log(&mut page), "cancel,change 1note.txt");
+    let form = "const o = document.createElement('form'); f.name = 'up'; f.before(o); o.append(f); new FormData(o).get('up').name";
+    assert_eq!(string(&mut page, form), "note.txt");
     page.eval("f.value = ''").ok().unwrap();
     assert_eq!(string(&mut page, "f.files.length"), "0");
 }
