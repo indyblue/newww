@@ -205,7 +205,7 @@ impl Shared {
         }
         drop(doc);
         if let Some(t) = target {
-            self.scroll_to_node(t, crate::view::Align::Start);
+            self.scroll_to_node(t, crate::view::Align::Start, None);
         }
     }
 

@@ -26,6 +26,7 @@ mod range;
 mod reflect;
 mod rich;
 mod script;
+mod scroll;
 mod shadow;
 mod shared;
 mod storage;

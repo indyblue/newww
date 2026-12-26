@@ -8,6 +8,7 @@ use nw_js::{Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Payload of every node wrapper.
 pub struct NodeHost {
@@ -117,10 +118,12 @@ pub struct Shared {
     pub loading: crate::loader::State,
     pub view: crate::view::State,
     pub input: crate::input::State,
+    pub scroll: crate::scroll::State,
     pub history: RefCell<crate::editing::History>,
     pub observers: crate::observe::State,
     pub selection: crate::range::State,
-    pub local_storage: Rc<crate::storage::Store>,
+    pub local_storage: Arc<crate::storage::Store>,
+    pub session_storage: Arc<crate::storage::Store>,
     pub cookies: RefCell<Vec<String>>,
     /// Element named by the URL fragment.
     pub target: Cell<Option<NodeId>>,
@@ -137,7 +140,8 @@ pub struct Setup {
     pub resources: Rc<crate::layout::Resources>,
     pub url: crate::url::Url,
     pub view: crate::view::State,
-    pub local_storage: Rc<crate::storage::Store>,
+    pub local_storage: Arc<crate::storage::Store>,
+    pub session_storage: Arc<crate::storage::Store>,
 }
 
 impl Shared {
@@ -159,10 +163,12 @@ impl Shared {
             loading: Default::default(),
             view: setup.view,
             input: Default::default(),
+            scroll: Default::default(),
             history: Default::default(),
             observers: Default::default(),
             selection: Default::default(),
             local_storage: setup.local_storage,
+            session_storage: setup.session_storage,
             cookies: RefCell::default(),
             target: Cell::default(),
             dialogs: RefCell::default(),

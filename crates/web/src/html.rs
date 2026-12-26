@@ -140,7 +140,7 @@ fn focus(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         let visible = h.s.focus_is_visible(id);
         h.s.set_focus(ctx, Some(id), visible);
         if !prevent_scroll {
-            h.s.scroll_to_node(id, crate::view::Align::Nearest);
+            h.s.scroll_to_node(id, crate::view::Align::Nearest, None);
         }
     }
     Ok(U)

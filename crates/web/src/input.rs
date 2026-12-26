@@ -231,7 +231,7 @@ impl Shared {
                 self.doc_mut().set_selection(id, 0, u32::MAX, SelectionDirection::None);
                 self.selection_changed(ctx, Some(id));
             }
-            self.scroll_to_node(id, crate::view::Align::Nearest);
+            self.scroll_to_node(id, crate::view::Align::Nearest, None);
         }
     }
 }

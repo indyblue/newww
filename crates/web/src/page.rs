@@ -15,10 +15,12 @@ use nw_layout::{PaintOptions, TextRange};
 use nw_js::{Context, JsResult, Value};
 use nw_node::event_loop::{self, enter};
 use nw_node::events::{EventInit, fire};
+use rustc_hash::FxHashMap;
 pub use nw_node::web_api::ConsoleLevel;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Services pages need an immediate answer from.
@@ -120,6 +122,8 @@ pub struct Embedder {
     frame: Cell<bool>,
     pub user_agent: String,
     pub session: Session,
+    /// `sessionStorage` by origin.
+    session_storage: RefCell<FxHashMap<String, Arc<Store>>>,
     /// A document that arrived from the network.
     landed: RefCell<Option<Landing>>,
 }
@@ -138,6 +142,7 @@ impl Embedder {
             frame: Cell::new(true),
             user_agent: options.user_agent.clone(),
             session: Session::default(),
+            session_storage: RefCell::default(),
             landed: RefCell::default(),
         }
     }
@@ -225,12 +230,20 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
     let resources = Rc::new(Resources::new(hooks.clone(), options.fonts.clone(), event_loop::EventLoop::of(&mut ctx)));
     let layout: Box<dyn Layout> =
         if options.headless { Box::new(NoLayout) } else { Box::new(PageLayout::new(options.fonts.clone(), resources.clone())) };
+    let origin = url.origin();
+    // Remote pages do not see what the app stores.
+    let storage = options.storage.as_ref().map(|p| match origin.split_once("://") {
+        Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
+        None => p.clone(),
+    });
+    let session_storage = hooks.session_storage.borrow_mut().entry(origin).or_default().clone();
     let setup = Setup {
         hooks: hooks.clone(),
         resources,
         url,
         view: crate::view::State::new(layout, media),
-        local_storage: Store::open(&mut ctx, options.storage.clone()),
+        local_storage: Store::open(&mut ctx, storage),
+        session_storage,
     };
     let s = Shared::new(Document::new(), setup);
     let _ = s.resources.page.set(Rc::downgrade(&s));

@@ -46,6 +46,7 @@ test('moving an image does not load it again', async () => {
   const img = new Image();
   img.onload = () => { if (n++ < 5) (n % 2 ? root.firstChild : root.lastChild).append(img); };
   img.src = pic(3);
+  while (!n) await frame();
   for (let i = 0; i < 5; i++) await frame();
   eq([n, img.offsetWidth], [1, 3]);
 });

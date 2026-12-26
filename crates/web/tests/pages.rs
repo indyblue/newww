@@ -94,6 +94,7 @@ fn perform(page: &mut Page, args: &[Value]) {
             page.composition(Composition::End, &text(2));
         }
         "resize" => page.resize(number(1) as f32, number(2) as f32, 1.0),
+        "wheel" => page.wheel(number(1), number(2), number(3), number(4), Modifiers::default()),
         _ => {
             let target = page.node(&args[1]).unwrap_or_else(|| panic!("{kind}: not a node: {:?}", args[1]));
             let mut mouse = |kind| page.mouse_at(target, kind, MouseButton::Left, Modifiers::default());
@@ -183,7 +184,7 @@ fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: !file.ends_with("layout.js") && !file.ends_with("images.js"),
+        headless: !["layout.js", "images.js", "scroll.js"].iter().any(|f| file.ends_with(f)),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -719,4 +720,27 @@ fn big_list() {
             p.key(&k, false);
         });
     }
+}
+
+#[test]
+fn windows_of_one_app() {
+    let dir = std::env::temp_dir().join(format!("nw-web-{}", std::process::id()));
+    let open = |url: &str| {
+        let mut page = Page::new(Options { shell: Rc::new(TestShell::default()), storage: Some(dir.join("localStorage.json")), headless: true, ..Default::default() });
+        page.load_html("<script>log = []; onstorage = e => log.push(e.key, e.oldValue, e.newValue, e.storageArea === localStorage); c = new BroadcastChannel('c'); c.onmessage = e => log.push(e.data.n);</script>", url);
+        page
+    };
+    let (mut a, mut b, mut other) = (open("file:///a.html"), open("file:///b.html"), open("https://a.test/"));
+    string(&mut a, "localStorage.k = 1, localStorage.k = 1, localStorage.setItem('k', 2), c.postMessage({ n: 7 }), sessionStorage.s = 1");
+    for p in [&mut a, &mut b, &mut other] {
+        settle(p);
+    }
+    assert_eq!(string(&mut a, "log.join()"), "");
+    assert_eq!(string(&mut b, "log + '|' + localStorage.k + '|' + sessionStorage.length"), "k,,1,true,k,1,2,true,7|2|0");
+    assert_eq!(string(&mut other, "log + '|' + localStorage.length"), "|0");
+    a.load_html("<p>", "file:///c.html");
+    assert_eq!(string(&mut a, "sessionStorage.s + localStorage.k"), "12");
+    string(&mut b, "c.close(), c.name + (() => { try { c.postMessage(1) } catch (e) { return e.name } })()");
+    drop((a, b, other));
+    let _ = std::fs::remove_dir_all(dir);
 }

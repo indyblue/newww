@@ -5,6 +5,7 @@ use crate::bind::*;
 use crate::input::Key;
 use crate::shared::*;
 use nw_dom::media::MediaQueryList;
+use nw_dom::values::{Overflow, OverscrollBehavior};
 use nw_dom::{Document, MediaContext, NodeId, PseudoElement, StyleEngine};
 use nw_gfx::{DisplayList, Rect};
 use nw_layout::PaintOptions;
@@ -294,37 +295,50 @@ impl Shared {
             return false;
         }
         self.doc_mut().set_scroll(id, new.0, new.1);
+        self.scrolled(id);
+        true
+    }
+    /// Notes that events are due in the next frame.
+    pub fn scrolled(&self, id: NodeId) {
         let mut list = self.view.scrolled.borrow_mut();
         if !list.contains(&id) {
             list.push(id);
         }
         drop(list);
         self.hooks.request_frame();
-        true
     }
     pub fn page_scroll(&self) -> (f32, f32) {
         self.with_layout(|l, doc| doc.document_element().map_or((0.0, 0.0), |r| l.scroll_offset(doc, r)))
     }
-    pub fn scroll_page(&self, x: f32, y: f32) {
-        let root = self.doc().document_element();
-        if let Some(r) = root {
-            self.scroll_node(r, x, y);
-        }
-    }
 
     /// Scrolls the innermost box around `id` that can still move in that direction.
-    pub fn scroll_chain(&self, id: NodeId, dx: f32, dy: f32) -> bool {
+    pub fn scroll_chain(self: &Rc<Self>, id: NodeId, dx: f32, dy: f32) -> bool {
         let found = self.with_layout(|l, doc| {
             let room = |at: f32, max: f32, d: f32| d > 0.0 && at < max - 0.5 || d < 0.0 && at > 0.5;
-            doc.ancestors_or_self(id).filter(|&n| doc.node(n).is_element()).find_map(|n| {
+            let styles = self.styles.borrow();
+            for n in doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()) {
                 let (range, at) = (l.scroll_range(doc, n), l.scroll_offset(doc, n));
                 let (x, y) = (room(at.0, range.0, dx), room(at.1, range.1, dy));
-                (x || y).then_some((n, at.0 + if x { dx } else { 0.0 }, at.1 + if y { dy } else { 0.0 }))
-            })
+                if x || y {
+                    return Some((n, at.0 + if x { dx } else { 0.0 }, at.1 + if y { dy } else { 0.0 }));
+                }
+                let stop = |s: &nw_dom::ComputedStyle| {
+                    let kept = if dy == 0.0 { s.misc.overscroll_x } else { s.misc.overscroll_y };
+                    s.layout.overflow_y != Overflow::Visible && kept != OverscrollBehavior::Auto
+                };
+                if styles.style_of(n).is_some_and(|s| stop(s)) {
+                    return None;
+                }
+            }
+            None
         });
-        found.is_some_and(|(n, x, y)| self.scroll_node(n, x, y))
+        let Some((n, x, y)) = found else { return false };
+        self.stop_glide(n);
+        let moved = self.scroll_node(n, x, y);
+        self.snap_soon(n);
+        moved
     }
-    pub fn scroll_key(&self, focused: Option<NodeId>, k: &Key) -> bool {
+    pub fn scroll_key(self: &Rc<Self>, focused: Option<NodeId>, k: &Key) -> bool {
         let page = self.view.media.get().height * 0.875;
         let (dx, dy) = match k.key.as_str() {
             "ArrowUp" => (0.0, -40.0),
@@ -344,7 +358,7 @@ impl Shared {
     }
 
     /// `scrollIntoView`
-    pub fn scroll_to_node(&self, id: NodeId, block: Align) {
+    pub fn scroll_to_node(&self, id: NodeId, block: Align, smooth: Option<bool>) {
         let align = match block {
             Align::Start => Some(0.0),
             Align::Center => Some(0.5),
@@ -353,7 +367,7 @@ impl Shared {
         };
         let steps = self.with_layout(|l, doc| l.reveal(doc, id, l.bounding_rect(doc, id), align));
         for (n, x, y) in steps {
-            self.scroll_node(n, x, y);
+            self.scroll_to(n, x, y, smooth);
         }
     }
 
@@ -408,6 +422,7 @@ impl Shared {
         if self.view.resized.take() {
             fire(ctx, &g, "UIEvent", "resize", EventInit::default(), &[("view", (&g).into())]);
         }
+        self.glide(now);
         let scrolled = self.view.scrolled.take();
         for id in scrolled {
             if self.doc().get(id).is_none() {
@@ -416,6 +431,9 @@ impl Shared {
             let root = self.doc().document_element() == Some(id);
             let target = if root { self.document() } else { self.wrap(id) };
             fire(ctx, &target, "Event", "scroll", EventInit { bubbles: root, ..Default::default() }, &[]);
+            if self.is_gliding(id) {
+                continue;
+            }
             fire(ctx, &target, "Event", "scrollend", EventInit { bubbles: root, ..Default::default() }, &[]);
         }
         self.media_changed(ctx);
@@ -668,13 +686,32 @@ fn element_scroll(ctx: &mut Context, this: &Value, args: &[Value], relative: boo
     let h = this_element(ctx, this)?;
     let now = h.s.with_layout(|l, doc| l.scroll_offset(doc, h.id));
     let to = scroll_args(ctx, args, now, relative)?;
-    h.s.scroll_node(h.id, to.0, to.1);
+    let smooth = behavior(ctx, args.at(0))?;
+    h.s.scroll_to(h.id, to.0, to.1, smooth);
     Ok(U)
+}
+/// `behavior` in scroll options: smooth, or not, or as the style says.
+fn behavior(ctx: &mut Context, options: &Value) -> nw_js::JsResult<Option<bool>> {
+    if !matches!(options, Value::Object(_)) {
+        return Ok(None);
+    }
+    Ok(match opt(ctx, options, "behavior")? {
+        Value::Undefined => None,
+        v => match string(ctx, &v)?.as_str() {
+            "smooth" => Some(true),
+            "instant" => Some(false),
+            _ => None,
+        },
+    })
 }
 fn window_scroll(ctx: &mut Context, args: &[Value], relative: bool) -> R {
     let s = shared(ctx);
     let to = scroll_args(ctx, args, s.page_scroll(), relative)?;
-    s.scroll_page(to.0, to.1);
+    let smooth = behavior(ctx, args.at(0))?;
+    let root = s.doc().document_element();
+    if let Some(r) = root {
+        s.scroll_to(r, to.0, to.1, smooth);
+    }
     Ok(U)
 }
 fn scroll_into_view(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
@@ -692,7 +729,8 @@ fn scroll_into_view(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         v if v.is_undefined() || v.truthy() => Align::Start,
         _ => Align::End,
     };
-    h.s.scroll_to_node(h.id, align);
+    let smooth = behavior(ctx, args.at(0))?;
+    h.s.scroll_to_node(h.id, align, smooth);
     Ok(U)
 }
 fn scroll_into_view_if_needed(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
@@ -700,7 +738,7 @@ fn scroll_into_view_if_needed(ctx: &mut Context, this: &Value, args: &[Value]) -
     let hidden = !h.s.with_layout(|l, doc| l.reveal(doc, h.id, l.bounding_rect(doc, h.id), None)).is_empty();
     if hidden {
         let center = args.at(0).is_undefined() || args.at(0).truthy();
-        h.s.scroll_to_node(h.id, if center { Align::Center } else { Align::Nearest });
+        h.s.scroll_to_node(h.id, if center { Align::Center } else { Align::Nearest }, None);
     }
     Ok(U)
 }
@@ -810,13 +848,13 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("scrollTop", scroll_top, |ctx, this, args| {
                 let (h, v) = (this_element(ctx, this)?, num(ctx, args.at(0))?);
                 let now = h.s.with_layout(|l, doc| l.scroll_offset(doc, h.id));
-                h.s.scroll_node(h.id, now.0, v as f32);
+                h.s.scroll_to(h.id, now.0, v as f32, None);
                 Ok(U)
             }),
             ("scrollLeft", scroll_left, |ctx, this, args| {
                 let (h, v) = (this_element(ctx, this)?, num(ctx, args.at(0))?);
                 let now = h.s.with_layout(|l, doc| l.scroll_offset(doc, h.id));
-                h.s.scroll_node(h.id, v as f32, now.1);
+                h.s.scroll_to(h.id, v as f32, now.1, None);
                 Ok(U)
             }),
         ],
