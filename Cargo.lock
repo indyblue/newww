@@ -1262,7 +1262,6 @@ dependencies = [
  "softbuffer",
  "winit",
  "x11rb",
- "x11rb",
 ]
 
 [[package]]
