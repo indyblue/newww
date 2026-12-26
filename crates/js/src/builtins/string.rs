@@ -778,15 +778,29 @@ fn iterator(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     Ok(ctx.new_host(StringIter { s, index: Cell::new(0) }, ctx.intr(I::StringIteratorP)).into())
 }
 
+impl StringIter {
+    fn step(&self) -> Option<Value> {
+        let i = self.index.get();
+        if i >= self.s.len() {
+            return None;
+        }
+        let n = self.s.code_point_at(i).1;
+        self.index.set(i + n);
+        Some(self.s.substring(i, i + n).into())
+    }
+}
+
 fn iterator_next(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     let Some(it) = this.as_object().and_then(|o| o.host::<StringIter>()) else {
         return Err(ctx.type_error("next method called on incompatible receiver"));
     };
-    let i = it.index.get();
-    if i >= it.s.len() {
-        return Ok(ctx.iter_result(Value::Undefined, true).into());
-    }
-    let n = it.s.code_point_at(i).1;
-    it.index.set(i + n);
-    Ok(ctx.iter_result(it.s.substring(i, i + n).into(), false).into())
+    let v = it.step();
+    let done = v.is_none();
+    Ok(ctx.iter_result(v.unwrap_or_default(), done).into())
+}
+
+/// Like `collections::fast_step`.
+pub(crate) fn fast_step(iter: &Object, next: &Value) -> Option<Option<Value>> {
+    let it = iter.host::<StringIter>()?;
+    Context::is_native_fn(next, iterator_next).then(|| it.step())
 }
