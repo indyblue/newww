@@ -14,7 +14,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [ ] Lexer and parser, with early errors
 - [ ] Bytecode compiler and interpreter
 - [ ] Closures, classes, destructuring, generators, async, modules, eval
-- [ ] Our own regex engine
+- [ ] Regex: `libregexp` port as its own crate, with interrupt support
 - [ ] Built-ins: Object, Function, Array, String, Number, Math, BigInt, Date, JSON, Symbol, Promise, Map/Set, Weak*, typed arrays, Proxy, Reflect
 - [ ] Rust embedding API
 - [ ] test262 runner: parallel, filter, per-test timeout
@@ -32,11 +32,11 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [ ] `add` command: download npm packages, never run install scripts
 
 ## 3. Renderer
-- [ ] HTML parsing and DOM tree
-- [ ] CSS parsing, selectors, cascade, variables, media queries
-- [ ] Layout: block, inline, flex, grid, positioned, scrolling
+- [ ] HTML parsing (`html5ever`) and our DOM tree
+- [ ] CSS parsing (`cssparser`, `selectors`), our cascade, variables, media queries
+- [ ] Layout: `taffy` for boxes, our inline text flow, positioned, scrolling
 - [ ] Text: font lookup, shaping, wrapping, fallback
-- [ ] Painting: backgrounds, borders, radius, shadows, gradients, images, transforms, opacity
+- [ ] Painting (`tiny-skia`): backgrounds, borders, radius, shadows, gradients, images, transforms, opacity
 - [ ] Headless render to PNG
 - [ ] CSS transitions and animations
 - [ ] SVG basics, canvas 2D
@@ -69,6 +69,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 
 ## Later
 - [ ] TypeScript/JSX via `oxc`, behind an off-by-default feature
+- [ ] SQLite, behind an off-by-default feature
 - [ ] Type checking (`check` command)
 - [ ] macOS and Windows testing
 

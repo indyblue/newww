@@ -16,8 +16,12 @@ Waiting is waste. Match the size of the check to the size of the change.
 
 ## Dependencies
 
-- A crate must be worth its compile time and download size.
-- Never: other JS or regex engines, browser engines (including Servo, Blitz, Stylo), tokio, GPU stacks, GPL code, bundled C/C++ (except `ring`, for TLS).
+- Any crate is fine if it is worth its compile time and download size.
+- Never: other JS engines, browser engines (including Servo, Blitz, Stylo), GPL code.
+- Avoid: tokio, GPU stacks.
+- Required dependencies must not bundle C/C++, except `ring` for TLS. Optional off-by-default features may (e.g. SQLite).
+- Regex is our own port of QuickJS `libregexp`, because matches must be interruptible (`regress` has no way to do that).
+- Keep QuickJS's MIT notice with any code ported from it.
 - No Node, npm or Python, even for tooling. Use Rust or our own engine.
 
 ## Code
