@@ -314,6 +314,95 @@ const tests = {
     assert.strictEqual(await win.js(dark), true);
     nativeTheme.themeSource = 'system';
   },
+  async 'find in page'() {
+    const win = await open('<p>One fish, two FISH<p>red fi<b>sh</b><p>blue');
+    const find = (...args) => new Promise((resolve) => {
+      win.webContents.once('found-in-page', (_e, r) => resolve(r));
+      win.webContents.findInPage(...args);
+    });
+    const first = await find('fish');
+    assert.deepStrictEqual([first.matches, first.activeMatchOrdinal], [3, 1]);
+    assert.strictEqual((await find('fish')).activeMatchOrdinal, 2);
+    assert.strictEqual((await find('fish', { forward: false })).activeMatchOrdinal, 1);
+    assert.strictEqual((await find('FISH', { matchCase: true })).matches, 1);
+    win.webContents.stopFindInPage('keepSelection');
+    assert.strictEqual(await win.js('String(getSelection())'), 'FISH');
+  },
+  async 'history'() {
+    const win = await open('one');
+    const page = win.webContents;
+    const entries = [];
+    page.on('did-navigate-in-page', (_e, url) => entries.push(url.split('#')[1] ?? url));
+    assert.deepStrictEqual([page.canGoBack(), page.canGoForward()], [false, false]);
+    await win.loadFile(write('two.html', '<title>Two</title>two'));
+    await win.js(`history.pushState(null, '', '#there')`);
+    await sleep(30);
+    assert.deepStrictEqual(entries, ['there']);
+    assert.match(page.getURL(), /two\.html#there$/);
+    assert.strictEqual(page.navigationHistory.length(), 3);
+    assert.strictEqual(page.navigationHistory.getActiveIndex(), 2);
+    const loaded = new Promise((resolve) => page.once('did-finish-load', resolve));
+    page.navigationHistory.goToIndex(0);
+    await loaded;
+    assert.strictEqual(await win.js('document.body.textContent'), 'one');
+    await sleep(30);
+    assert.deepStrictEqual([page.canGoBack(), page.canGoForward()], [false, true]);
+    page.clearHistory();
+    await sleep(30);
+    assert.strictEqual(page.navigationHistory.length(), 1);
+  },
+  async 'context menu'() {
+    const win = await open('<a href="https://example.com/a" style="display:block">A <b>link</b></a><input value=text>');
+    const click = (y) => new Promise((resolve) => {
+      win.webContents.once('context-menu', (_e, params) => resolve(params));
+      for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: 20, y, button: 'right' });
+    });
+    const link = await click(15);
+    assert.deepStrictEqual([link.linkURL, link.linkText, link.mediaType, link.isEditable], ['https://example.com/a', 'A link', 'none', false]);
+    const y = await win.js(`document.querySelector('input').getBoundingClientRect().y`);
+    const field = await click(y + 8);
+    assert.deepStrictEqual([field.linkURL, field.isEditable, field.editFlags.canPaste], ['', true, true]);
+  },
+  async 'modal windows'() {
+    const win = await open('<button style="position:fixed;inset:0;width:100%" onclick="window.n = (window.n ?? 0) + 1">');
+    const click = async () => {
+      for (const type of ['mouseDown', 'mouseUp']) win.webContents.sendInputEvent({ type, x: 50, y: 50, button: 'left' });
+      await sleep(30);
+      return win.js('window.n ?? 0');
+    };
+    const child = new BrowserWindow({ parent: win, modal: true });
+    await sleep(30);
+    assert.strictEqual(await click(), 0);
+    win.close();
+    assert.strictEqual(win.isDestroyed(), false);
+    child.destroy();
+    assert.strictEqual(await click(), 1);
+    win.setEnabled(false);
+    assert.strictEqual(await click(), 1);
+    win.setEnabled(true);
+    const other = new BrowserWindow({ parent: win });
+    win.close();
+    assert.strictEqual(other.isDestroyed(), true);
+  },
+  /** What apps for Electron call without checking. */
+  async 'small things from Electron'() {
+    const win = await open('<title>T</title>');
+    const page = win.webContents;
+    assert.match(win.title, /^t$/i);
+    const dot = nativeImage.createFromBitmap(Buffer.from([255, 0, 0, 255, 0, 0, 255, 255]), { width: 2, height: 1 });
+    assert.deepStrictEqual([dot.getSize(), dot.isEmpty()], [{ width: 2, height: 1 }, false]);
+    assert.strictEqual(win.isNormal(), true);
+    assert.strictEqual(page.mainFrame.url, page.getURL());
+    assert.match(page.getUserAgent(), /Electron\//);
+    assert.strictEqual(app.getAppMetrics()[0].pid, process.pid);
+    assert.deepStrictEqual(app.getRecentDocuments(), []);
+    win.setThumbarButtons([]);
+    page.setAudioMuted(true);
+    page.zoomLevel = 1;
+    assert.strictEqual(page.zoomLevel, 1);
+    await page.savePage(path.join(dir, 'saved.html'));
+    assert.match(fs.readFileSync(path.join(dir, 'saved.html'), 'utf8'), /^<!DOCTYPE html><html>.*<title>T/s);
+  },
   async 'storage survives windows'() {
     await (await open('')).js(`localStorage.setItem('a', '1')`);
     await sleep(50);

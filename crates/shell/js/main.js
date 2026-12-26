@@ -1315,7 +1315,7 @@ for (const name of ['showMessageBox', 'showOpenDialog', 'showSaveDialog', 'showE
   dialog[name] = (...args) => require('newww/dialog')[name](...args);
 }
 
-require('newww/compat')({ app, BrowserWindow, WebContents, Menu, NativeImage });
+require('newww/compat')({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeImage });
 
 module.exports = {
   app,

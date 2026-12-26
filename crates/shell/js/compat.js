@@ -4,6 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 
 /** Adds the own properties of `more`, accessors included, that `target` does not have yet. */
@@ -12,9 +13,32 @@ function extend(target, more) {
     if (!(name in target)) Object.defineProperty(target, name, { ...d, enumerable: false });
   }
 }
+/** A PNG file of BGRA pixels. */
+function png(bgra, width, height) {
+  const rows = Buffer.alloc((width * 4 + 1) * height);
+  for (let y = 0, from = 0, to = 0; y < height; y++) {
+    to++; // No filter.
+    for (let x = 0; x < width; x++, from += 4, to += 4) {
+      rows[to] = bgra[from + 2];
+      rows[to + 1] = bgra[from + 1];
+      rows[to + 2] = bgra[from];
+      rows[to + 3] = bgra[from + 3];
+    }
+  }
+  const chunk = (type, data) => {
+    const out = Buffer.concat([Buffer.alloc(4), Buffer.from(type), data, Buffer.alloc(4)]);
+    out.writeUInt32BE(data.length, 0);
+    out.writeUInt32BE(zlib.crc32(out.subarray(4, -4)), out.length - 4);
+    return out;
+  };
+  const header = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 8, 6, 0, 0, 0]);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  return Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), chunk('IHDR', header), chunk('IDAT', zlib.deflateSync(rows)), chunk('IEND', Buffer.alloc(0))]);
+}
 const constant = (names, value) => Object.fromEntries(names.split(' ').map((n) => [n, () => value]));
 
-module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage }) => {
+module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeImage }) => {
   // ---------------------------------------------------------------- app
 
   const recent = [];
@@ -62,6 +86,18 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage }) => {
     },
     set userAgentFallback(value) {
       userAgent = String(value);
+    },
+  });
+
+  // ---------------------------------------------------------------- nativeImage
+
+  extend(nativeImage, {
+    createFromBitmap: (bgra, { width, height }) => nativeImage.createFromBuffer(png(bgra, width, height)),
+    async createThumbnailFromPath(file, { width, height }) {
+      const image = nativeImage.createFromPath(file);
+      const size = image.getSize();
+      if (image.isEmpty()) throw new Error(`Failed to load image from path '${file}'`);
+      return image.resize({ width: Math.round(size.width * Math.min(width / size.width, height / size.height)) });
     },
   });
 

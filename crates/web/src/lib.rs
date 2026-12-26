@@ -43,7 +43,7 @@ pub use desktop::{DragKind, FileRequest, Notification};
 pub use find::Found;
 pub use location::Position as HistoryPosition;
 pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};
-pub use page::{ConsoleLevel, Event, Navigation, Options, Page, SelectOption, Shell};
+pub use page::{ConsoleLevel, Event, MenuTarget, Navigation, Options, Page, SelectOption, Shell};
 
 use shared::Shared;
 use std::rc::Rc;

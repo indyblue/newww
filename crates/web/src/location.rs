@@ -61,7 +61,8 @@ impl Session {
         let mut all = self.entries.borrow_mut();
         let i = self.index.replace(0);
         all.truncate(i + 1);
-        all.drain(..i.min(all.len()));
+        let before = i.min(all.len());
+        all.drain(..before);
     }
     /// A document was loaded, for a new entry or for the one at `entry`.
     pub fn loaded(&self, url: &Url, entry: Option<usize>) {
