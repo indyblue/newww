@@ -473,7 +473,7 @@ fn math_function(name: &str, p: &mut Parser, cx: &Cx) -> Res<Num> {
             Ok(Num { kind, value })
         }
         "clamp" => {
-            let mut bound = |p: &mut Parser, none: f32| -> Res<Option<Num>> {
+            let bound = |p: &mut Parser, none: f32| -> Res<Option<Num>> {
                 if ident(p, "none") {
                     let _ = none;
                     return Ok(None);
@@ -715,6 +715,8 @@ impl Css for LengthPercentage {
     fn parse(p: &mut Parser, cx: &Cx) -> Res<Self> {
         let n = num(p, cx)?;
         match n.kind {
+            // `0%` is not `0px` when the basis is indefinite.
+            Kind::Percent if matches!(n.value, Calc::Linear { percent: 0.0, .. }) => Ok(Self::Percent(0.0)),
             Kind::Length | Kind::Percent => Ok(Self::from_calc(n.value)),
             Kind::Number if n.scalar() == Some(0.0) => Ok(Self::ZERO),
             _ => bad(),
