@@ -236,17 +236,19 @@ impl Layouter<'_> {
             (w, w)
         } else if let Kind::Replaced(_) = self.t[id].kind {
             let w = self.replaced_size(id, None, None, None).0;
-            (if shrinks_away(l) { 0.0 } else { w }, w)
+            (w, w)
         } else {
             let mm = self.min_max(id);
             match (&l.width, &l.height, convert::ratio(&self.t[id])) {
-                _ if matches!(self.t[id].kind, Kind::Control(_)) && shrinks_away(l) => (0.0, mm.1),
                 (Size::MinContent, ..) => (mm.0, mm.0),
                 (Size::MaxContent, ..) => (mm.1, mm.1),
                 (Size::Auto, Size::Length(LengthPercentage::Px(h)), Some(r)) => (h * r, h * r),
                 _ => mm,
             }
         };
+        if matches!(self.t[id].kind, Kind::Replaced(_) | Kind::Control(_)) && shrinks_away(l) {
+            min = 0.0;
+        }
         if let Some(v) = px(&l.max_width) {
             (min, max) = (min.min(v), max.min(v));
         }

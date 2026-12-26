@@ -651,3 +651,15 @@ fn svg_parts_of_other_files() {
     // Pixels are BGR.
     assert_eq!(colors, [0xff0000, 0x00ff00, 0xff0000, 0xff0000, blank, blank, blank, 0x0000ff]);
 }
+
+#[test]
+fn pictures_limited_in_percent_do_not_hold_columns_open() {
+    let img = "<img width=300 height=30 style='max-width:100%;height:auto'>";
+    let p = Page::new(&format!(
+        "<style>.g{{display:grid;grid-template-columns:1fr 1fr;width:200px}} .f{{display:flex;width:200px}}</style>
+        <div class=g><i></i><div id=a>{img}</div></div><div class=g><i></i>{}</div>
+        <div class=f><b style='flex:0 0 100px'></b><div id=c>{img}</div></div><div style='width:max-content'><div id=d>{img}</div></div>",
+        img.replace("<img", "<img id=b"),
+    ));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2, p.rect("d").2], [100.0, 100.0, 100.0, 300.0]);
+}
