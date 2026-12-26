@@ -101,8 +101,9 @@ pub fn queue_mutations(s: &Rc<Shared>, ctx: &mut Context) {
                 let doc = s.doc();
                 let (mut wanted, mut keep_old) = (false, false);
                 for (node, w) in m.targets.borrow().iter() {
-                    let id = node_of(&node.into()).unwrap().id;
-                    if id != target && !(w.subtree && doc.contains(id, target)) {
+                    let h = node.host::<NodeHost>().unwrap();
+                    let id = h.id;
+                    if !Rc::ptr_eq(&h.s, s) || id != target && !(w.subtree && doc.contains(id, target)) {
                         continue;
                     }
                     let (hit, old) = match r {
@@ -163,7 +164,7 @@ fn deliver(ctx: &mut Context, s: &Rc<Shared>) {
     let observers = s.observers.mutation.borrow().clone();
     for o in observers {
         let m = o.host::<Mutations>().expect("only observers are registered");
-        let records = take_records(ctx, s, m);
+        let records = take_records(ctx, m);
         if records.array_len() != Some(0)
             && let Err(e) = ctx.call(&m.callback, &(&o).into(), &[records.into(), (&o).into()])
         {
@@ -171,12 +172,13 @@ fn deliver(ctx: &mut Context, s: &Rc<Shared>) {
         }
     }
 }
-fn take_records(ctx: &mut Context, s: &Rc<Shared>, m: &Mutations) -> Object {
+fn take_records(ctx: &mut Context, m: &Mutations) -> Object {
     let queue = m.queue.take();
     let opt = |o: Option<Object>| o.map_or(Value::Null, Value::Object);
     let list = queue
         .into_iter()
         .map(|r| {
+            let s = &r.target.host::<NodeHost>().unwrap().s.clone();
             let o = ctx.new_object_with_proto(Some(s.proto("MutationRecord")));
             let ids = |v: Vec<Object>| v.iter().map(|o| node_of(&o.into()).unwrap().id).collect();
             let old = r.old.as_deref().map_or(Value::Null, js_str);
@@ -208,7 +210,7 @@ fn this<'a, T: Host>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a T> {
 
 fn observe_mutations(ctx: &mut Context, v: &Value, args: &[Value]) -> R {
     let m: &Mutations = this(ctx, v)?;
-    let id = node_arg(ctx, args, 0)?;
+    any_node_arg(ctx, args, 0)?;
     let o = args.at(1);
     let attributes = opt(ctx, o, "attributes")?;
     let data = opt(ctx, o, "characterData")?;
@@ -233,8 +235,9 @@ fn observe_mutations(ctx: &mut Context, v: &Value, args: &[Value]) -> R {
     if !w.child_list && !w.attributes && !w.character_data {
         return Err(ctx.type_error("The options object must set at least one of 'attributes', 'characterData', or 'childList' to true."));
     }
-    let s = shared(ctx);
-    let node = s.wrap(id);
+    // Scripts take the class from a frame and use it on their own page.
+    let node = args[0].as_object().unwrap().clone();
+    let s = node.host::<NodeHost>().unwrap().s.clone();
     let mut targets = m.targets.borrow_mut();
     targets.retain(|t| t.0 != node);
     targets.push((node, w));
@@ -471,15 +474,15 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &[
             ("observe", 1, observe_mutations),
             ("disconnect", 0, |ctx, v, _| {
-                this::<Mutations>(ctx, v)?.clear();
-                let s = shared(ctx);
-                s.observers.mutation.borrow_mut().retain(|o| Some(o) != v.as_object());
+                let m: &Mutations = this(ctx, v)?;
+                let homes: Vec<_> = m.targets.borrow().iter().map(|t| t.0.host::<NodeHost>().unwrap().s.clone()).collect();
+                m.clear();
+                homes.iter().for_each(|s| s.observers.mutation.borrow_mut().retain(|o| Some(o) != v.as_object()));
                 Ok(U)
             }),
             ("takeRecords", 0, |ctx, v, _| {
                 let m: &Mutations = this(ctx, v)?;
-                let s = shared(ctx);
-                Ok(take_records(ctx, &s, m).into())
+                Ok(take_records(ctx, m).into())
             }),
         ],
     );

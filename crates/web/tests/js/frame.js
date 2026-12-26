@@ -40,6 +40,27 @@ test('methods of one window on nodes of another', () => {
   }
   eq([d.childNodes.length, document.documentElement.outerHTML.length], [0, before]);
 });
+test('reading nodes of another window leaves them there', async () => {
+  const f = document.createElement('iframe'), root = mount('<p>text</p>'), p = root.firstChild, seen = [];
+  root.append(f);
+  const w = f.contentWindow, d = f.contentDocument;
+  const o = new w.MutationObserver(l => seen.push(l[0].target === p, l[0].addedNodes[0] === p.lastChild));
+  o.observe(document.documentElement, { childList: true, subtree: true });
+  p.append('more');
+  await sleep(5);
+  eq(seen, [true, true]);
+  o.disconnect();
+  p.append('more');
+  await sleep(5);
+  eq(seen.length, 2);
+  eq([d.contains(p), d.body.isEqualNode(p), d.compareDocumentPosition(p) & 1], [false, false, 1]);
+  eq(d.createTreeWalker(root).nextNode(), p);
+  eq([d.importNode(p, true).textContent, p.parentNode === root], ['textmoremore', true]);
+  try { d.createRange().selectNode(p); ok(false); } catch (e) { eq(e.name, 'NotFoundError'); }
+  eq(p.parentNode, root);
+  d.body.append(p);
+  eq([d.body.textContent, p.parentNode], ['textmoremore', null]);
+});
 test('srcdoc', async () => {
   window.seen = [];
   const f = await open({ srcdoc: `<base><title>t</title><script>parent.seen.push(document.readyState, location.href, origin === parent.origin)</` + `script><b id=b>x</b>` });

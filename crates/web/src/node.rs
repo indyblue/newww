@@ -208,7 +208,7 @@ impl Shared {
         let mut nodes = Vec::with_capacity(args.len());
         for a in args {
             nodes.push(match node_of(a) {
-                Some(h) => own_node(ctx, h),
+                Some(h) => adopted(ctx, h),
                 None => {
                     let text = string(ctx, a)?;
                     self.doc_mut().create_text(&text)
@@ -231,7 +231,7 @@ pub fn append_child(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         return r;
     }
     let h = this_node(ctx, this)?;
-    let child = node_arg(ctx, args, 0)?;
+    let child = new_node_arg(ctx, args, 0)?;
     h.s.insert(ctx, h.id, child, None)?;
     Ok(args[0].clone())
 }
@@ -241,8 +241,8 @@ fn insert_before(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     }
     let h = this_node(ctx, this)?;
     need(ctx, args, 2)?;
-    let child = node_arg(ctx, args, 0)?;
     let before = opt_node_arg(ctx, args, 1)?;
+    let child = new_node_arg(ctx, args, 0)?;
     h.s.insert(ctx, h.id, child, before)?;
     Ok(args[0].clone())
 }
@@ -263,10 +263,11 @@ fn replace_child(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         return r;
     }
     let h = this_node(ctx, this)?;
-    let (new, old) = (node_arg(ctx, args, 0)?, node_arg(ctx, args, 1)?);
+    let old = node_arg(ctx, args, 1)?;
     if h.s.doc().parent(old) != Some(h.id) {
         return Err(exception(ctx, "NotFoundError", "The node to be replaced is not a child of this node."));
     }
+    let new = new_node_arg(ctx, args, 0)?;
     h.s.replace(ctx, h.id, new, old)?;
     Ok(args[1].clone())
 }
@@ -294,8 +295,8 @@ fn contains(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         return r;
     }
     let h = this_node(ctx, this)?;
-    let other = opt_node_arg(ctx, args, 0)?;
-    Ok(other.is_some_and(|o| h.s.doc().contains(h.id, o)).into())
+    let other = if args.at(0).is_nullish() { None } else { Some(any_node_arg(ctx, args, 0)?) };
+    Ok(other.is_some_and(|o| Rc::ptr_eq(&h.s, &o.s) && h.s.doc().contains(h.id, o.id)).into())
 }
 fn has_child_nodes(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_node(ctx, this)?;
@@ -310,8 +311,11 @@ fn compare_position(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         return r;
     }
     let h = this_node(ctx, this)?;
-    let other = node_arg(ctx, args, 0)?;
-    let doc = h.s.doc();
+    let other = any_node_arg(ctx, args, 0)?;
+    if !Rc::ptr_eq(&h.s, &other.s) {
+        return Ok(Value::Int(1 | 32 | 4));
+    }
+    let (other, doc) = (other.id, h.s.doc());
     Ok(Value::Int(match doc.compare_order(h.id, other) {
         Some(Ordering::Equal) => 0,
         Some(Ordering::Less) if doc.contains(h.id, other) => 4 | 16,
@@ -352,8 +356,8 @@ fn is_equal(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         return r;
     }
     let h = this_node(ctx, this)?;
-    let other = opt_node_arg(ctx, args, 0)?;
-    Ok(other.is_some_and(|o| equal(&h.s.doc(), h.id, o)).into())
+    let other = if args.at(0).is_nullish() { None } else { Some(any_node_arg(ctx, args, 0)?) };
+    Ok(other.is_some_and(|o| Rc::ptr_eq(&h.s, &o.s) && equal(&h.s.doc(), h.id, o.id)).into())
 }
 fn is_same(_: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(this.strict_eq(args.at(0)).into())

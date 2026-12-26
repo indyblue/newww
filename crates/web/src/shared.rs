@@ -394,8 +394,8 @@ pub fn elsewhere(ctx: &mut Context, this: &Value, args: &[Value], f: fn(&mut Con
     Some(ctx.with_realm(&realm, |ctx| f(ctx, this, args)))
 }
 
-/// The node behind an argument, for the window of `ctx`.
-pub fn own_node(ctx: &mut Context, h: &NodeHost) -> NodeId {
+/// The node behind an argument that becomes part of the document of `ctx`. One of another window leaves its place there.
+pub fn adopted(ctx: &mut Context, h: &NodeHost) -> NodeId {
     let s = shared(ctx);
     if Rc::ptr_eq(&h.s, &s) { h.id } else { crate::frame::import_foreign(ctx, &s, h) }
 }
@@ -404,12 +404,19 @@ pub fn own_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost
     let h = this_element(ctx, v)?;
     if Rc::ptr_eq(&h.s, &shared(ctx)) { Ok(h) } else { Err(ctx.type_error("The element belongs to another window; use the class of that window")) }
 }
-/// A required `Node` argument.
+/// A required `Node` argument, of any window.
+pub fn any_node_arg<'a>(ctx: &mut Context, args: &'a [Value], i: usize) -> JsResult<&'a NodeHost> {
+    args.get(i).and_then(node_of).ok_or_else(|| ctx.type_error(&format!("parameter {} is not of type 'Node'", i + 1)))
+}
+/// A required `Node` argument that gets inserted.
+pub fn new_node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<NodeId> {
+    let h = any_node_arg(ctx, args, i)?;
+    Ok(adopted(ctx, h))
+}
+/// A required `Node` argument of this window.
 pub fn node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<NodeId> {
-    match args.get(i).and_then(node_of) {
-        Some(h) => Ok(own_node(ctx, h)),
-        None => Err(ctx.type_error(&format!("parameter {} is not of type 'Node'", i + 1))),
-    }
+    let h = any_node_arg(ctx, args, i)?;
+    if Rc::ptr_eq(&h.s, &shared(ctx)) { Ok(h.id) } else { Err(exception(ctx, "NotFoundError", "The node belongs to another window.")) }
 }
 /// A `Node?` argument.
 pub fn opt_node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<Option<NodeId>> {

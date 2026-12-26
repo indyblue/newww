@@ -679,7 +679,7 @@ fn options(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 }
 fn select_add(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    let new = node_arg(ctx, args, 0)?;
+    let new = new_node_arg(ctx, args, 0)?;
     let before = match args.at(1) {
         v if v.is_nullish() => None,
         v if v.is_object() => node_of(v).map(|h| h.id),

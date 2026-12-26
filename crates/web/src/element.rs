@@ -597,7 +597,7 @@ fn insert_adjacent_element(ctx: &mut Context, this: &Value, args: &[Value]) -> R
     }
     insert_adjacent(ctx, this, args, |ctx, _, _, v| {
         let h = this_element(ctx, v)?;
-        Ok(own_node(ctx, h))
+        Ok(adopted(ctx, h))
     })
 }
 
