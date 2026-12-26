@@ -666,3 +666,36 @@ pub fn property_names() -> impl Iterator<Item = &'static str> {
     let logical = (0..LogicalId::COUNT).map(|i| LogicalId(i as u8).name()).filter(|n| !n.is_empty());
     LonghandId::ALL.iter().map(|l| l.name()).chain(logical).chain(crate::shorthand::ShorthandId::ALL.iter().map(|s| s.name()))
 }
+
+impl Value {
+    /// Move a value to another property of the same family. Logical properties are parsed as
+    /// their left-to-right counterpart and land elsewhere in other writing modes.
+    pub(crate) fn retag(self, id: LonghandId) -> Self {
+        macro_rules! families {
+            ($([$a:ident $b:ident $c:ident $d:ident])* ; $([$x:ident $y:ident])*) => { match self {
+                $(Value::$a(v) | Value::$b(v) | Value::$c(v) | Value::$d(v) => match id {
+                    LonghandId::$a => Value::$a(v),
+                    LonghandId::$b => Value::$b(v),
+                    LonghandId::$c => Value::$c(v),
+                    _ => Value::$d(v),
+                },)*
+                $(Value::$x(v) | Value::$y(v) => if id == LonghandId::$x { Value::$x(v) } else { Value::$y(v) },)*
+                v => v,
+            } };
+        }
+        families! {
+            [MarginTop MarginRight MarginBottom MarginLeft]
+            [PaddingTop PaddingRight PaddingBottom PaddingLeft]
+            [Top Right Bottom Left]
+            [BorderTopWidth BorderRightWidth BorderBottomWidth BorderLeftWidth]
+            [BorderTopStyle BorderRightStyle BorderBottomStyle BorderLeftStyle]
+            [BorderTopColor BorderRightColor BorderBottomColor BorderLeftColor]
+            [ScrollMarginTop ScrollMarginRight ScrollMarginBottom ScrollMarginLeft]
+            [ScrollPaddingTop ScrollPaddingRight ScrollPaddingBottom ScrollPaddingLeft]
+            [BorderTopLeftRadius BorderTopRightRadius BorderBottomRightRadius BorderBottomLeftRadius]
+            ;
+            [Width Height] [MinWidth MinHeight] [MaxWidth MaxHeight]
+            [OverflowX OverflowY] [OverscrollBehaviorX OverscrollBehaviorY]
+        }
+    }
+}

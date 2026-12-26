@@ -154,6 +154,8 @@ pub struct Element {
     pub(crate) form: Option<Box<FormControl>>,
     pub(crate) scroll: (f32, f32),
     pub(crate) inline_style: Option<Box<crate::stylesheet::DeclarationBlock>>,
+    /// `ElementSelectorFlags` bits noted while matching: which selectors looked at children.
+    pub(crate) selector_flags: std::cell::Cell<u32>,
 }
 
 impl Element {
