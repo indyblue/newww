@@ -22,8 +22,10 @@ impl Calcs {
     pub fn len(&self) -> usize {
         self.0.borrow().len()
     }
+    /// Rounded down to 1/64 pixel as in Chrome, so that for example three thirds always fit.
     pub fn resolve(&self, h: ts::CalcHandle, basis: f32) -> f32 {
-        self.0.borrow()[(h.to_bits() >> 3) as usize - 1].resolve(basis)
+        let v = self.0.borrow()[(h.to_bits() >> 3) as usize - 1].resolve(basis);
+        (v * 64.0 + 0.01).floor() / 64.0
     }
 }
 

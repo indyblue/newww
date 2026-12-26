@@ -1013,6 +1013,7 @@ impl Context {
                 regs[callee.code.first_temp as usize..callee.code.frame_size as usize].iter_mut().for_each(Value::release);
                 return self.throw(err);
             }
+            let err = if self.debugging.is_some() { self.debug_exception(callee, &frame.cells, pc - 1, err) } else { err };
             match catch(callee.code, regs, pc - 1, err) {
                 Ok(to) => pc = to,
                 Err(e) => return self.throw(e),

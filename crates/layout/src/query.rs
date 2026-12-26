@@ -2,14 +2,15 @@
 
 use crate::boxes::*;
 use crate::geometry::inset;
-use crate::inline::{Frag, FragKind, Line};
+use crate::inline::{Frag, FragKind, InlineContent};
 use crate::paint::{Hit, PaintOptions, Painter, Position, TextRange, caret_rect, selected_text, text_node};
-use crate::scene::{Geo, Scene};
+use crate::scene::{Geo, Scene, SvgShapes};
 use crate::{LayoutEngine, Resources};
 use nw_dom::values::*;
 use nw_dom::{Document, NodeId, StyleEngine};
-use nw_gfx::{DisplayList, Rect};
+use nw_gfx::{Affine, DisplayList, Path, Rect};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Used values for `getComputedStyle`, in CSS px.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -23,13 +24,80 @@ pub struct Used {
     pub padding: [f32; 4],
 }
 
+/// An element inside an inline `<svg>`.
+pub struct SvgBox {
+    /// In the element's own coordinates, without strokes.
+    pub bbox: Rect,
+    /// From there to CSS px of the `<svg>`'s content box, and to those of the viewport.
+    pub ctm: Affine,
+    pub screen: Affine,
+    /// In the viewport, with strokes.
+    pub rect: Rect,
+    /// Outline of basic shapes.
+    pub path: Option<Arc<Path>>,
+}
+
 impl LayoutEngine {
+    fn svg_content(&self, s: &Scene, id: BoxId) -> Rect {
+        let (b, g) = (&self.tree[id], &s.geo[id.ix()]);
+        inset(Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h }, &b.d.border.plus(&b.d.padding))
+    }
+    fn svg_shapes(&self, s: &Scene, doc: &Document, styles: &StyleEngine, id: BoxId) -> SvgShapes {
+        if let Some(v) = s.svg.borrow().get(&id) {
+            return v.clone();
+        }
+        let b = &self.tree[id];
+        let (svg, base, keys) = crate::svgdom::build(doc, styles, b.node, &b.style);
+        let shapes = svg.shapes(self.svg_content(s, id), &base, &self.fonts);
+        let v = Rc::new(shapes.into_iter().map(|x| (keys[x.key as usize - 1], x)).collect::<Vec<_>>());
+        s.svg.borrow_mut().insert(id, v.clone());
+        v
+    }
+
+    /// Geometry of an `<svg>` element or one inside it, if it is rendered.
+    pub fn svg_box(&self, doc: &Document, styles: &StyleEngine, node: NodeId) -> Option<SvgBox> {
+        let id = doc.flat_ancestors(node).find_map(|n| self.tree.by_node.get(&n))?;
+        if self.tree[*id].kind != Kind::Replaced(Replaced::Svg) {
+            return None;
+        }
+        let s = self.scene(doc);
+        let all = self.svg_shapes(&s, doc, styles, *id);
+        let shape = &all.iter().rev().find(|x| x.0 == node)?.1;
+        let content = self.svg_content(&s, *id);
+        let screen = s.to_view(s.geo[id.ix()].inner).then(&shape.ctm);
+        Some(SvgBox {
+            bbox: shape.bbox,
+            ctm: Affine::translate(-content.x, -content.y).then(&shape.ctm),
+            screen,
+            rect: screen.map_rect(&shape.stroke_box),
+            path: shape.path.clone(),
+        })
+    }
+
+    /// The shape at a point given in the coordinates around the `<svg>`'s content.
+    fn svg_hit(&self, s: &Scene, doc: &Document, styles: &StyleEngine, id: BoxId, (x, y): (f32, f32)) -> Option<NodeId> {
+        let all = self.svg_shapes(s, doc, styles, id);
+        let hit = all.iter().rev().find(|(n, shape)| {
+            use PointerEvents as P;
+            let p = styles.style_of(*n).map_or(P::Auto, |s| s.inherited.pointer_events);
+            let (fill, stroke) = match p {
+                P::None => return false,
+                P::Auto | P::VisiblePainted | P::Painted => (shape.filled, shape.stroke.is_some()),
+                P::VisibleFill | P::Fill => (true, false),
+                P::VisibleStroke | P::Stroke => (false, true),
+                P::Visible | P::All | P::BoundingBox => (true, true),
+            };
+            (shape.visible || matches!(p, P::Painted | P::Fill | P::Stroke | P::All)) && shape.hit(x, y, fill, stroke)
+        });
+        hit.map(|h| h.0)
+    }
+
     pub(crate) fn scene(&self, doc: &Document) -> Rc<Scene> {
         let mut c = self.scene.borrow_mut();
         match &*c {
             Some((v, s)) if *v == doc.scroll_version() => s.clone(),
             _ => {
-                let s = Rc::new(Scene::build(&self.tree, doc, self.viewport));
+                let s = Rc::new(Scene::build(&self.tree, doc, &self.fonts, self.viewport));
                 *c = Some((doc.scroll_version(), s.clone()));
                 s
             }
@@ -46,7 +114,7 @@ impl LayoutEngine {
     pub fn paint_whole(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> (DisplayList, (f32, f32)) {
         let d = &self.tree[BoxId::ROOT].d;
         let size = (self.viewport.0.max(d.scroll_w), self.viewport.1.max(d.scroll_h));
-        let s = Scene::build(&self.tree, doc, size);
+        let s = Scene::build(&self.tree, doc, &self.fonts, size);
         (Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, size, self.scale, opts, &self.ink).paint(), (size.0, d.scroll_h))
     }
 
@@ -69,13 +137,15 @@ impl LayoutEngine {
         let node = if doc.element(b.node).is_some() {
             b.node
         } else {
-            doc.parent_element(self.tree[id].node).or(doc.document_element())?
+            doc.flat_parent_element(self.tree[id].node).or(doc.document_element())?
         };
         if let Some(main) = self.tree.by_node.get(&node) {
             bx = *main;
         }
         let g = s.geo.get(bx.ix()).copied().unwrap_or_default();
         let (px, py) = unclipped(&s, g.own, x, y);
+        let svg = self.tree[bx].kind == Kind::Replaced(Replaced::Svg);
+        let node = svg.then_some(bx).and_then(|b| self.svg_hit(&s, doc, styles, b, unclipped(&s, g.inner, x, y))).unwrap_or(node);
         Some(Hit { node, x: px - g.x, y: py - g.y, text, scrollbar })
     }
 
@@ -95,10 +165,16 @@ impl LayoutEngine {
             return vec![];
         };
         let s = self.scene(doc);
+        let mut out = self.box_rects(&s, id);
+        out.extend(self.tree[id].rest.into_iter().flat_map(|r| self.box_rects(&s, r)));
+        out
+    }
+
+    fn box_rects(&self, s: &Scene, id: BoxId) -> Vec<Rect> {
         let b = &self.tree[id];
         let g = s.geo[id.ix()];
         if !matches!(b.kind, Kind::Inline | Kind::Text(_) | Kind::Br) {
-            return vec![self.view_rect(&s, g.own, Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h })];
+            return vec![self.view_rect(s, g.own, Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h })];
         }
         let c = &self.tree[b.container];
         let cg = s.geo[b.container.ix()];
@@ -111,7 +187,7 @@ impl LayoutEngine {
                 let q = Rect { x: ox + f.x + g.off.0, y: oy + f.y + g.off.1, w: f.w, h: f.h };
                 r = Some(r.map_or(q, |r| Rect::from_edges(r.x.min(q.x), r.y.min(q.y), r.right().max(q.right()), r.bottom().max(q.bottom()))));
             }
-            out.extend(r.map(|r| self.view_rect(&s, cg.inner, r)));
+            out.extend(r.map(|r| self.view_rect(s, cg.inner, r)));
         }
         out
     }
@@ -149,7 +225,7 @@ impl LayoutEngine {
         if b.style.layout.position == PositionKind::Fixed || Some(node) == doc.body() || Some(node) == doc.document_element() {
             return None;
         }
-        let mut p = doc.parent_element(node);
+        let mut p = doc.flat_parent_element(node);
         while let Some(e) = p {
             if Some(e) == doc.body() {
                 return p;
@@ -161,7 +237,7 @@ impl LayoutEngine {
                     return p;
                 }
             }
-            p = doc.parent_element(e);
+            p = doc.flat_parent_element(e);
         }
         None
     }
@@ -232,7 +308,7 @@ impl LayoutEngine {
         let mut at = Some(node);
         let root = doc.document_element();
         while let Some(n) = at {
-            at = doc.parent_element(n);
+            at = doc.flat_parent_element(n);
             let is_root = Some(n) == root;
             let Some(id) = (if is_root { Some(BoxId::ROOT) } else { self.tree.by_node.get(&n).copied() }) else { continue };
             let b = &self.tree[id];
@@ -268,19 +344,17 @@ impl LayoutEngine {
     // -----------------------------------------------------------------------------------------
     // Text
 
-    /// Formatting context and box index of a text node or text control.
-    fn text_context(&self, node: NodeId) -> Option<(BoxId, u32)> {
-        let id = *self.tree.by_node.get(&node)?;
-        let b = &self.tree[id];
-        let c = if matches!(b.kind, Kind::Control(_)) { *b.children.first()? } else { b.container };
-        let bx = self.tree[c].inline_boxes.iter().position(|&k| self.tree[k].node == node && self.tree[k].is_text())?;
+    /// Formatting context and box index of a text box.
+    fn text_context(&self, id: BoxId) -> Option<(BoxId, u32)> {
+        let c = self.tree[id].container;
+        let bx = self.tree[c].inline_boxes.iter().position(|&k| k == id)?;
         Some((c, bx as u32))
     }
 
     /// Where a caret at this position goes, in viewport coordinates with zero width. For text
     /// controls the position is the control and an offset into its value.
     pub fn caret_rect(&self, doc: &Document, at: Position) -> Option<Rect> {
-        let (c, _) = self.text_context(at.0)?;
+        let c = self.tree[self.tree.text_box(at.0, at.1)?].container;
         let content = self.tree[c].d.content.as_ref()?;
         let r = caret_rect(&self.tree, c, content, at.0, at.1)?;
         let s = self.scene(doc);
@@ -300,24 +374,37 @@ impl LayoutEngine {
         let s = self.scene(doc);
         let mut out = Vec::new();
         for (n, (a, z)) in parts {
-            let Some((c, bx)) = self.text_context(n) else { continue };
-            let cb = &self.tree[c];
-            let (Some(content), Some(lines)) = (&cb.d.content, &cb.d.lines) else { continue };
-            let (Some(a), Some(z)) = (content.byte_of_dom(bx, a), content.byte_of_dom(bx, z)) else { continue };
-            let g = s.geo[c.ix()];
-            let off = s.geo[cb.inline_boxes[bx as usize].ix()].off;
-            let (ox, oy) = self.content_origin(&g, c);
-            for f in lines.frags.iter().filter(|f| f.bx == bx) {
+            // A first letter with a style of its own is a separate box.
+            let id = self.tree.text_box(n, 0);
+            for id in id.into_iter().chain(id.and_then(|i| self.tree[i].rest)) {
+                self.text_rects(&s, id, a, z, &mut out);
+            }
+        }
+        out
+    }
+
+    fn text_rects(&self, s: &Scene, id: BoxId, a: u32, z: u32, out: &mut Vec<Rect>) {
+        let Some((c, bx)) = self.text_context(id) else { return };
+        let cb = &self.tree[c];
+        let (Some(all), Some(lines)) = (&cb.d.content, &cb.d.lines) else { return };
+        let g = s.geo[c.ix()];
+        let off = s.geo[id.ix()].off;
+        let (ox, oy) = self.content_origin(&g, c);
+        let bytes = |c: &InlineContent| c.byte_of_dom(bx, a).zip(c.byte_of_dom(bx, z));
+        let (first, rest) = (bytes(lines.content(0, all)), bytes(all));
+        for (li, l) in lines.lines.iter().enumerate() {
+            let content = lines.content(li, all);
+            let Some((a, z)) = (if li == 0 { first } else { rest }) else { return };
+            for f in lines.frags(l).iter().filter(|f| f.bx == bx) {
                 let FragKind::Text { start, end, .. } = &f.kind else { continue };
                 let (p, q) = (a.max(*start), z.min(*end));
                 if p < q {
                     let (x0, x1) = (content.x_in(f, p), content.x_in(f, q));
                     let r = Rect { x: ox + off.0 + f.x + x0.min(x1), y: oy + off.1 + f.y, w: (x1 - x0).abs(), h: f.h };
-                    out.push(self.view_rect(&s, g.inner, r));
+                    out.push(self.view_rect(s, g.inner, r));
                 }
             }
         }
-        out
     }
 
     /// The text position closest to a viewport point, for placing the caret and selecting.
@@ -325,7 +412,7 @@ impl LayoutEngine {
     pub fn position_at(&self, doc: &Document, styles: &StyleEngine, x: f32, y: f32, within: Option<NodeId>) -> Option<Position> {
         let hit = self.hit_test(doc, styles, x, y);
         if let Some(p) = hit.as_ref().and_then(|h| h.text)
-            && within.is_none_or(|w| doc.contains(w, p.0) || w == p.0)
+            && within.is_none_or(|w| doc.composed_ancestors(p.0).any(|n| n == w))
         {
             return Some(p);
         }
@@ -340,14 +427,14 @@ impl LayoutEngine {
             if within.is_some() {
                 break;
             }
-            root = doc.parent_element(r);
+            root = doc.flat_parent_element(r);
         }
         None
     }
 
     fn closest(&self, s: &Scene, root: BoxId, x: f32, y: f32) -> Option<Position> {
         let t = &self.tree;
-        let mut best: Option<(f32, f32, BoxId, &Line, f32)> = None;
+        let mut best: Option<(f32, f32, BoxId, usize, f32)> = None;
         let mut stack = vec![if t[root].kind == Kind::Inline { t[root].container } else { root }];
         while let Some(id) = stack.pop() {
             let b = &t[id];
@@ -356,7 +443,7 @@ impl LayoutEngine {
             let g = s.geo[id.ix()];
             let (px, py) = unclipped(s, g.inner, x, y);
             let (ox, oy) = self.content_origin(&g, id);
-            for l in &lines.lines {
+            for (li, l) in lines.lines.iter().enumerate() {
                 let has_text = |f: &Frag| matches!(f.kind, FragKind::Text { .. }) && f.bx != u32::MAX && text_node(&t[b.inline_boxes[f.bx as usize]]).is_some();
                 if !lines.frags(l).iter().any(has_text) {
                     continue;
@@ -364,15 +451,16 @@ impl LayoutEngine {
                 let gap = |v: f32, a: f32, z: f32| (a - v).max(v - z).max(0.0);
                 let d = (gap(py, oy + l.y, oy + l.y + l.h), gap(px, ox + l.x0, ox + l.x1));
                 if best.as_ref().is_none_or(|b| d < (b.0, b.1)) {
-                    best = Some((d.0, d.1, id, l, px - ox));
+                    best = Some((d.0, d.1, id, li, px - ox));
                 }
             }
         }
-        let (_, _, id, l, px) = best?;
+        let (_, _, id, li, px) = best?;
         let b = &t[id];
-        let (lines, content) = (b.d.lines.as_ref()?, b.d.content.as_ref()?);
+        let lines = b.d.lines.as_ref()?;
+        let content = lines.content(li, b.d.content.as_ref()?);
         let mut hit: Option<(f32, Position)> = None;
-        for f in lines.frags(l) {
+        for f in lines.frags(&lines.lines[li]) {
             if !matches!(f.kind, FragKind::Text { .. }) || f.bx == u32::MAX {
                 continue;
             }

@@ -1,5 +1,6 @@
 //! HTML parsing (html5ever) and serialization.
 
+use crate::shadow::ShadowOptions;
 use crate::tree::{Attribute, Doctype, Document, Element, NodeId, NodeKind, QuirksMode};
 use html5ever::interface::{ElemName, ElementFlags, NodeOrText, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
@@ -11,6 +12,10 @@ struct Sink<'a> {
     doc: RefCell<&'a mut Document>,
     /// Document node being filled (not always the main one).
     root: NodeId,
+    /// Whether `<template shadowrootmode>` makes shadow roots.
+    shadows: bool,
+    /// Templates that stand for a shadow root while parsing.
+    templates: RefCell<Vec<NodeId>>,
 }
 
 #[derive(Debug)]
@@ -60,7 +65,13 @@ impl TreeSink for Sink<'_> {
     where
         Self: 'b;
 
-    fn finish(self) {}
+    fn finish(self) {
+        let doc = self.doc.into_inner();
+        for t in self.templates.into_inner() {
+            doc.element_mut(t).template_content = None;
+            doc.track.garbage.push(t);
+        }
+    }
     fn parse_error(&self, _msg: Cow<'static, str>) {}
     fn get_document(&self) -> NodeId {
         self.root
@@ -94,6 +105,31 @@ impl TreeSink for Sink<'_> {
     }
     fn get_template_contents(&self, target: &NodeId) -> NodeId {
         self.doc.borrow().element(*target).and_then(Element::template_content).expect("template")
+    }
+    fn allow_declarative_shadow_roots(&self, _: &NodeId) -> bool {
+        self.shadows
+    }
+    fn attach_declarative_shadow(&self, host: &NodeId, template: &NodeId, attrs: &[html5ever::Attribute]) -> bool {
+        let get = |name: &str| attrs.iter().find(|a| &*a.name.local == name).map(|a| a.value.to_ascii_lowercase());
+        let mode = get("shadowrootmode").unwrap_or_default();
+        if mode != "open" && mode != "closed" {
+            return false;
+        }
+        let options = ShadowOptions {
+            closed: mode == "closed",
+            delegates_focus: get("shadowrootdelegatesfocus").is_some(),
+            manual: false,
+            clonable: get("shadowrootclonable").is_some(),
+            serializable: get("shadowrootserializable").is_some(),
+        };
+        let mut doc = self.doc.borrow_mut();
+        let Some(root) = doc.attach_shadow(*host, options) else { return false };
+        // What the parser puts into the template goes to the shadow root.
+        if let Some(old) = doc.element_mut(*template).template_content.replace(root) {
+            doc.track.garbage.push(old);
+        }
+        self.templates.borrow_mut().push(*template);
+        true
     }
     fn same_node(&self, x: &NodeId, y: &NodeId) -> bool {
         x == y
@@ -168,16 +204,18 @@ impl Document {
 
     /// Parse a page into an empty document node, such as one from `create_document`.
     pub fn parse_into(&mut self, document: NodeId, html: &str, scripting: bool) {
-        let sink = Sink { doc: RefCell::new(self), root: document };
+        let shadows = document == self.root;
+        let sink = Sink { doc: RefCell::new(self), root: document, shadows, templates: RefCell::default() };
         html5ever::parse_document(sink, options(scripting)).one(StrTendril::from(html));
     }
 
     /// Parse `html` as the content of `context` and return a new fragment with the result.
     pub fn parse_fragment(&mut self, context: NodeId, html: &str) -> NodeId {
-        self.parse_fragment_with(context, html, true)
+        self.parse_fragment_with(context, html, true, false)
     }
 
-    pub fn parse_fragment_with(&mut self, context: NodeId, html: &str, scripting: bool) -> NodeId {
+    /// `shadows` allows declarative shadow roots.
+    pub fn parse_fragment_with(&mut self, context: NodeId, html: &str, scripting: bool, shadows: bool) -> NodeId {
         let (name, attrs) = match self.element(context) {
             Some(e) => (e.name.clone(), e.attrs.clone()),
             None => (QualName::new(None, ns!(html), local_name!("body")), vec![]),
@@ -187,7 +225,7 @@ impl Document {
         let element = self.create_element_with(name, attrs);
         // Give the parser the form ancestor so nested `<form>` tags are ignored as specified.
         let form = self.ancestors_or_self(context).find(|&n| self.element(n).is_some_and(|e| e.is("form")));
-        let sink = Sink { doc: RefCell::new(self), root: scratch };
+        let sink = Sink { doc: RefCell::new(self), root: scratch, shadows, templates: RefCell::default() };
         html5ever::driver::parse_fragment_for_element(sink, options(scripting), element, scripting, form).one(StrTendril::from(html));
         let fragment = self.create_fragment();
         // html5ever puts the result inside a synthetic <html> root.
@@ -236,7 +274,7 @@ impl Document {
 
     fn write_node(&self, id: NodeId, out: &mut String) {
         match &self.node(id).kind {
-            NodeKind::Document | NodeKind::Fragment { .. } => self.write_children(id, out),
+            NodeKind::Document | NodeKind::Fragment { .. } | NodeKind::Shadow(_) => self.write_children(id, out),
             NodeKind::Doctype(d) => {
                 out.push_str("<!DOCTYPE ");
                 out.push_str(&d.name);

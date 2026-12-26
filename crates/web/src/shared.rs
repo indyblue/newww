@@ -2,12 +2,13 @@
 
 use crate::bind::*;
 use crate::page::Embedder;
-use nw_dom::{Document, LocalName, NodeId, NodeKind, SheetId, StyleEngine, ns};
+use nw_dom::{Document, LocalName, NodeId, NodeKind, StyleEngine, ns};
 use nw_js::heap::{HostRoots, Tracer};
 use nw_js::{Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Payload of every node wrapper.
 pub struct NodeHost {
@@ -36,6 +37,10 @@ pub struct Extra {
     /// Custom element state: set once the constructor ran.
     pub custom: Option<Rc<crate::custom::Definition>>,
     pub validity_message: String,
+    /// `internals.setFormValue()`: names, unless that of the element, and values.
+    pub form_value: Vec<(Option<String>, String)>,
+    /// A script took over the shadow root.
+    pub shadow_attached: bool,
     /// `returnValue` of a dialog.
     pub return_value: String,
 }
@@ -79,6 +84,7 @@ pub struct Protos {
     pub text: Object,
     pub comment: Object,
     pub fragment: Object,
+    pub shadow: Object,
     pub doctype: Object,
     pub document: Object,
     pub element: Object,
@@ -104,18 +110,21 @@ pub struct Shared {
     pub version: Cell<u64>,
     pub custom: crate::custom::Registry,
     pub styles: RefCell<StyleEngine>,
-    /// Sheets from `adoptedStyleSheets`.
-    pub adopted: RefCell<Vec<SheetId>>,
+    /// `slotchange` events are on their way.
+    pub slots_queued: Cell<bool>,
     pub hooks: Rc<Embedder>,
     pub resources: Rc<crate::layout::Resources>,
     pub location: crate::location::Location,
     pub loading: crate::loader::State,
     pub view: crate::view::State,
     pub input: crate::input::State,
+    pub scroll: crate::scroll::State,
+    pub drag: crate::drag::State,
     pub history: RefCell<crate::editing::History>,
     pub observers: crate::observe::State,
     pub selection: crate::range::State,
-    pub local_storage: Rc<crate::storage::Store>,
+    pub local_storage: Arc<crate::storage::Store>,
+    pub session_storage: Arc<crate::storage::Store>,
     pub cookies: RefCell<Vec<String>>,
     /// Element named by the URL fragment.
     pub target: Cell<Option<NodeId>>,
@@ -132,7 +141,8 @@ pub struct Setup {
     pub resources: Rc<crate::layout::Resources>,
     pub url: crate::url::Url,
     pub view: crate::view::State,
-    pub local_storage: Rc<crate::storage::Store>,
+    pub local_storage: Arc<crate::storage::Store>,
+    pub session_storage: Arc<crate::storage::Store>,
 }
 
 impl Shared {
@@ -147,17 +157,20 @@ impl Shared {
             version: Cell::new(1),
             custom: Default::default(),
             styles: RefCell::new(StyleEngine::new()),
-            adopted: RefCell::default(),
+            slots_queued: Cell::default(),
             hooks: setup.hooks,
             resources: setup.resources,
             location: crate::location::Location::new(setup.url),
             loading: Default::default(),
             view: setup.view,
             input: Default::default(),
+            scroll: Default::default(),
+            drag: Default::default(),
             history: Default::default(),
             observers: Default::default(),
             selection: Default::default(),
             local_storage: setup.local_storage,
+            session_storage: setup.session_storage,
             cookies: RefCell::default(),
             target: Cell::default(),
             dialogs: RefCell::default(),
@@ -185,6 +198,7 @@ impl Shared {
             NodeKind::Text(_) => &p.text,
             NodeKind::Comment(_) => &p.comment,
             NodeKind::Fragment { .. } => &p.fragment,
+            NodeKind::Shadow(_) => &p.shadow,
             NodeKind::Doctype(_) => &p.doctype,
             NodeKind::Document => &p.document,
             NodeKind::Element(e) => {
@@ -268,16 +282,17 @@ impl Shared {
     }
 }
 
-/// Top of the tree that lives and dies with `id`: through template content to its host.
+/// Top of the tree that lives and dies with `id`: through template content and shadow roots to
+/// their hosts.
 fn lifetime_root(doc: &Document, id: NodeId) -> NodeId {
     let mut top = doc.root_of(id);
-    while let NodeKind::Fragment { host: Some(h) } = doc.node(top).kind {
-        if doc.get(h).is_none() {
-            break;
+    loop {
+        top = match &doc.node(top).kind {
+            NodeKind::Fragment { host: Some(h) } if doc.get(*h).is_some() => doc.root_of(*h),
+            NodeKind::Shadow(s) if doc.get(s.host()).is_some() => doc.root_of(s.host()),
+            _ => return top,
         }
-        top = doc.root_of(h);
     }
-    top
 }
 
 /// Wrappers are alive while the tree they belong to is: always for the document, otherwise as

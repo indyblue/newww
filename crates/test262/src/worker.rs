@@ -4,8 +4,9 @@ use crate::host::{self, Loader};
 use crate::meta::Meta;
 use crate::{Options, Outcome};
 use nw_js::promise::PromiseState;
-use nw_js::{Context, JsResult, Value};
-use std::cell::RefCell;
+use nw_js::debug::{Debugger, Go, PauseOn, Stop};
+use nw_js::{Context, JsResult, Source, Value};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -241,6 +242,27 @@ fn error_name(ctx: &mut Context, e: &Value) -> String {
     name(ctx, o).and_then(|v| Some(v.as_str()?.to_string())).unwrap_or_else(|| "an object".into())
 }
 
+/// Checks that code compiled for a debugger does the same.
+#[derive(Default)]
+struct NeverStops(Cell<u8>);
+impl Debugger for NeverStops {
+    fn wants(&self, _: &str) -> bool {
+        true
+    }
+    fn compiled(&self, _: &mut Context, source: &Rc<Source>) {
+        source.set_breakpoints(source.stops());
+    }
+    fn attend(&self, _: &mut Context) {}
+    fn paused(&self, ctx: &mut Context, _: Stop) -> Go {
+        // Not every time: some tests recurse deeply.
+        self.0.set(self.0.get().wrapping_add(1));
+        if self.0.get() == 0 {
+            ctx.call_frames();
+        }
+        Go::Into
+    }
+}
+
 impl Test<'_> {
     fn run(&self) -> Result<(), String> {
         let hub = Arc::new(host::Hub::default());
@@ -250,6 +272,11 @@ impl Test<'_> {
         ctx.can_block = !self.meta.flag("CanBlockIsFalse");
         ctx.set_data(Rc::new(host::State::new(hub, None, self.shared.o.show_output)));
         ctx.loader = Some(Rc::new(Loader));
+        if self.shared.o.debugger {
+            let d = ctx.attach_debugger(Rc::new(NeverStops::default()), Arc::default());
+            d.enabled.set(true);
+            d.exceptions.set(PauseOn::All);
+        }
         let r = self.run_in(&mut ctx);
         if ctx.is_terminated() {
             return Err("timeout".into());

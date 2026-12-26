@@ -47,6 +47,9 @@ const input = {
   },
   edit: c => __input('edit', c),
   resize: (w, h) => __input('resize', w, h),
+  // At a place in the window: 'down', 'move' or 'up'.
+  mouse: (kind, x, y) => __input('mouse', kind, x, y),
+  wheel: (x, y, dx, dy) => __input('wheel', x, y, dx, dy),
 };
 function mount(html = '') {
   document.body.innerHTML = `<div id="root">${html}</div>`;

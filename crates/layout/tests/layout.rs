@@ -77,11 +77,48 @@ fn blocks_inside_padded_inlines() {
 }
 
 #[test]
+fn margins_collapse_through_inlines() {
+    let p = Page::new(
+        "<div id=a><a> <i><p id=b style='margin:10px 0 20px;height:5px'></p></i></a></div><div id=c><b><div id=d><p id=e style='margin:30px 0;height:5px'></p></div></b></div>
+         <div id=f>x<b><p id=g style='margin:7px 0 9px;height:5px'></p></b>y</div>",
+    );
+    assert_eq!((p.rect("a"), p.rect("b")), ((0.0, 10.0, 400.0, 5.0), (0.0, 10.0, 400.0, 5.0)));
+    assert_eq!((p.rect("c"), p.rect("d"), p.rect("e")), ((0.0, 45.0, 400.0, 5.0), (0.0, 45.0, 400.0, 5.0), (0.0, 45.0, 400.0, 5.0)));
+    assert_eq!((p.rect("f"), p.rect("g")), ((0.0, 80.0, 400.0, 61.0), (0.0, 107.0, 400.0, 5.0)));
+}
+
+#[test]
 fn pictures_fill_grid_tracks() {
     for (style, h, below) in [("width:100%;height:100%;min-height:0", 150.0, 185.0), ("width:100%;min-height:0", 210.0, 185.0), ("width:100%;height:100%", 210.0, 245.0)] {
         let p = Page::new(&format!("<div style='width:140px;height:220px;display:grid;grid-template-rows:auto 1fr auto;gap:5px'><i style='height:30px'></i><canvas id=c width=160 height=240 style='{style}'></canvas><i id=p style='height:30px'></i></div>"));
         assert_eq!((p.rect("c").3, p.rect("p").1), (h, below + 5.0), "{style}");
     }
+}
+
+#[test]
+fn columns_and_what_spans_them() {
+    let p = Page::new(
+        "<style>i{display:block;height:20px}</style><div id=c style='columns:2;column-gap:20px'><i id=a></i><i id=b></i><h1 id=h style='column-span:all;margin:5px 0;height:10px'></h1><i id=d></i><i id=e></i><i id=f></i></div>",
+    );
+    assert_eq!((p.rect("a"), p.rect("b")), ((0.0, 0.0, 190.0, 20.0), (210.0, 0.0, 190.0, 20.0)));
+    assert_eq!(p.rect("h"), (0.0, 25.0, 400.0, 10.0));
+    assert_eq!((p.rect("d"), p.rect("e"), p.rect("f")), ((0.0, 40.0, 190.0, 20.0), (0.0, 60.0, 190.0, 20.0), (210.0, 40.0, 190.0, 20.0)));
+    assert_eq!(p.rect("c"), (0.0, 0.0, 400.0, 80.0));
+}
+
+#[test]
+fn cards_flip() {
+    let html = |turn: &str| {
+        format!(
+            "<style>.s div{{position:absolute;inset:0;backface-visibility:hidden}}</style><div style='perspective:500px;width:100px;height:100px'>
+             <div class=s style='position:relative;height:100px;transform-style:preserve-3d;transform:{turn}'><div id=front></div><div id=back style='transform:rotateY(180deg)'></div></div></div>"
+        )
+    };
+    assert_eq!(Page::new(&html("none")).hit(30.0, 30.0), "front");
+    assert_eq!(Page::new(&html("rotateY(180deg)")).hit(30.0, 30.0), "back");
+    assert_eq!(Page::new(&html("rotateY(60deg)")).hit(50.0, 30.0), "front");
+    let p = Page::new("<div id=a style='width:100px;height:100px;transform:perspective(200px) translateZ(100px)'></div>");
+    assert_eq!(p.rect("a"), (-50.0, -50.0, 200.0, 200.0));
 }
 
 #[test]
@@ -243,10 +280,15 @@ const PROPS: &[(&str, &[&str])] = &[
     ("grid-template-columns", &["1fr 2fr", "repeat(auto-fill, minmax(0, 1fr))", "repeat(auto-fit, 10px)", "auto min-content"]),
     ("grid-column", &["span 3", "2 / -1", "-5"]),
     ("columns", &["3", "20px", "2 50px"]),
+    ("column-span", &["all"]),
     ("line-height", &["0", "3", "1px"]),
     ("font-size", &["0", "1px", "40px"]),
     ("letter-spacing", &["-5px", "2px"]),
     ("transform", &["rotate(30deg)", "scale(0)", "translate(50%, 1e6px)", "matrix(1,1,1,1,0,0)"]),
+    ("transform", &["rotateY(180deg)", "perspective(50px) rotateX(80deg) translateZ(30px)"]),
+    ("transform-style", &["preserve-3d"]),
+    ("perspective", &["100px"]),
+    ("backface-visibility", &["hidden"]),
     ("opacity", &["0", "0.5"]),
     ("filter", &["blur(3px)", "drop-shadow(0 0 2px red)"]),
     ("clip-path", &["circle(10px)", "inset(60%)"]),
@@ -283,7 +325,8 @@ fn snapshot(p: &Page) -> (Vec<String>, Vec<u32>) {
 #[test]
 fn incremental_updates_match_a_fresh_layout() {
     let mut html = String::from("<style>.f{float:left;width:30px;height:25px;background:red}.x{display:flex;gap:4px}.x>*{flex:1}.g{display:grid;grid-template-columns:1fr 2fr}.t{display:table}.t>*{display:table-cell}.a{position:absolute;right:0;top:2px}.r{position:relative}.b{font-weight:bold;padding:3px}.i{display:inline-block;margin:4px}.n{display:none}.w{width:120px}.o{overflow:auto;height:30px}
-        .c{counter-increment:k}.q::before{content:counter(k) open-quote}.z{border-collapse:collapse;border:3px solid}.h{color:red}.e{border:inherit;width:inherit;--v:3px}.e>*{margin:var(--v)}:checked{color:blue}</style><div id=root>");
+        .c{counter-increment:k}.q::before{content:counter(k) open-quote}.z{border-collapse:collapse;border:3px solid}.h{color:red}.e{border:inherit;width:inherit;--v:3px}.e>*{margin:var(--v)}:checked{color:blue}
+        .l::first-letter{color:green;font-size:24px}.u::first-letter{float:left;padding:2px}.k::first-line{text-transform:uppercase;letter-spacing:2px;color:gray}</style><div id=root>");
     for i in 0..12 {
         html += &format!("<div class='{}'><p>para {i} with <b>some</b> text</p><span>one <i>two</i></span><div>nested<div>deeper</div></div></div>", ["", "x", "g", "t"][i % 4]);
     }
@@ -291,7 +334,7 @@ fn incremental_updates_match_a_fresh_layout() {
         <input type=checkbox><input type=radio name=r><input type=radio name=r><input value=text><table class=z><tr><td>a<td>b<tr><td>c<td>d</table>";
     let mut p = Page::new(&(html + "</div>"));
     let mut rnd = seeded(7);
-    let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", "", "c", "q", "z", "h", "e"];
+    let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", "", "c", "q", "z", "h", "e", "l", "u", "k"];
     for step in 0..150 {
         let root = p.id("root");
         let all: Vec<NodeId> = p.doc.descendants(root).collect();
@@ -350,6 +393,49 @@ fn incremental_updates_match_a_fresh_layout() {
         (p.engine, p.styles) = (engine, styles);
         p.update();
     }
+}
+
+#[test]
+fn first_letter_and_line() {
+    let css = "<style>*{font:20px/20px monospace}#a::first-letter{float:left;font-size:40px;line-height:40px}#b::first-line{text-transform:uppercase;letter-spacing:4px}</style>";
+    let w = Page::new(&format!("{css}<span id=x>x</span>")).rect("x").2;
+    let p = Page::new(&format!("{css}<p id=a style='margin:0;height:40px'> \u{201c}Once <b>upon</b></p><p id=b style='margin:0;width:{}px'>stra\u{df}e one two</p>", 15.0 * w));
+    let e = p.engine.borrow();
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.1, "{a} is not {b}");
+    // The space, the quote and the O are in the float, the other letters beside it.
+    let t = p.text("a");
+    near(e.caret_rect(&p.doc, (t, 2)).unwrap().x, 2.0 * w);
+    near(e.caret_rect(&p.doc, (t, 3)).unwrap().x, 4.0 * w);
+    near(e.caret_rect(&p.doc, (t, 4)).unwrap().x, 5.0 * w);
+    let rects = e.range_rects(&p.doc, &TextRange { start: (t, 1), end: (t, 5) });
+    assert_eq!(rects.len(), 2);
+    near(rects[1].w, 2.0 * w);
+    assert_eq!(e.position_at(&p.doc, &p.styles, 2.1 * w, 5.0, None), Some((t, 2)));
+    assert_eq!(e.position_at(&p.doc, &p.styles, 5.1 * w, 5.0, None), Some((t, 4)));
+    // The first line is STRASSE ONE, one byte longer than its text in lower case.
+    let t = p.text("b");
+    let c = |at| e.caret_rect(&p.doc, (t, at)).unwrap();
+    near(c(5).x, 6.0 * (w + 4.0));
+    assert_eq!(c(9).y, c(0).y);
+    assert_eq!(c(11).y, c(0).y + 20.0);
+    near(c(12).x, w);
+}
+
+#[test]
+fn highlights() {
+    let p = Page::new("<p id=a style='margin:0'>some <b>text</b> here</p>");
+    let ends = |id: &str| p.doc.descendants(p.id(id)).filter(|n| p.doc.text(*n).is_some()).collect::<Vec<_>>();
+    let t = ends("a");
+    let (yellow, green) = (Color::rgb(255, 255, 0), Color::rgb(0, 200, 0));
+    let range = |start, end| TextRange { start, end };
+    let opts = PaintOptions { highlights: vec![(range((t[0], 2), (t[2], 3)), None, yellow), (range((t[1], 0), (t[1], 2)), Some(green), Color::BLACK)], ..Default::default() };
+    let c = p.draw(&opts);
+    let w = p.rect("a").2 / 400.0 * 9.6;
+    // At the top of the line there is only background.
+    let at = |i: f32| c.data[400 + (i * w) as usize];
+    let rgb = |c: Color| u32::from_le_bytes([c.r, c.g, c.b, 255]);
+    assert_eq!([0.5, 1.9, 2.5, 4.5, 5.5, 6.5, 7.5, 11.5, 13.5].map(at), [Color::WHITE, Color::WHITE, yellow, yellow, Color::BLACK, Color::BLACK, yellow, yellow, Color::WHITE].map(rgb));
+    assert!(c.data.contains(&rgb(green)) || c.data.iter().any(|p| p.to_le_bytes()[1] > 90 && p.to_le_bytes()[0] == 0));
 }
 
 #[test]

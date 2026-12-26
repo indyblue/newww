@@ -107,12 +107,25 @@ fn style(s: &ComputedStyle, transform: Option<&str>, root: bool) -> SvgStyle {
     }
 }
 
-fn node(doc: &Document, styles: &StyleEngine, id: NodeId, inherited: &Rc<ComputedStyle>, root: bool, refs: &mut Vec<String>) -> SvgNode {
+/// An element with its attributes only.
+pub(crate) fn plain(doc: &Document, id: NodeId) -> SvgNode {
+    let Some(el) = doc.element(id) else { return SvgNode::default() };
+    SvgNode {
+        tag: el.local_name().to_string(),
+        attrs: el.attributes().iter().map(|a| (a.name.local.to_string(), a.value.clone())).collect(),
+        children: doc.children(id).filter(|c| doc.element(*c).is_some()).map(|c| plain(doc, c)).collect(),
+        ..Default::default()
+    }
+}
+
+fn node(doc: &Document, styles: &StyleEngine, id: NodeId, inherited: &Rc<ComputedStyle>, root: bool, refs: &mut Vec<String>, keys: &mut Vec<NodeId>) -> SvgNode {
     let el = match &doc.node(id).kind {
         NodeKind::Text(t) => return SvgNode { text: t.clone(), ..Default::default() },
         NodeKind::Element(e) => e,
         _ => return SvgNode::default(),
     };
+    keys.push(id);
+    let key = keys.len() as u32;
     let s = styles.style_of(id).unwrap_or(inherited);
     let attrs: Vec<(String, String)> = el.attributes().iter().map(|a| (a.name.local.to_string(), a.value.clone())).collect();
     let st = style(s, el.attr("transform"), root);
@@ -134,15 +147,15 @@ fn node(doc: &Document, styles: &StyleEngine, id: NodeId, inherited: &Rc<Compute
     let children = doc
         .children(id)
         .filter(|c| matches!(doc.node(*c).kind, NodeKind::Element(_) | NodeKind::Text(_)))
-        .map(|c| node(doc, styles, c, s, false, refs))
+        .map(|c| node(doc, styles, c, s, false, refs, keys))
         .collect();
-    SvgNode { tag: el.local_name().to_string(), attrs, text: String::new(), children, style: Some(Box::new(st)) }
+    SvgNode { key, tag: el.local_name().to_string(), attrs, text: String::new(), children, style: Some(Box::new(st)) }
 }
 
-/// The element as a picture, and the style it inherits from.
-pub(crate) fn build(doc: &Document, styles: &StyleEngine, id: NodeId, s: &Rc<ComputedStyle>) -> (Svg, SvgStyle) {
-    let mut refs = Vec::new();
-    let root = node(doc, styles, id, s, true, &mut refs);
+/// The element as a picture, the style it inherits from, and the nodes that keys 1, 2… stand for.
+pub(crate) fn build(doc: &Document, styles: &StyleEngine, id: NodeId, s: &Rc<ComputedStyle>) -> (Svg, SvgStyle, Vec<NodeId>) {
+    let (mut refs, mut keys) = (Vec::new(), Vec::new());
+    let root = node(doc, styles, id, s, true, &mut refs, &mut keys);
     let mut svg = Svg { root, ..Default::default() };
     // Sprites live in other `<svg>` elements of the page.
     let mut i = 0;
@@ -152,10 +165,10 @@ pub(crate) fn build(doc: &Document, styles: &StyleEngine, id: NodeId, s: &Rc<Com
         if svg.external.contains_key(&r) {
             continue;
         }
-        if let Some(n) = doc.get_element_by_id(&r).filter(|n| !doc.contains(id, *n)) {
-            let x = node(doc, styles, n, s, false, &mut refs);
+        if let Some(n) = doc.element_by_id_near(id, &r).filter(|n| !doc.contains(id, *n)) {
+            let x = node(doc, styles, n, s, false, &mut refs, &mut keys);
             svg.external.insert(r, x);
         }
     }
-    (svg, style(s, None, true))
+    (svg, style(s, None, true), keys)
 }

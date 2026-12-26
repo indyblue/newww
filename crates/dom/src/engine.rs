@@ -6,8 +6,9 @@ use crate::css::{Deps, Env};
 use crate::dom::STYLE_FLAGS;
 use crate::rules::{RuleSet, ancestor_hashes};
 use crate::selector::El;
+use crate::shadow::FlatCursor;
 use crate::style::ComputedStyle;
-use crate::stylesheet::{DeclarationBlock, FontFace, Origin, Rule, StyleSheet, join_url};
+use crate::stylesheet::{DeclarationBlock, FontFace, Keyframe, Keyframes, Origin, Rule, StyleSheet, join_url};
 use crate::tree::{Document, ElementState, NodeFlags, NodeId, QuirksMode};
 use crate::values::{ContainerType, Content, Display, Overflow, Str};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -88,9 +89,13 @@ struct SheetEntry {
     id: SheetId,
     /// The `<style>` or `<link>` element; `None` for sheets added by script.
     owner: Option<NodeId>,
+    /// The document or shadow root the owner is in.
+    tree: Option<NodeId>,
     /// Source text or URL, to notice real changes.
     key: String,
-    sheet: StyleSheet,
+    sheet: Rc<StyleSheet>,
+    /// Changes with every edit; equal versions mean equal sheets.
+    version: u64,
 }
 
 /// Fetches a stylesheet by absolute URL.
@@ -141,7 +146,7 @@ struct Container {
 
 /// One open element during the tree walk.
 struct Frame {
-    next: Option<NodeId>,
+    next: FlatCursor,
     style: Rc<ComputedStyle>,
     /// Need of all descendants, and of the children only.
     deep: Need,
@@ -164,11 +169,22 @@ pub struct StyleEngine {
     data: Vec<Option<Box<Data>>>,
     sheets: Vec<SheetEntry>,
     next_sheet: u32,
+    versions: u64,
+    /// Sheets that belong to the document although no element or script says so.
+    added: Vec<SheetId>,
+    /// `adoptedStyleSheets` by document or shadow root.
+    adopted: FxHashMap<NodeId, Vec<SheetId>>,
+    /// Shadow roots whose sheets changed.
+    stale: FxHashSet<NodeId>,
+    /// `<style>` texts of shadow trees, which often repeat.
+    texts: FxHashMap<String, (u64, Rc<StyleSheet>)>,
     rules: Rc<RuleSet>,
     rules_dirty: bool,
     media: Option<MediaContext>,
     loader: Option<Loader>,
     base_url: String,
+    /// With `<base>`.
+    document_base: String,
     /// Sheets delivered through `provide_sheet`.
     provided: FxHashMap<String, String>,
     missing: Vec<String>,
@@ -305,24 +321,52 @@ impl StyleEngine {
         self.rules_dirty = true;
     }
 
-    /// Add a sheet after those in the document (`adoptedStyleSheets`, `insertCSS`).
+    /// Add a sheet after those in the document (`insertCSS`).
     pub fn add_sheet(&mut self, sheet: StyleSheet) -> SheetId {
         self.rules_dirty = true;
-        self.push_sheet(None, String::new(), sheet)
+        let id = self.create_sheet(sheet);
+        self.added.push(id);
+        id
+    }
+    /// A sheet that has no effect until some tree adopts it.
+    pub fn create_sheet(&mut self, sheet: StyleSheet) -> SheetId {
+        self.push_sheet(None, None, String::new(), Rc::new(sheet))
+    }
+    /// `adoptedStyleSheets` of the document or a shadow root.
+    pub fn adopt_sheets(&mut self, doc: &Document, root: NodeId, sheets: Vec<SheetId>) {
+        if self.adopted.get(&root).map_or(&[][..], |v| v) == sheets {
+            return;
+        }
+        if root == doc.root() {
+            self.rules_dirty = true;
+        } else {
+            self.stale.insert(root);
+            self.adopted.retain(|&n, _| doc.get(n).is_some());
+        }
+        self.adopted.insert(root, sheets);
+    }
+    pub fn adopted_sheets(&self, root: NodeId) -> &[SheetId] {
+        self.adopted.get(&root).map_or(&[], |v| v)
     }
 
     pub fn remove_sheet(&mut self, id: SheetId) {
         self.sheets.retain(|s| s.id != id);
+        self.added.retain(|s| *s != id);
         self.rules_dirty = true;
     }
 
-    /// `document.styleSheets` in order, followed by added sheets.
+    /// The elements of a document or shadow root that have a style sheet, in order.
+    pub fn sheet_owners(&self, root: NodeId) -> Vec<NodeId> {
+        self.sheets.iter().filter(|s| s.tree == Some(root)).filter_map(|s| s.owner).collect()
+    }
+
+    /// All sheets; those of one tree are in order.
     pub fn sheets(&self) -> impl Iterator<Item = (SheetId, Option<NodeId>, &StyleSheet)> {
-        self.sheets.iter().map(|s| (s.id, s.owner, &s.sheet))
+        self.sheets.iter().map(|s| (s.id, s.owner, &*s.sheet))
     }
 
     pub fn sheet(&self, id: SheetId) -> Option<&StyleSheet> {
-        self.sheets.iter().find(|s| s.id == id).map(|s| &s.sheet)
+        self.sheets.iter().find(|s| s.id == id).map(|s| &*s.sheet)
     }
 
     /// The sheet of a `<style>` or `<link>` element.
@@ -333,8 +377,13 @@ impl StyleEngine {
     /// Edit a sheet (`insertRule`, `disabled`, ...). Assumes something changes.
     pub fn sheet_mut(&mut self, id: SheetId) -> Option<&mut StyleSheet> {
         let sheet = self.sheets.iter_mut().find(|s| s.id == id)?;
-        self.rules_dirty = true;
-        Some(&mut sheet.sheet)
+        self.versions += 1;
+        sheet.version = self.versions;
+        let uses = |l: &Vec<SheetId>| l.contains(&id);
+        let trees = self.adopted.iter().filter(|(_, l)| uses(l)).map(|(r, _)| *r).chain(sheet.tree);
+        self.stale.extend(trees);
+        self.rules_dirty |= uses(&self.added);
+        Some(Rc::make_mut(&mut sheet.sheet))
     }
 
     /// `@font-face` rules in effect.
@@ -342,10 +391,11 @@ impl StyleEngine {
         &self.rules.font_faces
     }
 
-    fn push_sheet(&mut self, owner: Option<NodeId>, key: String, sheet: StyleSheet) -> SheetId {
+    fn push_sheet(&mut self, owner: Option<NodeId>, tree: Option<NodeId>, key: String, sheet: Rc<StyleSheet>) -> SheetId {
         let id = SheetId(self.next_sheet);
         self.next_sheet += 1;
-        self.sheets.push(SheetEntry { id, owner, key, sheet });
+        self.versions += 1;
+        self.sheets.push(SheetEntry { id, owner, tree, key, sheet, version: self.versions });
         id
     }
 
@@ -377,16 +427,32 @@ impl StyleEngine {
     /// Sync with the `<style>` and `<link>` elements, reusing sheets whose source is unchanged.
     /// `update` does this; call it to see the CSSOM right after a DOM change.
     pub fn sync_sheets(&mut self, doc: &mut Document) {
-        if !std::mem::take(&mut doc.track.sheets_changed) && !self.sheets_dirty {
-            return;
+        let mut trees = std::mem::take(&mut doc.track.sheets_changed);
+        if std::mem::take(&mut self.sheets_dirty) {
+            trees.extend(doc.shadows.iter().copied().chain([doc.root()]));
         }
-        self.sheets_dirty = false;
-        let mut old: Vec<SheetEntry> = std::mem::take(&mut self.sheets);
+        if trees.remove(&doc.root()) {
+            self.sync_tree(doc, doc.root());
+        }
+        for root in trees {
+            if doc.get(root).is_some() && doc.is_connected(root) {
+                self.sync_tree(doc, root);
+            } else {
+                self.sheets.retain(|s| s.tree != Some(root));
+            }
+            self.stale.insert(root);
+        }
+    }
+
+    fn sync_tree(&mut self, doc: &Document, root: NodeId) {
+        let main = root == doc.root();
+        let (mut old, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sheets).into_iter().partition(|s| s.tree == Some(root));
+        self.sheets = others;
         let mut changed = false;
-        let mut base = self.base_url.clone();
-        let mut based = false;
+        let mut base = if main { self.base_url.clone() } else { self.document_base.clone() };
+        let mut based = !main;
         let owners: Vec<NodeId> =
-            doc.descendants(doc.root()).filter(|&n| doc.element(n).is_some_and(|e| matches!(&**e.local_name(), "style" | "link" | "base"))).collect();
+            doc.descendants(root).filter(|&n| doc.element(n).is_some_and(|e| matches!(&**e.local_name(), "style" | "link" | "base"))).collect();
         for id in owners {
             let e = doc.element(id).unwrap();
             let link = e.is("link");
@@ -413,10 +479,19 @@ impl StyleEngine {
                 let mut entry = old.remove(i);
                 changed |= i != 0;
                 if entry.sheet.media.css_text() != crate::media::squeeze(media) {
-                    entry.sheet.media = crate::media::MediaQueryList::parse(media);
+                    Rc::make_mut(&mut entry.sheet).media = crate::media::MediaQueryList::parse(media);
+                    self.versions += 1;
+                    entry.version = self.versions;
                     changed = true;
                 }
                 self.sheets.push(entry);
+                continue;
+            }
+            // Every instance of a component brings the same text.
+            let repeats = !main && !link && media.is_empty();
+            if repeats && let Some((version, sheet)) = self.texts.get(&key).cloned() {
+                self.push_sheet(Some(id), Some(root), key, sheet);
+                self.sheets.last_mut().unwrap().version = version;
                 continue;
             }
             let (mut sheet, from) = if link {
@@ -428,23 +503,70 @@ impl StyleEngine {
             sheet.media = crate::media::MediaQueryList::parse(media);
             sheet.disabled = disabled;
             self.load_imports(&mut sheet, &from, 0);
-            self.push_sheet(Some(id), key, sheet);
+            let sheet = Rc::new(sheet);
+            if repeats {
+                if self.texts.len() >= 256 {
+                    self.texts.clear();
+                }
+                self.texts.insert(key.clone(), (self.versions + 1, sheet.clone()));
+            }
+            self.push_sheet(Some(id), Some(root), key, sheet);
             changed = true;
         }
-        changed |= old.iter().any(|s| s.owner.is_some());
-        self.sheets.extend(old.into_iter().filter(|s| s.owner.is_none()));
+        changed |= !old.is_empty();
+        if main {
+            self.document_base = base.clone();
+        }
         // Imports may have been provided since.
         let mut sheets = std::mem::take(&mut self.sheets);
-        for s in &mut sheets {
+        for s in sheets.iter_mut().filter(|s| s.tree == Some(root) || s.tree.is_none()) {
             let pending = |r: &Rule| matches!(r, Rule::Import(i) if i.sheet.is_none() && i.supported);
             if s.sheet.rules.iter().any(pending) {
                 let from = s.sheet.href.as_ref().map_or(base.clone(), |h| h.to_string());
-                self.load_imports(&mut s.sheet, &from, 0);
+                self.load_imports(Rc::make_mut(&mut s.sheet), &from, 0);
+                self.versions += 1;
+                s.version = self.versions;
                 changed = true;
             }
         }
         self.sheets = sheets;
-        self.rules_dirty |= changed;
+        self.rules_dirty |= changed && main;
+    }
+
+    /// The sheets that apply to a tree, with their versions.
+    fn sheets_of(&self, root: NodeId) -> Vec<(u64, &StyleSheet)> {
+        let own = self.sheets.iter().filter(|s| s.tree == Some(root));
+        let adopted = self.adopted_sheets(root).iter().filter_map(|id| self.sheets.iter().find(|s| s.id == *id));
+        own.chain(adopted).map(|s| (s.version, &*s.sheet)).collect()
+    }
+
+    /// Rebuild what the changed sheets are part of. Returns whether that was everything.
+    fn update_rules(&mut self, doc: &mut Document, media: &MediaContext) -> bool {
+        let mut stale = std::mem::take(&mut self.stale);
+        self.rules_dirty |= stale.remove(&doc.root());
+        let mut rules = std::mem::take(&mut self.rules);
+        let all = self.rules_dirty || rules.is_stale() || Rc::get_mut(&mut rules).is_none();
+        self.rules_dirty = false;
+        if all {
+            let quirks = doc.quirks_mode() == QuirksMode::Quirks;
+            let added = self.added.iter().filter_map(|&id| self.sheet(id));
+            let sheets = self.sheets_of(doc.root());
+            rules = Rc::new(RuleSet::build(&ua_sheet(), sheets.iter().map(|s| s.1).chain(added), media, quirks));
+            stale = doc.shadows.clone();
+        }
+        if let Some(set) = Rc::get_mut(&mut rules) {
+            for root in stale {
+                let Some(host) = doc.shadows.contains(&root).then(|| doc.as_shadow(root).unwrap().host()) else {
+                    set.remove_tree(root);
+                    continue;
+                };
+                if set.set_tree(root, &self.sheets_of(root), media) {
+                    doc.mark_style_dirty(host, true);
+                }
+            }
+        }
+        self.rules = rules;
+        all
     }
 }
 
@@ -454,12 +576,13 @@ impl StyleEngine {
 impl StyleEngine {
     /// Whether `update` has anything to do for an unchanged media context.
     pub fn needs_update(&self, doc: &Document) -> bool {
-        self.rules_dirty || self.sheets_dirty || self.media.is_none() || doc.needs_restyle()
+        self.rules_dirty || self.sheets_dirty || !self.stale.is_empty() || self.media.is_none() || doc.needs_restyle()
     }
 
     /// Advance animations to `now`, in seconds on any monotonic clock. Call before `update` in
     /// every frame. Returns whether another frame is needed.
     pub fn tick(&mut self, doc: &mut Document, now: f64) -> bool {
+        self.animations.forget_effects(|n| doc.get(n).is_some());
         for node in self.animations.tick(now) {
             if doc.get(node).is_some_and(|n| n.flags.contains(NodeFlags::CONNECTED)) {
                 doc.mark_animated(node);
@@ -468,6 +591,29 @@ impl StyleEngine {
             }
         }
         self.animations.running()
+    }
+
+    /// Lets keyframes with offsets in `0..=1` act on an element, as `Element.animate` does.
+    /// Later ids win. They do nothing until [`Self::set_effect_progress`].
+    pub fn set_effect(&mut self, doc: &mut Document, target: AnimationTarget, id: u32, frames: Vec<(f32, String)>, easing: &str) {
+        let frame = |(offset, css): (f32, String)| Keyframe { offsets: vec![offset], style: Rc::new(DeclarationBlock::parse(&css)) };
+        let keyframes = Keyframes { name: "".into(), frames: frames.into_iter().map(frame).collect() };
+        if doc.get(target.node).is_some() {
+            self.animations.set_effect(target, id, keyframes, easing);
+            doc.mark_animated(target.node);
+        }
+    }
+    /// `None` takes the effect away for now.
+    pub fn set_effect_progress(&mut self, doc: &mut Document, target: AnimationTarget, id: u32, progress: Option<f32>) {
+        if self.animations.set_progress(target, id, progress) && doc.get(target.node).is_some() {
+            doc.mark_animated(target.node);
+        }
+    }
+    pub fn remove_effect(&mut self, doc: &mut Document, target: AnimationTarget, id: u32) {
+        self.animations.remove_effect(target, id);
+        if doc.get(target.node).is_some() {
+            doc.mark_animated(target.node);
+        }
     }
 
     pub fn take_animation_events(&mut self) -> Vec<AnimationEvent> {
@@ -485,7 +631,7 @@ impl StyleEngine {
             return;
         }
         if self.rules.has_containers || self.deps.contains(Deps::CONTAINER) {
-            let children: Vec<NodeId> = doc.children(id).collect();
+            let children: Vec<NodeId> = doc.flat_children(id).collect();
             for c in children {
                 doc.mark_style_dirty(c, true);
             }
@@ -507,10 +653,7 @@ impl StyleEngine {
                 deep = Need::Cascade;
             }
         }
-        if std::mem::take(&mut self.rules_dirty) {
-            let quirks = doc.quirks_mode() == QuirksMode::Quirks;
-            let ua = ua_sheet();
-            self.rules = Rc::new(RuleSet::build(std::iter::once(&*ua).chain(self.sheets.iter().map(|s| &s.sheet)), media, quirks));
+        if (self.rules_dirty || !self.stale.is_empty()) && self.update_rules(doc, media) {
             self.cascader.clear();
             deep = Need::Match;
         }
@@ -550,7 +693,7 @@ impl StyleEngine {
         let subtree = doc.node(root).flags.contains(NodeFlags::STYLE_SUBTREE);
         doc.clear_style_flags(root);
         let first = Frame {
-            next: doc.node(root).first_child,
+            next: doc.flat_cursor(root),
             style: initial,
             deep: if subtree { Need::Match } else { deep },
             children: Need::None,
@@ -561,7 +704,7 @@ impl StyleEngine {
         // An explicit stack: documents can nest deeper than the native one allows.
         let mut stack = vec![first];
         while let Some(frame) = stack.last_mut() {
-            let Some(id) = frame.next else {
+            let Some(id) = doc.advance(&mut frame.next) else {
                 let done = stack.pop().unwrap();
                 let bloom = matcher.bloom.as_mut().unwrap();
                 done.hashes.iter().for_each(|h| bloom.remove_hash(*h));
@@ -571,7 +714,6 @@ impl StyleEngine {
                 continue;
             };
             let node = doc.node(id);
-            frame.next = node.next_sibling;
             let flags = node.flags;
             if !node.is_element() {
                 if flags.intersects(STYLE_FLAGS) {
@@ -590,7 +732,9 @@ impl StyleEngine {
                 Need::None
             };
             let need = own.max(frame.deep).max(frame.children);
-            let mut deep = if flags.contains(NodeFlags::STYLE_SUBTREE) { Need::Match } else { frame.deep };
+            let shadow = doc.shadow_root(id);
+            let whole = flags.union(shadow.map_or(NodeFlags::empty(), |r| doc.node(r).flags)).contains(NodeFlags::STYLE_SUBTREE);
+            let mut deep = if whole { Need::Match } else { frame.deep };
             let parent = frame.style.clone();
             let is_root = stack.len() == 1;
             let (mut children, mut changed) = (Need::None, false);
@@ -625,6 +769,9 @@ impl StyleEngine {
                 }
             }
             doc.clear_style_flags(id);
+            if let Some(r) = shadow {
+                doc.clear_style_flags(r);
+            }
             let style = self.data(id).unwrap().style.clone();
             if style.layout.display == Display::None {
                 self.forget(doc, id, false);
@@ -633,13 +780,16 @@ impl StyleEngine {
             if deep == Need::None && children == Need::None && !changed && !flags.contains(NodeFlags::STYLE_DESCENDANT) {
                 continue;
             }
+            for c in doc.hidden_children(id) {
+                self.forget(doc, c, true);
+            }
             let hashes = ancestor_hashes(El::new(doc, id));
             let bloom = matcher.bloom.as_mut().unwrap();
             hashes.iter().for_each(|h| bloom.insert_hash(*h));
             let container = self.container(id, &style);
             let is_container = container.is_some();
             containers.extend(container);
-            stack.push(Frame { next: doc.node(id).first_child, style, deep, children, changed, hashes, container: is_container });
+            stack.push(Frame { next: doc.flat_cursor(id), style, deep, children, changed, hashes, container: is_container });
         }
     }
 
@@ -655,7 +805,8 @@ impl StyleEngine {
 
     /// Drop the styles below a node (and its own with `itself`), for hidden or removed subtrees.
     fn forget(&mut self, doc: &mut Document, id: NodeId, itself: bool) {
-        let mut stack: Vec<NodeId> = doc.children(id).collect();
+        let below = |doc: &Document, n| -> Vec<NodeId> { doc.shadow_root(n).into_iter().chain(doc.children(n)).collect() };
+        let mut stack = below(doc, id);
         if itself {
             stack.push(id);
         }
@@ -670,8 +821,8 @@ impl StyleEngine {
             if flagged {
                 doc.clear_style_flags(n);
             }
-            if known || flagged {
-                stack.extend(doc.children(n));
+            if known || flagged || doc.as_shadow(n).is_some() {
+                stack.extend(below(doc, n));
             }
         }
     }
@@ -739,7 +890,7 @@ impl StyleEngine {
             }
             if which == PseudoElement::Selection {
                 // Highlights inherit from the parent's highlight.
-                let above = doc.parent_element(id).and_then(|p| self.data(p)).and_then(|d| d.pseudos.iter().find(|p| p.which == which));
+                let above = doc.flat_parent_element(id).and_then(|p| self.data(p)).and_then(|d| d.pseudos.iter().find(|p| p.which == which));
                 if let Some(above) = above.filter(|a| matched.is_empty() || a.matched == matched) {
                     let p = Pseudo { which, matched: above.matched.clone(), base: above.base.clone(), style: above.style.clone() };
                     if old.as_ref().is_none_or(|o| !Rc::ptr_eq(&o.style, &p.style)) {
@@ -907,7 +1058,7 @@ impl StyleEngine {
                 target,
                 old: old.map(|o| &*o.0.style),
                 base: &base.style,
-                keyframes: &rules.keyframes,
+                keyframes: &|name| rules.keyframes(s.doc, s.id, name).cloned(),
                 properties: &rules.properties,
             })
         };
@@ -985,7 +1136,7 @@ impl StyleEngine {
     /// pseudo-elements without a box, as `getComputedStyle` must. Call after `update`.
     pub fn computed_style(&mut self, doc: &Document, id: NodeId, pseudo: Option<PseudoElement>) -> Rc<ComputedStyle> {
         // Style the hidden ancestors from the outside in.
-        let mut chain: Vec<NodeId> = doc.ancestors_or_self(id).filter(|&n| doc.node(n).is_element()).collect();
+        let mut chain: Vec<NodeId> = doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()).collect();
         let known = chain.iter().position(|&n| self.data(n).is_some()).unwrap_or(chain.len());
         let mut style = chain.get(known).and_then(|&n| self.data(n)).map_or_else(|| Rc::new(ComputedStyle::initial()), |d| d.style.clone());
         let root = doc.document_element();

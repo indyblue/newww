@@ -21,6 +21,8 @@ pub struct AppInfo {
     pub version: String,
     pub packaged: bool,
     pub headless: bool,
+    /// For debugging the windows
+    pub inspector: Option<nw_inspect::Inspector>,
 }
 
 /// Per-context state of the bridge.
@@ -256,13 +258,9 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 bridge(ctx)?.ui.quit();
                 Ok(Value::Undefined)
             }),
-            ("clipboardRead", 0, |_, _, _| Ok(crate::clipboard::read().as_str().into())),
-            ("clipboardWrite", 1, |ctx, _, args| {
-                crate::clipboard::write(&ctx.to_string(args.at(0))?.to_string());
-                Ok(Value::Undefined)
-            }),
         ],
     );
+    crate::clipboard::install(ctx, &o);
     Ok(o)
 }
 

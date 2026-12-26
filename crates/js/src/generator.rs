@@ -130,7 +130,7 @@ impl Context {
     /// Runs until the next await or the end.
     fn async_step(&mut self, act: &Object, mode: Resume, v: Value) {
         let g = data(act);
-        let r = self.run_generator(g, mode, v);
+        let r = self.settling(g.promise.as_ref(), |ctx| ctx.run_generator(g, mode, v));
         if self.is_terminated() {
             return;
         }

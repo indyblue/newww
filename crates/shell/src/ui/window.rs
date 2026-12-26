@@ -7,6 +7,7 @@ use super::{Answer, Event, Op, UiHandle};
 use crate::data::{Data, map};
 use crate::main_process::MainHandle;
 use nw_gfx::{Canvas, Color, FontContext, IRect, pt};
+use nw_inspect::{Inspector, TargetKind};
 use nw_web::{DragKind, Key, Modifiers, MouseButton, MouseKind};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -124,7 +125,8 @@ pub struct Window {
     pub modifiers: Modifiers,
     /// An input method is composing text.
     pub composing: bool,
-    settling: Vec<Answer>,
+    /// Who waits for the page to have nothing left to do, and since when.
+    settling: Vec<(Instant, Answer)>,
 }
 
 impl Window {
@@ -239,7 +241,7 @@ impl Window {
             "input" => self.synthetic_input(a.at(0)),
             "crash" => panic!("asked to crash"),
             "notification" => self.page.notification(pair.0 as u32, a.at(1).bool() == Some(true)),
-            "settle" => self.settling.extend(answer),
+            "settle" => self.settling.extend(answer.map(|a| (Instant::now(), a))),
             "capture" => {
                 self.frame(true);
                 let mut out = Canvas::new(self.canvas.w, self.full_height());
@@ -616,6 +618,7 @@ impl Window {
                     });
                     self.open_menu(items.collect(), r.x, r.y + r.h + 1.0, r.w, selected, Purpose::Select);
                 }
+                PageEvent::EditMenu { can_copy, can_edit } if !can_copy && !can_edit => {}
                 PageEvent::EditMenu { can_copy, can_edit } => {
                     let (x, y) = self.pointer;
                     let separator = Item { separator: true, ..Default::default() };
@@ -661,8 +664,10 @@ impl Window {
             deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
         // With a menu open, the page may be waiting for the choice.
-        if !self.settling.is_empty() && !self.redraw && (self.menu.is_some() || self.page.is_settled()) {
-            self.settling.drain(..).for_each(|a| a.send(Ok(Data::Null)));
+        // Endless animations and polling do not count forever.
+        let waited = self.settling.first().is_some_and(|s| s.0.elapsed() > Duration::from_secs(2));
+        if !self.settling.is_empty() && !self.redraw && (self.menu.is_some() || self.page.is_settled() || waited && self.page.is_loaded()) {
+            self.settling.drain(..).for_each(|(_, a)| a.send(Ok(Data::Null)));
         }
         deadline
     }
@@ -780,10 +785,11 @@ pub struct Windows {
     production: bool,
     dark: bool,
     headless: bool,
+    inspector: Option<Inspector>,
 }
 
 impl Windows {
-    pub fn new(handle: UiHandle, main: MainHandle, production: bool) -> Windows {
+    pub fn new(handle: UiHandle, main: MainHandle, production: bool, inspector: Option<Inspector>) -> Windows {
         Windows {
             handle,
             main,
@@ -792,6 +798,7 @@ impl Windows {
             scale: 1.0,
             dark: false,
             production,
+            inspector,
             headless: true,
         }
     }
@@ -845,6 +852,7 @@ impl Windows {
             dark: self.dark,
             production: self.production,
             headless: self.headless,
+            debug: self.inspector.as_ref().map(|i| i.target(TargetKind::Page)),
             // Fonts of one page must not show up in another.
             fonts: self.fonts.separate(),
             ask_main: Box::new(move |name, args| main.ask(id, name, args)),

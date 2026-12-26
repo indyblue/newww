@@ -597,6 +597,7 @@ impl Context {
                 };
                 stack.push(v);
             }
+            Op::Statement(i) => ok!(self.debug_statement(code, cells, i)),
             Op::TypeOf => {
                 let k = match top!().js_type() {
                     JsType::Undefined => K::undefined,

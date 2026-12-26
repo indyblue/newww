@@ -18,7 +18,7 @@ mod table;
 mod widgets;
 
 pub use paint::{Hit, PaintOptions, Position, ScrollbarHit, TextRange};
-pub use query::Used;
+pub use query::{SvgBox, Used};
 
 use nw_dom::values::ContainerType;
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};
@@ -36,6 +36,10 @@ pub enum Picture {
 }
 
 impl Picture {
+    /// The same picture with other pixels per CSS px.
+    pub fn with_density(self, density: f32) -> Picture {
+        if let Picture::Bitmap { image, .. } = self { Picture::Bitmap { image, density } } else { self }
+    }
     pub(crate) fn natural(&self) -> boxes::Natural {
         match self {
             Picture::Bitmap { image, density } => {
@@ -55,6 +59,10 @@ pub trait Resources {
     /// An image by URL, as written in the document or stylesheet.
     fn image(&self, _url: &str) -> Option<Picture> {
         None
+    }
+    /// What an `<img>` or image button shows.
+    fn element_image(&self, doc: &Document, node: NodeId) -> Option<Picture> {
+        doc.attr(node, "src").filter(|u| !u.trim().is_empty()).and_then(|u| self.image(u))
     }
     /// Current pixels of a `<canvas>` or `<video>`.
     fn node_image(&self, _node: NodeId) -> Option<Arc<Image>> {

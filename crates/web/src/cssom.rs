@@ -2,14 +2,14 @@
 
 use crate::bind::*;
 use crate::shared::*;
-use nw_dom::SheetId;
+use nw_dom::{NodeId, SheetId};
 use nw_dom::media::MediaQueryList;
 use nw_dom::stylesheet::{Origin, Rule, RuleError, StyleSheet};
 use nw_js::{Args, Context, Host, JsResult, Object, Value};
 use std::cell::Cell;
 use std::rc::Rc;
 
-/// A `CSSStyleSheet`. Constructed sheets are added to the engine when adopted.
+/// A `CSSStyleSheet`.
 struct Sheet {
     s: Rc<Shared>,
     id: Cell<SheetId>,
@@ -72,10 +72,10 @@ pub fn set_disabled(ctx: &mut Context, el: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 
-/// `document.styleSheets`, a fresh array-like each time.
-pub fn sheets(ctx: &mut Context, s: &Rc<Shared>) -> R {
+/// `styleSheets` of a document or shadow root, a fresh array-like each time.
+pub fn sheets(ctx: &mut Context, s: &Rc<Shared>, root: NodeId) -> R {
     s.styles.borrow_mut().sync_sheets(&mut s.doc_mut());
-    let owners: Vec<_> = s.styles.borrow().sheets().filter_map(|x| x.1).collect();
+    let owners = s.styles.borrow().sheet_owners(root);
     let mut list = Vec::new();
     for o in owners {
         list.push(sheet(ctx, &s.wrap(o).into(), &[])?);
@@ -175,34 +175,25 @@ fn new_sheet(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> R {
     let proto = ctor_proto(ctx, nt)?;
     let s = shared(ctx);
     let media = opt(ctx, args.at(0), "media")?;
-    // Part of the engine from the start, but switched off until adopted.
-    let mut sheet = StyleSheet { disabled: true, ..StyleSheet::parse("", Origin::Author) };
+    let mut sheet = StyleSheet::parse("", Origin::Author);
     if let Value::String(m) = media {
         sheet.media = MediaQueryList::parse(&m.to_string());
     }
-    let id = s.styles.borrow_mut().add_sheet(sheet);
+    let id = s.styles.borrow_mut().create_sheet(sheet);
     Ok(ctx.new_host(Sheet { s, id: Cell::new(id), owner: None, constructed: true }, proto).into())
 }
 
-/// `document.adoptedStyleSheets = [...]`
-pub fn adopt(ctx: &mut Context, s: &Rc<Shared>, v: &Value) -> JsResult<()> {
-    let list = ctx.iterate_to_vec(v)?;
+/// Makes `adoptedStyleSheets` of a document or shadow root take effect.
+pub fn adopt(ctx: &mut Context, s: &Rc<Shared>, root: NodeId, list: &[Value]) -> JsResult<()> {
     let mut ids = Vec::new();
-    for v in &list {
-        ids.push(this::<Sheet>(ctx, v)?.id.get());
-    }
-    let mut styles = s.styles.borrow_mut();
-    for old in s.adopted.replace(ids.clone()) {
-        if let Some(sheet) = styles.sheet_mut(old) {
-            sheet.disabled = true;
+    for v in list {
+        let sheet = this::<Sheet>(ctx, v)?;
+        if !sheet.constructed {
+            return Err(exception(ctx, "NotAllowedError", "Can't adopt non-constructed stylesheets."));
         }
+        ids.push(sheet.id.get());
     }
-    for id in ids {
-        if let Some(sheet) = styles.sheet_mut(id) {
-            sheet.disabled = false;
-        }
-    }
-    drop(styles);
+    s.styles.borrow_mut().adopt_sheets(&s.doc(), root, ids);
     s.restyle_soon();
     Ok(())
 }

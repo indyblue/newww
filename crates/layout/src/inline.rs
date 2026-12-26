@@ -8,6 +8,7 @@ use nw_dom::values::*;
 use nw_gfx::{FontSet, GlyphRun, Metrics, PosGlyph, ShapedRun};
 use std::rc::Rc;
 use std::sync::Arc;
+use taffy::tree::CollapsibleMarginSet as Margins;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// `text` byte offset where a run of characters taken one-to-one from the DOM starts.
@@ -81,6 +82,13 @@ pub(crate) struct InlineContent {
     fonts: Vec<Option<Arc<FontSet>>>,
 }
 
+/// Content of a block container as its first line shows it.
+pub(crate) struct FirstLine {
+    pub content: Rc<InlineContent>,
+    /// Style of each inline box on that line.
+    styles: Vec<Rc<ComputedStyle>>,
+}
+
 pub(crate) enum FragKind {
     Text { start: u32, end: u32, run: Option<Arc<GlyphRun>>, rtl: bool, extra: f32 },
     /// Decorations of an inline box on this line; `first`/`last` own the start and end edges.
@@ -117,9 +125,15 @@ pub(crate) struct Lines {
     pub h: f32,
     /// Right-most content edge.
     pub w: f32,
+    /// What the first line refers to, if it has a style of its own.
+    pub first: Option<Rc<InlineContent>>,
 }
 
 impl Lines {
+    /// The content that the fragments of a line refer to; `all` is that of the other lines.
+    pub fn content<'a>(&'a self, line: usize, all: &'a InlineContent) -> &'a InlineContent {
+        self.first.as_deref().filter(|_| line == 0).unwrap_or(all)
+    }
     pub fn frags(&self, l: &Line) -> &[Frag] {
         &self.frags[l.frags.start as usize..l.frags.end as usize]
     }
@@ -129,6 +143,8 @@ pub(crate) struct InlineResult {
     pub h: f32,
     pub first_base: Option<f32>,
     pub last_base: Option<f32>,
+    /// Bottom margin of a block at the end.
+    pub trailing: Margins,
 }
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -147,6 +163,8 @@ pub(crate) fn no_wrap(s: &ComputedStyle) -> bool {
 
 struct Collector<'a> {
     boxes: &'a [crate::boxes::LBox],
+    /// Styles on the first line, if that is what the text is for.
+    first: Option<&'a [Rc<ComputedStyle>]>,
     text: String,
     items: Vec<Item>,
     maps: Vec<(u32, Vec<MapSeg>)>,
@@ -173,7 +191,10 @@ impl Collector<'_> {
             return self.item(ItemKind::Float, bx, at);
         }
         match &b.kind {
-            Kind::Text(t) => self.text_box(bx, t, &b.style),
+            Kind::Text(t) => {
+                let transform = self.first.map_or(&b.style, |f| &f[bx as usize]).text.transform;
+                self.text_box(bx, t, b.from, &b.style, transform);
+            }
             Kind::Br => {
                 self.text.push('\n');
                 self.maps.push((bx, vec![MapSeg { text: at as u32, dom: 0 }]));
@@ -214,12 +235,12 @@ impl Collector<'_> {
         }
     }
 
-    fn text_box(&mut self, bx: u32, t: &str, style: &ComputedStyle) {
+    fn text_box(&mut self, bx: u32, t: &str, from: u32, style: &ComputedStyle, transform: TextTransform) {
         let collapse = style.text.white_space_collapse;
         let keep = preserves(style);
-        let transform = style.text.transform;
         let mut map: Vec<MapSeg> = Vec::new();
-        let mut dom = 0u32;
+        let mut dom = from;
+        self.word |= from > 0;
         // Expected DOM offset if the mapping stays linear.
         let mut expect = u32::MAX;
         let mut start = self.text.len();
@@ -306,7 +327,7 @@ impl Collector<'_> {
             self.item(ItemKind::Text, bx, start);
         }
         if map.is_empty() {
-            map.push(MapSeg { text: self.text.len() as u32, dom: 0 });
+            map.push(MapSeg { text: self.text.len() as u32, dom: from });
         }
         self.maps.push((bx, map));
     }
@@ -340,6 +361,27 @@ pub(crate) fn inline_boxes(boxes: &[crate::boxes::LBox], roots: &[BoxId], out: &
     }
 }
 
+/// The style of an inline box that inherits from `line` instead of `block`. Whatever is the same
+/// as in the block counts as inherited.
+pub(crate) fn rebase(own: &ComputedStyle, block: &ComputedStyle, line: &ComputedStyle) -> ComputedStyle {
+    let mut s = own.clone();
+    macro_rules! inherit {
+        ($group:ident: $($f:ident)*) => {
+            if Rc::ptr_eq(&own.$group, &block.$group) {
+                s.$group = line.$group.clone();
+            } else {
+                let (g, b, l) = (Rc::make_mut(&mut s.$group), &block.$group, &line.$group);
+                $(if g.$f == b.$f && b.$f != l.$f {
+                    g.$f = l.$f.clone();
+                })*
+            }
+        };
+    }
+    inherit!(font: family size weight style stretch line_height letter_spacing word_spacing kerning variant_caps variant_ligatures variant_numeric feature_settings variation_settings);
+    inherit!(text: color transform shadow fill_color stroke_width stroke_color);
+    s
+}
+
 fn may_be_rtl(t: &str) -> bool {
     !t.is_ascii() && t.chars().any(|c| matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff | 0x200f | 0x202b | 0x202e | 0x2067))
 }
@@ -367,10 +409,30 @@ impl Layouter<'_> {
         if let Some(c) = &self.t[id].d.content {
             return c.clone();
         }
+        let c = Rc::new(self.make_content(id, None));
+        self.t[id].d.content = Some(c.clone());
+        c
+    }
+
+    /// What the first line shows if it has a style of its own.
+    fn first_line(&mut self, id: BoxId, all: &InlineContent) -> Option<Rc<FirstLine>> {
+        let b = &self.t[id];
+        let line = b.first_line.as_ref()?;
+        if b.d.first.is_none() {
+            let styles: Vec<_> = b.inline_boxes.iter().map(|&k| Rc::new(rebase(&self.t[k].style, &b.style, line))).collect();
+            let content = Rc::new(self.make_content(id, Some(&styles)));
+            self.t[id].d.first = Some(Rc::new(FirstLine { content, styles }));
+        }
+        // Lines continue at the same piece, so there must be equally many.
+        self.t[id].d.first.clone().filter(|f| f.content.pieces.len() == all.pieces.len())
+    }
+
+    fn make_content(&mut self, id: BoxId, first: Option<&[Rc<ComputedStyle>]>) -> InlineContent {
         let b = &self.t[id];
         let style = b.style.clone();
         let mut col = Collector {
             boxes: &self.t.boxes,
+            first,
             text: String::new(),
             items: Vec::new(),
             maps: Vec::new(),
@@ -397,7 +459,7 @@ impl Layouter<'_> {
         let mut fonts: Vec<Option<Arc<FontSet>>> = vec![None; boxes.len()];
         for (i, &b) in boxes.iter().enumerate() {
             if matches!(self.t[b].kind, Kind::Text(_) | Kind::Br | Kind::Inline) {
-                let s = self.t[b].style.clone();
+                let s = first.map_or(&self.t[b].style, |f| &f[i]).clone();
                 fonts[i] = Some(self.font(&s));
             }
         }
@@ -406,7 +468,7 @@ impl Layouter<'_> {
         let mut adv = vec![0f32; text.len() + 1];
         let mut runs: Vec<ShapedRun> = Vec::new();
         for it in items.iter().filter(|i| i.kind == ItemKind::Text) {
-            let style = &self.t[boxes[it.bx as usize]].style;
+            let style = first.map_or(&self.t[boxes[it.bx as usize]].style, |f| &f[it.bx as usize]);
             let set = fonts[it.bx as usize].as_ref().unwrap();
             let (ls, ws) = (style.font.letter_spacing, style.font.word_spacing);
             let (mut s, end) = (it.start as usize, it.end as usize);
@@ -449,9 +511,7 @@ impl Layouter<'_> {
         }
 
         let pieces = self.pieces(id, &boxes, &text, &items);
-        let c = Rc::new(InlineContent { text, items, maps, pieces, pos, runs, levels, rtl, fonts });
-        self.t[id].d.content = Some(c.clone());
-        c
+        InlineContent { text, items, maps, pieces, pos, runs, levels, rtl, fonts }
     }
 
     fn pieces(&self, id: BoxId, boxes: &[BoxId], text: &str, items: &[Item]) -> Vec<Piece> {
@@ -752,13 +812,15 @@ struct Cur {
     off: u32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Atom {
     w: f32,
     h: f32,
     margin: Edges,
     /// Distance from the top border edge to the baseline.
     base: f32,
+    /// Bottom margins of the content that collapse through the bottom of a block.
+    trailing: Margins,
 }
 
 enum Fill {
@@ -807,11 +869,26 @@ fn vert(m: &Metrics, style: &ComputedStyle, shift: f32) -> Vert {
 
 struct LineCtx<'c> {
     c: &'c InlineContent,
+    /// Styles of the boxes on the first line, while that is being laid out.
+    first: Option<&'c [Rc<ComputedStyle>]>,
     boxes: &'c [BoxId],
     atoms: Vec<Option<Atom>>,
     width: f32,
-    /// Bottom margin of the block that makes up the line above, if it is one.
-    above: Option<f32>,
+    /// Bottom of the lines so far, without the margin of a block that makes up the last one.
+    y: f32,
+    above: Margins,
+    /// Nothing but margins so far, which collapse through the top of the container.
+    at_top: bool,
+}
+
+impl LineCtx<'_> {
+    /// Where the next line starts.
+    fn here(&self) -> f32 {
+        if self.at_top { self.y } else { self.y + self.above.resolve() }
+    }
+    fn style<'a>(&'a self, t: &'a crate::boxes::Tree, bx: u32) -> &'a ComputedStyle {
+        self.first.map_or(&t[self.boxes[bx as usize]].style, |f| &f[bx as usize])
+    }
 }
 
 impl Layouter<'_> {
@@ -834,12 +911,12 @@ impl Layouter<'_> {
         let size = style.font.size;
         if matches!(k, Bullet::Closed | Bullet::Open) {
             let w = (size * 0.66).round();
-            return Atom { w, h: w, margin: Edges { right: size * 0.4, ..Default::default() }, base: w };
+            return Atom { w, h: w, margin: Edges { right: size * 0.4, ..Default::default() }, base: w, trailing: Margins::ZERO };
         }
         let third = (ascent * 2.0 / 3.0).floor();
         let w = ((third + 1.0) / 2.0).floor();
         let top = (3.0 * (ascent - third) / 2.0).floor();
-        Atom { w, h: w, margin: Edges::default(), base: ascent - top }
+        Atom { w, h: w, margin: Edges::default(), base: ascent - top, trailing: Margins::ZERO }
     }
 
     fn atom(&mut self, l: &mut LineCtx, bx: u32, h: Option<f32>, perform: bool) -> Atom {
@@ -850,7 +927,11 @@ impl Layouter<'_> {
         let style = self.t[id].style.clone();
         let block = !self.t[id].inline_level && !self.t[id].floats();
         if let Kind::Bullet(k) = self.t[id].kind {
-            let a = self.bullet_atom(k, &style);
+            let mut a = self.bullet_atom(k, &style);
+            // `list-style-position: inside`
+            if self.t[self.t[id].parent].part != crate::boxes::Part::Marker && a.margin.right == 0.0 {
+                a.margin.right = style.font.size + 1.0;
+            }
             if perform {
                 let d = &mut self.t[id].d;
                 (d.w, d.h) = (a.w, a.h);
@@ -868,11 +949,11 @@ impl Layouter<'_> {
         let base = match self.t[id].kind {
             _ if clipped => None,
             Kind::Replaced(_) => None,
-            Kind::Control(crate::controls::Control::Checkbox | crate::controls::Control::Radio) => Some(out.size.height),
+            Kind::Control(crate::controls::Control::Checkbox | crate::controls::Control::Radio | crate::controls::Control::Range) => Some(out.size.height),
             Kind::Block => out.baselines.last.or(out.baselines.first),
             _ => out.baselines.first,
         };
-        let a = Atom { w, h: out.size.height, margin, base: base.unwrap_or(out.size.height + margin.bottom) };
+        let a = Atom { w, h: out.size.height, margin, base: base.unwrap_or(out.size.height + margin.bottom), trailing: out.bottom_margin };
         if perform {
             let d = &mut self.t[id].d;
             d.margin = margin;
@@ -994,7 +1075,10 @@ impl Layouter<'_> {
         let c = self.inline_content(id);
         let boxes = std::mem::take(&mut self.t[id].inline_boxes);
         let style = self.t[id].style.clone();
-        let mut l = LineCtx { c: &c, boxes: &boxes, atoms: vec![None; boxes.len()], width, above: None };
+        let b = &self.t[id];
+        let (border, padding) = self.frame(id, width);
+        let at_top = !b.bfc_root() && border.top + padding.top == 0.0;
+        let mut l = LineCtx { c: &c, first: None, boxes: &boxes, atoms: vec![None; boxes.len()], width, y: 0.0, above: Margins::ZERO, at_top };
         let has_floats = !bfc.is_empty() || c.pieces.iter().any(|p| p.kind == ItemKind::Float);
         let mut limit = width;
         if style.text.wrap_style == TextWrapStyle::Balance && !has_floats && !no_wrap(&style) {
@@ -1007,20 +1091,41 @@ impl Layouter<'_> {
 
         let mut lines = Lines::default();
         let mut cur = Cur { p: 0, off: 0 };
-        let mut y = 0.0f32;
         let mut placed = vec![false; c.pieces.len()];
         let mut open: Vec<u32> = Vec::new();
         let (mut first_base, mut last_base) = (None, None);
-        let strut = {
-            let f = self.font(&style);
-            vert(&f.metrics, &style, 0.0)
+        let strut_of = |me: &mut Self, style: &ComputedStyle| {
+            let f = me.font(style);
+            vert(&f.metrics, style, 0.0)
         };
+        let mut strut = strut_of(self, &style);
+        let mut first = None;
+        if let Some(s) = self.t[id].first_line.clone() {
+            self.t[id].inline_boxes = boxes.clone();
+            first = self.first_line(id, &c);
+            if first.is_some() {
+                strut = strut_of(self, &s);
+            }
+        }
+        if let Some(f) = &first {
+            (l.c, l.first) = (&f.content, Some(&f.styles[..]));
+            lines.first = Some(f.content.clone());
+        }
         let n = c.pieces.len();
         let mut count = 0usize;
         while cur.p < n {
+            if count == 1 && l.first.take().is_some() {
+                strut = strut_of(self, &style);
+                if cur.off > 0 {
+                    let bx = c.pieces[cur.p].bx;
+                    cur.off = c.byte_of_dom(bx, l.c.to_dom(bx, cur.off)).unwrap_or(0);
+                }
+                l.c = &c;
+            }
             let ind = if count == 0 || style.text.indent.each_line { indent } else { 0.0 };
             let (mut left, mut right);
             let mut later: Vec<usize> = Vec::new();
+            let mut y = l.here();
             let end = loop {
                 (left, right) = (0.0, limit);
                 if has_floats {
@@ -1032,9 +1137,10 @@ impl Layouter<'_> {
                         // Move below floats if not even the first unit fits beside them.
                         if has_floats && w > right - left + EPS && right - left < width - EPS
                             && let Some(ny) = bfc.next_bottom(oy + y)
-                            && !self.breaks_inside(&c, cur, end)
+                            && !self.breaks_inside(l.c, cur, end)
                         {
                             y = ny - oy;
+                            (l.y, l.above, l.at_top) = (y, Margins::ZERO, false);
                             continue;
                         }
                         break end;
@@ -1063,15 +1169,13 @@ impl Layouter<'_> {
                 None
             };
             let r = self.line(id, &mut l, cur, end, &mut open, LineBox { y, left, right: if limit < width { width } else { right }, indent: ind, hard }, strut, height, perform, cut, &mut lines);
-            if let Some((h, base)) = r {
-                if first_base.is_none() {
-                    first_base = Some(y + base);
-                }
-                last_base = Some(y + base);
-                y += h;
+            if let Some(base) = r {
+                first_base.get_or_insert(base);
+                last_base = Some(base);
             } else {
                 count -= 1;
             }
+            let y = l.here();
             for p in later {
                 let fid = boxes[c.pieces[p].bx as usize];
                 self.place_float(fid, width, height, perform, bfc, ox, oy, y);
@@ -1084,6 +1188,8 @@ impl Layouter<'_> {
                 break;
             }
         }
+        let y = l.y;
+        let trailing = if l.at_top { Margins::ZERO } else { l.above };
         if perform {
             lines.h = y;
             lines.w = lines.lines.iter().map(|l| l.x1).fold(0.0, f32::max);
@@ -1109,7 +1215,7 @@ impl Layouter<'_> {
             self.t[id].d.lines = Some(Rc::new(lines));
         }
         self.t[id].inline_boxes = boxes;
-        InlineResult { h: y, first_base, last_base }
+        InlineResult { h: y, first_base, last_base, trailing }
     }
 
     /// Content after the last line of a clamped block is laid out, but out of sight.
@@ -1159,10 +1265,10 @@ impl Layouter<'_> {
         hi
     }
 
-    /// Position the content between two cursors. Returns height and baseline, or `None` for
-    /// lines without content.
+    /// Position the content between two cursors and move on below it. Returns the baseline, or
+    /// `None` for lines without content.
     #[allow(clippy::too_many_arguments)]
-    fn line(&mut self, id: BoxId, l: &mut LineCtx, from: Cur, to: Cur, open: &mut Vec<u32>, lb: LineBox, strut: Vert, h: Option<f32>, perform: bool, cut: Option<bool>, out: &mut Lines) -> Option<(f32, f32)> {
+    fn line(&mut self, id: BoxId, l: &mut LineCtx, from: Cur, to: Cur, open: &mut Vec<u32>, lb: LineBox, strut: Vert, h: Option<f32>, perform: bool, cut: Option<bool>, out: &mut Lines) -> Option<f32> {
         let c = l.c;
         let boxes = l.boxes;
         let mut cells: Vec<Cell> = Vec::new();
@@ -1250,7 +1356,7 @@ impl Layouter<'_> {
             }
         }
         if block && !visible {
-            return Some(self.block_line(l, &cells, lb, perform, out));
+            return self.block_line(l, &cells, lb, perform, out);
         }
         if !visible {
             // Nothing to show, but positioned boxes still need their static position.
@@ -1261,7 +1367,6 @@ impl Layouter<'_> {
             }
             return None;
         }
-        l.above = None;
 
         // Spaces at the end of the line hang.
         let mut hang = 0.0;
@@ -1304,7 +1409,7 @@ impl Layouter<'_> {
             let parent = stack.last().unwrap().1;
             let v = match q.kind {
                 ItemKind::Open => {
-                    let s = &self.t[boxes[q.bx as usize]].style;
+                    let s = l.style(self.t, q.bx);
                     let f = c.fonts[q.bx as usize].as_ref().unwrap();
                     let mut v = vert(&f.metrics, s, 0.0);
                     match align_shift(&s.layout.vertical_align, &parent, v.top, v.bottom, v.top + v.bottom) {
@@ -1337,7 +1442,7 @@ impl Layouter<'_> {
                 }
                 ItemKind::Text => {
                     // Fallback fonts make `normal` line heights grow.
-                    if parent_normal(&self.t[boxes[q.bx as usize]].style) {
+                    if parent_normal(l.style(self.t, q.bx)) {
                         for r in c.runs_in(q.start, q.end) {
                             if Some(r.font.id) != c.fonts[q.bx as usize].as_ref().and_then(|f| f.primary()).map(|f| f.id) {
                                 let m = r.font.metrics(r.size);
@@ -1382,10 +1487,11 @@ impl Layouter<'_> {
             }
         }
         let height = asc + desc;
-        if !perform {
-            return Some((height, asc));
-        }
+        (l.y, l.above, l.at_top) = (lb.y + height, Margins::ZERO, false);
         let base = lb.y + asc;
+        if !perform {
+            return Some(base);
+        }
 
         // Horizontal positions.
         let mut hyphen = None;
@@ -1573,20 +1679,22 @@ impl Layouter<'_> {
         let _ = ends_with_br;
         let x1 = if limit.is_finite() { lb.right.min(x1) } else { x1 };
         out.lines.push(Line { y: lb.y, h: height, x0, x1, frags: ff..out.frags.len() as u32 });
-        Some((height, asc))
+        Some(base)
     }
 
     /// A line holding a block-level box.
-    fn block_line(&mut self, l: &mut LineCtx, cells: &[Cell], lb: LineBox, perform: bool, out: &mut Lines) -> (f32, f32) {
+    fn block_line(&mut self, l: &mut LineCtx, cells: &[Cell], lb: LineBox, perform: bool, out: &mut Lines) -> Option<f32> {
         let q = cells.iter().find(|q| q.kind == ItemKind::Block).unwrap();
         let a = l.atoms[q.bx as usize].unwrap();
         // Vertical margins of neighbouring blocks collapse.
-        let mut top = a.margin.top;
-        if let Some(m) = l.above.replace(a.margin.bottom) {
-            top = m.max(top).max(0.0) + m.min(top).min(0.0) - m;
+        let (lead, through) = self.leading(l.boxes[q.bx as usize], l.width);
+        l.above = l.above.collapse_with_set(lead);
+        let y = l.here();
+        let base = y + a.base;
+        let empty = through && a.h == 0.0;
+        if !empty {
+            (l.y, l.above, l.at_top) = (y + a.h, a.trailing.collapse_with_margin(a.margin.bottom), false);
         }
-        let height = top + a.h + a.margin.bottom;
-        let base = top + a.base;
         if perform {
             let b = l.boxes[q.bx as usize];
             let style = self.t[b].style.clone();
@@ -1598,7 +1706,7 @@ impl Layouter<'_> {
                 _ => 0.0,
             }
             .max(0.0);
-            let (x, y) = (a.margin.left + dx, lb.y + top);
+            let x = a.margin.left + dx;
             let off = self.content_offset;
             let rel = self.relative_offset(b, l.width, None);
             let d = &mut self.t[b].d;
@@ -1608,12 +1716,12 @@ impl Layouter<'_> {
             }
             let ff = out.frags.len() as u32;
             for o in cells.iter().filter(|q| q.kind == ItemKind::Open) {
-                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x, y, w: a.w, h: a.h, base: lb.y + base });
+                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x, y, w: a.w, h: a.h, base });
             }
-            out.frags.push(Frag { kind: FragKind::Atomic, bx: q.bx, x, y, w: a.w, h: a.h, base: lb.y + base });
-            out.lines.push(Line { y: lb.y, h: height, x0: x, x1: x + a.w, frags: ff..out.frags.len() as u32 });
+            out.frags.push(Frag { kind: FragKind::Atomic, bx: q.bx, x, y, w: a.w, h: a.h, base });
+            out.lines.push(Line { y, h: a.h, x0: x, x1: x + a.w, frags: ff..out.frags.len() as u32 });
         }
-        (height, base)
+        (!empty).then_some(base)
     }
 
     fn static_position(&mut self, b: BoxId, x: f32, top: f32, bottom: f32) {

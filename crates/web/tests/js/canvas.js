@@ -120,3 +120,23 @@ test('text', () => {
   c.fillText('Hello', 0, 0);
   ok(c.getImageData(0, 0, 100, 40).data.some(v => v));
 });
+test('ImageBitmap and OffscreenCanvas', async () => {
+  const off = new OffscreenCanvas(4, 2), g = off.getContext('2d');
+  g.fillStyle = 'red';
+  g.fillRect(0, 0, 2, 1);
+  const read = async (b, x, y) => { const c = new OffscreenCanvas(b.width, b.height).getContext('2d'); c.drawImage(b, 0, 0); return px(c, x, y); };
+  const blob = await off.convertToBlob();
+  const a = await createImageBitmap(blob);
+  eq([a.width, a.height, await read(a, 1, 0), await read(a, 2, 0)], [4, 2, '255,0,0,255', '0,0,0,0']);
+  const b = await createImageBitmap(off, 1, 0, 2, 2, { imageOrientation: 'flipY' });
+  eq([b.width, await read(b, 0, 1), await read(b, 0, 0)], [2, '255,0,0,255', '0,0,0,0']);
+  const d = await createImageBitmap(new ImageData(new Uint8ClampedArray([0, 0, 255, 255]), 1), { resizeWidth: 3 });
+  eq([d.width, d.height, d instanceof ImageBitmap, await read(d, 1, 1)], [3, 3, true, '0,0,255,255']);
+  d.close();
+  eq(d.width, 0);
+  const t = off.transferToImageBitmap();
+  eq([await read(t, 0, 0), px(g, 0, 0)], ['255,0,0,255', '0,0,0,0']);
+  let e;
+  await createImageBitmap(new Blob(['x'])).catch(x => e = x.name);
+  eq(e, 'InvalidStateError');
+});

@@ -625,7 +625,7 @@ impl Pdf<'_> {
         out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", at.len() + 1).as_bytes());
         for a in &at {
             // Writing to memory cannot fail.
-            let _ = write!(out, "{a:010} 00000 n \n");
+            let _ = writeln!(out, "{a:010} 00000 n ");
         }
         out.extend_from_slice(format!("trailer\n<</Size {}/Root 1 0 R/Info 4 0 R>>\nstartxref\n{table}\n%%EOF\n", at.len() + 1).as_bytes());
         out

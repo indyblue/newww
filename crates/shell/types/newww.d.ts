@@ -220,7 +220,7 @@ declare module 'newww' {
     getPrintersAsync(): Promise<{ name: string; displayName: string; description: string; isDefault: boolean }[]>;
     insertText(text: string): Promise<void>;
     sendInputEvent(event: InputEvent): void;
-    /** Resolves once loading, pending work and painting are done. For tests. */
+    /** Resolves once loading, pending work and painting are done, or after two seconds of endless animation. For tests. */
     settle(): Promise<void>;
     /** `rect` is in device pixels. */
     capturePage(rect?: Rectangle): Promise<NativeImage>;
@@ -672,7 +672,27 @@ declare module 'newww' {
 
   // ------------------------------------------------------------ both sides
 
-  export const clipboard: { readText(): string; writeText(text: string): void };
+  export const clipboard: {
+    readText(): string;
+    writeText(text: string): void;
+    readHTML(): string;
+    writeHTML(html: string): void;
+    readRTF(): string;
+    writeRTF(rtf: string): void;
+    /** In the main process only; pages have `navigator.clipboard.read()`. */
+    readImage(): NativeImage;
+    writeImage(image: NativeImage): void;
+    readBookmark(): { title: string; url: string };
+    writeBookmark(title: string, url: string): void;
+    /** Several forms of the same thing. What pastes it takes the one it likes best. */
+    write(data: { text?: string; html?: string; rtf?: string; image?: NativeImage; bookmark?: string }): void;
+    /** MIME types. */
+    availableFormats(): string[];
+    has(format: string): boolean;
+    readBuffer(format: string): Buffer;
+    writeBuffer(format: string, data: Uint8Array): void;
+    clear(): void;
+  };
 
   // ------------------------------------------------------------ windows (preload scripts)
 

@@ -100,6 +100,29 @@ impl MediaQueryList {
     }
 }
 
+/// Evaluates the `sizes` attribute of an image to CSS px.
+pub fn source_size(sizes: &str, media: &MediaContext) -> f32 {
+    let cx = Cx::new(Env { vw: media.width, vh: media.height, cqw: media.width, cqh: media.height, ..Env::default() });
+    let mut depth = 0;
+    let mut parts = sizes.split(|c| {
+        depth += (c == '(') as i32 - (c == ')') as i32;
+        c == ',' && depth == 0
+    });
+    parts
+        .find_map(|part| {
+            // The length comes last, after an optional condition.
+            let part = part.trim();
+            let start = std::iter::once(0).chain(part.char_indices().filter(|(_, c)| c.is_ascii_whitespace()).map(|(i, _)| i));
+            let (condition, length) = start.filter_map(|i| {
+                let p = &mut Parser::new(&part[i..]);
+                let v = crate::css::length(p, &cx).ok().filter(|_| p.is_exhausted())?;
+                Some((&part[..i], v))
+            }).next()?;
+            MediaQueryList::parse(condition).matches(media).then_some(length)
+        })
+        .unwrap_or(media.width)
+}
+
 fn media_query(p: &mut Parser) -> Res<MediaQuery> {
     let typed = p.try_parse(|p| -> Res<(bool, Option<String>)> {
         let not = ident(p, "not");

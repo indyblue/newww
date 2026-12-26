@@ -517,7 +517,7 @@ pub fn remove_finalizers(registry: &Object, token: &WeakKey) -> bool {
     dead.iter().any(|d: &Vec<_>| !d.is_empty())
 }
 
-/// Finalization callbacks that are due.
-pub fn take_finalized() -> Vec<(Object, Value)> {
-    HEAP.with(|h| std::mem::take(&mut *h.finalized.borrow_mut()))
+/// Finalization callbacks that are due, of the registries that `wanted` accepts.
+pub(crate) fn take_finalized(mut wanted: impl FnMut(&Object) -> bool) -> Vec<(Object, Value)> {
+    HEAP.with(|h| h.finalized.borrow_mut().extract_if(.., |(registry, _)| wanted(registry)).collect())
 }

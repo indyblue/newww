@@ -8,6 +8,7 @@ cargo run --features typescript -- examples/monitor # React and TypeScript, afte
 cargo run -- --shot todo.png examples/todo          # the same without a screen
 cargo run -- --headless --require examples/todo/test.js examples/todo   # its automated test
 cargo run -- --watch examples/todo                  # reload on changes while developing
+cargo run -- --inspect examples/todo                # debug with chrome://inspect or VS Code
 cargo run -- script.js                              # a script, as with node
 cargo run -- --help
 ```
@@ -23,7 +24,7 @@ const { app, BrowserWindow } = require('newww');
 app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFile('index.html'));
 ```
 
-Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell` and `screen`. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it.
+Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it.
 
 - `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `--prod` leaves out `devDependencies`, and `electron` is always skipped.
 - `newww types` writes `newww.d.ts` for editors.
@@ -35,6 +36,12 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `i
 - `webContents.printToPDF` writes vector PDFs with selectable text and working links; `print()` and `window.print()` ask for a printer (through CUPS) or a file.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
 
+## Debugging
+
+`newww --inspect app` listens on port 9229; `--inspect=port` picks another, and `--inspect-brk` waits for a debugger before the app starts. In Chrome, open `chrome://inspect`: the main process and every window are separate targets. In VS Code, use a launch configuration with `"type": "node", "request": "attach", "port": 9229` for the main process, or with `"websocketAddress"` from `http://127.0.0.1:9229/json` for a window.
+
+Breakpoints, stepping, exceptions, variables and the console work. Elements, Network and the other panels stay empty. All windows share one thread, so they all stand still while one is paused.
+
 ## Parts
 
 | Crate | What it is |
@@ -45,6 +52,7 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `i
 | `crates/dom` | HTML parsing, DOM tree, CSS parsing and cascade, animations |
 | `crates/layout`, `crates/gfx` | Layout and text; painting, fonts, images, SVG |
 | `crates/web` | DOM bindings for scripts, events, forms, editing |
+| `crates/inspect` | Debugging server for the Chrome DevTools Protocol |
 | `crates/transpile` | TypeScript and JSX through `oxc`, only with the `typescript` feature |
 | `crates/shell` | The `newww` program: windows, menus, dialogs, processes, command line |
 | `crates/test262` | Conformance test runner |
@@ -56,7 +64,7 @@ Main process and windows run on separate threads and talk through structured clo
 - **For your own code only.** There is no sandbox. Do not open untrusted web pages.
 - Linux is the only system tried so far.
 - No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
-- No video, WebRTC, WebGL, accessibility tree, devtools or native addons. Global shortcuts need X11. No translucent windows or `BrowserView`.
+- No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows or `BrowserView`.
 - `Intl` formats like `en-US`.
 - Node modules without an implementation: `http2`, `dgram`, `cluster`, `inspector`. No brotli compression. Public-key crypto signs and verifies, but does not encrypt or agree on keys.
 

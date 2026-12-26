@@ -7,6 +7,7 @@ use crate::inline::{FragKind, NONE};
 use nw_dom::style::ComputedStyle;
 use nw_dom::values::*;
 use std::rc::Rc;
+use taffy::tree::CollapsibleMarginSet as Margins;
 
 /// Number of columns, their width and the gap. `None` for ordinary boxes.
 pub(crate) fn columns_of(b: &LBox, w: f32) -> Option<(usize, f32, f32)> {
@@ -54,7 +55,57 @@ fn fill(units: &[Unit], h: f32, n: usize) -> Option<Vec<usize>> {
 }
 
 impl Layouter<'_> {
-    pub(crate) fn multicol(&mut self, id: BoxId, (n, cw, gap): (usize, f32, f32), h: Option<f32>, off: (f32, f32)) -> Flow {
+    pub(crate) fn multicol(&mut self, id: BoxId, cols: (usize, f32, f32), w: f32, h: Option<f32>, off: (f32, f32)) -> Flow {
+        if !self.t[id].children.iter().any(|&k| self.t[k].spans_columns()) {
+            return self.column_group(id, cols, h, off, true);
+        }
+        // Elements across all columns stand between groups of columns.
+        let kids = std::mem::take(&mut self.t[id].children);
+        let mut f = Flow { h: 0.0, first: None, last: None, trailing: Margins::ZERO };
+        let mut pending = Margins::ZERO;
+        let mut rest = &kids[..];
+        while let Some(&k) = rest.first() {
+            let y;
+            let (first, last);
+            if self.t[k].spans_columns() {
+                rest = &rest[1..];
+                let style = self.t[k].style.clone();
+                let m = self.margins(&style, w);
+                y = f.h + pending.collapse_with_margin(m.top).resolve();
+                let kw = self.used_width(k, w, h, w - m.w(), true);
+                let out = self.sized(k, kw, None, (w, h), true);
+                let free = (w - kw - m.w()).max(0.0);
+                let x = match (style.layout.margin.left.is_auto(), style.layout.margin.right.is_auto()) {
+                    (true, true) => free / 2.0,
+                    (true, false) => free,
+                    _ => 0.0,
+                };
+                let rel = self.relative_offset(k, w, h);
+                let d = &mut self.t[k].d;
+                (d.x, d.y, d.rel, d.margin) = (off.0 + m.left + x, off.1 + y, rel, m);
+                f.h = y + out.size.height;
+                pending = Margins::from_margin(m.bottom);
+                (first, last) = (out.baselines.first, out.baselines.last);
+            } else {
+                let n = rest.iter().position(|&k| self.t[k].spans_columns()).unwrap_or(rest.len());
+                self.t[id].children = rest[..n].to_vec();
+                rest = &rest[n..];
+                y = f.h + pending.resolve();
+                pending = Margins::ZERO;
+                let g = self.column_group(id, cols, h.map(|h| (h - y).max(0.0)), (off.0, off.1 + y), rest.is_empty());
+                f.h = y + g.h;
+                (first, last) = (g.first, g.last);
+            }
+            f.first = f.first.or(first.map(|b| b + y));
+            f.last = last.map(|b| b + y).or(f.last);
+        }
+        f.h += pending.resolve();
+        self.t[id].children = kids;
+        f
+    }
+
+    /// One group of columns. Only the last one may leave columns empty to fill the height.
+    fn column_group(&mut self, id: BoxId, (n, cw, gap): (usize, f32, f32), h: Option<f32>, off: (f32, f32), last: bool) -> Flow {
         // Lines are moved below, so cached ones from last time are of no use.
         for k in self.t[id].children.clone() {
             self.t[k].d.cache.drop_full();
@@ -99,7 +150,7 @@ impl Layouter<'_> {
         let style = self.t[id].style.clone();
         let tallest = units.iter().map(|u| u.bottom - u.top).fold(0.0, f32::max);
         let balanced = || {
-            let (mut lo, mut hi) = (tallest.max(f.h / n as f32 - 1.0), f.h.max(tallest));
+            let (mut lo, mut hi) = (tallest.max(f.h / n as f32), f.h.max(tallest));
             if fill(&units, lo, n).is_some() {
                 return lo;
             }
@@ -113,7 +164,7 @@ impl Layouter<'_> {
             hi
         };
         let height = match h {
-            Some(h) if style.misc.column_fill == ColumnFill::Auto => h,
+            Some(h) if style.misc.column_fill == ColumnFill::Auto && last => h,
             Some(h) => balanced().min(h),
             None => balanced(),
         };
@@ -143,7 +194,7 @@ impl Layouter<'_> {
         for (kid, by) in moves {
             self.move_lines(id, kid, &by, off, used);
         }
-        f.h = used;
+        f.h = used.max(f.h / n as f32);
         f
     }
 

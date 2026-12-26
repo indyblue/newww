@@ -1,0 +1,45 @@
+const until = async f => { for (let i = 0; i < 400 && !f(); i++) await new Promise(r => setTimeout(r, 5)); ok(f(), String(f)); };
+const list = (style, n = 5) => mount(`<div id=s style="width:100px;height:100px;overflow:auto;${style}">${`<div style="height:100px;scroll-snap-align:start"></div>`.repeat(n)}</div>`).firstChild;
+test('smooth scrolling', async () => {
+  const s = list(''), seen = [];
+  s.onscroll = () => seen.push(s.scrollTop);
+  let ends = 0;
+  s.onscrollend = () => ends++;
+  s.scrollTo({ top: 400, behavior: 'smooth' });
+  eq(s.scrollTop, 0);
+  await until(() => ends);
+  ok(seen.length > 3 && seen[0] < 400, `${seen}`);
+  eq([s.scrollTop, ends], [400, 1]);
+  s.style.scrollBehavior = 'smooth';
+  s.scrollTop = 0;
+  eq(s.scrollTop, 400);
+  await until(() => s.scrollTop < 400);
+  s.scrollTo({ top: 50, behavior: 'instant' });
+  await frame(), await frame();
+  eq(s.scrollTop, 50, 'instant scrolling ends a smooth one');
+});
+test('scroll snapping', async () => {
+  const s = list('scroll-snap-type:y mandatory');
+  s.scrollTop = 130;
+  eq(s.scrollTop, 100);
+  s.scrollTo(0, 260);
+  eq(s.scrollTop, 300);
+  await input.wheel(20, 20, 0, -40);
+  eq(s.scrollTop, 260);
+  await until(() => s.scrollTop === 300);
+  s.style.scrollSnapType = 'y';
+  s.scrollTop = 140;
+  eq(s.scrollTop, 140, 'too far away');
+  s.scrollTop = 120;
+  eq(s.scrollTop, 100);
+});
+test('overscroll-behavior', async () => {
+  const root = mount(`<div style="height:100px;overflow:auto"><div id=i style="height:50px;overflow:auto"><p style="margin:0;height:60px"></p></div><p style="height:500px"></p></div>`);
+  await input.wheel(20, 20, 0, 40);
+  await input.wheel(20, 20, 0, 40);
+  eq([i.scrollTop, root.firstChild.scrollTop], [10, 40]);
+  root.firstChild.scrollTop = 0;
+  i.style.overscrollBehavior = 'contain';
+  await input.wheel(20, 20, 0, 40);
+  eq(root.firstChild.scrollTop, 0);
+});

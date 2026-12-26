@@ -5,6 +5,7 @@ use crate::heap::{self, Tracer, WeakKey};
 use crate::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 /// Payload of WeakMap (`SET` false) and WeakSet (`SET` true). Values live with their key, see
 /// `heap.rs`. Symbols have no identity the collector tracks, so symbol keys are kept.
@@ -217,6 +218,8 @@ fn weak_ref_deref(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Valu
 
 struct RegistryData {
     cleanup: Object,
+    /// Context it was made in, by its symbols. Others on the same thread share the heap.
+    owner: Weak<[Atom]>,
     /// Unregister tokens of symbol targets, which are never finalized.
     symbols: RefCell<Vec<WeakKey>>,
 }
@@ -238,7 +241,7 @@ fn registry_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsRe
     };
     callable(ctx, args.at(0))?;
     let proto = ctx.proto_from_ctor(nt, I::FinalizationRegistryP)?;
-    let data = RegistryData { cleanup: cleanup.clone(), symbols: RefCell::default() };
+    let data = RegistryData { cleanup: cleanup.clone(), owner: Rc::downgrade(&ctx.symbols), symbols: RefCell::default() };
     Ok(ctx.new_host(data, proto).into())
 }
 fn this_registry<'a>(ctx: &mut Context, this: &'a Value) -> JsResult<(&'a Object, &'a RegistryData)> {
@@ -280,9 +283,15 @@ fn registry_unregister(ctx: &mut Context, this: &Value, args: &[Value]) -> JsRes
     Ok((heap::remove_finalizers(o, &token) || removed).into())
 }
 
+/// Whether `ctx` runs the callbacks of this registry, or nobody does any more.
+pub(crate) fn runs_finalizers(ctx: &Context, registry: &Object) -> bool {
+    registry.host::<RegistryData>().is_none_or(|r| r.owner.upgrade().is_none_or(|o| Rc::ptr_eq(&o, &ctx.symbols)))
+}
 /// Calls the cleanup function for one dead target.
 pub(crate) fn run_finalizer(ctx: &mut Context, registry: &Object, held: Value) -> JsResult<()> {
-    if let Some(r) = registry.host::<RegistryData>() {
+    if let Some(r) = registry.host::<RegistryData>()
+        && r.owner.strong_count() > 0
+    {
         ctx.call(&Value::Object(r.cleanup.clone()), &Value::Undefined, &[held])?;
     }
     Ok(())

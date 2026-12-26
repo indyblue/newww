@@ -1,7 +1,7 @@
 // Drives the app like a user would:
 //   newww --headless --require examples/todo/test.js examples/todo
 // Set SHOTS to a folder to keep pictures of the steps.
-const { app, Menu } = require('newww');
+const { app, Menu, clipboard } = require('newww');
 process.env.TODO_HOST = '127.0.0.1';
 const assert = require('assert');
 const fs = require('fs');
@@ -145,6 +145,17 @@ async function run(win) {
   input('dropFiles', { x: 200, y: 300, files: [list] });
   await new Promise((resolve) => setTimeout(resolve, 50));
   await step('dropped', async () => assert.deepStrictEqual((await texts()).slice(0, 2), ['From a file', 'Another one']));
+
+  // The list goes to the clipboard as HTML and Markdown. Pasted lines are added one by one.
+  const before = await texts();
+  await key('C', 'control', 'shift');
+  assert.match(clipboard.readHTML(), /^<ul><li>From a file<\/li>/);
+  await click('.composer input');
+  await key('v', 'control');
+  await step('pasted', async () => assert.deepStrictEqual(await texts(), [...before, ...before]));
+  await js(`document.querySelector('.composer input').blur()`);
+  clipboard.writeText('');
+  for (let i = 0; i < before.length; i++) await click('.todo .danger', 0);
 
   /** The window that `open` makes appear, once loaded. */
   const appears = async (event, open) => {

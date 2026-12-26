@@ -91,6 +91,8 @@ pub enum PseudoClass {
     Open,
     Defined,
     Lang(Vec<String>),
+    /// `:state()` of a custom element.
+    Custom(Atom),
     Dir(bool),
     /// Scrollbar part states that apply to both orientations.
     Always(&'static str),
@@ -168,6 +170,7 @@ impl ToCss for PseudoClass {
         match self {
             Self::State(name, _) | Self::Always(name) | Self::Never(name) => write!(dest, ":{name}"),
             Self::Lang(l) => write!(dest, ":lang({})", l.join(", ")),
+            Self::Custom(n) => write!(dest, ":state({n})"),
             Self::Dir(rtl) => write!(dest, ":dir({})", if *rtl { "rtl" } else { "ltr" }),
             other => write!(dest, ":{}", SIMPLE.iter().find(|(_, p)| p == other).unwrap().0),
         }
@@ -258,6 +261,9 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
         if name.eq_ignore_ascii_case("lang") {
             return p.parse_comma_separated(|p| Ok(p.expect_ident_or_string()?.to_string())).map(PseudoClass::Lang);
         }
+        if name.eq_ignore_ascii_case("state") {
+            return Ok(PseudoClass::Custom(Atom::from(&**p.expect_ident()?)));
+        }
         if name.eq_ignore_ascii_case("dir") {
             return Ok(PseudoClass::Dir(p.expect_ident()?.eq_ignore_ascii_case("rtl")));
         }
@@ -332,7 +338,7 @@ impl<'a> El<'a> {
         let e = self.data();
         let editable = || {
             let set = |id: &NodeId| self.doc.attr(*id, "contenteditable").map(|v| !v.eq_ignore_ascii_case("false"));
-            self.doc.ancestors_or_self(self.id).find_map(|n| set(&n)).unwrap_or(false)
+            self.doc.composed_ancestors(self.id).find_map(|n| set(&n)).unwrap_or(false)
         };
         let text_control = e.is("textarea")
             || e.is("input")
@@ -406,10 +412,14 @@ impl selectors::Element for El<'_> {
         self.doc.parent_element(self.id).map(|p| self.wrap(p))
     }
     fn parent_node_is_shadow_root(&self) -> bool {
-        false
+        self.doc.parent(self.id).is_some_and(|p| self.doc.as_shadow(p).is_some())
     }
     fn containing_shadow_host(&self) -> Option<Self> {
-        None
+        let root = self.doc.containing_shadow(self.id)?;
+        self.doc.as_shadow(root).map(|s| self.wrap(s.host()))
+    }
+    fn assigned_slot(&self) -> Option<Self> {
+        self.doc.assigned_slot(self.id).map(|s| self.wrap(s))
     }
     fn is_pseudo_element(&self) -> bool {
         false
@@ -449,7 +459,10 @@ impl selectors::Element for El<'_> {
     fn match_non_ts_pseudo_class(&self, pc: &PseudoClass, _: &mut MatchingContext<Impl>) -> bool {
         let e = self.data();
         let form_control =
-            || e.is_html() && matches!(&*e.name.local, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset");
+            || {
+            e.is_html() && matches!(&*e.name.local, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset")
+                || e.state.contains(ElementState::FORM_CONTROL)
+        };
         let input = || e.is("input") || e.is("select") || e.is("textarea");
         match pc {
             PseudoClass::State(_, s) => e.state.intersects(*s),
@@ -467,15 +480,16 @@ impl selectors::Element for El<'_> {
             PseudoClass::Open => matches!(&*e.name.local, "details" | "dialog") && e.has_attr("open"),
             PseudoClass::Defined => true,
             PseudoClass::Lang(ranges) => {
-                let lang = self.doc.ancestors_or_self(self.id).find_map(|n| self.doc.attr(n, "lang")).unwrap_or("").to_ascii_lowercase();
+                let lang = self.doc.composed_ancestors(self.id).find_map(|n| self.doc.attr(n, "lang")).unwrap_or("").to_ascii_lowercase();
                 ranges.iter().any(|r| {
                     let r = r.to_ascii_lowercase();
                     let r = r.trim_start_matches("*-");
                     lang == r || r == "*" && !lang.is_empty() || lang.strip_prefix(r).is_some_and(|rest| rest.starts_with('-') && !r.is_empty())
                 })
             }
+            PseudoClass::Custom(n) => e.custom_states.as_ref().is_some_and(|l| l.contains(n)),
             PseudoClass::Dir(rtl) => {
-                let dir = self.doc.ancestors_or_self(self.id).find_map(|n| self.doc.attr(n, "dir"));
+                let dir = self.doc.composed_ancestors(self.id).find_map(|n| self.doc.attr(n, "dir"));
                 dir.is_some_and(|d| d.eq_ignore_ascii_case("rtl")) == *rtl
             }
             PseudoClass::Always(_) => true,
@@ -501,7 +515,7 @@ impl selectors::Element for El<'_> {
         matches!(e.name.local, local_name!("a") | local_name!("area")) && e.attrs.iter().any(|a| a.name.local == local_name!("href"))
     }
     fn is_html_slot_element(&self) -> bool {
-        false
+        self.data().is("slot") && self.doc.containing_shadow(self.id).is_some()
     }
     fn has_id(&self, id: &Ident, case: CaseSensitivity) -> bool {
         self.data().id.as_ref().is_some_and(|i| *i == id.0 || case.eq(i.as_bytes(), id.0.as_bytes()))
@@ -512,11 +526,15 @@ impl selectors::Element for El<'_> {
     fn has_custom_state(&self, _: &Ident) -> bool {
         false
     }
-    fn imported_part(&self, _: &Ident) -> Option<Ident> {
-        None
+    fn imported_part(&self, name: &Ident) -> Option<Ident> {
+        // `exportparts="inner, inner: outer"`
+        self.data().attr("exportparts")?.split(',').find_map(|p| {
+            let (inner, outer) = p.split_once(':').unwrap_or((p, p));
+            (outer.trim() == &*name.0).then(|| Ident::from(inner.trim()))
+        })
     }
-    fn is_part(&self, _: &Ident) -> bool {
-        false
+    fn is_part(&self, name: &Ident) -> bool {
+        self.data().attr("part").is_some_and(|p| p.split_ascii_whitespace().any(|p| p == &*name.0))
     }
     fn is_empty(&self) -> bool {
         self.doc.children(self.id).all(|c| match &self.doc.node(c).kind {
@@ -559,7 +577,8 @@ impl Document {
         let mut caches = SelectorCaches::default();
         let mut cx = MatchingContext::new(MatchingMode::Normal, None, &mut caches, quirks(self), NeedsSelectorFlags::No, MatchingForInvalidation::No);
         cx.scope_element = scope.filter(|s| self.node(*s).is_element()).map(|s| selectors::Element::opaque(&El::new(self, s)));
-        f(&mut cx)
+        let host = scope.and_then(|s| self.as_shadow(self.containing_shadow(s)?)).map(|s| El::new(self, s.host()));
+        cx.with_shadow_host(host, f)
     }
 
     /// `element.matches()`
@@ -588,7 +607,7 @@ impl Document {
         let mut out = Vec::new();
         self.matcher(Some(scope), |cx| {
             // `#id` needs no tree walk.
-            if let ([only], true) = (selector.slice(), self.is_connected(scope))
+            if let ([only], true) = (selector.slice(), self.is_connected(scope) && self.containing_shadow(scope).is_none())
                 && only.len() == 1
                 && let Some(selectors::parser::Component::ID(id)) = only.iter_raw_match_order().next()
                 && self.ids.get(&id.0).is_none_or(|v| v.len() == 1)

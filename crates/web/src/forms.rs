@@ -46,7 +46,8 @@ fn has_live_value(e: &Element) -> bool {
 }
 
 fn is_listed(e: &Element) -> bool {
-    e.is_html() && matches!(&**e.local_name(), "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea")
+    e.state().contains(ElementState::FORM_CONTROL)
+        || e.is_html() && matches!(&**e.local_name(), "button" | "fieldset" | "input" | "object" | "output" | "select" | "textarea")
 }
 /// `form.elements` or `fieldset.elements`.
 pub fn controls(doc: &Document, owner: NodeId) -> Vec<NodeId> {
@@ -68,11 +69,12 @@ pub fn labeled_control(doc: &Document, label: NodeId) -> Option<NodeId> {
         doc.element(n).is_some_and(|e| {
             e.is_html()
                 && (matches!(&**e.local_name(), "button" | "meter" | "output" | "progress" | "select" | "textarea")
+                    || e.state().contains(ElementState::FORM_CONTROL)
                     || e.is("input") && control_type(e) != "hidden")
         })
     };
     match doc.attr(label, "for") {
-        Some(id) => doc.get_element_by_id(id).filter(labelable),
+        Some(id) => doc.element_by_id_near(label, id).filter(labelable),
         None => doc.descendants(label).find(labelable),
     }
 }
@@ -204,6 +206,10 @@ impl Shared {
 pub fn reset(ctx: &mut Context, s: &Rc<Shared>, form: NodeId) {
     if fire(ctx, &s.wrap(form), "Event", "reset", CANCELABLE, &[]) {
         s.reset_form(form);
+        let all = controls(&s.doc(), form);
+        for c in all {
+            crate::shadow::form_callback(ctx, s, c, "formResetCallback", &[]);
+        }
     }
 }
 
@@ -413,7 +419,14 @@ pub fn entries(s: &Shared, form: NodeId, submitter: Option<NodeId>) -> Vec<(Stri
         if doc.is_disabled(c) || button && submitter != Some(c) || unchecked || matches!(ty, "fieldset" | "object" | "output" | "file") {
             continue;
         }
-        let Some(name) = e.attr("name").filter(|n| !n.is_empty()) else { continue };
+        let name = e.attr("name").filter(|n| !n.is_empty());
+        if e.state().contains(ElementState::FORM_CONTROL) {
+            let o = s.existing(c);
+            let values = o.as_ref().and_then(|o| o.host::<NodeHost>()).map(|h| h.extra().form_value.clone()).unwrap_or_default();
+            out.extend(values.into_iter().filter_map(|(n, v)| Some((n.or(name.map(str::to_owned))?, v))));
+            continue;
+        }
+        let Some(name) = name else { continue };
         if e.is("select") {
             let selected: Vec<_> = if e.has_attr("multiple") {
                 doc.options(c).into_iter().filter(|&o| doc.element(o).unwrap().state().contains(ElementState::CHECKED)).collect()
@@ -809,7 +822,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             }),
             ("list", |ctx, this, _| {
                 let h = this_element(ctx, this)?;
-                let list = h.s.attr(h.id, "list").and_then(|l| h.s.doc().get_element_by_id(&l));
+                let list = h.s.attr(h.id, "list").and_then(|l| h.s.doc().element_by_id_near(h.id, &l));
                 Ok(node_value(&h.s, list))
             }),
         ],

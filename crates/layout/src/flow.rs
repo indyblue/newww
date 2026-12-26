@@ -546,7 +546,7 @@ impl Layouter<'_> {
                 return self.table_layout(id, w, known, perform);
             }
             Kind::Control(c) => self.control_layout(id, &c.clone(), inner_w, content_h, perform),
-            _ if let Some(cols) = columns_of(&self.t[id], inner_w) => self.multicol(id, cols, content_h, (left, top)),
+            _ if let Some(cols) = columns_of(&self.t[id], inner_w) => self.multicol(id, cols, inner_w, content_h, (left, top)),
             _ => {
                 let bottom = !self.t[id].bfc_root() && border.bottom + padding.bottom == 0.0 && fixed.is_none() && l.min_height.length().is_none_or(|m| m.is_zero());
                 self.flow(id, inner_w, content_h, perform, bfc, bx, by, bottom)
@@ -618,7 +618,8 @@ impl Layouter<'_> {
         }
         if self.t[id].ifc {
             let r = self.inline_layout(id, w, h, perform, bfc, bx, by);
-            return Flow { h: r.h, first: r.first_base, last: r.last_base, trailing: Margins::ZERO };
+            let (h, trailing) = if collapse_bottom { (r.h, r.trailing) } else { ((r.h + r.trailing.resolve()).max(0.0), Margins::ZERO) };
+            return Flow { h, first: r.first_base, last: r.last_base, trailing };
         }
         let b = &self.t[id];
         let (border, padding) = self.frame(id, w);
@@ -756,7 +757,7 @@ impl Layouter<'_> {
     }
 
     /// Margins that adjoin the top edge of a block, and whether they collapse right through it.
-    fn leading(&self, id: BoxId, w: f32) -> (Margins, bool) {
+    pub(crate) fn leading(&self, id: BoxId, w: f32) -> (Margins, bool) {
         let b = &self.t[id];
         let m = self.margins(&b.style, w);
         let mut set = Margins::from_margin(m.top);
@@ -768,7 +769,7 @@ impl Layouter<'_> {
             return (set, false);
         }
         if b.ifc {
-            if !self.blank(&b.children) {
+            if !self.leading_inline(&b.children, w, &mut set) {
                 return (set, false);
             }
         } else {
@@ -794,8 +795,9 @@ impl Layouter<'_> {
         (set.collapse_with_margin(m.bottom), true)
     }
 
-    /// Inline content that produces no line boxes.
-    fn blank(&self, kids: &[BoxId]) -> bool {
+    /// Adds the margins of blocks inside inline content to `set`, up to the first line box or
+    /// block that is more than margins. False if there is one.
+    fn leading_inline(&self, kids: &[BoxId], w: f32, set: &mut Margins) -> bool {
         kids.iter().all(|&k| {
             let b = &self.t[k];
             match &b.kind {
@@ -803,9 +805,14 @@ impl Layouter<'_> {
                 Kind::Text(t) => is_collapsible_ws(t, &b.style),
                 Kind::Inline => {
                     let e = self.margins(&b.style, 0.0).w() + convert::border_edges(&b.style).w() + convert::padding_edges(&b.style, 0.0).w();
-                    e == 0.0 && self.blank(&b.children)
+                    e == 0.0 && self.leading_inline(&b.children, w, set)
                 }
-                _ => false,
+                _ if b.inline_level => false,
+                _ => {
+                    let (s, through) = self.leading(k, w);
+                    *set = set.collapse_with_set(s);
+                    through
+                }
             }
         })
     }
@@ -1035,7 +1042,7 @@ impl Layouter<'_> {
                 (r.y, r.h) = (0.0, b.d.h);
             }
             if b.is(Is::TRANSFORMED) {
-                r = crate::geometry::transform_of(b, (0.0, 0.0)).map_rect(&r);
+                r = crate::geometry::transform_of(b, (0.0, 0.0)).flatten(b.d.w / 2.0, b.d.h / 2.0).map_rect(&r);
             }
             let r = r.translate(b.d.x + b.d.rel.0, b.d.y + b.d.rel.1);
             let (c, flow, m) = (b.container, b.in_flow() && b.part != Part::Marker, b.d.margin);

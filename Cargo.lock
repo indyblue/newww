@@ -96,7 +96,6 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "windows-sys 0.61.2",
- "wl-clipboard-rs",
  "x11rb",
 ]
 
@@ -1283,6 +1282,7 @@ dependencies = [
  "arboard",
  "nw-dom",
  "nw-gfx",
+ "nw-inspect",
  "nw-js",
  "nw-layout",
  "nw-node",
@@ -1290,6 +1290,7 @@ dependencies = [
  "nw-web",
  "softbuffer",
  "winit",
+ "wl-clipboard-rs",
  "x11rb",
 ]
 
@@ -1414,6 +1415,17 @@ dependencies = [
  "unicode-segmentation",
  "wuff",
  "zune-jpeg",
+]
+
+[[package]]
+name = "nw-inspect"
+version = "0.1.0"
+dependencies = [
+ "nw-js",
+ "nw-node",
+ "nw-regexp",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]

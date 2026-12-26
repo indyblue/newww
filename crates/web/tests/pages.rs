@@ -16,7 +16,7 @@ struct Driver {
 }
 
 #[derive(Default)]
-struct TestShell(RefCell<String>);
+struct TestShell(RefCell<Vec<(String, Vec<u8>)>>);
 impl Shell for TestShell {
     fn confirm(&self, text: &str) -> bool {
         text == "yes?"
@@ -24,11 +24,14 @@ impl Shell for TestShell {
     fn prompt(&self, _: &str, default: &str) -> Option<String> {
         Some(format!("{default}!"))
     }
-    fn clipboard_read(&self) -> String {
-        self.0.borrow().clone()
+    fn clipboard_formats(&self) -> Vec<String> {
+        self.0.borrow().iter().map(|c| c.0.clone()).collect()
     }
-    fn clipboard_write(&self, text: &str) {
-        *self.0.borrow_mut() = text.to_owned();
+    fn clipboard_get(&self, mime: &str) -> Option<Vec<u8>> {
+        self.0.borrow().iter().find(|c| c.0 == mime).map(|c| c.1.clone())
+    }
+    fn clipboard_set(&self, contents: Vec<(String, Vec<u8>)>) {
+        *self.0.borrow_mut() = contents;
     }
 }
 
@@ -94,6 +97,15 @@ fn perform(page: &mut Page, args: &[Value]) {
             page.composition(Composition::End, &text(2));
         }
         "resize" => page.resize(number(1) as f32, number(2) as f32, 1.0),
+        "mouse" => {
+            let kind = match &*text(1) {
+                "down" => MouseKind::Down,
+                "up" => MouseKind::Up,
+                _ => MouseKind::Move,
+            };
+            page.mouse(kind, number(2), number(3), MouseButton::Left, Modifiers::default());
+        }
+        "wheel" => page.wheel(number(1), number(2), number(3), number(4), Modifiers::default()),
         _ => {
             let target = page.node(&args[1]).unwrap_or_else(|| panic!("{kind}: not a node: {:?}", args[1]));
             let mut mouse = |kind| page.mouse_at(target, kind, MouseButton::Left, Modifiers::default());
@@ -143,7 +155,7 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
             problems.extend(failures);
             return problems;
         }
-        if start.elapsed() > Duration::from_secs(20) {
+        if start.elapsed() > Duration::from_secs(15) {
             problems.push("timed out".into());
             return problems;
         }
@@ -183,7 +195,7 @@ fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: !file.ends_with("layout.js"),
+        headless: !["layout.js", "images.js", "scroll.js", "drag.js"].iter().any(|f| file.ends_with(f)),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -308,6 +320,21 @@ fn paints_and_reacts() {
     assert_eq!((n, selected), (3, Some(1)));
     page.select(id, Some(0));
     assert_eq!(text(&mut page, "s.value"), "One");
+    let menu = |page: &mut Page, id: &str| {
+        let (x, y) = center(page, id);
+        page.take_events();
+        page.mouse(MouseKind::Down, x, y, MouseButton::Right, none);
+        page.mouse(MouseKind::Up, x, y, MouseButton::Right, none);
+        page.take_events().into_iter().find_map(|e| if let Event::EditMenu { target, .. } = e { Some(*target) } else { None })
+    };
+    text(&mut page, "scroll.insertAdjacentHTML('beforebegin', '<p><a href=\"https://a.test/x y\">a <b id=lk>link</b></a></p><p id=no oncontextmenu=\"return false\">no</p>')");
+    let m = menu(&mut page, "lk").unwrap();
+    assert_eq!((&*m.link_url, &*m.link_text, m.media_type, m.is_editable), ("https://a.test/x%20y", "a link", "none", false));
+    assert_eq!(menu(&mut page, "no"), None);
+    text(&mut page, "i.focus(), i.select()");
+    let m = menu(&mut page, "i").unwrap();
+    assert_eq!(&*m.selection_text, "Xhello world");
+    assert!(m.is_editable && m.can_undo && !m.can_redo && m.can_cut && m.can_paste);
     let (x, y) = center(&mut page, "scroll");
     page.wheel(x, y, 0.0, 50.0, none);
     assert_eq!(text(&mut page, "scroll.scrollTop"), "50");
@@ -407,6 +434,139 @@ const n = new Notification('Hi', { body: 'there', tag: 't', data: 5 }); for (con
 }
 
 /// Files, events for the shell, navigation, storage and input methods.
+/// Serves files over HTTP on this machine, each a little late.
+fn serve(files: &'static [(&'static str, &'static str)]) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(stream);
+                loop {
+                    let mut lines = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        if line.trim().is_empty() {
+                            break;
+                        }
+                        lines.push(line.trim().to_owned());
+                    }
+                    let length = lines.iter().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:")?.trim().parse().ok());
+                    let mut body = vec![0; length.unwrap_or(0)];
+                    r.read_exact(&mut body).unwrap();
+                    std::thread::sleep(Duration::from_millis(if lines[0].contains(".svg") { 1200 } else { 30 }));
+                    let path = lines[0].split(' ').nth(1).unwrap().to_owned();
+                    let (status, text) = match files.iter().find(|f| f.0 == path) {
+                        _ if path == "/echo" => ("200 OK", format!("{} {}", lines[0], String::from_utf8_lossy(&body))),
+                        Some(f) => ("200 OK", f.1.to_owned()),
+                        None => ("404 Not Found", "nothing".to_owned()),
+                    };
+                    let head = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\nx-test: yes\r\ncontent-length: {}\r\n\r\n", text.len());
+                    r.get_mut().write_all((head + &text).as_bytes()).unwrap();
+                }
+            });
+        }
+    });
+    base
+}
+
+#[test]
+fn network() {
+    let base = serve(&[
+        ("/", r#"<!DOCTYPE html><title>net</title><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>window.log = [getComputedStyle(document.documentElement).color]</script>
+<script src=one.js></script><script>log.push('inline')</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
+<script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
+        ("/a.css", "@import 'b.css';"),
+        ("/b.css", ":root { color: rgb(1, 2, 3) }"),
+        ("/one.js", "log.push('one ' + document.readyState)"),
+        ("/async.js", "log.push('async')"),
+        ("/m/a.js", "import './b.js'; import { y } from '/m/c.js'; export const x = 'module ' + y;"),
+        ("/m/b.js", "log.push('b')"),
+        ("/m/c.js", "import './b.js'; export const y = 'c';"),
+        ("/m/late.js", "import './late2.js'; export default 'late'"),
+        ("/m/late2.js", "log.push('late2')"),
+        ("/pic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#),
+        ("/two", "<title>two</title>"),
+    ]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    let (start, mut slowest) = (Instant::now(), Duration::ZERO);
+    let mut events = Vec::new();
+    while !events.iter().any(|e| matches!(e, Event::Loaded { .. })) {
+        assert!(start.elapsed() < Duration::from_secs(20), "{events:?}");
+        let t = Instant::now();
+        page.turn();
+        slowest = slowest.max(t.elapsed());
+        events.extend(page.take_events());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Late imports do not hold up the load event.
+    while string(&mut page, "log.includes('late') && log.includes('TypeError')") != "true" {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        page.turn();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let log = string(&mut page, "log.join()");
+    let mut parts: Vec<_> = log.split(',').collect();
+    // These may come at any time.
+    for free in ["async", "css", "TypeError", "load 30"] {
+        assert!(parts.contains(&free), "{log}");
+        parts.retain(|p| *p != free);
+    }
+    assert_eq!(parts.join(","), "rgb(1, 2, 3),one loading,inline,missing,b,module c,late2,late", "{log}");
+    assert!(slowest < Duration::from_millis(1000), "the page was stuck for {slowest:?}");
+
+    page.eval(r#"out = null; (async () => {
+        const x = new XMLHttpRequest(), log = [];
+        for (const t of ['readystatechange', 'loadstart', 'load', 'loadend', 'error']) x.addEventListener(t, () => log.push(t[0] + x.readyState));
+        x.open('POST', 'echo'); x.setRequestHeader('X-A', 'b'); x.send('body');
+        await new Promise(r => (x.onloadend = r));
+        log.push(x.status, x.responseText, x.getResponseHeader('X-Test'));
+        const s = new XMLHttpRequest(); s.open('GET', 'm/b.js', false); s.send(); log.push(s.responseText.length);
+        const j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', 'data:application/json,{"a":1}'); j.send(); await new Promise(r => (j.onload = r)); log.push(j.response.a);
+        log.push((await fetch('nothing')).status, await (await fetch('/one.js')).text().then(t => t.length));
+        const u = URL.createObjectURL(new Blob(['log.push("blob")'], { type: 'text/javascript' })); await import(u); log.push(window.log.at(-1));
+        out = log.join(' ');
+    })().catch(e => (out = e.stack))"#).ok().unwrap();
+    for _ in 0..200 {
+        settle(&mut page);
+        if string(&mut page, "String(out)") != "null" {
+            break;
+        }
+    }
+    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 404 38 blob");
+
+    // Back and forward across documents.
+    let title = |page: &mut Page, want: &str| {
+        let start = Instant::now();
+        while page.title() != want {
+            assert!(start.elapsed() < Duration::from_secs(10), "{} instead of {want}", page.title());
+            page.turn();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        settle(page);
+    };
+    page.eval("history.pushState({ a: [1] }, '', '#one')").ok().unwrap();
+    assert!(page.can_go(-1) && !page.can_go(1));
+    page.load(&format!("{base}/two"));
+    title(&mut page, "two");
+    assert_eq!(string(&mut page, "history.length + ' ' + history.state"), "3 null");
+    page.eval("history.back()").ok().unwrap();
+    title(&mut page, "net");
+    assert_eq!(string(&mut page, "location.hash + JSON.stringify(history.state)"), r##"#one{"a":[1]}"##);
+    page.eval("onpopstate = e => (window.popped = String(e.state))").ok().unwrap();
+    page.go(-1);
+    settle(&mut page);
+    assert_eq!(string(&mut page, "location.hash + popped + history.length"), "null3");
+    page.go(2);
+    title(&mut page, "two");
+    assert!(!page.can_go(1));
+}
+
 #[test]
 fn site() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("site");
@@ -502,6 +662,36 @@ fn canvas_on_the_page() {
     assert_eq!((canvas.data[5 * 100 + 5], canvas.data[15 * 100 + 15]), (white, red));
 }
 
+/// Two frames of one pixel, red and blue, 50 ms each.
+#[test]
+fn animated_gif() {
+    let frame = |lzw| [&[0x21, 0xF9, 4, 0, 5, 0, 0, 0, 0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0][..], &[2, 2, lzw, 1, 0]].concat();
+    let gif = [b"GIF89a\x01\0\x01\0\x80\0\0\xff\0\0\0\0\xff!\xff\x0bNETSCAPE2.0\x03\x01\0\0\0", &frame(0x44)[..], &frame(0x4C), b";"].concat();
+    let url: String = gif.iter().map(|b| format!("%{b:02x}")).collect();
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 50.0, height: 50.0, ..Default::default() }, ..Default::default() });
+    page.load_html(&format!("<body style='margin:0'><img id=i style='display:block' width=20 height=20 src='data:image/gif,{url}'>"), "file:///");
+    let mut canvas = nw_gfx::Canvas::new(50, 50);
+    let mut seen = Vec::new();
+    let end = Instant::now() + Duration::from_secs(5);
+    while seen.len() < 5 && Instant::now() < end {
+        let next = page.turn();
+        if page.wants_frame() {
+            page.frame(&mut canvas, false);
+            let px = canvas.data[5 * 50 + 5];
+            if seen.last() != Some(&px) {
+                seen.push(px);
+            }
+        } else {
+            std::thread::sleep(next.map_or(Duration::from_millis(5), |n| n - Instant::now().min(n)).min(Duration::from_millis(20)));
+        }
+    }
+    assert_eq!(seen[1..], [seen[1], seen[2], seen[1], seen[2]], "white, red, blue, red, blue");
+    // Out of sight it costs nothing.
+    page.eval("i.style.display = 'none'").ok().unwrap();
+    page.frame(&mut canvas, false);
+    assert_eq!(page.turn(), None);
+}
+
 /// One canvas pixel per device pixel, as charts do it.
 #[test]
 fn canvas_at_device_scale() {
@@ -571,4 +761,27 @@ fn big_list() {
             p.key(&k, false);
         });
     }
+}
+
+#[test]
+fn windows_of_one_app() {
+    let dir = std::env::temp_dir().join(format!("nw-web-{}", std::process::id()));
+    let open = |url: &str| {
+        let mut page = Page::new(Options { shell: Rc::new(TestShell::default()), storage: Some(dir.join("localStorage.json")), headless: true, ..Default::default() });
+        page.load_html("<script>log = []; onstorage = e => log.push(e.key, e.oldValue, e.newValue, e.storageArea === localStorage); c = new BroadcastChannel('c'); c.onmessage = e => log.push(e.data.n);</script>", url);
+        page
+    };
+    let (mut a, mut b, mut other) = (open("file:///a.html"), open("file:///b.html"), open("https://a.test/"));
+    string(&mut a, "localStorage.k = 1, localStorage.k = 1, localStorage.setItem('k', 2), c.postMessage({ n: 7 }), sessionStorage.s = 1");
+    for p in [&mut a, &mut b, &mut other] {
+        settle(p);
+    }
+    assert_eq!(string(&mut a, "log.join()"), "");
+    assert_eq!(string(&mut b, "log + '|' + localStorage.k + '|' + sessionStorage.length"), "k,,1,true,k,1,2,true,7|2|0");
+    assert_eq!(string(&mut other, "log + '|' + localStorage.length"), "|0");
+    a.load_html("<p>", "file:///c.html");
+    assert_eq!(string(&mut a, "sessionStorage.s + localStorage.k"), "12");
+    string(&mut b, "c.close(), c.name + (() => { try { c.postMessage(1) } catch (e) { return e.name } })()");
+    drop((a, b, other));
+    let _ = std::fs::remove_dir_all(dir);
 }

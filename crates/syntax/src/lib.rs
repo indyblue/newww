@@ -117,6 +117,20 @@ pub fn parse_dynamic_function(
     Ok((program, src))
 }
 
+/// Bytes that the first `units` UTF-16 units of a line take, at most up to its end.
+pub fn column_offset(line: &[u8], units: u32) -> usize {
+    let (mut i, mut left) = (0, units);
+    while left > 0 && i < line.len() {
+        let (c, n) = lexer::decode(line, i);
+        if matches!(c, 10 | 13) {
+            break;
+        }
+        i += n;
+        left = left.saturating_sub(if c > 0xFFFF { 2 } else { 1 });
+    }
+    i
+}
+
 /// 1-based line and column of a byte offset. Columns count UTF-16 units.
 pub fn line_col(src: &[u8], pos: u32) -> (u32, u32) {
     let end = (pos as usize).min(src.len());

@@ -1,5 +1,6 @@
 //! A window's page as the shell sees it.
 
+use crate::location::Session;
 use crate::bind::*;
 use crate::desktop::{DragKind, FileRequest, Notification};
 use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
@@ -14,10 +15,12 @@ use nw_layout::{PaintOptions, TextRange};
 use nw_js::{Context, JsResult, Value};
 use nw_node::event_loop::{self, enter};
 use nw_node::events::{EventInit, fire};
+use rustc_hash::FxHashMap;
 pub use nw_node::web_api::ConsoleLevel;
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Services pages need an immediate answer from.
@@ -36,10 +39,15 @@ pub trait Shell {
     fn prompt(&self, _text: &str, _default: &str) -> Option<String> {
         None
     }
-    fn clipboard_read(&self) -> String {
-        String::new()
+    /// What the clipboard has, as MIME types.
+    fn clipboard_formats(&self) -> Vec<String> {
+        vec![]
     }
-    fn clipboard_write(&self, _text: &str) {}
+    fn clipboard_get(&self, _mime: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// Replaces the clipboard with several forms of the same thing.
+    fn clipboard_set(&self, _contents: Vec<(String, Vec<u8>)>) {}
     /// Tell clicks and closing with [`Page::notification`].
     fn notify(&self, _n: &Notification) {}
     fn close_notification(&self, _id: u32) {}
@@ -68,6 +76,25 @@ pub struct SelectOption {
     pub group: Option<String>,
 }
 
+/// What was clicked, as in Electron's `context-menu` event.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MenuTarget {
+    pub link_url: String,
+    pub link_text: String,
+    /// Address of an image, video or audio element.
+    pub src_url: String,
+    /// `none`, `image`, `video`, `audio` or `canvas`.
+    pub media_type: &'static str,
+    pub selection_text: String,
+    pub is_editable: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub can_cut: bool,
+    pub can_copy: bool,
+    pub can_paste: bool,
+    pub can_select_all: bool,
+}
+
 /// What a page wants from the shell. Collected until [`Page::take_events`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
@@ -86,8 +113,9 @@ pub enum Event {
     Caret(Option<Rect>),
     /// A `<select>` was opened. Answer with [`Page::select`].
     Select { select: NodeId, rect: Rect, options: Vec<SelectOption>, selected: Option<usize> },
-    /// Offer cut, copy and paste. Answer with [`Page::edit`].
-    EditMenu { x: f64, y: f64, can_copy: bool, can_edit: bool },
+    /// A right click the page did not handle. With something to copy or edit, offer cut, copy
+    /// and paste and answer with [`Page::edit`].
+    EditMenu { x: f64, y: f64, can_copy: bool, can_edit: bool, target: Box<MenuTarget> },
     /// Why a form was not submitted.
     Invalid { control: NodeId, rect: Rect, message: String },
 }
@@ -97,8 +125,32 @@ pub struct Embedder {
     pub shell: Rc<dyn Shell>,
     events: RefCell<Vec<Event>>,
     frame: Cell<bool>,
+    pub user_agent: String,
+    pub session: Session,
+    /// `sessionStorage` by origin.
+    session_storage: RefCell<FxHashMap<String, Arc<Store>>>,
+    /// A document that arrived from the network.
+    landed: RefCell<Option<Landing>>,
+}
+struct Landing {
+    /// To notice that the page was sent somewhere else meanwhile.
+    ticket: u32,
+    url: String,
+    entry: Option<usize>,
+    result: Result<(Vec<u8>, String), String>,
 }
 impl Embedder {
+    fn new(options: &Options) -> Embedder {
+        Embedder {
+            shell: options.shell.clone(),
+            events: RefCell::default(),
+            frame: Cell::new(true),
+            user_agent: options.user_agent.clone(),
+            session: Session::default(),
+            session_storage: RefCell::default(),
+            landed: RefCell::default(),
+        }
+    }
     pub fn emit(&self, e: Event) {
         self.events.borrow_mut().push(e);
     }
@@ -157,12 +209,13 @@ pub struct Page {
     /// When the caret last moved; it blinks from then on.
     caret_moved: Instant,
     painted: Option<Painted>,
+    ticket: u32,
 }
 /// The last paint, to find out what changed since.
 struct Painted {
     list: DisplayList,
-    /// DOM version, layout count and options it was made from.
-    from: (u64, u64, Paint),
+    /// DOM version, layout count, options and place of a dragged element it was made from.
+    from: (u64, u64, Paint, Option<(f64, f64)>),
 }
 #[derive(Clone, PartialEq)]
 struct Paint {
@@ -182,12 +235,20 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
     let resources = Rc::new(Resources::new(hooks.clone(), options.fonts.clone(), event_loop::EventLoop::of(&mut ctx)));
     let layout: Box<dyn Layout> =
         if options.headless { Box::new(NoLayout) } else { Box::new(PageLayout::new(options.fonts.clone(), resources.clone())) };
+    let origin = url.origin();
+    // Remote pages do not see what the app stores.
+    let storage = options.storage.as_ref().map(|p| match origin.split_once("://") {
+        Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
+        None => p.clone(),
+    });
+    let session_storage = hooks.session_storage.borrow_mut().entry(origin).or_default().clone();
     let setup = Setup {
         hooks: hooks.clone(),
         resources,
         url,
         view: crate::view::State::new(layout, media),
-        local_storage: Store::open(&mut ctx, options.storage.clone()),
+        local_storage: Store::open(&mut ctx, storage),
+        session_storage,
     };
     let s = Shared::new(Document::new(), setup);
     let _ = s.resources.page.set(Rc::downgrade(&s));
@@ -204,36 +265,73 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
 impl Page {
     /// An empty page.
     pub fn new(options: Options) -> Page {
-        let hooks = Rc::new(Embedder { shell: options.shell.clone(), events: RefCell::default(), frame: Cell::new(true) });
+        let hooks = Rc::new(Embedder::new(&options));
         let blank = Url::parse("about:blank", None).expect("valid URL");
         let media = options.media;
+        hooks.session.loaded(&blank, None);
         let (ctx, s) = new_window(&options, &hooks, blank, media);
-        Page { options, hooks, ctx, s, media, focused: true, title: Default::default(), cursor: "default".into(), caret: None, caret_moved: Instant::now(), painted: None }
+        Page { options, hooks, ctx, s, media, focused: true, title: Default::default(), cursor: "default".into(), caret: None, caret_moved: Instant::now(), painted: None, ticket: 0 }
     }
 
     // ------------------------------------------------------------------------------ loading
 
-    /// Replaces the page with the one at `url`.
+    /// Replaces the page with the one at `url`. The old one stays until a remote one is there.
     pub fn load(&mut self, url: &str) {
+        self.load_entry(url, None);
+    }
+    /// Moves in the session history, like the back and forward buttons of a browser.
+    pub fn go(&mut self, delta: i64) {
+        self.task(|ctx, s| s.history_go(ctx, delta));
+    }
+    pub fn can_go(&self, delta: i64) -> bool {
+        self.hooks.session.can_go(delta)
+    }
+    fn load_entry(&mut self, url: &str, entry: Option<usize>) {
+        self.ticket += 1;
+        let ticket = self.ticket;
+        let landing = move |url: String, result| Landing { ticket, url, entry, result };
+        if crate::loader::is_remote(url) {
+            let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent.clone(), self.hooks.clone());
+            let u = url.clone();
+            self.s.resources.event_loop.spawn_blocking(
+                move || crate::loader::read_remote(&u, &agent),
+                move |_, r| {
+                    hooks.landed.replace(Some(landing(url, r)));
+                },
+            );
+            return;
+        }
         let html = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
-        match html {
-            Ok(html) => self.load_html(&crate::loader::decode(&html), url),
-            Err(reason) => self.hooks.emit(Event::LoadFailed { url: url.to_owned(), reason }),
+        self.land(landing(url.to_owned(), html.map(|h| (h, url.to_owned()))));
+    }
+    fn land(&mut self, l: Landing) {
+        match l.result {
+            _ if l.ticket != self.ticket => {}
+            Ok((html, url)) => self.show(&crate::loader::decode(&html), &url, l.entry),
+            Err(reason) => self.hooks.emit(Event::LoadFailed { url: l.url, reason }),
         }
     }
     /// Replaces the page with the given source.
     pub fn load_html(&mut self, html: &str, base_url: &str) {
+        self.ticket += 1;
+        self.show(html, base_url, None);
+    }
+    fn show(&mut self, html: &str, base_url: &str, entry: Option<usize>) {
         let Some(url) = Url::parse(base_url, None) else {
             self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: "invalid URL".into() });
             return;
         };
         self.unload();
+        self.hooks.session.loaded(&url, entry);
         (self.ctx, self.s) = new_window(&self.options, &self.hooks, url, self.media);
         self.s.view.focused.set(self.focused);
         self.title = Default::default();
         self.painted = None;
         let s = self.s.clone();
-        self.guarded(|p| s.load_html(&mut p.ctx, html));
+        self.guarded(|p| {
+            s.load_html(&mut p.ctx, html);
+            s.enter_entry(&mut p.ctx);
+        });
         self.after();
     }
     pub fn reload(&mut self) {
@@ -248,6 +346,7 @@ impl Page {
             fire(ctx, &g, "Event", "unload", EventInit::default(), &[]);
             Ok(())
         });
+        s.leave_entry(&mut self.ctx);
         s.local_storage.save(&mut self.ctx);
         s.dispose();
     }
@@ -262,8 +361,29 @@ impl Page {
 
     /// Runs timers and finished background work. Returns when to call again at the latest.
     pub fn turn(&mut self) -> Option<Instant> {
-        let next = event_loop::turn(&mut self.ctx);
+        let mut next = event_loop::turn(&mut self.ctx);
         self.after();
+        let landed = self.hooks.landed.take();
+        if let Some(l) = landed {
+            self.land(l);
+            return Some(Instant::now());
+        }
+        if let Some(i) = self.hooks.session.travel.take()
+            && let Some(url) = self.hooks.session.url(i)
+        {
+            self.load_entry(&url, Some(i));
+            return Some(Instant::now());
+        }
+        if let Some(due) = self.s.resources.next_frame.get() {
+            if due <= Instant::now() {
+                self.s.resources.next_frame.set(None);
+                let epoch = &self.s.view.epoch;
+                epoch.set(epoch.get() + 1);
+                self.hooks.request_frame();
+            } else {
+                next = Some(next.map_or(due, |n| n.min(due)));
+            }
+        }
         if self.caret.is_none() || !self.focused {
             return next;
         }
@@ -297,6 +417,9 @@ impl Page {
     }
     fn paint(&mut self, canvas: &mut Canvas, full: bool) -> Vec<IRect> {
         let s = self.s.clone();
+        if s.is_blocked() {
+            return vec![];
+        }
         s.update_layout();
         let doc = s.doc();
         let selection = s.selected_range();
@@ -307,7 +430,8 @@ impl Page {
             caret_visible: self.focused && self.caret_phase().is_multiple_of(2),
             background: self.options.background,
         };
-        let from = (doc.version(), s.view.epoch.get(), options);
+        let drag = s.is_dragging().then(|| s.input.pos.get());
+        let from = (doc.version(), s.view.epoch.get(), options, drag);
         let scale = self.media.scale;
         let old = self.painted.take();
         if let Some(p) = old.as_ref().filter(|p| !full && p.from == from) {
@@ -318,13 +442,17 @@ impl Page {
         let o = &from.2;
         let paint = PaintOptions {
             selection: o.selection,
+            highlights: vec![],
             caret: o.caret,
             caret_visible: o.caret_visible,
             scrollbars: true,
             base: o.background,
             dark: self.media.dark,
         };
-        let list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
+        let mut list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
+        if let Some((x, y)) = drag {
+            s.paint_drag(&mut list, (x as f32, y as f32));
+        }
         let all = canvas.rect();
         let damage = match &old {
             Some(old) if !full => list.damage(&old.list, scale).into_iter().map(|r| r.intersect(&all)).filter(|r| !r.is_empty()).collect(),
@@ -359,6 +487,7 @@ impl Page {
     /// Tidies up after a task and notices changes the shell should know about.
     fn after(&mut self) {
         event_loop::checkpoint(&mut self.ctx);
+        self.s.fetch_sheets();
         self.s.doc_mut().collect_garbage();
         if self.title.0 != self.s.version.get() {
             let title = crate::document::title_text(&self.s.doc());

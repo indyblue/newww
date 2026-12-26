@@ -5,7 +5,7 @@ use crate::page::Event;
 use crate::shared::*;
 use nw_js::{ALL, Args, Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
 use nw_node::event_loop::EventLoop;
-use nw_node::events;
+use nw_node::{builtin, events};
 use std::cell::Cell;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -162,28 +162,35 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
     methods(
         ctx,
         &n.1,
-        &[("sendBeacon", 1, |_, _, _| Ok(false.into())), ("vibrate", 1, |_, _, _| Ok(false.into())), ("javaEnabled", 0, |_, _, _| Ok(false.into()))],
+        &[("vibrate", 1, |_, _, _| Ok(false.into())), ("javaEnabled", 0, |_, _, _| Ok(false.into()))],
     );
+    crate::script::members(ctx, &n.1, "platform", "sendBeacon", "locks permissions");
     let c = class(ctx, "Clipboard", None, 0, illegal);
     methods(
         ctx,
         &c.1,
         &[
             ("readText", 0, |ctx, _, _| {
-                let text = shared(ctx).hooks.shell.clipboard_read();
+                let text = shared(ctx).hooks.shell.clipboard_get("text/plain").unwrap_or_default();
                 let p = ctx.new_promise();
-                ctx.resolve_promise(&p, js_str(&text));
+                ctx.resolve_promise(&p, js_str(&String::from_utf8_lossy(&text)));
                 Ok(p.into())
             }),
             ("writeText", 1, |ctx, _, args| {
                 let text = str_arg(ctx, args, 0)?;
-                shared(ctx).hooks.shell.clipboard_write(&text);
+                shared(ctx).hooks.shell.clipboard_set(vec![("text/plain".into(), text.into())]);
                 let p = ctx.new_promise();
                 ctx.resolve_promise(&p, U);
                 Ok(p.into())
             }),
         ],
     );
+    let g = ctx.global();
+    builtin::register_native(ctx, "web/clipboard", crate::editing::clipboard_native);
+    builtin::register_module(ctx, "web/clipboard", include_str!("../js/clipboard.js"));
+    builtin::lazy_property(ctx, &g, "ClipboardItem", "web/clipboard", false);
+    builtin::lazy_property(ctx, &c.1, "read", "web/clipboard", false);
+    builtin::lazy_property(ctx, &c.1, "write", "web/clipboard", false);
     let clipboard = ctx.new_object_with_proto(Some(c.1));
     ctx.def(&o, "clipboard", clipboard, ALL);
     ctx.def(&ctx.global(), "navigator", o, ALL);

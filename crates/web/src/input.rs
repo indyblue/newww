@@ -62,7 +62,7 @@ const PLAIN: EventInit = EventInit { bubbles: false, cancelable: false, composed
 
 #[derive(Default)]
 pub struct State {
-    pos: Cell<(f64, f64)>,
+    pub pos: Cell<(f64, f64)>,
     buttons: Cell<u32>,
     modifiers: Cell<Modifiers>,
     /// Where the button went down.
@@ -126,7 +126,7 @@ pub fn is_focusable(doc: &Document, id: NodeId) -> bool {
                 || e.is("dialog") && !e.has_attr("open")
         })
     };
-    wanted && doc.is_connected(id) && !doc.is_disabled(id) && !doc.ancestors_or_self(id).any(hidden)
+    wanted && doc.is_connected(id) && !doc.is_disabled(id) && !doc.flat_ancestors(id).any(hidden)
 }
 
 impl Shared {
@@ -192,7 +192,8 @@ impl Shared {
         let doc = self.doc();
         let index = |id: NodeId| doc.attr(id, "tabindex").and_then(crate::reflect::parse_int).unwrap_or(0);
         let mut list: Vec<(i64, NodeId)> = doc
-            .descendants(scope.unwrap_or(doc.root()))
+            .flat_descendants(scope.unwrap_or(doc.root()))
+            .into_iter()
             .filter(|&n| is_focusable(&doc, n) && index(n) >= 0)
             .filter(|&n| {
                 // Only the checked member of a radio group is a tab stop.
@@ -230,7 +231,7 @@ impl Shared {
                 self.doc_mut().set_selection(id, 0, u32::MAX, SelectionDirection::None);
                 self.selection_changed(ctx, Some(id));
             }
-            self.scroll_to_node(id, crate::view::Align::Nearest);
+            self.scroll_to_node(id, crate::view::Align::Nearest, None);
         }
     }
 }
@@ -310,9 +311,42 @@ fn mouse_target(s: &Shared, hit: Option<NodeId>) -> Option<NodeId> {
     let modal = s.modal();
     let doc = s.doc();
     let id = hit.filter(|&h| doc.get(h).is_some())?;
-    let id = if doc.node(id).is_element() { id } else { doc.parent_element(id)? };
-    let outside = modal.is_some_and(|m| !doc.contains(m, id));
+    let id = if doc.node(id).is_element() { id } else { doc.flat_parent_element(id)? };
+    let outside = modal.is_some_and(|m| !doc.flat_ancestors(id).any(|n| n == m));
     if outside { doc.document_element() } else { Some(id) }
+}
+
+/// Whether a drag inside the page used the event.
+fn dragged(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, hit: Option<NodeId>) -> bool {
+    let running = s.is_dragging();
+    if !running && (kind != MouseKind::Move || s.input.buttons.get() & 1 == 0) {
+        return false;
+    }
+    let fields = mouse_fields(ctx, s, 0, 0);
+    match kind {
+        MouseKind::Up if button == MouseButton::Left => s.end_drag(ctx, true, &fields),
+        MouseKind::Down | MouseKind::Up => return true,
+        MouseKind::Move | MouseKind::Leave => {
+            if !s.drag_moved(ctx, x, y, hit, &fields) {
+                return false;
+            }
+            if running {
+                return true;
+            }
+            // From here on the page gets drag events instead.
+            if let Some(p) = s.input.capture.take().or(s.input.pressed.get()).filter(|&p| s.doc().get(p).is_some()) {
+                let init = EventInit { cancelable: false, ..COMPOSED };
+                fire(ctx, &s.wrap(p), "PointerEvent", "pointercancel", init, &pointer_fields(&fields, false));
+            }
+        }
+    }
+    s.input.pressed.set(None);
+    if kind == MouseKind::Up {
+        s.input.buttons.set(s.input.buttons.get() & !1);
+    }
+    s.input.page_anchor.set(None);
+    s.doc_mut().set_active(None);
+    true
 }
 
 /// Mouse input with the target already known. See `Window::dispatch_mouse`.
@@ -326,6 +360,9 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
     let text = hit.as_ref().and_then(|h| h.text);
     s.input.over_text.set(text.is_some());
     let hit = if kind == MouseKind::Leave { None } else { mouse_target(s, hit.map(|h| h.node)) };
+    if dragged(ctx, s, kind, x, y, button, hit) {
+        return;
+    }
     let captured = s.input.capture.get().filter(|&c| s.doc().get(c).is_some());
     let target = captured.or(hit);
     let (number, bit) = button_number(button);
@@ -335,7 +372,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
     // Disabled controls swallow mouse events, but not pointer events.
     let disabled = {
         let doc = s.doc();
-        let mut all = doc.ancestors_or_self(id);
+        let mut all = doc.flat_ancestors(id);
         all.any(|n| doc.element(n).is_some_and(|e| matches!(&**e.local_name(), "button" | "input" | "select" | "textarea")) && doc.is_disabled(n))
     };
     match kind {
@@ -391,6 +428,10 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
         MouseKind::Up => {
             s.input.buttons.set(s.input.buttons.get() & !bit);
             s.input.selecting.set(None);
+            if button == MouseButton::Left && s.take_drag() {
+                // It was only a click, which ends a selection.
+                select_text(ctx, s, id, x, y, 1, Modifiers::default());
+            }
             s.input.page_anchor.set(None);
             let count = s.input.last_press.get().3.max(1);
             let f = mouse_fields(ctx, s, number, count);
@@ -406,7 +447,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
             let common = s.input.pressed.take().filter(|&p| s.doc().get(p).is_some()).and_then(|p| {
                 let doc = s.doc();
                 doc.get(id)?;
-                doc.ancestors_or_self(p).find(|&n| doc.node(n).is_element() && doc.contains(n, id))
+                doc.flat_ancestors(p).find(|&n| doc.node(n).is_element() && doc.flat_ancestors(id).any(|a| a == n))
             });
             let Some(click) = common.filter(|_| !disabled) else { return };
             let click = s.wrap(click);
@@ -432,7 +473,7 @@ fn hover(ctx: &mut Context, s: &Rc<Shared>, new: Option<NodeId>) {
     }
     let chain = |id: Option<NodeId>| -> Vec<NodeId> {
         let doc = s.doc();
-        id.map(|id| doc.ancestors_or_self(id).filter(|&n| doc.node(n).is_element()).collect()).unwrap_or_default()
+        id.map(|id| doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()).collect()).unwrap_or_default()
     };
     let (from, to) = (chain(old), chain(new));
     s.doc_mut().set_hovered(new);
@@ -468,13 +509,15 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
     let focus = {
         let doc = s.doc();
         // A press on a label must not take focus away from its control.
-        let label = doc.ancestors_or_self(id).find(|&n| doc.element(n).is_some_and(|e| e.is("label")));
-        let own = doc.ancestors_or_self(id).find(|&n| is_focusable(&doc, n));
+        let label = doc.flat_ancestors(id).find(|&n| doc.element(n).is_some_and(|e| e.is("label")));
+        let delegates = |n: NodeId| doc.shadow_root(n).is_some_and(|r| doc.as_shadow(r).unwrap().options().delegates_focus);
+        let own = doc.flat_ancestors(id).find(|&n| is_focusable(&doc, n) || delegates(n));
         match (own, label.and_then(|l| crate::forms::labeled_control(&doc, l))) {
             (None, Some(c)) if doc.focused() == Some(c) => Some(c),
             (own, _) => own,
         }
     };
+    let focus = focus.and_then(|f| crate::shadow::focus_target(s, f));
     let text = focus.is_some_and(|f| s.doc().element(f).is_some_and(is_text_control));
     s.set_focus(ctx, focus, text);
     if let Some(f) = focus.filter(|&f| button == MouseButton::Left && is_drop_down(&s.doc(), f)) {
@@ -485,9 +528,9 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
         // Text of buttons cannot be selected, and pressing one keeps the selection.
         let in_control = {
             let doc = s.doc();
-            doc.ancestors_or_self(id).any(|n| doc.element(n).is_some_and(|e| e.is("button") || e.is("input")))
+            doc.flat_ancestors(id).any(|n| doc.element(n).is_some_and(|e| e.is("button") || e.is("input")))
         };
-        if !in_control {
+        if !s.may_drag(id, x, y) && !in_control {
             select_text(ctx, s, id, x, y, count, m);
         }
         return;
@@ -515,7 +558,7 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
 fn select_text(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, count: u32, m: Modifiers) {
     let host = {
         let doc = s.doc();
-        doc.ancestors_or_self(id).filter(|&n| crate::editing::is_editable(&doc, n)).last()
+        doc.flat_ancestors(id).filter(|&n| crate::editing::is_editable(&doc, n)).last()
     };
     let selectable = s.styles.borrow().style_of(id).is_none_or(|st| nw_dom::get_property_value(st, "user-select") != "none");
     let Some(at) = s.position_at(x, y, host).filter(|_| selectable) else { return };
@@ -656,6 +699,11 @@ fn key_target(s: &Rc<Shared>) -> Option<(NodeId, Object)> {
 /// Key input. Returns whether the page or a default action used it.
 pub fn key(ctx: &mut Context, s: &Rc<Shared>, down: bool, k: &Key) -> bool {
     s.input.modifiers.set(k.modifiers);
+    if down && k.key == "Escape" && s.is_dragging() {
+        let fields = mouse_fields(ctx, s, 0, 0);
+        s.end_drag(ctx, false, &fields);
+        return true;
+    }
     let Some((_, target)) = key_target(s) else { return false };
     let m = k.modifiers;
     let location = if k.code.starts_with("Numpad") {
@@ -906,23 +954,41 @@ pub fn composition(ctx: &mut Context, s: &Rc<Shared>, kind: Composition, data: &
 // ---------------------------------------------------------------------------------------------
 // Things the shell shows
 
-/// Asks for a menu with editing commands, or none if there is nothing to edit or copy.
+/// Tells the shell about a right click the page left to it.
 fn context_menu(s: &Rc<Shared>, id: NodeId, x: f64, y: f64) {
-    let (can_copy, can_edit) = {
+    let control = {
         let doc = s.doc();
-        let control = doc.ancestors_or_self(id).find(|&n| doc.element(n).is_some_and(is_text_control));
-        match control {
-            Some(c) => {
-                let e = doc.element(c).unwrap();
-                let (a, b, _) = crate::editing::selection(s, c);
-                (a != b && control_type(e) != "password", !e.has_attr("readonly") && !doc.is_disabled(c))
-            }
-            None => (s.selected_range().is_some_and(|(a, b)| a != b), crate::editing::is_editable(&doc, id)),
-        }
+        doc.flat_ancestors(id).find(|&n| doc.element(n).is_some_and(is_text_control))
     };
-    if can_copy || can_edit {
-        s.hooks.emit(crate::page::Event::EditMenu { x, y, can_copy, can_edit });
-    }
+    let selection_text = crate::editing::selected_text(s, control.unwrap_or(id));
+    let doc = s.doc();
+    let host = doc.flat_ancestors(id).filter(|&n| crate::editing::is_editable(&doc, n)).last();
+    let is_editable = control.map_or(host.is_some(), |c| crate::editing::is_mutable(&doc, c));
+    let can_copy = !selection_text.is_empty();
+    let (can_undo, can_redo) = control.or(host).filter(|_| is_editable).map_or((false, false), |id| s.edit_steps(id));
+    let link = doc.flat_ancestors(id).find_map(|n| {
+        let e = doc.element(n).filter(|e| e.is("a") || e.is("area"))?;
+        Some((s.resolve_url(e.attr("href")?.trim()), crate::html::inner_text(&doc, n, None)))
+    });
+    let e = doc.element(id);
+    let media_type = ["image", "video", "audio", "canvas"].into_iter().find(|t| e.is_some_and(|e| e.is(if *t == "image" { "img" } else { t })));
+    let src = e.filter(|_| media_type.is_some()).and_then(|e| e.attr("src"));
+    let (link_url, link_text) = link.unwrap_or_default();
+    let target = crate::page::MenuTarget {
+        link_url,
+        link_text,
+        src_url: src.map(|u| s.resolve_url(u.trim())).unwrap_or_default(),
+        media_type: media_type.unwrap_or("none"),
+        selection_text,
+        is_editable,
+        can_undo,
+        can_redo,
+        can_cut: can_copy && is_editable,
+        can_copy,
+        can_paste: is_editable,
+        can_select_all: true,
+    };
+    s.hooks.emit(crate::page::Event::EditMenu { x, y, can_copy, can_edit: is_editable, target: target.into() });
 }
 
 /// Asks for the drop-down of a `<select>`.

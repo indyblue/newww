@@ -59,10 +59,7 @@ function freeze(v) {
   Object.values(v).forEach(freeze);
 }
 
-const clipboard = {
-  readText: () => page.clipboardRead(),
-  writeText: (text) => page.clipboardWrite(String(text)),
-};
+const clipboard = require('newww/clipboard')(page);
 const webFrame = {
   setZoomFactor: (f) => page.setZoom(+f),
   getZoomFactor: () => page.zoom(),

@@ -45,6 +45,14 @@ fn session() {
     run_alone("session");
 }
 
+/// Debugs an app through the DevTools protocol.
+#[test]
+fn inspect() {
+    let empty = std::env::temp_dir().join("newww-empty-inspect.js");
+    std::fs::write(&empty, "").unwrap();
+    run("crates/shell/tests/js/inspect.js", empty.to_str().unwrap());
+}
+
 #[test]
 fn todo() {
     run("examples/todo/test.js", "examples/todo");

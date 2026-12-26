@@ -5,6 +5,7 @@ use crate::bind::*;
 use crate::input::Key;
 use crate::shared::*;
 use nw_dom::media::MediaQueryList;
+use nw_dom::values::{Overflow, OverscrollBehavior};
 use nw_dom::{Document, MediaContext, NodeId, PseudoElement, StyleEngine};
 use nw_gfx::{DisplayList, Rect};
 use nw_layout::PaintOptions;
@@ -76,6 +77,10 @@ pub trait Layout {
     fn bounding_rect(&self, _doc: &Document, _node: NodeId) -> Rect {
         Rect::default()
     }
+    /// Geometry inside an inline `<svg>`.
+    fn svg_box(&self, _doc: &Document, _styles: &StyleEngine, _node: NodeId) -> Option<nw_layout::SvgBox> {
+        None
+    }
     fn offset_parent(&self, _doc: &Document, _node: NodeId) -> Option<NodeId> {
         None
     }
@@ -145,6 +150,8 @@ pub struct State {
     /// Nodes that scrolled since the last frame.
     scrolled: RefCell<Vec<NodeId>>,
     resized: Cell<bool>,
+    /// Scripted animations are running.
+    pub animating: Cell<bool>,
     /// Column to keep while moving the caret up and down: control, caret, x.
     pub goal: Cell<Option<(NodeId, u32, f32)>>,
 }
@@ -166,6 +173,7 @@ impl State {
             queries: RefCell::default(),
             scrolled: RefCell::default(),
             resized: Cell::new(false),
+            animating: Cell::new(false),
             goal: Cell::default(),
         }
     }
@@ -193,7 +201,7 @@ impl Shared {
     }
     /// Whether the user or a script can focus the element now.
     pub fn can_focus(&self, id: NodeId) -> bool {
-        if !crate::input::is_focusable(&self.doc(), id) || self.modal().is_some_and(|m| !self.doc().contains(m, id)) {
+        if !crate::input::is_focusable(&self.doc(), id) || self.modal().is_some_and(|m| !self.doc().flat_ancestors(id).any(|n| n == m)) {
             return false;
         }
         self.update_styles();
@@ -214,6 +222,24 @@ impl Shared {
     pub fn with_layout<T>(&self, f: impl FnOnce(&dyn Layout, &Document) -> T) -> T {
         self.update_layout();
         f(&**self.view.layout.borrow(), &self.doc())
+    }
+
+    pub fn svg_box(&self, id: NodeId) -> Option<nw_layout::SvgBox> {
+        if !self.doc().element(id)?.is_svg() {
+            return None;
+        }
+        self.update_layout();
+        self.view.layout.borrow().svg_box(&self.doc(), &self.styles.borrow(), id)
+    }
+    /// `getClientRects`
+    pub fn client_rects(&self, id: NodeId) -> Vec<Rect> {
+        let boxed = self.with_layout(|l, doc| l.has_box(id).then(|| l.client_rects(doc, id)));
+        boxed.unwrap_or_else(|| self.svg_box(id).map(|b| b.rect).into_iter().collect())
+    }
+    /// `getBoundingClientRect`
+    pub fn bounding_rect(&self, id: NodeId) -> Rect {
+        let boxed = self.with_layout(|l, doc| l.has_box(id).then(|| l.bounding_rect(doc, id)));
+        boxed.or_else(|| self.svg_box(id).map(|b| b.rect)).unwrap_or_default()
     }
 
     pub fn hit_test(&self, x: f64, y: f64) -> Option<Hit> {
@@ -242,6 +268,10 @@ pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>,
     let Some(u) = used else { return value };
     let px = |v: f32| format!("{}px", nw_js::convert::number_to_string((v as f64 * 1000.0).round() / 1000.0));
     if let Some(i) = edge {
+        // Layout also puts what is left of a line into the right margin, which is not wanted here.
+        if value.ends_with("px") {
+            return value;
+        }
         return px(if name.starts_with("margin") { u.margin[i] } else { u.padding[i] });
     }
     if matches!(name, "width" | "height") && nw_dom::get_property_value(&style, "display") != "inline" {
@@ -268,37 +298,50 @@ impl Shared {
             return false;
         }
         self.doc_mut().set_scroll(id, new.0, new.1);
+        self.scrolled(id);
+        true
+    }
+    /// Notes that events are due in the next frame.
+    pub fn scrolled(&self, id: NodeId) {
         let mut list = self.view.scrolled.borrow_mut();
         if !list.contains(&id) {
             list.push(id);
         }
         drop(list);
         self.hooks.request_frame();
-        true
     }
     pub fn page_scroll(&self) -> (f32, f32) {
         self.with_layout(|l, doc| doc.document_element().map_or((0.0, 0.0), |r| l.scroll_offset(doc, r)))
     }
-    pub fn scroll_page(&self, x: f32, y: f32) {
-        let root = self.doc().document_element();
-        if let Some(r) = root {
-            self.scroll_node(r, x, y);
-        }
-    }
 
     /// Scrolls the innermost box around `id` that can still move in that direction.
-    pub fn scroll_chain(&self, id: NodeId, dx: f32, dy: f32) -> bool {
+    pub fn scroll_chain(self: &Rc<Self>, id: NodeId, dx: f32, dy: f32) -> bool {
         let found = self.with_layout(|l, doc| {
             let room = |at: f32, max: f32, d: f32| d > 0.0 && at < max - 0.5 || d < 0.0 && at > 0.5;
-            doc.ancestors_or_self(id).filter(|&n| doc.node(n).is_element()).find_map(|n| {
+            let styles = self.styles.borrow();
+            for n in doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()) {
                 let (range, at) = (l.scroll_range(doc, n), l.scroll_offset(doc, n));
                 let (x, y) = (room(at.0, range.0, dx), room(at.1, range.1, dy));
-                (x || y).then_some((n, at.0 + if x { dx } else { 0.0 }, at.1 + if y { dy } else { 0.0 }))
-            })
+                if x || y {
+                    return Some((n, at.0 + if x { dx } else { 0.0 }, at.1 + if y { dy } else { 0.0 }));
+                }
+                let stop = |s: &nw_dom::ComputedStyle| {
+                    let kept = if dy == 0.0 { s.misc.overscroll_x } else { s.misc.overscroll_y };
+                    s.layout.overflow_y != Overflow::Visible && kept != OverscrollBehavior::Auto
+                };
+                if styles.style_of(n).is_some_and(|s| stop(s)) {
+                    return None;
+                }
+            }
+            None
         });
-        found.is_some_and(|(n, x, y)| self.scroll_node(n, x, y))
+        let Some((n, x, y)) = found else { return false };
+        self.stop_glide(n);
+        let moved = self.scroll_node(n, x, y);
+        self.snap_soon(n);
+        moved
     }
-    pub fn scroll_key(&self, focused: Option<NodeId>, k: &Key) -> bool {
+    pub fn scroll_key(self: &Rc<Self>, focused: Option<NodeId>, k: &Key) -> bool {
         let page = self.view.media.get().height * 0.875;
         let (dx, dy) = match k.key.as_str() {
             "ArrowUp" => (0.0, -40.0),
@@ -318,7 +361,7 @@ impl Shared {
     }
 
     /// `scrollIntoView`
-    pub fn scroll_to_node(&self, id: NodeId, block: Align) {
+    pub fn scroll_to_node(&self, id: NodeId, block: Align, smooth: Option<bool>) {
         let align = match block {
             Align::Start => Some(0.0),
             Align::Center => Some(0.5),
@@ -327,7 +370,7 @@ impl Shared {
         };
         let steps = self.with_layout(|l, doc| l.reveal(doc, id, l.bounding_rect(doc, id), align));
         for (n, x, y) in steps {
-            self.scroll_node(n, x, y);
+            self.scroll_to(n, x, y, smooth);
         }
     }
 
@@ -382,6 +425,7 @@ impl Shared {
         if self.view.resized.take() {
             fire(ctx, &g, "UIEvent", "resize", EventInit::default(), &[("view", (&g).into())]);
         }
+        self.glide(now);
         let scrolled = self.view.scrolled.take();
         for id in scrolled {
             if self.doc().get(id).is_none() {
@@ -390,10 +434,14 @@ impl Shared {
             let root = self.doc().document_element() == Some(id);
             let target = if root { self.document() } else { self.wrap(id) };
             fire(ctx, &target, "Event", "scroll", EventInit { bubbles: root, ..Default::default() }, &[]);
+            if self.is_gliding(id) {
+                continue;
+            }
             fire(ctx, &target, "Event", "scrollend", EventInit { bubbles: root, ..Default::default() }, &[]);
         }
         self.media_changed(ctx);
         self.animation_events(ctx, now);
+        self.animate(ctx, now);
         let callbacks = self.view.callbacks.take();
         for (_, f) in &callbacks {
             // `cancelAnimationFrame` may run during the frame.
@@ -405,6 +453,7 @@ impl Shared {
             }
         }
         self.update_layout();
+        self.update_images(ctx);
         crate::observe::after_layout(self, ctx, now);
         self.update_layout();
         let more = !self.view.callbacks.borrow().is_empty() || self.styles.borrow().animations().running();
@@ -565,14 +614,10 @@ pub fn rect_list(ctx: &mut Context, s: &Shared, rects: Vec<Rect>) -> Value {
     a.into()
 }
 
-/// `getBBox()`, taken from the rendered box.
+/// `getBBox()`
 pub fn svg_bbox(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    let r = h.s.with_layout(|l, doc| {
-        let svg = doc.ancestors_or_self(h.id).filter(|&n| doc.element(n).is_some_and(|e| &**e.local_name() == "svg")).last();
-        let (r, o) = (l.bounding_rect(doc, h.id), svg.map(|s| l.bounding_rect(doc, s)).unwrap_or_default());
-        Rect::new(r.x - o.x, r.y - o.y, r.w, r.h)
-    });
+    let r = h.s.svg_box(h.id).map(|b| b.bbox).unwrap_or_default();
     Ok(rect_object(ctx, &h.s, r))
 }
 
@@ -645,13 +690,32 @@ fn element_scroll(ctx: &mut Context, this: &Value, args: &[Value], relative: boo
     let h = this_element(ctx, this)?;
     let now = h.s.with_layout(|l, doc| l.scroll_offset(doc, h.id));
     let to = scroll_args(ctx, args, now, relative)?;
-    h.s.scroll_node(h.id, to.0, to.1);
+    let smooth = behavior(ctx, args.at(0))?;
+    h.s.scroll_to(h.id, to.0, to.1, smooth);
     Ok(U)
+}
+/// `behavior` in scroll options: smooth, or not, or as the style says.
+fn behavior(ctx: &mut Context, options: &Value) -> nw_js::JsResult<Option<bool>> {
+    if !matches!(options, Value::Object(_)) {
+        return Ok(None);
+    }
+    Ok(match opt(ctx, options, "behavior")? {
+        Value::Undefined => None,
+        v => match string(ctx, &v)?.as_str() {
+            "smooth" => Some(true),
+            "instant" => Some(false),
+            _ => None,
+        },
+    })
 }
 fn window_scroll(ctx: &mut Context, args: &[Value], relative: bool) -> R {
     let s = shared(ctx);
     let to = scroll_args(ctx, args, s.page_scroll(), relative)?;
-    s.scroll_page(to.0, to.1);
+    let smooth = behavior(ctx, args.at(0))?;
+    let root = s.doc().document_element();
+    if let Some(r) = root {
+        s.scroll_to(r, to.0, to.1, smooth);
+    }
     Ok(U)
 }
 fn scroll_into_view(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
@@ -669,7 +733,17 @@ fn scroll_into_view(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         v if v.is_undefined() || v.truthy() => Align::Start,
         _ => Align::End,
     };
-    h.s.scroll_to_node(h.id, align);
+    let smooth = behavior(ctx, args.at(0))?;
+    h.s.scroll_to_node(h.id, align, smooth);
+    Ok(U)
+}
+fn scroll_into_view_if_needed(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_element(ctx, this)?;
+    let hidden = !h.s.with_layout(|l, doc| l.reveal(doc, h.id, l.bounding_rect(doc, h.id), None)).is_empty();
+    if hidden {
+        let center = args.at(0).is_undefined() || args.at(0).truthy();
+        h.s.scroll_to_node(h.id, if center { Align::Center } else { Align::Nearest }, None);
+    }
     Ok(U)
 }
 
@@ -778,13 +852,13 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("scrollTop", scroll_top, |ctx, this, args| {
                 let (h, v) = (this_element(ctx, this)?, num(ctx, args.at(0))?);
                 let now = h.s.with_layout(|l, doc| l.scroll_offset(doc, h.id));
-                h.s.scroll_node(h.id, now.0, v as f32);
+                h.s.scroll_to(h.id, now.0, v as f32, None);
                 Ok(U)
             }),
             ("scrollLeft", scroll_left, |ctx, this, args| {
                 let (h, v) = (this_element(ctx, this)?, num(ctx, args.at(0))?);
                 let now = h.s.with_layout(|l, doc| l.scroll_offset(doc, h.id));
-                h.s.scroll_node(h.id, v as f32, now.1);
+                h.s.scroll_to(h.id, v as f32, now.1, None);
                 Ok(U)
             }),
         ],
@@ -795,18 +869,19 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &[
             ("getBoundingClientRect", 0, |ctx, this, _| {
                 let h = this_element(ctx, this)?;
-                let r = h.s.with_layout(|l, doc| l.bounding_rect(doc, h.id));
+                let r = h.s.bounding_rect(h.id);
                 Ok(rect_object(ctx, &h.s, r))
             }),
             ("getClientRects", 0, |ctx, this, _| {
                 let h = this_element(ctx, this)?;
-                let r = h.s.with_layout(|l, doc| l.client_rects(doc, h.id));
+                let r = h.s.client_rects(h.id);
                 Ok(rect_list(ctx, &h.s, r))
             }),
             ("scroll", 0, |ctx, this, args| element_scroll(ctx, this, args, false)),
             ("scrollTo", 0, |ctx, this, args| element_scroll(ctx, this, args, false)),
             ("scrollBy", 0, |ctx, this, args| element_scroll(ctx, this, args, true)),
             ("scrollIntoView", 0, scroll_into_view),
+            ("scrollIntoViewIfNeeded", 0, scroll_into_view_if_needed),
             ("checkVisibility", 0, |ctx, this, _| {
                 let h = this_element(ctx, this)?;
                 h.s.update_styles();
@@ -868,6 +943,9 @@ impl Shared {
     }
     /// CSS cursor under the pointer.
     pub fn cursor(&self) -> String {
+        if let Some(c) = self.drag_cursor() {
+            return c.into();
+        }
         let doc = self.doc();
         let Some(id) = doc.hovered() else { return "default".into() };
         let styles = self.styles.borrow();

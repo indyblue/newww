@@ -36,7 +36,7 @@ pub fn node_type(doc: &Document, id: NodeId) -> u32 {
         NodeKind::Comment(_) => 8,
         NodeKind::Document => 9,
         NodeKind::Doctype(_) => 10,
-        NodeKind::Fragment { .. } => 11,
+        NodeKind::Fragment { .. } | NodeKind::Shadow(_) => 11,
     }
 }
 
@@ -55,7 +55,7 @@ fn node_name(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
         NodeKind::Text(_) => js_str("#text"),
         NodeKind::Comment(_) => js_str("#comment"),
         NodeKind::Document => js_str("#document"),
-        NodeKind::Fragment { .. } => js_str("#document-fragment"),
+        NodeKind::Fragment { .. } | NodeKind::Shadow(_) => js_str("#document-fragment"),
         NodeKind::Doctype(d) => js_str(&d.name),
     })
 }
@@ -96,9 +96,13 @@ fn owner_document(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(h.s.wrap(h.s.owner_document(h.id)).into())
 }
 
-fn root_node(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+fn root_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    let root = h.s.doc().root_of(h.id);
+    let composed = opt_bool(ctx, args.at(0), "composed")?;
+    let root = {
+        let doc = h.s.doc();
+        if composed { doc.composed_ancestors(h.id).last().unwrap_or(h.id) } else { doc.root_of(h.id) }
+    };
     Ok(h.s.wrap(root).into())
 }
 
@@ -148,6 +152,7 @@ impl Shared {
         self.version.set(self.version.get() + 1);
         self.hooks.request_frame();
         crate::observe::queue_mutations(self, ctx);
+        crate::shadow::queue_slot_changes(self, ctx);
     }
 
     pub fn set_text(self: &Rc<Self>, ctx: &mut Context, id: NodeId, text: &str) {
@@ -690,7 +695,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, event_target: (&Object, &Object)
     let fragment = class(ctx, "DocumentFragment", Some(parent), 0, new_fragment);
     parent_node_mixin(ctx, &fragment.1);
     methods(ctx, &fragment.1, &[("getElementById", 1, fragment_by_id)]);
-    class(ctx, "ShadowRoot", Some((&fragment.0, &fragment.1)), 0, illegal);
 
     let doctype = class(ctx, "DocumentType", Some(parent), 0, illegal);
     getters(

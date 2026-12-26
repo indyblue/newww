@@ -26,5 +26,5 @@ pub use pixel::BlendMode;
 pub use raster::FillRule;
 pub use render::{Canvas, render};
 pub use text::{GlyphRun, PosGlyph, ShapedGlyph, ShapedRun, shape, shape_line};
-pub use svg::{Svg, SvgNode, SvgPaint, SvgStyle};
+pub use svg::{Svg, SvgNode, SvgPaint, SvgShape, SvgStyle};
 pub use tiny_skia_path::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Stroke, StrokeDash, Transform as PathTransform};

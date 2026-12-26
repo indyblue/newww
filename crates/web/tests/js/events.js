@@ -154,3 +154,10 @@ test('contenteditable', async () => {
   await input.type('Q');
   eq(e.textContent, 'Qd');
 });
+test('listeners added to the target while an event is on its way', () => {
+  mount('<b id=b></b>');
+  const log = [];
+  document.addEventListener('x', e => e.target.addEventListener('x', () => log.push('late'), { once: true }), { capture: true, once: true });
+  b.dispatchEvent(new Event('x', { bubbles: true }));
+  eq(log, ['late']);
+});

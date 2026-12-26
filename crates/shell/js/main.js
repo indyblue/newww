@@ -464,7 +464,7 @@ class WebContents extends EventEmitter {
 const NOTHING = 'setVisibleOnAllWorkspaces setSkipTaskbar setProgressBar setOpacity setMovable setMinimizable setMaximizable setClosable setFocusable setFullScreenable setHasShadow setContentProtection setOverlayIcon setAspectRatio setVibrancy setBackgroundMaterial setTitleBarOverlay setWindowButtonVisibility setAutoHideCursor';
 const YES = 'isMovable isMinimizable isMaximizable isClosable isFocusable isFullScreenable hasShadow';
 
-for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: 'cut', copy: 'copy', paste: 'paste', delete: 'delete', selectAll: 'selectall' })) {
+for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: 'cut', copy: 'copy', paste: 'paste', pasteAndMatchStyle: 'pasteandmatchstyle', delete: 'delete', selectAll: 'selectall' })) {
   WebContents.prototype[method] = function () {
     ui.op(this.id, 'edit', role);
   };
@@ -1124,11 +1124,7 @@ Object.defineProperty(nativeTheme, 'themeSource', {
   },
 });
 
-const clipboard = {
-  readText: () => ui.clipboardRead(),
-  writeText: (text) => ui.clipboardWrite(String(text)),
-  clear: () => ui.clipboardWrite(''),
-};
+const clipboard = require('newww/clipboard')(ui, nativeImage);
 
 const shortcuts = new Map();
 /** On X11 these work in all programs, elsewhere only in the app's own windows. */

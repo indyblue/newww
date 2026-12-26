@@ -87,6 +87,7 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("Span", "span", ""),
     ("Style", "style", "s:media s:type"),
     ("Table", "table", "s:align s:border s:frame s:rules s:summary s:width s:bgColor s:cellPadding s:cellSpacing"),
+    ("Slot", "slot", "s:name"),
     ("TableCaption", "caption", "s:align"),
     (
         "TableCell",
@@ -96,7 +97,11 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("TableCol", "col colgroup", "n:span~1 s:align s:width s:vAlign"),
     ("TableRow", "tr", "s:align s:vAlign s:bgColor"),
     ("TableSection", "tbody thead tfoot", "s:align s:vAlign"),
-    ("Template", "template", ""),
+    (
+        "Template",
+        "template",
+        "s:shadowRootMode b:shadowRootDelegatesFocus b:shadowRootClonable b:shadowRootSerializable",
+    ),
     (
         "TextArea",
         "textarea",
@@ -131,12 +136,11 @@ fn click(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 fn focus(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     let prevent_scroll = opt_bool(ctx, args.at(0), "preventScroll")?;
-    let can = h.s.can_focus(h.id);
-    if can {
-        let visible = h.s.focus_is_visible(h.id);
-        h.s.set_focus(ctx, Some(h.id), visible);
+    if let Some(id) = crate::shadow::focus_target(&h.s, h.id) {
+        let visible = h.s.focus_is_visible(id);
+        h.s.set_focus(ctx, Some(id), visible);
         if !prevent_scroll {
-            h.s.scroll_to_node(h.id, crate::view::Align::Nearest);
+            h.s.scroll_to_node(id, crate::view::Align::Nearest, None);
         }
     }
     Ok(U)
@@ -176,6 +180,9 @@ pub fn inner_text(doc: &Document, id: NodeId, part: Option<(Point, Point)>) -> S
         }
     }
     fn newlines(out: &mut String, n: usize) {
+        if n == 0 {
+            return;
+        }
         while out.ends_with(' ') {
             out.pop();
         }
@@ -208,7 +215,7 @@ pub fn inner_text(doc: &Document, id: NodeId, part: Option<(Point, Point)>) -> S
                         continue;
                     }
                     let gap = if name == "p" { 2 } else { is_block(doc, c) as usize };
-                    newlines(out, gap.min(1) * gap);
+                    newlines(out, gap);
                     walk(doc, c, pre || matches!(name, "pre" | "textarea"), part, out);
                     newlines(out, gap);
                     if matches!(name, "td" | "th") && doc.next_element(c).is_some() {
@@ -361,7 +368,7 @@ impl Shared {
         let found: Vec<_> = {
             let doc = self.doc();
             std::iter::once(root)
-                .chain(doc.descendants(root))
+                .chain(doc.composed_descendants(root))
                 .filter_map(|n| Some((n, doc.element(n)?)))
                 .flat_map(|(n, e)| e.attributes().iter().map(move |a| (n, a)))
                 .filter(|(_, a)| a.name.local.starts_with("on") && a.name.ns.is_empty())
@@ -726,6 +733,31 @@ fn svg_owner(ctx: &mut Context, this: &Value, outermost: bool) -> R {
     };
     Ok(node_value(&h.s, found))
 }
+/// Methods and getters of an SVG element that `svg.js` implements.
+fn svg_members(tag: &str) -> (&'static str, &'static str) {
+    const SHAPE: &str = "getTotalLength getPointAtLength";
+    match tag {
+        "svg" => (
+            "createSVGPoint createSVGMatrix createSVGRect createSVGNumber createSVGLength createSVGTransform createSVGTransformFromMatrix",
+            "x y width height viewBox",
+        ),
+        "rect" => (SHAPE, "x y width height rx ry"),
+        "circle" => (SHAPE, "cx cy r"),
+        "ellipse" => (SHAPE, "cx cy rx ry"),
+        "line" => (SHAPE, "x1 y1 x2 y2"),
+        "polyline" | "polygon" => (SHAPE, "points"),
+        "path" => (SHAPE, ""),
+        "text" | "tspan" | "textPath" => ("getComputedTextLength getNumberOfChars", ""),
+        "image" | "use" => ("", "x y width height href"),
+        "a" => ("", "href"),
+        "linearGradient" => ("", "x1 y1 x2 y2 href gradientTransform"),
+        "radialGradient" => ("", "cx cy r href gradientTransform"),
+        "pattern" => ("", "x y width height viewBox href patternTransform"),
+        "foreignObject" | "mask" | "filter" => ("", "x y width height"),
+        "symbol" | "marker" => ("", "viewBox"),
+        _ => ("", ""),
+    }
+}
 /// `className` of SVG elements is an object.
 fn svg_class_name(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let o = ctx.new_object();
@@ -936,6 +968,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     let graphics = class(ctx, "SVGGraphicsElement", Some((&svg.0, &svg.1)), 0, illegal);
     getters(ctx, &graphics.1, &[("farthestViewportElement", |ctx, this, _| svg_owner(ctx, this, true))]);
     methods(ctx, &graphics.1, &[("getBBox", 0, crate::view::svg_bbox)]);
+    crate::script::members(ctx, &graphics.1, "svg", "getCTM getScreenCTM", "transform");
     for (list, parent) in [(SVG_GRAPHICS, &graphics), (SVG_OTHER, &svg)] {
         for tag in list.split_ascii_whitespace() {
             let mut name = format!("SVG{}{}Element", tag[..1].to_ascii_uppercase(), &tag[1..]);
@@ -943,6 +976,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
                 name = if tag == "svg" { "SVGSVGElement".into() } else { "SVGTSpanElement".into() };
             }
             let (_, proto) = class(ctx, &name, Some((&parent.0, &parent.1)), 0, illegal);
+            let (methods, getters) = svg_members(tag);
+            crate::script::members(ctx, &proto, "svg", methods, getters);
             s.svg_tags.borrow_mut().insert(tag.into(), proto);
         }
     }
