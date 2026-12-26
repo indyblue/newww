@@ -53,7 +53,7 @@ fn parse_int(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         _ => (1.0, &s[..]),
     };
     if radix != 0 && !(2..=36).contains(&radix) {
-        return Ok(Value::Float(f64::NAN));
+        return Ok(Value::float(f64::NAN));
     }
     if (radix == 0 || radix == 16)
         && let Some(hex) = t.strip_prefix("0x").or(t.strip_prefix("0X"))
@@ -100,7 +100,7 @@ fn parse_float(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> 
     match args.at(0) {
         Value::Int(i) => return Ok(Value::Int(*i)),
         // Through a string and back; only -0 changes.
-        Value::Float(f) => return Ok(Value::num(*f + 0.0)),
+        Value::Float(f) => return Ok(Value::num(f.get() + 0.0)),
         _ => {}
     }
     let s = ctx.to_string(args.at(0))?;

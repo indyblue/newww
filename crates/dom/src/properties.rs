@@ -68,6 +68,10 @@ macro_rules! longhands {
                     Rc::make_mut(&mut self.$group).$($field).+ = v.clone();
                 }),* }
             }
+            /// Whether one property is equal in both styles.
+            pub(crate) fn same(&self, other: &ComputedStyle, id: LonghandId) -> bool {
+                match id { $(LonghandId::$id => Rc::ptr_eq(&self.$group, &other.$group) || self.$group.$($field).+ == other.$group.$($field).+),* }
+            }
             /// Copy one property from another style (`inherit`, `initial`).
             pub fn copy_from(&mut self, id: LonghandId, from: &ComputedStyle) {
                 match id { $(LonghandId::$id => if self.$group.$($field).+ != from.$group.$($field).+ {
@@ -391,10 +395,6 @@ impl LonghandId {
     pub fn animatable(self) -> bool {
         self.group() != "animation"
     }
-    /// The color of a color-valued property, for `currentcolor` handling.
-    pub(crate) fn from_index(i: usize) -> Self {
-        Self::ALL[i]
-    }
 }
 
 impl Value {
@@ -512,9 +512,6 @@ impl LogicalId {
 
     pub fn index(self) -> usize {
         self.0 as usize
-    }
-    pub(crate) fn from_index(i: usize) -> Self {
-        Self(i as u8)
     }
     pub fn name(self) -> &'static str {
         LOGICAL[self.0 as usize / 4].names[self.0 as usize % 4]

@@ -131,6 +131,8 @@ struct Heap {
     finalized: RefCell<Vec<(Object, Value)>>,
     hosts: RefCell<Vec<Weak<dyn HostRoots>>>,
     next_weak_id: Cell<u64>,
+    /// Weak collections that died but still have values in `weak`.
+    dead_weak_ids: RefCell<Vec<u64>>,
     collecting: Cell<bool>,
 }
 
@@ -147,6 +149,7 @@ thread_local! {
         finalized: RefCell::new(Vec::new()),
         hosts: RefCell::new(Vec::new()),
         next_weak_id: Cell::new(1),
+        dead_weak_ids: RefCell::new(Vec::new()),
         collecting: Cell::new(false),
     };
 }
@@ -319,6 +322,7 @@ pub fn collect() {
         HEAP.with(|h| h.collecting.set(false));
         return;
     }
+    sweep_weak_ids();
     let objs: Vec<Object> = HEAP.with(|h| {
         h.objects.borrow().iter().filter_map(|w| w.upgrade().map(Object)).collect()
     });
@@ -442,14 +446,33 @@ pub fn new_weak_id() -> u64 {
     HEAP.with(|h| h.next_weak_id.replace(h.next_weak_id.get() + 1))
 }
 
-/// Removes a dead weak collection's values from all keys.
+/// Notes that a weak collection died. Its values are removed from the keys in batches, because
+/// that visits every key: at the next collection, or once enough collections have died to pay
+/// for the visit.
 pub fn drop_weak_id(id: u64) {
-    let mut dead = Vec::new();
-    let _ = HEAP.try_with(|h| {
-        if let Ok(mut w) = h.weak.try_borrow_mut() {
-            w.values_mut().for_each(|i| dead.extend(i.values.remove(&id)));
+    let due = HEAP.try_with(|h| {
+        let mut dead = h.dead_weak_ids.borrow_mut();
+        dead.push(id);
+        h.weak.try_borrow().is_ok_and(|w| dead.len() * 8 >= w.len())
+    });
+    if due == Ok(true) {
+        sweep_weak_ids();
+    }
+}
+fn sweep_weak_ids() {
+    let mut values = Vec::new();
+    HEAP.with(|h| {
+        let ids = std::mem::take(&mut *h.dead_weak_ids.borrow_mut());
+        if ids.is_empty() {
+            return;
+        }
+        let ids: std::collections::HashSet<u64> = ids.into_iter().collect();
+        for info in h.weak.borrow_mut().values_mut() {
+            values.extend(info.values.extract_if(|id, _| ids.contains(id)).map(|e| e.1));
         }
     });
+    // Outside the borrow: this may free other keys and collections.
+    drop(values);
 }
 
 /// `FinalizationRegistry.prototype.unregister`.

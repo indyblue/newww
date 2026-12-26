@@ -6,7 +6,10 @@ use crate::properties::{LonghandId, PropertyId, Value};
 use crate::selector::{SelectorList, list_to_css, parse_list};
 use crate::shorthand::{ShorthandId, prototype};
 use crate::values::Str;
-use cssparser::{AtRuleParser, CowRcStr, DeclarationParser, Delimiter, ParseError, Parser, ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser, StyleSheetParser, Token};
+use cssparser::{
+    AtRuleParser, CowRcStr, DeclarationParser, Delimiter, ParseError, Parser, ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser,
+    StyleSheetParser, Token,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -56,8 +59,8 @@ impl Typed {
         value.retag(id)
     }
 
-    pub(crate) fn depends_on_font(&self) -> bool {
-        self.deps.contains(Deps::FONT)
+    pub(crate) fn deps(&self) -> Deps {
+        self.deps
     }
 
     fn css(&self) -> String {
@@ -285,7 +288,9 @@ impl DeclarationBlock {
             self.declarations.retain(|d| d.property.name() != name);
         } else {
             match PropertyId::from_name(name) {
-                Some(PropertyId::Shorthand(s)) => self.declarations.retain(|d| !matches!(d.property, DeclaredProperty::Known(id) if s.longhands().contains(&id))),
+                Some(PropertyId::Shorthand(s)) => {
+                    self.declarations.retain(|d| !matches!(d.property, DeclaredProperty::Known(id) if s.longhands().contains(&id)))
+                }
                 Some(id) => self.declarations.retain(|d| d.property != DeclaredProperty::Known(id)),
                 None => {}
             }
@@ -364,11 +369,24 @@ fn shorthand_css(s: ShorthandId, list: &[&Declaration]) -> Option<String> {
 #[derive(Clone, Debug)]
 pub enum Rule {
     Style(StyleRule),
-    Media { query: MediaQueryList, rules: Vec<Rule> },
-    Supports { condition: Str, matches: bool, rules: Vec<Rule> },
-    Container { condition: Rc<ContainerCondition>, rules: Vec<Rule> },
+    Media {
+        query: MediaQueryList,
+        rules: Vec<Rule>,
+    },
+    Supports {
+        condition: Str,
+        matches: bool,
+        rules: Vec<Rule>,
+    },
+    Container {
+        condition: Rc<ContainerCondition>,
+        rules: Vec<Rule>,
+    },
     /// `@layer name { ... }`; the name is empty for anonymous layers.
-    Layer { name: Str, rules: Vec<Rule> },
+    Layer {
+        name: Str,
+        rules: Vec<Rule>,
+    },
     /// `@layer a, b.c;`
     LayerOrder(Vec<Str>),
     Import(ImportRule),
@@ -465,14 +483,22 @@ impl Rule {
     /// Nested rules (`cssRules`).
     pub fn rules(&self) -> Option<&[Rule]> {
         match self {
-            Self::Style(StyleRule { rules, .. }) | Self::Media { rules, .. } | Self::Supports { rules, .. } | Self::Container { rules, .. } | Self::Layer { rules, .. } => Some(rules),
+            Self::Style(StyleRule { rules, .. })
+            | Self::Media { rules, .. }
+            | Self::Supports { rules, .. }
+            | Self::Container { rules, .. }
+            | Self::Layer { rules, .. } => Some(rules),
             _ => None,
         }
     }
 
     fn rules_mut(&mut self) -> Option<&mut Vec<Rule>> {
         match self {
-            Self::Style(StyleRule { rules, .. }) | Self::Media { rules, .. } | Self::Supports { rules, .. } | Self::Container { rules, .. } | Self::Layer { rules, .. } => Some(rules),
+            Self::Style(StyleRule { rules, .. })
+            | Self::Media { rules, .. }
+            | Self::Supports { rules, .. }
+            | Self::Container { rules, .. }
+            | Self::Layer { rules, .. } => Some(rules),
             _ => None,
         }
     }
@@ -689,7 +715,9 @@ fn body(p: &mut Parser, nested: bool) -> (Vec<Declaration>, Vec<Rule>) {
             Item::Declarations(d) if rules.is_empty() => own.extend(d),
             // Declarations after a nested rule act as a nested `& { ... }` rule.
             Item::Declarations(d) => match rules.last_mut() {
-                Some(Rule::Style(StyleRule { style, rules: r, selectors })) if r.is_empty() && is_parent_only(selectors) => Rc::make_mut(style).extend(d),
+                Some(Rule::Style(StyleRule { style, rules: r, selectors })) if r.is_empty() && is_parent_only(selectors) => {
+                    Rc::make_mut(style).extend(d)
+                }
                 _ => rules.push(implicit(d)),
             },
         }
@@ -959,7 +987,13 @@ fn supports_condition(p: &mut Parser) -> Res<bool> {
     let mut value = supports_in_parens(p)?;
     while let Ok(and) = p.try_parse(|p| -> Res<bool> {
         let op = p.expect_ident()?;
-        if op.eq_ignore_ascii_case("and") { Ok(true) } else if op.eq_ignore_ascii_case("or") { Ok(false) } else { bad() }
+        if op.eq_ignore_ascii_case("and") {
+            Ok(true)
+        } else if op.eq_ignore_ascii_case("or") {
+            Ok(false)
+        } else {
+            bad()
+        }
     }) {
         let next = supports_in_parens(p)?;
         value = if and { value && next } else { value || next };
@@ -1015,8 +1049,7 @@ fn font_face(p: &mut Parser) -> Res<FontFace> {
         match name.as_str() {
             "font-family" => face.family = parse_all(css, family_name).map_err(|_| ParseError::<()>::unexpected_token())?,
             "src" => {
-                let parse = |p: &mut Parser| p.parse_comma_separated_ignoring_errors(font_source);
-                face.sources = parse(&mut Parser::new(css));
+                face.sources = Parser::new(css).parse_comma_separated_ignoring_errors(font_source);
             }
             "font-weight" => {
                 let get = |v: &Value| if let Value::FontWeight(w) = v { Some(*w) } else { None };
@@ -1111,7 +1144,7 @@ pub fn join_url(base: &str, url: &str) -> String {
 }
 
 /// Rewrite relative `url(...)` tokens to absolute ones.
-fn absolutize(css: &str, base: &str) -> String {
+pub(crate) fn absolutize(css: &str, base: &str) -> String {
     let mut out = String::with_capacity(css.len());
     let mut rest = css;
     while let Some(i) = rest.as_bytes().windows(4).position(|w| w.eq_ignore_ascii_case(b"url(")) {

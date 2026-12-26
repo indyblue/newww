@@ -194,7 +194,7 @@ fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
         (Perspective(a), Perspective(b)) => {
             let inv = |d: &Option<f32>| d.map_or(0.0, |d| 1.0 / d.max(1.0));
             let v = lerp(inv(a), inv(b), t);
-            Perspective((v > 0.0).then(|| 1.0 / v))
+            Perspective((v > 0.0).then_some(1.0 / v))
         }
         (Matrix(_), Matrix(_)) => {
             let m = lerp_matrix(&a.to_matrix(0.0, 0.0), &b.to_matrix(0.0, 0.0), t);
@@ -667,12 +667,12 @@ fn basic_shape(name: &str, p: &mut Parser, cx: &Cx) -> Res<BasicShape> {
                 v.push(if auto { LengthPercentage::Percent(if i == 1 || i == 2 { 1.0 } else { 0.0 }) } else { LengthPercentage::parse(p, cx)? });
             }
             let sides = if name == "rect" {
-                Sides { top: v[0].clone(), right: v[1].from_end(), bottom: v[2].from_end(), left: v[3].clone() }
+                Sides { top: v[0].clone(), right: v[1].measured_from_end(), bottom: v[2].measured_from_end(), left: v[3].clone() }
             } else {
                 let far = |a: &LengthPercentage, b: &LengthPercentage| {
                     // a + b is twice their midpoint.
                     let mid = LengthPercentage::lerp(a, b, 0.5).unwrap_or_default();
-                    LengthPercentage::lerp(&LengthPercentage::ZERO, &mid, 2.0).unwrap_or_default().from_end()
+                    LengthPercentage::lerp(&LengthPercentage::ZERO, &mid, 2.0).unwrap_or_default().measured_from_end()
                 };
                 Sides { top: v[1].clone(), right: far(&v[0], &v[2]), bottom: far(&v[1], &v[3]), left: v[0].clone() }
             };
@@ -893,8 +893,8 @@ fn linear_points(mut stops: Vec<(f32, Option<f32>)>) -> Option<Rc<[(f32, f32)]>>
     while i < last {
         let next = (i + 1..=last).find(|&j| stops[j].1.is_some())?;
         let (from, to) = (stops[i].1?, stops[next].1?);
-        for j in i + 1..next {
-            stops[j].1 = Some(lerp(from, to, (j - i) as f32 / (next - i) as f32));
+        for (j, stop) in stops.iter_mut().enumerate().take(next).skip(i + 1) {
+            stop.1 = Some(lerp(from, to, (j - i) as f32 / (next - i) as f32));
         }
         i = next;
     }

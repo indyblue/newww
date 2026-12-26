@@ -6,16 +6,20 @@ use crate::string::JsStr;
 use num_bigint::BigInt;
 use std::rc::Rc;
 
-/// A JS value. 16 bytes. `Clone` bumps a reference count for heap types.
+/// A JS value. `Clone` bumps a reference count for heap types.
+///
+/// Every payload is 8 bytes wide, so that the compiler passes values in two registers. The
+/// interpreter is about twice as slow without that.
 #[derive(Clone, Default)]
 pub enum Value {
     #[default]
     Undefined,
     Null,
-    Bool(bool),
-    /// Any number that fits; `Int` and `Float` compare equal when numerically equal.
-    Int(i32),
-    Float(f64),
+    Bool(Bool),
+    /// Always in the range of `i32`. `Int` and `Float` compare equal when numerically equal.
+    /// Create with [`Value::int`].
+    Int(i64),
+    Float(F64),
     String(JsStr),
     Symbol(Atom),
     BigInt(Rc<BigInt>),
@@ -25,21 +29,58 @@ pub enum Value {
     Uninit,
 }
 
+/// A double as 8 integer bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct F64(u64);
+impl F64 {
+    #[inline]
+    pub fn get(self) -> f64 {
+        f64::from_bits(self.0)
+    }
+}
+
+/// A boolean 8 bytes wide.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u64)]
+pub enum Bool {
+    False = 0,
+    True = 1,
+}
+impl Bool {
+    #[inline]
+    pub fn get(self) -> bool {
+        self == Bool::True
+    }
+}
+
 /// `Err` holds the thrown value.
 pub type JsResult<T> = Result<T, Value>;
 
 impl Value {
-    pub const TRUE: Value = Value::Bool(true);
-    pub const FALSE: Value = Value::Bool(false);
+    pub const TRUE: Value = Value::Bool(Bool::True);
+    pub const FALSE: Value = Value::Bool(Bool::False);
+
+    #[inline]
+    pub const fn int(i: i32) -> Value {
+        Value::Int(i as i64)
+    }
+    #[inline]
+    pub const fn float(f: f64) -> Value {
+        Value::Float(F64(f.to_bits()))
+    }
+    #[inline]
+    pub const fn bool(b: bool) -> Value {
+        if b { Value::TRUE } else { Value::FALSE }
+    }
 
     /// Number from f64, normalized to `Int` when exact (but not for -0).
     #[inline]
     pub fn num(n: f64) -> Value {
         let i = n as i32;
         if i as f64 == n && (i != 0 || n.is_sign_positive()) {
-            Value::Int(i)
+            Value::int(i)
         } else {
-            Value::Float(n)
+            Value::float(n)
         }
     }
     pub fn str(s: &str) -> Value {
@@ -95,7 +136,7 @@ impl Value {
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Int(i) => Some(*i as f64),
-            Value::Float(f) => Some(*f),
+            Value::Float(f) => Some(f.get()),
             _ => None,
         }
     }
@@ -107,10 +148,10 @@ impl Value {
     #[inline]
     pub fn truthy(&self) -> bool {
         match self {
-            Value::Bool(b) => *b,
+            Value::Bool(b) => b.get(),
             Value::Int(i) => *i != 0,
             Value::Undefined | Value::Null | Value::Uninit => false,
-            Value::Float(f) => *f != 0.0 && !f.is_nan(),
+            Value::Float(f) => f.get() != 0.0 && !f.get().is_nan(),
             Value::String(s) => !s.is_empty(),
             Value::BigInt(b) => b.sign() != num_bigint::Sign::NoSign,
             Value::Symbol(_) => true,
@@ -151,7 +192,7 @@ impl Value {
     /// SameValueZero: like `===`, but NaN equals NaN.
     pub fn same_value_zero(&self, o: &Value) -> bool {
         match (self, o) {
-            (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+            (Value::Float(a), Value::Float(b)) => a.get() == b.get() || (a.get().is_nan() && b.get().is_nan()),
             _ => self.strict_eq(o),
         }
     }
@@ -172,14 +213,14 @@ macro_rules! from {
     };
 }
 from! {
-    bool => |v| Value::Bool(v),
-    i32 => |v| Value::Int(v),
-    u8 => |v| Value::Int(v as i32),
-    u16 => |v| Value::Int(v as i32),
-    u32 => |v| if v <= i32::MAX as u32 { Value::Int(v as i32) } else { Value::Float(v as f64) },
-    i64 => |v| Value::num(v as f64),
+    bool => |v| Value::bool(v),
+    i32 => |v| Value::int(v),
+    u8 => |v| Value::int(v as i32),
+    u16 => |v| Value::int(v as i32),
+    u32 => |v| if v <= i32::MAX as u32 { Value::int(v as i32) } else { Value::float(v as f64) },
+    i64 => |v| if v as i32 as i64 == v { Value::Int(v) } else { Value::float(v as f64) },
     u64 => |v| Value::num(v as f64),
-    usize => |v| if v <= i32::MAX as usize { Value::Int(v as i32) } else { Value::Float(v as f64) },
+    usize => |v| if v <= i32::MAX as usize { Value::int(v as i32) } else { Value::float(v as f64) },
     f64 => |v| Value::num(v),
     JsStr => |v| Value::String(v),
     &JsStr => |v| Value::String(v.clone()),
@@ -200,9 +241,9 @@ impl std::fmt::Debug for Value {
         match self {
             Value::Undefined => f.write_str("undefined"),
             Value::Null => f.write_str("null"),
-            Value::Bool(b) => write!(f, "{b}"),
+            Value::Bool(b) => write!(f, "{}", b.get()),
             Value::Int(i) => write!(f, "{i}"),
-            Value::Float(n) => write!(f, "{n}"),
+            Value::Float(n) => write!(f, "{}", n.get()),
             Value::String(s) => write!(f, "{s:?}"),
             Value::Symbol(s) => write!(f, "{s:?}"),
             Value::BigInt(b) => write!(f, "{b}n"),

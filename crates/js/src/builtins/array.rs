@@ -518,7 +518,7 @@ fn index_of(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> 
     let mut k = search_start(ctx, args.at(1), len)?;
     let x = args.at(0);
     if let Some(hit) = dense(&o, len, |v| v[k..].iter().position(|e| e.strict_eq(x))) {
-        return Ok(hit.map_or(Value::Int(-1), |i| (i + k).into()));
+        return Ok(hit.map_or(Value::int(-1), |i| (i + k).into()));
     }
     while let Some(v) = next_elem(ctx, &o, &mut k, len)? {
         if v.strict_eq(x) {
@@ -526,13 +526,13 @@ fn index_of(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> 
         }
         k += 1;
     }
-    Ok(Value::Int(-1))
+    Ok(Value::int(-1))
 }
 
 fn last_index_of(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (o, len) = this_len(ctx, this)?;
     if len == 0 {
-        return Ok(Value::Int(-1));
+        return Ok(Value::int(-1));
     }
     let n = match args.get(1) {
         Some(v) => ctx.to_integer(v)?,
@@ -540,19 +540,19 @@ fn last_index_of(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Va
     };
     let last = if n >= 0.0 { n.min(len as f64 - 1.0) } else { len as f64 + n };
     if last < 0.0 {
-        return Ok(Value::Int(-1));
+        return Ok(Value::int(-1));
     }
     let mut end = last as usize + 1;
     let x = args.at(0);
     if let Some(hit) = dense(&o, len, |v| v[..end].iter().rposition(|e| e.strict_eq(x))) {
-        return Ok(hit.map_or(Value::Int(-1), Value::from));
+        return Ok(hit.map_or(Value::int(-1), Value::from));
     }
     while let Some(v) = prev_elem(ctx, &o, &mut end)? {
         if v.strict_eq(x) {
             return Ok(end.into());
         }
     }
-    Ok(Value::Int(-1))
+    Ok(Value::int(-1))
 }
 
 /// Index and value of the first (or last) match; `(-1, undefined)` without one.
@@ -568,7 +568,7 @@ fn find(ctx: &mut Context, this: &Value, args: &[Value], last: bool) -> JsResult
         }
         poll(ctx)?;
     }
-    Ok((Value::Int(-1), Value::Undefined))
+    Ok((Value::int(-1), Value::Undefined))
 }
 
 // ------------------------------------------------------------ iteration with callbacks
@@ -1167,6 +1167,9 @@ fn sort(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let f = args.at(0);
     check_compare(ctx, f)?;
     let (o, len) = this_len(ctx, this)?;
+    if len < 2 {
+        return Ok(o.into());
+    }
     let mut items = Vec::new();
     let mut k = 0;
     while let Some(v) = next_elem(ctx, &o, &mut k, len)? {

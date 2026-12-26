@@ -889,7 +889,7 @@ fn number_options(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Valu
         list.push(("compactDisplay", s(if f.compact_long { "long" } else { "short" })));
     }
     list.push(("signDisplay", s(&f.sign)));
-    list.push(("roundingIncrement", Value::Int(1)));
+    list.push(("roundingIncrement", Value::int(1)));
     list.push(("roundingMode", s("halfExpand")));
     list.push(("roundingPriority", s("auto")));
     list.push(("trailingZeroDisplay", s("auto")));

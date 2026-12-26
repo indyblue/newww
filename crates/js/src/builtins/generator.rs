@@ -103,7 +103,7 @@ pub(crate) mod async_from_sync {
                         }
                         Ok(Value::Undefined)
                     },
-                    vec![Value::from(&p), Value::Bool(done)],
+                    vec![Value::from(&p), Value::bool(done)],
                 );
                 let err = ctx.new_data_function(
                     "",

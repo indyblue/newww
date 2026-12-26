@@ -18,7 +18,7 @@ pub(crate) fn init(ctx: &mut Context) {
         Kind::Native(Box::new(f)),
         Some(ctx.intr(I::ObjectP)),
         ctx.realm.fn_shapes[0].clone(),
-        vec![Slot::Value(Value::Int(0)), Slot::Value(JsStr::empty().into())],
+        vec![Slot::Value(Value::int(0)), Slot::Value(JsStr::empty().into())],
         Vec::new(),
     );
     ctx.realm.set_intr(I::FunctionP, &proto);
@@ -32,7 +32,15 @@ pub(crate) fn init(ctx: &mut Context) {
     let has = ctx.method(&proto, Sym::HasInstance, 1, has_instance);
     ctx.def(&proto, Sym::HasInstance, &has, 0);
 
-    let thrower = ctx.new_function("", 0, |ctx, _, _| {
+    let thrower = ctx.new_function("", 0, |ctx, this, args| {
+        // Sloppy functions answer null instead, as in browsers.
+        if let (Value::Object(f), []) = (this, args)
+            && let Kind::Function(c) = f.kind()
+            && !c.code.strict
+            && c.code.is_constructor()
+        {
+            return Ok(Value::Null);
+        }
         Err(ctx.type_error(
             "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
         ))

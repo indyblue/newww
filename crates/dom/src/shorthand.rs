@@ -712,11 +712,13 @@ fn layers(p: &mut Parser, ids: &[PropertyId], background: bool) -> Res<Expanded>
                     matched = true;
                 }
             }
-            if !matched && background && color.is_none() {
-                if let Ok(c) = p.try_parse(|p| take(p, long(LonghandId::BackgroundColor))) {
-                    color = Some(c);
-                    matched = true;
-                }
+            if !matched
+                && background
+                && color.is_none()
+                && let Ok(c) = p.try_parse(|p| take(p, long(LonghandId::BackgroundColor)))
+            {
+                color = Some(c);
+                matched = true;
             }
             if !matched {
                 break;

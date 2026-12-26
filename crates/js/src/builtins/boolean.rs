@@ -12,7 +12,7 @@ fn boolean_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsRes
 }
 fn this_boolean(ctx: &mut Context, this: &Value) -> JsResult<bool> {
     match this {
-        Value::Bool(b) => return Ok(*b),
+        Value::Bool(b) => return Ok(b.get()),
         Value::Object(o) => {
             if let Kind::Boolean(b) = o.kind() {
                 return Ok(*b);
