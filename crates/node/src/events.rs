@@ -153,10 +153,23 @@ impl Host for EventTarget {
 }
 
 /// Lets an embedder take part in dispatch.
+/// What an object on the path of an event gets to see.
+pub struct Seen {
+    pub target: Object,
+    pub related: Option<Value>,
+}
 pub trait EventHooks {
     /// The next object on the event's path: a node's parent, then the document, the window.
     fn parent(&self, _ctx: &mut Context, _target: &Object, _event: &Object) -> Option<Object> {
         None
+    }
+    /// `target` and `relatedTarget` as each object on the path sees them, if that differs.
+    fn adjust(&self, _path: &[Object], _event: &Object) -> Option<Vec<Seen>> {
+        None
+    }
+    /// Whether listeners on `from` find `item` in `composedPath()`.
+    fn is_visible(&self, _item: &Object, _from: &Object) -> bool {
+        true
     }
     /// Runs before any listener. `path` starts with the target.
     fn before_dispatch(&self, _ctx: &mut Context, _path: &[Object], _event: &Object) {}
@@ -346,14 +359,29 @@ pub fn dispatch(ctx: &mut Context, target: &Object, event: &Object) -> bool {
     }
     let old = ev.path.replace(path.clone());
     drop(old);
+    let seen = hooks.as_ref().and_then(|h| h.adjust(&path, event));
+    let is_target = |i: usize| seen.as_ref().map_or(i == 0, |s| s[i].target == path[i]);
+    let show = |i: usize| {
+        let Some(s) = &seen else { return };
+        set(&ev.target, Some(s[i].target.clone()));
+        if let Some(r) = &s[i].related {
+            ev.set_field("relatedTarget", r.clone());
+        }
+    };
     for i in (0..path.len()).rev() {
-        let phase = if i == 0 { Phase::AtTarget } else { Phase::Capturing };
+        show(i);
+        let phase = if is_target(i) { Phase::AtTarget } else { Phase::Capturing };
         invoke(ctx, ev, event, &path[i], storage(&st, &path[i]), phase, true);
     }
-    for (i, target) in path.iter().enumerate().take(if ev.bubbles.get() { path.len() } else { 1 }) {
-        let phase = if i == 0 { Phase::AtTarget } else { Phase::Bubbling };
+    for (i, target) in path.iter().enumerate() {
+        if !is_target(i) && !ev.bubbles.get() {
+            continue;
+        }
+        show(i);
+        let phase = if is_target(i) { Phase::AtTarget } else { Phase::Bubbling };
         invoke(ctx, ev, event, target, storage(&st, target), phase, false);
     }
+    show(path.len() - 1);
     ev.phase.set(Phase::None);
     set(&ev.current_target, None);
     let old = ev.path.take();
@@ -719,7 +747,12 @@ pub(crate) fn install(ctx: &mut Context) {
             })
         }),
         ("composedPath", 0, |ctx, this, _| {
-            let path = this_event(ctx, this, |ev| ev.path.borrow().iter().map(Value::from).collect())?;
+            let hooks = state(ctx).hooks.borrow().clone();
+            let path = this_event(ctx, this, |ev| {
+                let from = ev.current_target.borrow();
+                let visible = |o: &&Object| hooks.as_ref().zip(from.as_ref()).is_none_or(|(h, from)| h.is_visible(o, from));
+                ev.path.borrow().iter().filter(visible).map(Value::from).collect()
+            })?;
             Ok(ctx.new_array(path).into())
         }),
         ("initEvent", 1, |ctx, this, args| {
