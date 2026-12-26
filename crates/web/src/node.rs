@@ -41,18 +41,15 @@ pub fn node_type(doc: &Document, id: NodeId) -> u32 {
     }
 }
 
-/// `tagName`: upper case for HTML elements.
-pub fn tag_name(doc: &Document, id: NodeId) -> String {
-    let Some(e) = doc.element(id) else { return String::new() };
-    let name = nw_dom::html::qualified(e.name());
-    if e.is_html() { name.to_ascii_uppercase() } else { name }
-}
-
-fn node_name(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+/// `nodeName`, and `tagName`: upper case for HTML elements.
+pub fn node_name(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_node(ctx, this)?;
     let doc = h.s.doc();
     Ok(match &doc.node(h.id).kind {
-        NodeKind::Element(_) => js_str(&tag_name(&doc, h.id)),
+        NodeKind::Element(e) => {
+            let name = nw_dom::html::qualified(e.name());
+            js_str(&if e.is_html() && !h.s.in_xml(h.id) { name.to_ascii_uppercase() } else { name })
+        }
         NodeKind::Text(_) => js_str("#text"),
         NodeKind::Instruction(target, _) => js_str(target),
         NodeKind::Comment(_) => js_str("#comment"),
@@ -92,10 +89,13 @@ relation!(last_element, |doc, id| {
 
 fn owner_document(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    if matches!(h.s.doc().node(h.id).kind, NodeKind::Document) {
+    if is_document(&h.s.doc(), h.id) {
         return Ok(Value::Null);
     }
     Ok(h.s.wrap(h.s.owner_document(h.id)).into())
+}
+pub fn is_document(doc: &Document, id: NodeId) -> bool {
+    matches!(doc.node(id).kind, NodeKind::Document)
 }
 
 fn root_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
@@ -164,6 +164,7 @@ impl Shared {
 
     pub fn set_text_content(self: &Rc<Self>, ctx: &mut Context, id: NodeId, text: &str) {
         let removed: Vec<_> = self.doc().children(id).collect();
+        self.set_owner(&removed, self.owner_document(id));
         self.doc_mut().set_text_content(id, text);
         self.touch(ctx);
         self.removed(ctx, &removed);
@@ -171,7 +172,7 @@ impl Shared {
 
     /// Inserts with the checks and side effects of `insertBefore`.
     pub fn insert(self: &Rc<Self>, ctx: &mut Context, parent: NodeId, node: NodeId, before: Option<NodeId>) -> JsResult<()> {
-        let (added, was_connected) = {
+        {
             let doc = self.doc();
             if before.is_some_and(|b| doc.node(b).parent() != Some(parent)) {
                 drop(doc);
@@ -181,25 +182,31 @@ impl Shared {
                 drop(doc);
                 return Err(exception(ctx, "HierarchyRequestError", "The new child cannot be inserted at this point of the tree."));
             }
-            let added = match doc.node(node).kind {
-                NodeKind::Fragment { .. } => doc.children(node).collect(),
-                _ => vec![node],
-            };
-            (added, doc.is_connected(node))
-        };
+        }
+        let (added, was_connected) = self.incoming(node);
         self.doc_mut().insert_before(parent, node, before);
         self.touch(ctx);
-        if was_connected {
-            self.removed(ctx, &added);
-        }
-        self.inserted(ctx, &added);
+        self.entered(ctx, &added, was_connected);
         Ok(())
+    }
+    /// What inserting `node` adds, and whether that is in the page already.
+    fn incoming(&self, node: NodeId) -> (Vec<NodeId>, bool) {
+        let doc = self.doc();
+        let added = if matches!(doc.node(node).kind, NodeKind::Fragment { .. }) { doc.children(node).collect() } else { vec![node] };
+        (added, doc.is_connected(node))
+    }
+    fn entered(self: &Rc<Self>, ctx: &mut Context, added: &[NodeId], was_connected: bool) {
+        if was_connected {
+            self.removed(ctx, added);
+        }
+        self.inserted(ctx, added);
     }
 
     pub fn remove(self: &Rc<Self>, ctx: &mut Context, node: NodeId) {
         if self.doc().parent(node).is_none() {
             return;
         }
+        self.set_owner(&[node], self.owner_document(node));
         self.doc_mut().remove(node);
         self.touch(ctx);
         self.removed(ctx, &[node]);
@@ -279,16 +286,16 @@ impl Shared {
         if new == old {
             return Ok(());
         }
-        let mut next = self.doc().node(old).next_sibling();
-        if next == Some(new) {
-            next = self.doc().node(new).next_sibling();
+        if !self.doc().can_replace(new, old) {
+            return Err(exception(ctx, "HierarchyRequestError", "The new child cannot take this place in the tree."));
         }
-        // Check while `old` still counts, except that it may be the one element of a document.
-        if self.doc().contains(new, parent) {
-            return Err(exception(ctx, "HierarchyRequestError", "The new child element contains the parent."));
-        }
-        self.remove(ctx, old);
-        self.insert(ctx, parent, new, next)
+        let (added, was_connected) = self.incoming(new);
+        self.set_owner(&[old], self.owner_document(parent));
+        self.doc_mut().replace(new, old);
+        self.touch(ctx);
+        self.removed(ctx, &[old]);
+        self.entered(ctx, &added, was_connected);
+        Ok(())
     }
 }
 
@@ -306,7 +313,8 @@ fn has_child_nodes(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 }
 fn is_connected(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    Ok(h.s.doc().is_connected(h.id).into())
+    let doc = h.s.doc();
+    Ok((doc.is_connected(h.id) || is_document(&doc, doc.composed_ancestors(h.id).last().unwrap_or(h.id))).into())
 }
 fn compare_position(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     if let Some(r) = elsewhere(ctx, this, args, compare_position) {
@@ -331,7 +339,16 @@ fn compare_position(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
 fn clone_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_node(ctx, this)?;
     let copy = h.s.doc_mut().clone_node(h.id, args.at(0).truthy());
-    h.s.upgrade_tree(ctx, copy);
+    if is_document(&h.s.doc(), copy) {
+        let info = h.s.info(h.id);
+        h.s.infos.borrow_mut().insert(copy, info);
+        return Ok(h.s.wrap(copy).into());
+    }
+    let document = h.s.owner_document(h.id);
+    h.s.set_owner(&[copy], document);
+    if document == h.s.doc().root() {
+        h.s.upgrade_tree(ctx, copy);
+    }
     Ok(h.s.wrap(copy).into())
 }
 fn normalize(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
@@ -344,7 +361,10 @@ fn normalize(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 pub fn equal(doc: &Document, a: NodeId, b: NodeId) -> bool {
     let same = match (&doc.node(a).kind, &doc.node(b).kind) {
         (NodeKind::Element(x), NodeKind::Element(y)) => {
-            x.name() == y.name() && x.attributes().len() == y.attributes().len() && x.attributes().iter().all(|a| y.attributes().contains(a))
+            // The prefixes of attributes do not count.
+            let same = |a: &nw_dom::Attribute, b: &nw_dom::Attribute| (&a.name.ns, &a.name.local, &a.value) == (&b.name.ns, &b.name.local, &b.value);
+            let (a, b) = (x.attributes(), y.attributes());
+            x.name() == y.name() && a.len() == b.len() && a.iter().all(|a| b.iter().any(|b| same(a, b)))
         }
         (NodeKind::Text(x), NodeKind::Text(y)) | (NodeKind::Comment(x), NodeKind::Comment(y)) => x == y,
         (NodeKind::Doctype(x), NodeKind::Doctype(y)) => x == y,
@@ -365,22 +385,27 @@ fn is_equal(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
 fn is_same(_: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(this.strict_eq(args.at(0)).into())
 }
+/// An optional name where null and "" are the same.
+fn name_arg(ctx: &mut Context, args: &[Value]) -> JsResult<String> {
+    need(ctx, args, 1)?;
+    if args[0].is_nullish() { Ok(String::new()) } else { string(ctx, &args[0]) }
+}
 fn lookup_namespace(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
-    let h = this_node(ctx, this)?;
-    let doc = h.s.doc();
-    let ns = doc.ancestors_or_self(h.id).find_map(|n| doc.element(n)).map(|e| e.namespace().to_string());
-    Ok(if args.at(0).truthy() { Value::Null } else { ns.map_or(Value::Null, |n| js_str(&n)) })
+    let (h, prefix) = (this_node(ctx, this)?, name_arg(ctx, args)?);
+    Ok(crate::xml::namespace_at(&h.s.doc(), h.id, &prefix).map_or(Value::Null, |n| js_str(&n)))
 }
 fn is_default_namespace(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
-    let ns = lookup_namespace(ctx, this, &[])?;
-    Ok(ns.strict_eq(args.at(0)).into())
+    let (h, ns) = (this_node(ctx, this)?, name_arg(ctx, args)?);
+    Ok((crate::xml::namespace_at(&h.s.doc(), h.id, "").unwrap_or_default() == ns).into())
 }
-fn lookup_prefix(_: &mut Context, _: &Value, _: &[Value]) -> R {
-    Ok(Value::Null)
+fn lookup_prefix(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let (h, ns) = (this_node(ctx, this)?, name_arg(ctx, args)?);
+    let found = if ns.is_empty() { None } else { crate::xml::prefix_at(&h.s.doc(), h.id, &ns) };
+    Ok(found.map_or(Value::Null, |p| js_str(&p)))
 }
 fn base_uri(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_node(ctx, this)?;
-    Ok(js_str(&h.s.base_url()))
+    Ok(js_str(&h.s.base_of(h.s.owner_document(h.id))))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -411,14 +436,44 @@ fn replace_children(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     }
     let h = this_node(ctx, this)?;
     let n = h.s.node_from_args(ctx, args)?;
-    if h.s.doc().contains(n, h.id) {
-        return Err(exception(ctx, "HierarchyRequestError", "The new child element contains the parent."));
+    if !h.s.doc().can_insert(h.id, n, None) {
+        return Err(exception(ctx, "HierarchyRequestError", "The new children cannot be inserted here."));
     }
     let old: Vec<_> = h.s.doc().children(h.id).collect();
-    h.s.doc_mut().replace_children(h.id, None);
+    let (added, was_connected) = h.s.incoming(n);
+    h.s.set_owner(&old, h.s.owner_document(h.id));
+    h.s.doc_mut().replace_children(h.id, Some(n));
     h.s.touch(ctx);
     h.s.removed(ctx, &old);
-    h.s.insert(ctx, h.id, n, None)?;
+    h.s.entered(ctx, &added, was_connected);
+    Ok(U)
+}
+/// Moves a node of the page without taking it out, so that it keeps focus, frames, scroll positions and the like.
+fn move_before(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, move_before) {
+        return r;
+    }
+    let h = this_node(ctx, this)?;
+    need(ctx, args, 2)?;
+    let (node, before) = (node_arg(ctx, args, 0)?, opt_node_arg(ctx, args, 1)?);
+    let error = {
+        let doc = h.s.doc();
+        let top = |n| doc.composed_ancestors(n).last().unwrap_or(n);
+        let movable = doc.node(node).is_element() || doc.text(node).is_some();
+        if before.is_some_and(|b| doc.parent(b) != Some(h.id)) {
+            Some(("NotFoundError", "The node before which the node is to be moved is not a child of this node."))
+        } else if !movable || top(node) != top(h.id) || !doc.can_insert(h.id, node, before) {
+            Some(("HierarchyRequestError", "The node cannot be moved to this place in the tree."))
+        } else {
+            None
+        }
+    };
+    if let Some((name, message)) = error {
+        return Err(exception(ctx, name, message));
+    }
+    h.s.doc_mut().move_before(h.id, node, before);
+    h.s.touch(ctx);
+    h.s.moved(ctx, node);
     Ok(U)
 }
 /// The nearest sibling in a direction that is not among the arguments.
@@ -536,6 +591,7 @@ pub fn parent_node_mixin(ctx: &Context, proto: &Object) {
             ("append", 0, append),
             ("prepend", 0, prepend),
             ("replaceChildren", 0, replace_children),
+            ("moveBefore", 2, move_before),
             ("querySelector", 1, query_selector),
             ("querySelectorAll", 1, query_selector_all),
         ],
@@ -543,6 +599,14 @@ pub fn parent_node_mixin(ctx: &Context, proto: &Object) {
 }
 pub fn child_node_mixin(ctx: &Context, proto: &Object) {
     methods(ctx, proto, &[("before", 0, before), ("after", 0, after), ("replaceWith", 0, replace_with), ("remove", 0, remove)]);
+}
+/// Names that code in `onclick="..."` attributes reads as those of the page.
+pub fn unscopables(ctx: &Context, proto: &Object, names: &str) {
+    let o = ctx.new_object_with_proto(None);
+    for name in names.split(' ') {
+        ctx.def(&o, name, true, nw_js::ALL);
+    }
+    ctx.def(proto, nw_js::Sym::Unscopables, o, nw_js::CONFIGURABLE);
 }
 pub fn sibling_mixin(ctx: &Context, proto: &Object) {
     getters(ctx, proto, &[("nextElementSibling", next_element), ("previousElementSibling", previous_element)]);
@@ -730,6 +794,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, event_target: (&Object, &Object)
     );
     child_node_mixin(ctx, &data.1);
     sibling_mixin(ctx, &data.1);
+    unscopables(ctx, &data.1, "after before remove replaceWith");
     let data = (&data.0, &data.1);
     let text = class(ctx, "Text", Some(data), 0, new_text);
     getters(ctx, &text.1, &[("wholeText", whole_text)]);
@@ -741,6 +806,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, event_target: (&Object, &Object)
 
     let fragment = class(ctx, "DocumentFragment", Some(parent), 0, new_fragment);
     parent_node_mixin(ctx, &fragment.1);
+    unscopables(ctx, &fragment.1, "append prepend replaceChildren");
     methods(ctx, &fragment.1, &[("getElementById", 1, fragment_by_id)]);
 
     let doctype = class(ctx, "DocumentType", Some(parent), 0, illegal);

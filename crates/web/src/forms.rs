@@ -482,18 +482,29 @@ fn post(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeI
 }
 /// Validates, fires `submit` and submits. `submitter` is the button used, if any.
 pub fn request_submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) {
+    let o = s.wrap(form);
+    let submitting = |on: bool| std::mem::replace(&mut o.host::<NodeHost>().expect("a form is a node").extra().submitting, on);
+    // Its own listeners asked for it again.
+    if submitting(true) {
+        return;
+    }
+    let sent = may_submit(ctx, s, form, submitter);
+    submitting(false);
+    if sent && s.doc().get(form).is_some() {
+        submit(ctx, s, form, submitter);
+    }
+}
+fn may_submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) -> bool {
     let validate = s.attr(form, "novalidate").is_none() && submitter.is_none_or(|b| s.attr(b, "formnovalidate").is_none());
     if validate {
         let invalid = invalid_controls(ctx, s, form);
         if !invalid.is_empty() {
             report(ctx, s, &invalid);
-            return;
+            return false;
         }
     }
     let by = node_value(s, submitter);
-    if fire(ctx, &s.wrap(form), "SubmitEvent", "submit", CANCELABLE, &[("submitter", by)]) && s.doc().get(form).is_some() {
-        submit(ctx, s, form, submitter);
-    }
+    fire(ctx, &s.wrap(form), "SubmitEvent", "submit", CANCELABLE, &[("submitter", by)])
 }
 /// Submits without an event, as `form.submit()` does.
 fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<NodeId>) {

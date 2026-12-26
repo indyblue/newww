@@ -45,6 +45,7 @@ mod url;
 mod view;
 mod window;
 mod worker;
+mod xml;
 
 pub use desktop::{DragKind, FileRequest, Notification};
 pub use find::Found;

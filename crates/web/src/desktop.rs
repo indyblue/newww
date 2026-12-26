@@ -112,6 +112,7 @@ pub fn mime(path: &Path) -> &'static str {
         "md" => "text/markdown",
         "csv" => "text/csv",
         "html" | "htm" => "text/html",
+        "xhtml" | "xht" => "application/xhtml+xml",
         "css" => "text/css",
         "js" | "mjs" => "text/javascript",
         "mp3" => "audio/mpeg",
@@ -150,8 +151,8 @@ fn files_at(ctx: &mut Context, paths: &[PathBuf]) -> JsResult<Vec<Value>> {
 /// A `FileList`.
 pub fn file_list(ctx: &mut Context, files: Vec<Value>) -> JsResult<Object> {
     let list = ctx.new_array(files);
-    let item = ctx.get(&list, "at")?;
-    ctx.def(&list, "item", item, nw_js::HIDDEN);
+    let reader = crate::script::part(ctx, "reader")?;
+    ctx.invoke(&reader.into(), "fileList", &[(&list).into()])?;
     Ok(list)
 }
 

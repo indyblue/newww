@@ -645,5 +645,5 @@ pub fn close(ctx: &mut Context, s: &Rc<Shared>) {
     s.touch(ctx);
     s.removed(ctx, &old);
     s.loading.restart();
-    s.load_html(ctx, &html);
+    s.load_html(ctx, &html, false);
 }

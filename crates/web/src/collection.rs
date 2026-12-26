@@ -134,8 +134,11 @@ impl Collection {
             Source::Fixed(v) => v.get(i).cloned(),
         }
     }
+    fn has_names(&self) -> bool {
+        matches!(&self.kind, Source::Live { query, .. } if !query.is_node_list())
+    }
     fn named(&self, name: &str) -> Option<Object> {
-        if name.is_empty() || matches!(&self.kind, Source::Live { query, .. } if query.is_node_list()) {
+        if name.is_empty() || !self.has_names() {
             return None;
         }
         let id = {
@@ -148,29 +151,56 @@ impl Collection {
         };
         Some(self.s.wrap(id))
     }
+    /// IDs and names of the elements, each once.
+    fn names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(ids) = self.ids().filter(|_| self.has_names()) {
+            let (doc, mut seen) = (self.s.doc(), rustc_hash::FxHashSet::default());
+            for e in ids.iter().filter_map(|&n| doc.element(n)) {
+                let name = e.attr("name").filter(|_| e.is_html());
+                names.extend(e.attr("id").into_iter().chain(name).filter(|n| !n.is_empty() && seen.insert(*n)).map(str::to_owned));
+            }
+        }
+        names
+    }
+}
+
+/// Whether an own property or one of the prototypes hides what is in a collection under that name.
+pub fn is_builtin(ctx: &mut Context, o: &Object, key: &PropKey) -> JsResult<bool> {
+    if o.has_stored(key) {
+        return Ok(true);
+    }
+    match ctx.get_proto(o)? {
+        Some(p) => ctx.has_property(&p, key),
+        None => Ok(false),
+    }
 }
 
 impl Exotic for Collection {
-    fn get_own(&self, _: &mut Context, o: &Object, key: &PropKey) -> JsResult<Option<Prop>> {
+    fn get_own(&self, ctx: &mut Context, o: &Object, key: &PropKey) -> JsResult<Option<Prop>> {
         Ok(match key {
             PropKey::Index(i) => self.get(*i as usize).map(|n| Prop::data(n, ENUMERABLE | CONFIGURABLE)),
-            PropKey::Atom(a) if a.is_string() => {
-                let name = a.as_str();
-                // Prototype members win over names.
-                if name.eq_str("length") || name.eq_str("item") || name.eq_str("constructor") {
-                    return Ok(None);
-                }
-                let _ = o;
-                self.named(&name.to_string()).map(|n| Prop::data(n, CONFIGURABLE))
+            PropKey::Atom(a) if a.is_string() && self.has_names() && !is_builtin(ctx, o, key)? => {
+                self.named(&a.as_str().to_string()).map(|n| Prop::data(n, CONFIGURABLE))
             }
             _ => None,
         })
     }
-    fn set(&self, _: &mut Context, _: &Object, key: &PropKey, _: &Value) -> JsResult<Option<bool>> {
-        Ok(matches!(key, PropKey::Index(_)).then_some(false))
+    fn set(&self, ctx: &mut Context, o: &Object, key: &PropKey, _: &Value) -> JsResult<Option<bool>> {
+        Ok((matches!(key, PropKey::Index(_)) || self.get_own(ctx, o, key)?.is_some()).then_some(false))
     }
-    fn keys(&self, _: &mut Context, _: &Object) -> JsResult<Vec<PropKey>> {
-        Ok((0..self.len() as u32).map(PropKey::Index).collect())
+    fn delete(&self, ctx: &mut Context, o: &Object, key: &PropKey) -> JsResult<Option<bool>> {
+        Ok(self.get_own(ctx, o, key)?.map(|_| false))
+    }
+    fn keys(&self, ctx: &mut Context, o: &Object) -> JsResult<Vec<PropKey>> {
+        let mut keys: Vec<_> = (0..self.len() as u32).map(PropKey::Index).collect();
+        for name in self.names() {
+            let key = PropKey::from(name.as_str());
+            if !is_builtin(ctx, o, &key)? {
+                keys.push(key);
+            }
+        }
+        Ok(keys)
     }
 }
 

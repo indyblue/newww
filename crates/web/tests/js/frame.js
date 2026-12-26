@@ -143,6 +143,17 @@ test('frames of other sites come and go', async () => {
     await sleep(20);
   }
 });
+test('frames hear of changes to storage', async () => {
+  const f = await open({ src: 'about:blank' }), heard = [];
+  f.contentWindow.addEventListener('storage', e => heard.push([e.key, e.newValue, e.storageArea === f.contentWindow[e.key]]));
+  addEventListener('storage', () => heard.push('self'));
+  sessionStorage.sessionStorage = 1;
+  localStorage.localStorage = 2;
+  await sleep(20);
+  sessionStorage.clear();
+  localStorage.clear();
+  eq(heard, [['sessionStorage', '1', true], ['localStorage', '2', true]]);
+});
 test('scripts as addresses', async () => {
   const f = await open({ src: `javascript:'<p id=p>' + (1 + 1)`, name: 'code' });
   eq(f.contentDocument.querySelector('#p').textContent, '2');

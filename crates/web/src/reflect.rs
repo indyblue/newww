@@ -63,8 +63,8 @@ fn set_nullable(ctx: &mut Context, this: &Value, args: &[Value], data: &[Value])
 }
 fn get_url(ctx: &mut Context, this: &Value, _: &[Value], data: &[Value]) -> R {
     let Some(v) = read(ctx, this, data)? else { return Ok(js_str("")) };
-    let s = &this_element(ctx, this)?.s;
-    Ok(js_str(&s.resolve_url(&v)))
+    let h = this_element(ctx, this)?;
+    Ok(js_str(&h.s.resolve_at(h.id, &v)))
 }
 fn get_bool(ctx: &mut Context, this: &Value, _: &[Value], data: &[Value]) -> R {
     Ok(read(ctx, this, data)?.is_some().into())

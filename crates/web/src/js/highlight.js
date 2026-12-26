@@ -1,15 +1,37 @@
 // The CSS Custom Highlight API: ranges that `::highlight(name)` styles. Rust gets all of them
 // after changes and finds out where they are when it paints.
 let waiting = false;
+const live = r => {
+  if (r instanceof Range) return r;
+  const range = new Range();
+  try {
+    range.setStart(r.startContainer, r.startOffset);
+    range.setEnd(r.endContainer, r.endOffset);
+  } catch {} // Its nodes have changed since; it shows nothing.
+  return range;
+};
 function changed() {
   if (waiting) return;
   waiting = true;
   queueMicrotask(() => {
     waiting = false;
     const all = [...registry].sort(([, a], [, b]) => a.priority - b.priority);
-    native.set(all.map(([name, h]) => [name, ...h]));
+    native.set(all.map(([name, h]) => [name, ...[...h].map(live)]));
   });
 }
+/** A range that does not follow changes of the tree. */
+class StaticRange {
+  constructor(init) {
+    for (const k of ['startContainer', 'startOffset', 'endContainer', 'endOffset']) {
+      const value = init?.[k];
+      if (k.endsWith('Offset') ? value === undefined : !(value instanceof Node)) throw new TypeError(`${k} is required`);
+      if (value.nodeType === Node.DOCUMENT_TYPE_NODE || value.nodeType === Node.ATTRIBUTE_NODE) throw new DOMException('This node cannot contain a range.', 'InvalidNodeTypeError');
+      Object.defineProperty(this, k, { value: typeof value === 'object' ? value : value >>> 0, enumerable: true, configurable: true });
+    }
+  }
+  get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
+}
+
 /** Methods of a `Set` or `Map` that change something. */
 const mutable = Base => class extends Base {
   clear() {
@@ -31,7 +53,7 @@ class Highlight extends mutable(Set) {
     for (const r of ranges) this.add(r);
   }
   add(range) {
-    if (!(range instanceof Range)) throw new TypeError("parameter 1 is not of type 'AbstractRange'.");
+    if (!(range instanceof Range || range instanceof StaticRange)) throw new TypeError("parameter 1 is not of type 'AbstractRange'.");
     super.add(range);
     changed();
     return this;
@@ -51,4 +73,4 @@ class HighlightRegistry extends mutable(Map) {
   }
 }
 const registry = new HighlightRegistry();
-return { Highlight, HighlightRegistry, highlights: () => registry };
+return { StaticRange, Highlight, HighlightRegistry, highlights: () => registry };

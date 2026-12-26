@@ -54,6 +54,10 @@ impl Reply {
         Reply { url: url.to_owned(), status: 200, mime, charset: String::new(), download: false, body }
     }
 
+    /// Whether [`Self::html`] is to be parsed as XML.
+    pub fn is_xhtml(&self) -> bool {
+        self.mime == "application/xhtml+xml"
+    }
     /// Source of the page to show. None if this is a file to save.
     pub fn html(&self) -> Option<String> {
         const HEAD: &str = "<!doctype html><meta name=color-scheme content='light dark'>";

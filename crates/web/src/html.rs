@@ -340,6 +340,17 @@ pub const HANDLERS: &[&str] = &[
     "webkitAnimationIteration", "webkitAnimationStart", "webkitTransitionEnd", "wheel",
 ];
 
+/// The code sees the members of the element, its form and the document as variables.
+fn compile_handler(ctx: &mut Context, target: &Object, for_window: bool, name: &str, code: &str) -> R {
+    if for_window {
+        let params: &[&str] = if name == "onerror" { &["event", "source", "lineno", "colno", "error"] } else { &["event"] };
+        return Ok(ctx.compile_function(params, code.as_bytes(), name)?.into());
+    }
+    let scoped = format!("with (document) with (this.form || {{}}) with (this) return function {name}(event) {{ {code}\n}}");
+    let make = ctx.compile_function(&[], scoped.as_bytes(), name)?;
+    ctx.call(&make.into(), &target.into(), &[])
+}
+
 impl Shared {
     /// Compiles an `onclick="..."` attribute, or removes its handler.
     pub fn handler_attribute(self: &Rc<Self>, ctx: &mut Context, id: NodeId, name: &str, code: Option<&str>) {
@@ -353,8 +364,8 @@ impl Shared {
         }
         let target = if for_window { ctx.global() } else { self.wrap(id) };
         let f = match code {
-            Some(code) => match ctx.compile_function(&["event"], code.as_bytes(), name) {
-                Ok(f) => f.into(),
+            Some(code) => match compile_handler(ctx, &target, for_window, name, code) {
+                Ok(f) => f,
                 Err(e) => {
                     nw_node::event_loop::report_uncaught(ctx, &e);
                     Value::Null
@@ -406,7 +417,7 @@ fn set_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
 
 fn link_url(h: &NodeHost) -> Option<crate::url::Url> {
     let href = h.s.attr(h.id, "href")?;
-    crate::url::Url::parse(&h.s.resolve_url(&href), None)
+    crate::url::Url::parse(&h.s.resolve_at(h.id, &href), None)
 }
 const REL_LIST: (&str, nw_js::function::NativeFn, nw_js::function::NativeFn) =
     ("relList", |ctx, this, _| crate::element::token_list(ctx, this, "rel"), |ctx, this, args| crate::element::set_from(ctx, this, args, "rel"));
@@ -834,22 +845,22 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     };
     for (short, tags, attrs) in CLASSES {
         let name = intern(format!("HTML{short}Element"));
-        let (_, proto) = class(ctx, name, Some(parent), 0, illegal);
+        let (_, proto) = class(ctx, name, Some(parent), 0, crate::custom::construct_element);
         crate::reflect::define(ctx, &proto, attrs);
         if *short == "Track" {
             crate::script::members(ctx, &proto, "platform", "", "track");
         }
         register(name, tags, proto);
     }
-    let base = class(ctx, "HTMLMediaElement", Some(parent), 0, illegal);
+    let base = class(ctx, "HTMLMediaElement", Some(parent), 0, crate::custom::construct_element);
     media(ctx, &base.1);
     crate::script::members(ctx, &base.1, "platform", "addTextTrack", "textTracks buffered played seekable");
-    let audio = class(ctx, "HTMLAudioElement", Some((&base.0, &base.1)), 0, illegal);
+    let audio = class(ctx, "HTMLAudioElement", Some((&base.0, &base.1)), 0, crate::custom::construct_element);
     register("HTMLAudioElement", "audio", audio.1);
-    let video = class(ctx, "HTMLVideoElement", Some((&base.0, &base.1)), 0, illegal);
+    let video = class(ctx, "HTMLVideoElement", Some((&base.0, &base.1)), 0, crate::custom::construct_element);
     crate::reflect::define(ctx, &video.1, "n:width n:height u:poster b:playsInline");
     register("HTMLVideoElement", "video", video.1);
-    let unknown = class(ctx, "HTMLUnknownElement", Some(parent), 0, illegal);
+    let unknown = class(ctx, "HTMLUnknownElement", Some(parent), 0, crate::custom::construct_element);
     register("HTMLUnknownElement", "", unknown.1);
     register("HTMLElement", PLAIN, html.1.clone());
 

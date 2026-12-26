@@ -3,6 +3,7 @@
 use crate::bind::*;
 use crate::shared::*;
 use crate::url::{Url, part};
+use nw_dom::NodeId;
 use nw_node::clone::Message;
 use nw_js::{Args, Context, JsResult, Object, Value};
 use nw_node::events::{EventInit, fire};
@@ -112,6 +113,9 @@ impl Location {
 pub const PARTS: &[&str] = &["origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"];
 
 
+fn absolute(base: &str, url: &str) -> String {
+    Url::parse(base, None).and_then(|b| Url::parse(url, Some(&b))).map_or_else(|| url.to_owned(), |u| u.href())
+}
 impl Shared {
     /// Whose cookies scripts see, for pages from the network.
     pub fn cookie_url(&self) -> Option<Url> {
@@ -123,19 +127,32 @@ impl Shared {
     }
     /// Base for relative URLs: `<base href>` or the document URL.
     pub fn base_url(&self) -> String {
-        let url = self.location.url.borrow();
+        let root = self.doc().root();
+        self.base_of(root)
+    }
+    /// What relative URLs in a document start from.
+    pub fn base_of(&self, document: NodeId) -> String {
         let doc = self.doc();
+        let own = self.infos.borrow().get(&document).and_then(|d| d.url.as_deref().and_then(|u| Url::parse(u, None)));
+        let page = self.location.url.borrow();
         // Documents without an address of their own use the one around them.
-        let around = self.hooks.outer.as_ref().filter(|_| url.scheme == "about").and_then(|o| o.s.upgrade()).and_then(|s| Url::parse(&s.base_url(), None));
-        let url = around.as_ref().unwrap_or(&url);
-        let base = doc.head().and_then(|h| {
+        let outer = self.hooks.outer.as_ref().filter(|_| own.is_none() && page.scheme == "about").and_then(|o| o.s.upgrade());
+        let around = outer.and_then(|s| Url::parse(&s.base_url(), None));
+        let url = own.as_ref().or(around.as_ref()).unwrap_or(&page);
+        let head = doc.child_elements(document).next().and_then(|r| doc.child_elements(r).find(|&c| doc.element(c).is_some_and(|e| e.is("head"))));
+        let base = head.and_then(|h| {
             doc.child_elements(h).find_map(|n| doc.element(n).filter(|e| e.is("base")).and_then(|e| e.attr("href")).map(str::to_owned))
         });
-        base.and_then(|b| Url::parse(&b, Some(url))).map_or_else(|| url.href(), |u| u.href())
+        let base = base.and_then(|b| Url::parse(&b, Some(url))).filter(|b| !matches!(b.scheme.as_str(), "data" | "javascript"));
+        base.map_or_else(|| url.href(), |u| u.href())
     }
-    /// Absolute form of a URL in the document; unchanged when it is invalid.
+    /// Absolute form of a URL in the page; unchanged when it is invalid.
     pub fn resolve_url(&self, url: &str) -> String {
-        Url::parse(&self.base_url(), None).and_then(|b| Url::parse(url, Some(&b))).map_or_else(|| url.to_owned(), |u| u.href())
+        absolute(&self.base_url(), url)
+    }
+    /// As [`Self::resolve_url`], in the document of a node.
+    pub fn resolve_at(&self, id: NodeId, url: &str) -> String {
+        absolute(&self.base_of(self.owner_document(id)), url)
     }
 
     /// Follows a link or an assignment to `location`. Fragments stay in the page, everything

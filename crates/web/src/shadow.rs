@@ -213,10 +213,8 @@ pub const NATIVE: Methods = &[
     // if it cannot have any.
     ("internals", 1, |ctx, _, args| {
         let h = this_element(ctx, args.at(0))?;
-        let def = h.extra().custom.clone().or_else(|| {
-            let doc = h.s.doc();
-            h.s.custom.get(doc.element(h.id)?.local_name())
-        });
+        let known = h.extra().custom.clone();
+        let def = known.or_else(|| h.s.custom.find(h.s.doc().element(h.id)?)).filter(|d| d.is_autonomous());
         Ok(def.map_or(U, |d| d.form_associated.into()))
     }),
     ("shadow", 1, |ctx, _, args| {

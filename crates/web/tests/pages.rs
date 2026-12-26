@@ -1074,7 +1074,7 @@ fn custom_highlights() {
          <script>const range = (n, a, z) => { const r = new Range(); r.setStart(n, a); r.setEnd(n, z); return r };
          const box = r => { const b = r.getBoundingClientRect(); return b.x + b.width / 2 - 5 };
          const first = range(p.firstChild, 0, 4), link = range(a.firstChild, 0, 4), h = new Highlight(first, link);
-         CSS.highlights.set('find', h); CSS.highlights.set('error', new Highlight(link));</script>",
+         CSS.highlights.set('find', h); CSS.highlights.set('error', new Highlight(new StaticRange(link)));</script>",
         "file:///highlights.html",
     );
     let mut look = |script: &str| {
@@ -1202,6 +1202,19 @@ fn pages_go_away() {
         let left = pages.iter().map(|p| (p.0, -count(&[*p]) + count(&[*p])));
         panic!("objects left: {:?}", left.collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn errors_in_error_handlers() {
+    let mut page = Page::new(Options::default());
+    page.load_html(
+        "<script>n = 0; onerror = () => { n++; throw new Error('again') }; addEventListener('error', () => { throw new Error('and again') });
+         dispatchEvent(new ErrorEvent('error', { message: 'first' })); setTimeout(() => { throw new Error('second') })</script>",
+        "file:///errors.html",
+    );
+    settle(&mut page);
+    let n = page.eval("n").ok().and_then(|v| v.as_f64()).unwrap();
+    assert!((2.0..6.0).contains(&n), "{n}");
 }
 
 #[test]
