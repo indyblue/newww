@@ -1,4 +1,6 @@
 'use strict';
+const { Buffer } = require('buffer');
+const process = require('process');
 const fs = require('fs');
 const { Readable, Writable, finished } = require('stream');
 const { codedError, invalidArgType, outOfRange, checkBoolean, checkFunction, checkInteger } = require('internal/errors');

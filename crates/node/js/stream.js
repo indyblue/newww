@@ -1,5 +1,6 @@
 'use strict';
 // Node's streams: Readable, Writable, Duplex, Transform and helpers.
+const process = require('process');
 const EE = require('events');
 const { StringDecoder } = require('string_decoder');
 const { Buffer } = require('buffer');

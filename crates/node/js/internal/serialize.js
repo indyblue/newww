@@ -1,5 +1,6 @@
 'use strict';
 // `v8.serialize` and `deserialize`: structured clones as bytes, in V8's format (version 15).
+const { Buffer } = require('buffer');
 const types = require('util').types;
 const VERSION = 15;
 const VIEWS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'BigInt64Array', 'BigUint64Array', 'Float16Array'];

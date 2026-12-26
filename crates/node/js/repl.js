@@ -1,5 +1,6 @@
 'use strict';
 // A console: reads code, evaluates it and prints the result.
+const process = require('process');
 const vm = require('vm');
 const { Interface } = require('readline');
 const { inspect } = require('internal/inspect');

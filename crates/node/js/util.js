@@ -1,4 +1,6 @@
 'use strict';
+const { Buffer } = require('buffer');
+const process = require('process');
 const { inspect, format, formatWithOptions, stripVTControlCharacters, codes } = require('internal/inspect');
 const { codedError, invalidArgType, invalidArgValue, outOfRange, checkBoolean, checkFunction, checkObject, checkString } = require('internal/errors');
 const types = require('util/types');
@@ -196,7 +198,12 @@ module.exports = {
   inspect, format, formatWithOptions, stripVTControlCharacters, types, promisify, callbackify, inherits, deprecate, debuglog, debug: debuglog, styleText, parseArgs, parseEnv,
   TextEncoder, TextDecoder,
   isDeepStrictEqual: (a, b) => require('internal/deep_equal').equal(a, b, true),
-  isArray: Array.isArray,
+  // Deprecated, but Node 22 has them, and packages from before the types of `util.types` use them.
+  isArray: Array.isArray, isBuffer: Buffer.isBuffer, isDate: types.isDate, isError: (v) => types.isNativeError(v) || v instanceof Error, isRegExp: types.isRegExp,
+  isBoolean: (v) => typeof v === 'boolean', isFunction: (v) => typeof v === 'function', isNull: (v) => v === null, isNullOrUndefined: (v) => v == null,
+  isNumber: (v) => typeof v === 'number', isObject: (v) => v !== null && typeof v === 'object', isPrimitive: (v) => Object(v) !== v, isString: (v) => typeof v === 'string',
+  isSymbol: (v) => typeof v === 'symbol', isUndefined: (v) => v === undefined,
+  log: (...args) => console.log('%s - %s', new Date().toUTCString().slice(5, 25), format(...args)),
   toUSVString: (s) => String(s).toWellFormed(),
   isPartialDeepStrictEqual: (a, b) => require('internal/deep_equal').partial(a, b),
   getSystemErrorName: (err) => systemError(err)[0], getSystemErrorMessage: (err) => systemError(err)[1],

@@ -1,4 +1,5 @@
 'use strict';
+const { Buffer } = require('buffer');
 const s = native('stdio');
 const { Writable } = require('stream');
 const { readable } = require('internal/pipe');

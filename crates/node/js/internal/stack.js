@@ -1,5 +1,6 @@
 'use strict';
 // Reading stacks, and V8's `Error.prepareStackTrace`, which is installed when a script first sets it.
+const process = require('process');
 class CallSite {
   #s;
   constructor(s) { this.#s = s; }

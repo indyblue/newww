@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const t = native('timers');
 const inspect = Symbol.for('nodejs.util.inspect.custom');
 const { checkFunction } = require('internal/errors');

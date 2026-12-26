@@ -1,5 +1,7 @@
 'use strict';
 // TLS sockets: `net` sockets whose native side encrypts, with rustls.
+const { Buffer } = require('buffer');
+const process = require('process');
 const n = native('net');
 const net = require('net');
 const { codedError, invalidArgType, checkFunction, checkNumber, checkObject, checkString } = require('internal/errors');
