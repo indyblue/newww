@@ -63,6 +63,10 @@ impl Data {
     pub fn common() -> Rc<Data> {
         Data::exact("common").expect("is in the list")
     }
+    /// The only one that names all regions and currencies.
+    pub fn english() -> Rc<Data> {
+        Data::exact("en").expect("is in the list")
+    }
     /// The closest there is to a locale.
     fn find(name: &str) -> Rc<Data> {
         if let Some(d) = Data::exact(name) {
@@ -79,6 +83,9 @@ impl Data {
         !matches!(language, "root" | "common") && FILES.iter().any(|f| f.0 == Data::language(language))
     }
     pub fn of(tag: &Tag) -> Rc<Data> {
+        if !Data::knows(&tag.language) {
+            return Data::english();
+        }
         let mut name = Data::language(&tag.language).to_string();
         let usual = tag.with(&tag.language, "", "").maximize().script;
         let script = tag.maximize().script;

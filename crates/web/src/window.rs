@@ -157,11 +157,9 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
     } else {
         "Linux x86_64"
     };
-    let language = std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).unwrap_or_default();
-    let language = language.split('.').next().unwrap_or("").replace('_', "-");
-    let language = if language.len() < 2 || language == "POSIX" { "en-US".to_owned() } else { language };
+    let language = nw_js::default_locale();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let languages = ctx.new_array(vec![js_str(&language)]);
+    let languages = ctx.new_array(vec![js_str(language)]);
     let o = ctx.new_object_with_proto(Some(n.1.clone()));
     let (plugins, types) = (ctx.new_array(vec![]), ctx.new_array(vec![]));
     let values = [
@@ -177,7 +175,7 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
         ("mimeTypes", types.into()),
         ("pdfViewerEnabled", false.into()),
         ("platform", js_str(platform)),
-        ("language", js_str(&language)),
+        ("language", js_str(language)),
         ("languages", languages.into()),
         ("onLine", true.into()),
         ("cookieEnabled", true.into()),

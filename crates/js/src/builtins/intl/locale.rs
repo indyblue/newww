@@ -3,6 +3,7 @@
 use super::data::Data;
 use super::*;
 use crate::builtins::tz;
+use std::sync::OnceLock;
 
 /// A parsed language tag in canonical form. Parts that are missing are empty.
 #[derive(Clone, Default, PartialEq, Debug)]
@@ -350,8 +351,30 @@ fn to_tag(ctx: &mut Context, v: &Value) -> JsResult<Tag> {
     Tag::parse(&s).ok_or_else(|| ctx.range_error(&format!("Incorrect locale information provided: {s}")))
 }
 
-pub(super) fn default_tag() -> Tag {
-    Tag { language: "en".into(), region: "US".into(), ..Tag::default() }
+/// The user's locale, as the environment had it when it was first asked for.
+pub fn default_locale() -> &'static str {
+    static LOCALE: OnceLock<String> = OnceLock::new();
+    LOCALE.get_or_init(|| {
+        let names = ["LC_ALL", "LC_MESSAGES", "LANG"].into_iter().filter_map(|v| std::env::var(v).ok());
+        names.into_iter().find(|n| !n.is_empty()).and_then(|n| from_posix(&n)).unwrap_or_else(|| "en-US".into())
+    })
+}
+/// Such as `sr_RS.UTF-8@latin`. None for `C` and all that is no language.
+fn from_posix(name: &str) -> Option<String> {
+    let (name, modifier) = name.split_once('@').unwrap_or((name, ""));
+    let mut parts = name.split('.').next()?.split('_');
+    let language = parts.next().filter(|l| is_language(l) && *l != "POSIX")?.to_ascii_lowercase();
+    let script = match modifier {
+        "latin" => "-Latn",
+        "cyrillic" => "-Cyrl",
+        "devanagari" => "-Deva",
+        _ => "",
+    };
+    let region = parts.next().filter(|r| is_region(r)).map(|r| format!("-{}", r.to_ascii_uppercase()));
+    Some(format!("{language}{script}{}", region.unwrap_or_default()))
+}
+fn default_tag() -> Tag {
+    Tag::parse(default_locale()).unwrap_or_default()
 }
 /// The longest beginning of a tag that is a known locale.
 fn best_available(tag: &Tag) -> Option<Tag> {
@@ -365,7 +388,7 @@ fn best_available(tag: &Tag) -> Option<Tag> {
     if !t.script.is_empty() && t.script != likely && !has_scripts {
         t = t.with(&t.language, "", "");
     }
-    if Data::of(&default_tag()).get(&format!("r.{}", t.region)).is_none() {
+    if Data::english().get(&format!("r.{}", t.region)).is_none() {
         t.region.clear();
     }
     Some(t)
@@ -639,4 +662,23 @@ pub(super) fn init(ctx: &mut Context, intl: &Object) {
         "numberingSystem" |t| keyword(t, "nu");
     }
     ctx.getter(&p, "numeric", |ctx, t, _| Ok(matches!(this_tag(ctx, t)?.keyword("kn"), Some("" | "true")).into()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_from_the_environment() {
+        for (name, want) in [
+            ("de_DE.UTF-8", Some("de-DE")),
+            ("sv", Some("sv")),
+            ("sr_RS.UTF-8@latin", Some("sr-Latn-RS")),
+            ("de_AT@euro", Some("de-AT")),
+            ("C.UTF-8", None),
+            ("POSIX", None),
+        ] {
+            assert_eq!(from_posix(name).as_deref(), want, "{name}");
+        }
+    }
 }

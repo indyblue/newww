@@ -9,6 +9,7 @@ fn run(script: &str, app: &str) {
         .args(["--headless", "--require"])
         .args([root.join(script), root.join(app)])
         .env("TODO_QUIET", "1")
+        .env("LC_ALL", "en_GB.UTF-8")
         // Tests must not show up on the desktop of whoever runs them.
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
         .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/bus")

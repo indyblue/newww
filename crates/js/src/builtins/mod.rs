@@ -25,6 +25,7 @@ mod symbol;
 mod temporal;
 mod typedarray;
 mod tz;
+pub use intl::default_locale;
 pub use tz::set_time_zone;
 mod weak;
 

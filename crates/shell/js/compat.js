@@ -61,7 +61,7 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
     ...constant('isAccessibilitySupportEnabled isEmojiPanelSupported isInApplicationsFolder isUnityRunning isHidden setBadgeCount setUserTasks isSecureKeyboardEntryEnabled', false),
     getBadgeCount: () => 0,
     runningUnderARM64Translation: false,
-    getLocaleCountryCode: () => /_([A-Z]{2})/.exec(process.env.LC_ALL || process.env.LANG || '')?.[1] ?? '',
+    getLocaleCountryCode: () => /-([A-Z]{2})$/.exec(app.getLocale())?.[1] ?? '',
     addRecentDocument: (file) => void recent.unshift(path.resolve(file)),
     clearRecentDocuments: () => void (recent.length = 0),
     getRecentDocuments: () => [...new Set(recent)],

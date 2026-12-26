@@ -169,7 +169,7 @@ pub(super) fn supported_values(ctx: &mut Context, _: &Value, args: &[Value]) -> 
     let mut list: Vec<String> = match key.as_str() {
         "calendar" => words(&date::CALENDARS),
         "collation" => words(&["eor"]),
-        "currency" => Data::of(&locale::default_tag()).all_keys("cur."),
+        "currency" => Data::english().all_keys("cur."),
         "numberingSystem" => Data::common().all_keys("digits."),
         "timeZone" => tz::primary_names(),
         "unit" => words(&number::UNITS),
