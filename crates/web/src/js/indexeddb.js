@@ -130,12 +130,12 @@ class IDBRequest extends EventTarget {
 }
 class IDBOpenDBRequest extends IDBRequest {}
 
-/** Dispatches an event. Returns why the transaction is to be aborted, if a listener failed. */
+/** Dispatches an event. Returns why the transaction is to be aborted, if a listener failed. The
+ * transaction stays active until its next step, as promise callbacks run after this. */
 function tell(target, event) {
   const tx = target[S].tx?.[S];
   if (tx) tx.active = !tx.over;
   target.dispatchEvent(event);
-  if (tx) tx.active = false;
   return native.failed(event) ? fail('AbortError', 'A listener ended with an exception.') : undefined;
 }
 /** Fires the event for how a request ended. Returns why the transaction is to be aborted, if so. */

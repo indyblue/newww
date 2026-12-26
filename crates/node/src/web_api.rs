@@ -6,7 +6,7 @@ use crate::events::{self, EventInit};
 use crate::util::functions;
 use crate::{clone, encoding, ports};
 use nw_js::{Args, CONFIG, Context, HIDDEN, JsResult, Object, Sym, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -91,7 +91,14 @@ pub fn fire_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<
 }
 /// Tells the page's handlers about an uncaught error, or else the console.
 pub fn report_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>) {
-    if !fire_error(ctx, e, kind, promise) {
+    // Errors in the handlers for errors only go to the console.
+    thread_local!(static REPORTING: Cell<bool> = const { Cell::new(false) });
+    let settled = !REPORTING.replace(true) && {
+        let r = fire_error(ctx, e, kind, promise);
+        REPORTING.set(false);
+        r
+    };
+    if !settled {
         let text = describe(ctx, e);
         let what = if kind == Uncaught::Rejection { "Uncaught (in promise)" } else { "Uncaught" };
         console_write(ctx, ConsoleLevel::Error, &format!("{what} {text}"));

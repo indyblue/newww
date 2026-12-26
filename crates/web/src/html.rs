@@ -336,7 +336,8 @@ pub const HANDLERS: &[&str] = &[
     "play", "playing", "pointercancel", "pointerdown", "pointerenter", "pointerleave", "pointermove", "pointerout", "pointerover", "pointerup",
     "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "securitypolicyviolation", "seeked", "seeking", "select",
     "selectionchange", "selectstart", "slotchange", "stalled", "submit", "suspend", "timeupdate", "toggle", "touchcancel", "touchend", "touchmove",
-    "touchstart", "transitioncancel", "transitionend", "transitionrun", "transitionstart", "volumechange", "waiting", "wheel",
+    "touchstart", "transitioncancel", "transitionend", "transitionrun", "transitionstart", "volumechange", "waiting", "webkitAnimationEnd",
+    "webkitAnimationIteration", "webkitAnimationStart", "webkitTransitionEnd", "wheel",
 ];
 
 impl Shared {
@@ -346,7 +347,8 @@ impl Shared {
         // On <body>, some handlers belong to the window.
         let is_body = self.doc().element(id).is_some_and(|e| e.is("body"));
         let for_window = is_body && (matches!(ty, "load" | "error" | "blur" | "focus" | "resize" | "scroll") || crate::window::HANDLERS.contains(&ty));
-        if !for_window && !HANDLERS.contains(&ty) || !self.runs_scripts() {
+        let Some(ty) = HANDLERS.iter().find(|h| h.eq_ignore_ascii_case(ty)).copied().or(for_window.then_some(ty)) else { return };
+        if !self.runs_scripts() {
             return;
         }
         let target = if for_window { ctx.global() } else { self.wrap(id) };
