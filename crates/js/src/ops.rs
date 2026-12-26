@@ -5,7 +5,7 @@ use crate::bytecode::*;
 use crate::context::*;
 use crate::convert::Hint;
 use crate::heap::{CellRef, Tracer};
-use crate::interp::{MAX_STRING, Resume};
+use crate::interp::Resume;
 use crate::iter::{ArrayIter, IterRecord};
 use crate::ic::Ic;
 use crate::object::*;
@@ -19,8 +19,9 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use thin_vec::ThinVec;
 
-/// Largest BigInt, in bits.
-const MAX_BIGINT_BITS: u64 = 1 << 30;
+/// Largest BigInt, in bits. Converting one of this size to decimal takes seconds, as division is
+/// quadratic.
+pub(crate) const MAX_BIGINT_BITS: u64 = 1 << 24;
 
 /// State of a `for-in` loop.
 struct ForIn {
@@ -95,12 +96,15 @@ impl Context {
         let b = self.to_primitive(b, Hint::Default)?;
         if a.is_string() || b.is_string() {
             let (a, b) = (self.to_string(&a)?, self.to_string(&b)?);
-            if a.len() + b.len() > MAX_STRING {
-                return Err(self.range_error("Invalid string length"));
-            }
-            return Ok(Value::String(a.concat(&b)));
+            return self.concat(&a, &b);
         }
         self.arith(Op::Add, &a, &b)
+    }
+    pub(crate) fn concat(&mut self, a: &JsStr, b: &JsStr) -> JsResult<Value> {
+        let len = a.len() + b.len();
+        self.check_string_len(len)?;
+        self.charge(len);
+        Ok(Value::String(a.concat(b)))
     }
     /// Any arithmetic or bitwise operator, after the fast paths failed.
     #[inline(never)]
@@ -419,6 +423,7 @@ impl Context {
             return Ok(());
         }
         for key in self.own_keys(&src)? {
+            self.poll()?;
             if excluded.contains(&key) {
                 continue;
             }
@@ -628,6 +633,7 @@ impl Context {
     /// IteratorStepValue; None when done.
     #[inline]
     pub(crate) fn iter_step_raw(&mut self, iter: &Object, next: &Value) -> JsResult<Option<Value>> {
+        self.poll()?;
         // Built-in array iteration without allocating result objects.
         if let Some(a) = iter.host::<ArrayIter>()
             && Context::is_native_fn(next, crate::builtins::array_iterator_next)

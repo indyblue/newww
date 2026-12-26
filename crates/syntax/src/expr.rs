@@ -849,9 +849,9 @@ impl Parser<'_> {
                 ExprKind::Number(tok.num)
             }
             T::BigInt => {
-                let digits = self.lx.bigint_digits(&tok);
+                let text = self.lx.bigint_text(&tok);
                 self.next()?;
-                ExprKind::BigInt(digits)
+                ExprKind::BigInt(text.into())
             }
             T::LParen => return self.paren(),
             T::LBrace => return self.object(),

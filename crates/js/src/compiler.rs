@@ -11,7 +11,7 @@ use crate::lower::target_mut;
 use crate::string::JsStr;
 use crate::value::{JsType, Value};
 use nw_syntax::ast::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
@@ -875,6 +875,7 @@ impl Compiler<'_> {
         if p.strict {
             return Ok(());
         }
+        let declared = declared_vars(&p.body);
         for v in &p.var_names {
             if s.in_params
                 && self.outer.iter().take_while(|n| n.kind != EvalNameKind::FunctionScope).any(|n| n.name == *v)
@@ -888,7 +889,7 @@ impl Compiler<'_> {
                         if n.name == *v =>
                     {
                         // Annex B functions are just not hoisted then.
-                        if !is_annex_b_only(&p.body, v) {
+                        if declared.contains(&**v) {
                             return Err(format!("Identifier '{v}' has already been declared"));
                         }
                     }
@@ -905,6 +906,7 @@ impl Compiler<'_> {
 
     fn declare_program_vars(&mut self, p: &Program, is_eval: bool) -> Res {
         let mut fns: Vec<Atom> = Vec::new();
+        let mut fn_names = FxHashSet::default();
         for s in &p.body {
             let mut s = s;
             while let StmtKind::Labeled { body, .. } = &s.kind {
@@ -912,21 +914,20 @@ impl Compiler<'_> {
             }
             if let StmtKind::Function { func, .. } = &s.kind
                 && let Some(n) = &func.name
+                && fn_names.insert(&**n)
             {
-                let a = Atom::from(&**n);
-                if !fns.contains(&a) {
-                    fns.push(a);
-                }
+                fns.push(Atom::from(&**n));
             }
         }
+        let declared = declared_vars(&p.body);
         let mut vars = Vec::new();
         let mut annex_b = Vec::new();
         for v in &p.var_names {
-            let a = Atom::from(&**v);
-            if fns.contains(&a) {
+            if fn_names.contains(&**v) {
                 continue;
             }
-            if is_annex_b_only(&p.body, v) { annex_b.push(a) } else { vars.push(a) }
+            let a = Atom::from(&**v);
+            if declared.contains(&**v) { vars.push(a) } else { annex_b.push(a) }
         }
         if let Some(i) = self.eval_var_object() {
             for a in vars.iter().chain(&annex_b) {
@@ -1361,52 +1362,61 @@ impl FunctionCode {
 include!("compiler_code.rs");
 include!("compiler_debug.rs");
 
-/// True when `name` is only var-scoped through Annex B block functions.
-fn is_annex_b_only(body: &[Stmt], name: &str) -> bool {
-    fn var_in_pattern(p: &Pattern, n: &str) -> bool {
+/// The names that `var` or a function at the top declare. The other variables of a program come from
+/// functions in blocks (Annex B).
+fn declared_vars(body: &[Stmt]) -> FxHashSet<&str> {
+    fn pattern<'a>(p: &'a Pattern, out: &mut FxHashSet<&'a str>) {
         match &p.kind {
-            PatternKind::Ident(i) => &**i == n,
-            PatternKind::Expr(_) => false,
+            PatternKind::Ident(i) => {
+                out.insert(i);
+            }
+            PatternKind::Expr(_) => {}
             PatternKind::Array { elems, rest } => {
-                elems.iter().flatten().any(|e| var_in_pattern(&e.target, n))
-                    || rest.as_ref().is_some_and(|r| var_in_pattern(r, n))
+                elems.iter().flatten().for_each(|e| pattern(&e.target, out));
+                rest.iter().for_each(|r| pattern(r, out));
             }
             PatternKind::Object { props, rest } => {
-                props.iter().any(|e| var_in_pattern(&e.value.target, n))
-                    || rest.as_ref().is_some_and(|r| var_in_pattern(r, n))
+                props.iter().for_each(|e| pattern(&e.value.target, out));
+                rest.iter().for_each(|r| pattern(r, out));
             }
         }
     }
-    fn has_var(body: &[Stmt], n: &str, top: bool) -> bool {
-        body.iter().any(|s| stmt(s, n, top))
+    fn list<'a>(body: &'a [Stmt], top: bool, out: &mut FxHashSet<&'a str>) {
+        body.iter().for_each(|s| stmt(s, top, out));
     }
-    fn stmt(s: &Stmt, n: &str, top: bool) -> bool {
+    fn stmt<'a>(s: &'a Stmt, top: bool, out: &mut FxHashSet<&'a str>) {
         match &s.kind {
-            StmtKind::Var { kind: VarKind::Var, decls } => decls.iter().any(|d| var_in_pattern(&d.target, n)),
-            StmtKind::Function { func, .. } => top && func.name.as_deref() == Some(n),
+            StmtKind::Var { kind: VarKind::Var, decls } => decls.iter().for_each(|d| pattern(&d.target, out)),
+            StmtKind::Function { func, .. } if top => out.extend(func.name.as_deref()),
             StmtKind::If { then, otherwise, .. } => {
-                stmt(then, n, false) || otherwise.as_ref().is_some_and(|o| stmt(o, n, false))
+                stmt(then, false, out);
+                otherwise.iter().for_each(|o| stmt(o, false, out));
             }
             StmtKind::For { init, body, .. } => {
-                init.as_ref().is_some_and(|i| stmt(i, n, false)) || stmt(body, n, false)
+                init.iter().for_each(|i| stmt(i, false, out));
+                stmt(body, false, out);
             }
             StmtKind::ForIn { head, body, .. } | StmtKind::ForOf { head, body, .. } => {
-                matches!(head, ForHead::Var { kind: VarKind::Var, target, .. } if var_in_pattern(target, n))
-                    || stmt(body, n, false)
+                if let ForHead::Var { kind: VarKind::Var, target, .. } = head {
+                    pattern(target, out);
+                }
+                stmt(body, false, out);
             }
             StmtKind::While { body, .. } | StmtKind::DoWhile { body, .. } | StmtKind::With { body, .. } => {
-                stmt(body, n, false)
+                stmt(body, false, out);
             }
-            StmtKind::Labeled { body, .. } => stmt(body, n, top),
+            StmtKind::Labeled { body, .. } => stmt(body, top, out),
             StmtKind::Try { block, handler, finalizer } => {
-                has_var(&block.body, n, false)
-                    || handler.as_ref().is_some_and(|h| has_var(&h.body.body, n, false))
-                    || finalizer.as_ref().is_some_and(|b| has_var(&b.body, n, false))
+                list(&block.body, false, out);
+                handler.iter().for_each(|h| list(&h.body.body, false, out));
+                finalizer.iter().for_each(|b| list(&b.body, false, out));
             }
-            StmtKind::Switch { cases, .. } => cases.iter().any(|c| has_var(&c.body, n, false)),
-            StmtKind::Block(b) => has_var(&b.body, n, false),
-            _ => false,
+            StmtKind::Switch { cases, .. } => cases.iter().for_each(|c| list(&c.body, false, out)),
+            StmtKind::Block(b) => list(&b.body, false, out),
+            _ => {}
         }
     }
-    !has_var(body, name, true)
+    let mut out = FxHashSet::default();
+    list(body, true, &mut out);
+    out
 }

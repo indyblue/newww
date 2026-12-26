@@ -8,7 +8,7 @@ use crate::module::{Module, ModuleLoader};
 use crate::object::*;
 use crate::ops::Lexicals;
 use crate::shape::{CONFIG, HIDDEN, Shape};
-use crate::string::JsStr;
+use crate::string::{JsStr, MAX_LEN, StrBuilder};
 use crate::value::{JsResult, Value};
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
@@ -329,7 +329,7 @@ pub struct Context {
     pub async_context: Value,
     /// Polled during long loops and regex matches; true aborts with an uncatchable error.
     pub interrupt: Option<Rc<dyn Fn() -> bool>>,
-    pub(crate) interrupt_count: u32,
+    pub(crate) interrupt_count: Cell<u32>,
     /// Whether `Atomics.wait` may block this thread.
     pub can_block: bool,
     /// Pending `Atomics.waitAsync` calls.
@@ -397,7 +397,7 @@ impl Context {
             on_rejection: None,
             async_context: Value::Undefined,
             interrupt: None,
-            interrupt_count: 0,
+            interrupt_count: Cell::new(0),
             can_block: true,
             async_waits: Vec::new(),
             terminated: false,
@@ -560,6 +560,7 @@ impl Context {
         self.array_of(elems.into())
     }
     pub(crate) fn array_of(&self, elems: ThinVec<Value>) -> Object {
+        self.charge(elems.len() * size_of::<Value>());
         let len = ArrayLen { len: Cell::new(elems.len() as u32), writable: Cell::new(true) };
         Object::with_layout(
             Kind::Array(len),
@@ -696,12 +697,14 @@ impl Context {
     /// (promise reactions never throw here).
     pub fn run_jobs(&mut self) -> JsResult<()> {
         let mut first = Ok(());
+        let mut finalized = false;
         loop {
             if !self.async_waits.is_empty() {
                 self.poll_async_waits();
             }
             while let Some(job) = self.jobs.pop_front() {
-                let r = job(self);
+                // Chains of promises can go on forever without a call that polls.
+                let r = self.poll().and_then(|()| job(self));
                 if !self.async_waits.is_empty() {
                     self.poll_async_waits();
                 }
@@ -715,8 +718,11 @@ impl Context {
                 }
             }
             self.kept_alive.clear();
-            for (registry, held) in crate::heap::take_finalized(|r| crate::builtins::runs_finalizers(self, r)) {
-                self.enqueue_job(move |ctx| crate::builtins::run_finalizer(ctx, &registry, held));
+            // Once, as finalizers can make more garbage forever.
+            if !std::mem::replace(&mut finalized, true) {
+                for (registry, held) in crate::heap::take_finalized(|r| crate::builtins::runs_finalizers(self, r)) {
+                    self.enqueue_job(move |ctx| crate::builtins::run_finalizer(ctx, &registry, held));
+                }
             }
             if self.jobs.is_empty() {
                 break;
@@ -741,11 +747,42 @@ impl Context {
     pub fn reset_termination(&mut self) {
         self.terminated = false;
     }
+    /// Looks for an interrupt, garbage and the memory limit every so often. For calls, jumps back and
+    /// native loops whose length the script chooses.
+    #[inline]
+    pub fn poll(&mut self) -> JsResult<()> {
+        let left = self.interrupt_count.get();
+        if left == 0 {
+            return self.poll_interrupt();
+        }
+        self.interrupt_count.set(left - 1);
+        Ok(())
+    }
+    /// Counts large allocations as work, so that the next poll comes in time to notice them.
+    #[inline]
+    pub(crate) fn charge(&self, bytes: usize) {
+        self.interrupt_count.set(self.interrupt_count.get().saturating_sub((bytes >> 12).min(10_000) as u32));
+    }
+    pub(crate) fn check_string_len(&mut self, len: usize) -> JsResult<()> {
+        if len > MAX_LEN {
+            return Err(self.range_error("Invalid string length"));
+        }
+        Ok(())
+    }
+    /// The string that a native loop has put together.
+    pub(crate) fn finish_string(&mut self, s: StrBuilder) -> JsResult<Value> {
+        self.check_string_len(s.len())?;
+        self.charge(s.len());
+        Ok(s.finish().into())
+    }
     #[cold]
     pub(crate) fn poll_interrupt(&mut self) -> JsResult<()> {
-        self.interrupt_count = 10_000;
+        self.interrupt_count.set(10_000);
         if crate::heap::gc_due() {
             crate::heap::collect_due();
+        }
+        if crate::heap::out_of_memory() {
+            return Err(self.range_error("Out of memory"));
         }
         if self.interrupt.as_ref().is_some_and(|f| f()) {
             self.terminated = true;

@@ -344,7 +344,7 @@ impl Object {
         match &self.0.kind {
             Kind::Function(f) => f.code.is_constructor(),
             Kind::Native(n) => matches!(n.f, NativeKind::Ctor(_) | NativeKind::CtorClosure(_)),
-            Kind::Bound(b) => b.target.is_constructor(),
+            Kind::Bound(b) => b.constructor,
             Kind::Proxy(p) => p.constructor,
             _ => false,
         }

@@ -7,7 +7,7 @@ use crate::heap::Tracer;
 use crate::iter::{ArrayIter, IterRecord};
 use crate::object::*;
 use crate::shape::*;
-use crate::string::{MAX_LEN, StrBuilder};
+use crate::string::StrBuilder;
 use crate::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -600,12 +600,11 @@ fn join(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
                 Err(e) => return fail(ctx, &it.iter, e),
             }
         }
-        if out.len() > MAX_LEN {
-            let e = ctx.range_error("Invalid string length");
+        if let Err(e) = ctx.check_string_len(out.len()) {
             return fail(ctx, &it.iter, e);
         }
     }
-    Ok(out.finish().into())
+    ctx.finish_string(out)
 }
 
 fn reduce(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {

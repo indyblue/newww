@@ -3,9 +3,10 @@
 use crate::atom::PropKey;
 use crate::context::*;
 use crate::object::*;
+use crate::ops::MAX_BIGINT_BITS;
 use crate::string::{Flat, JsStr};
 use crate::value::{JsResult, Value};
-use num_bigint::{BigInt, Sign};
+use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::ToPrimitive;
 use std::cmp::Ordering;
 use std::rc::Rc;
@@ -152,6 +153,13 @@ pub fn parse_radix(s: &str, radix: u32) -> Option<f64> {
     if s.len() <= 10 {
         return u64::from_str_radix(s, radix).ok().map(|v| v as f64);
     }
+    let s = s.trim_start_matches('0');
+    if s.len() > f64::MAX_EXP as usize {
+        return Some(f64::INFINITY);
+    }
+    if s.is_empty() {
+        return Some(0.0);
+    }
     BigInt::parse_bytes(s.as_bytes(), radix)?.to_f64()
 }
 
@@ -162,18 +170,39 @@ pub fn string_to_bigint(s: &JsStr) -> Option<BigInt> {
         return Some(BigInt::ZERO);
     }
     let t = s.substring(a, b).to_string();
-    let by = t.as_bytes();
-    let (radix, body) = match (by[0], by.get(1).map(|c| c | 32)) {
-        (b'0', Some(b'x')) => (16, &t[2..]),
-        (b'0', Some(b'o')) => (8, &t[2..]),
-        (b'0', Some(b'b')) => (2, &t[2..]),
-        _ => (10, &t[..]),
+    match t.strip_prefix(['-', '+']) {
+        Some(digits) if !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit()) => {
+            let n = parse_bigint(digits)?;
+            Some(if t.starts_with('-') { -n } else { n })
+        }
+        Some(_) => None,
+        None => parse_bigint(&t),
+    }
+}
+
+/// Digits, with `0x`, `0o` or `0b` before them if they are not decimal. `None` also if it gets too big.
+pub(crate) fn parse_bigint(s: &str) -> Option<BigInt> {
+    let (radix, digits) = match s.as_bytes() {
+        [b'0', b'x' | b'X', d @ ..] => (16, d),
+        [b'0', b'o' | b'O', d @ ..] => (8, d),
+        [b'0', b'b' | b'B', d @ ..] => (2, d),
+        d => (10, d),
     };
-    let digits = if radix == 10 { body.strip_prefix(['-', '+']).unwrap_or(body) } else { body };
-    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+    if digits.is_empty()
+        || !digits.iter().all(|&c| (c as char).is_digit(radix))
+        || digits.len() as u64 * radix.ilog2() as u64 > MAX_BIGINT_BITS
+    {
         return None;
     }
-    BigInt::parse_bytes(body.as_bytes(), radix)
+    Some(if radix == 10 { parse_decimal(digits)? } else { BigUint::parse_bytes(digits, radix)? }.into())
+}
+/// In halves, because num-bigint takes quadratic time.
+fn parse_decimal(digits: &[u8]) -> Option<BigUint> {
+    if digits.len() < 2000 {
+        return BigUint::parse_bytes(digits, 10);
+    }
+    let (high, low) = digits.split_at(digits.len() / 2);
+    Some(parse_decimal(high)? * BigUint::from(10u32).pow(low.len() as u32) + parse_decimal(low)?)
 }
 
 /// Compares a BigInt with a finite or infinite double.

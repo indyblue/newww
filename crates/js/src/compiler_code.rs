@@ -1177,7 +1177,7 @@ impl Compiler<'_> {
             ExprKind::Number(n) => self.number(*n),
             ExprKind::String(s) => self.string(s),
             ExprKind::BigInt(d) => {
-                let v = num_bigint::BigInt::parse_bytes(d.as_bytes(), 10).unwrap_or_default();
+                let v = crate::convert::parse_bigint(d).ok_or("Maximum BigInt size exceeded")?;
                 self.push_const(ConstKey::Big(d.clone()), || Value::bigint(v));
             }
             ExprKind::Bool(b) => self.emit(if *b { Op::True } else { Op::False }),

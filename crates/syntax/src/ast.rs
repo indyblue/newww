@@ -486,7 +486,7 @@ pub enum ObjectMember {
 pub enum ExprKind {
     Number(f64),
     String(WStr),
-    /// Decimal digits.
+    /// Digits, with their prefix if they are not decimal.
     BigInt(Rc<str>),
     Bool(bool),
     Null,

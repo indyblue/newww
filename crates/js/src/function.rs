@@ -51,6 +51,7 @@ pub struct BoundFunc {
     pub target: Object,
     pub this: Value,
     pub args: Box<[Value]>,
+    pub constructor: bool,
 }
 
 /// A bytecode function with its captured variables.

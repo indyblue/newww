@@ -758,23 +758,25 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
+    /// A BigInt token without separators and suffix.
+    pub fn bigint_text(&self, tok: &Token) -> String {
+        let text = &self.src[tok.start as usize..tok.end as usize - 1];
+        text.iter().filter(|b| **b != b'_').map(|b| *b as char).collect()
+    }
+
     /// Decimal digits of a BigInt token.
-    pub fn bigint_digits(&self, tok: &Token) -> Rc<str> {
-        let text: Vec<u8> = self.src[tok.start as usize..tok.end as usize - 1]
-            .iter()
-            .copied()
-            .filter(|b| *b != b'_')
-            .collect();
-        let radix = match text.get(1) {
+    pub fn bigint_digits(&self, tok: &Token) -> String {
+        let text = self.bigint_text(tok);
+        let radix = match text.as_bytes().get(1) {
             Some(b'x' | b'X') => 16,
             Some(b'o' | b'O') => 8,
             Some(b'b' | b'B') => 2,
-            _ => return String::from_utf8_lossy(&text).as_ref().into(),
+            _ => return text,
         };
         // Little-endian limbs in base 10^9.
         let mut limbs = vec![0u32];
-        for b in &text[2..] {
-            let mut carry = (*b as char).to_digit(radix).unwrap_or(0) as u64;
+        for c in text[2..].chars() {
+            let mut carry = c.to_digit(radix).unwrap_or(0) as u64;
             for limb in limbs.iter_mut() {
                 let v = *limb as u64 * radix as u64 + carry;
                 *limb = (v % 1_000_000_000) as u32;
@@ -793,7 +795,7 @@ impl<'a> Lexer<'a> {
                 write!(out, "{limb:09}")
             };
         }
-        out.into()
+        out
     }
 
     /// Finds the end of a string. Escapes are checked when the value is taken.

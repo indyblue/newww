@@ -92,12 +92,6 @@ fn coercible(ctx: &mut Context, this: &Value) -> JsResult<()> {
     Ok(())
 }
 
-fn check_len(ctx: &mut Context, len: usize) -> JsResult<()> {
-    if len > MAX_LEN {
-        return Err(ctx.range_error("Invalid string length"));
-    }
-    Ok(())
-}
 
 fn string_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsResult<Value> {
     let s = match (args.first(), nt) {
@@ -138,7 +132,7 @@ fn from_char_code(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Valu
     for v in args {
         b.push_unit(ctx.to_i32(v)? as u16);
     }
-    Ok(b.finish().into())
+    ctx.finish_string(b)
 }
 
 fn from_code_point(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
@@ -151,7 +145,7 @@ fn from_code_point(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Val
         }
         b.push_code_point(n as u32);
     }
-    Ok(b.finish().into())
+    ctx.finish_string(b)
 }
 
 fn raw(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
@@ -170,9 +164,10 @@ fn raw(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         {
             b.push(&ctx.to_string(v)?);
         }
-        check_len(ctx, b.len())?;
+        ctx.check_string_len(b.len())?;
+        ctx.poll()?;
     }
-    Ok(b.finish().into())
+    ctx.finish_string(b)
 }
 
 // ---------------------------------------------------------------- character access
@@ -211,9 +206,10 @@ fn concat(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let mut s = this_str(ctx, this)?;
     for v in args {
         let t = ctx.to_string(v)?;
-        check_len(ctx, s.len() + t.len())?;
+        ctx.check_string_len(s.len() + t.len())?;
         s = s.concat(&t);
     }
+    ctx.charge(s.len());
     Ok(s.into())
 }
 
@@ -226,9 +222,10 @@ fn repeat(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     if s.is_empty() || n == 0.0 {
         return Ok(JsStr::empty().into());
     }
-    if n * s.len() as f64 > MAX_LEN as f64 {
-        return Err(ctx.range_error("Invalid string length"));
-    }
+    // Casts saturate.
+    let len = (n * s.len() as f64) as usize;
+    ctx.check_string_len(len)?;
+    ctx.charge(len);
     Ok(repeated(&s, n as usize).into())
 }
 
@@ -252,9 +249,8 @@ fn pad(ctx: &mut Context, this: &Value, args: &[Value], start: bool) -> JsResult
     if fill.is_empty() {
         return Ok(s.into());
     }
-    if max > MAX_LEN as f64 {
-        return Err(ctx.range_error("Invalid string length"));
-    }
+    ctx.check_string_len(max as usize)?;
+    ctx.charge(max as usize);
     let n = max as usize - s.len();
     let fill = repeated(&fill, n / fill.len() + 1).substring(0, n);
     Ok(if start { fill.concat(&s) } else { s.concat(&fill) }.into())
@@ -287,7 +283,7 @@ fn html(ctx: &mut Context, this: &Value, tag: &str, attr: Option<(&str, &Value)>
     b.push_str("</");
     b.push_str(tag);
     b.push_str(">");
-    Ok(b.finish().into())
+    ctx.finish_string(b)
 }
 
 // ---------------------------------------------------------------- slicing
@@ -507,13 +503,13 @@ fn replace_impl(ctx: &mut Context, this: &Value, args: &[Value], all: bool) -> J
                 b.push(&ctx.to_string(&r)?);
             }
         }
-        check_len(ctx, b.len())?;
+        ctx.check_string_len(b.len())?;
+        ctx.poll()?;
         end = p + needle.len();
         pos = if all { s.index_of(&needle, p + needle.len().max(1)) } else { None };
     }
     b.push_range(&s, end, s.len());
-    check_len(ctx, b.len())?;
-    Ok(b.finish().into())
+    ctx.finish_string(b)
 }
 
 /// Inputs of GetSubstitution. `captures` excludes the whole match.
@@ -594,7 +590,7 @@ impl Substitution<'_> {
                     i = d + 1;
                 }
             }
-            check_len(ctx, out.len())?;
+            ctx.check_string_len(out.len())?;
         }
         Ok(())
     }
@@ -617,12 +613,16 @@ fn split(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     }
     let mut out: Vec<Value> = Vec::new();
     if r.is_empty() {
-        out.extend((0..s.len().min(limit)).map(|i| Value::String(JsStr::from_unit(s.at(i)))));
+        for i in 0..s.len().min(limit) {
+            out.push(JsStr::from_unit(s.at(i)).into());
+            ctx.poll()?;
+        }
         return Ok(ctx.new_array(out).into());
     }
     let mut from = 0;
     while let Some(p) = s.index_of(&r, from) {
         out.push(s.substring(from, p).into());
+        ctx.poll()?;
         if out.len() >= limit {
             return Ok(ctx.new_array(out).into());
         }
@@ -635,26 +635,27 @@ fn split(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
 // ---------------------------------------------------------------- case and Unicode
 
 /// Applies `f` to each code point of `s`, given its index and length.
-fn map_code_points(s: &JsStr, mut f: impl FnMut(&mut StrBuilder, u32, usize, usize)) -> JsStr {
+fn map_code_points(ctx: &mut Context, s: &JsStr, mut f: impl FnMut(&mut StrBuilder, u32, usize, usize)) -> JsResult<Value> {
     let mut b = StrBuilder::new();
     let mut i = 0;
     while i < s.len() {
         let (c, n) = s.code_point_at(i);
         f(&mut b, c, i, n);
         i += n;
+        ctx.poll()?;
     }
-    b.finish()
+    ctx.finish_string(b)
 }
 
-pub(super) fn lower(s: &JsStr) -> JsStr {
+pub(super) fn lower(ctx: &mut Context, s: &JsStr) -> JsResult<Value> {
     if let Flat::Latin1(b) = s.flat() {
         let up = |c: u8| matches!(c, b'A'..=b'Z' | 0xC0..=0xD6 | 0xD8..=0xDE);
         if !b.iter().any(|&c| up(c)) {
-            return s.clone();
+            return Ok(s.into());
         }
-        return JsStr::from_latin1(b.iter().map(|&c| if up(c) { c + 32 } else { c }).collect::<Vec<_>>());
+        return Ok(JsStr::from_latin1(b.iter().map(|&c| if up(c) { c + 32 } else { c }).collect::<Vec<_>>()).into());
     }
-    map_code_points(s, |b, c, i, n| {
+    map_code_points(ctx, s, |b, c, i, n| {
         if c == 0x3A3 && final_sigma(s, i, i + n) {
             b.push_unit(0x3C2);
         } else {
@@ -693,34 +694,36 @@ fn final_sigma(s: &JsStr, start: usize, end: usize) -> bool {
         }
 }
 
-pub(super) fn upper(s: &JsStr) -> JsStr {
+pub(super) fn upper(ctx: &mut Context, s: &JsStr) -> JsResult<Value> {
     if let Flat::Latin1(b) = s.flat()
         && b.is_ascii()
     {
         if !b.iter().any(|c| c.is_ascii_lowercase()) {
-            return s.clone();
+            return Ok(s.into());
         }
-        return JsStr::from_latin1(b.to_ascii_uppercase());
+        return Ok(JsStr::from_latin1(b.to_ascii_uppercase()).into());
     }
-    map_code_points(s, |b, c, _, _| unicode::to_upper(c).iter().for_each(|&c| b.push_code_point(c)))
+    map_code_points(ctx, s, |b, c, _, _| unicode::to_upper(c).iter().for_each(|&c| b.push_code_point(c)))
 }
 
 fn to_lower_case(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
-    Ok(lower(&this_str(ctx, this)?).into())
+    let s = this_str(ctx, this)?;
+    lower(ctx, &s)
 }
 fn to_upper_case(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
-    Ok(upper(&this_str(ctx, this)?).into())
+    let s = this_str(ctx, this)?;
+    upper(ctx, &s)
 }
 
 fn to_locale_lower_case(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let s = this_str(ctx, this)?;
     let s = if args.at(0).is_undefined() { s } else { prepare_case(ctx, s, args.at(0), false)? };
-    Ok(lower(&s).into())
+    lower(ctx, &s)
 }
 fn to_locale_upper_case(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let s = this_str(ctx, this)?;
     let s = if args.at(0).is_undefined() { s } else { prepare_case(ctx, s, args.at(0), true)? };
-    Ok(upper(&s).into())
+    upper(ctx, &s)
 }
 
 fn normalize(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -738,7 +741,9 @@ fn normalize(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value>
     if matches!(s.flat(), Flat::Latin1(b) if b.is_ascii() || form == Normalization::Nfc) {
         return Ok(s.into());
     }
-    Ok(JsStr::from_utf16_vec(unicode::normalize(&s.units(), form)).into())
+    let v = unicode::normalize_within(&s.units(), form, MAX_LEN);
+    ctx.check_string_len(v.as_ref().map_or(usize::MAX, Vec::len))?;
+    Ok(JsStr::from_utf16_vec(v.unwrap_or_default()).into())
 }
 
 fn is_lone(c: u32) -> bool {
@@ -758,7 +763,7 @@ fn to_well_formed(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Valu
     if matches!(s.flat(), Flat::Latin1(_)) {
         return Ok(s.into());
     }
-    Ok(map_code_points(&s, |b, c, _, _| b.push_code_point(if is_lone(c) { 0xFFFD } else { c })).into())
+    map_code_points(ctx, &s, |b, c, _, _| b.push_code_point(if is_lone(c) { 0xFFFD } else { c }))
 }
 
 // ---------------------------------------------------------------- iterator

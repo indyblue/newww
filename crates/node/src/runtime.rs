@@ -2,13 +2,21 @@
 
 use crate::builtin::{self, lazy_property};
 use crate::event_loop::{self, EventLoop, enter};
-use crate::{modules, process, web_api};
+use crate::{modules, os, process, web_api};
 use nw_js::{Context, HIDDEN, JsResult, Value};
 use std::path::{Path, PathBuf};
+
+/// What scripts may use at most, in bytes. Less where half of the memory is less.
+const MAX_MEMORY: f64 = 8e9;
 
 /// Web APIs, `process` and the module system, for a Node-style context. `argv` is
 /// `process.argv`: the program, the script, then its arguments.
 pub fn install(ctx: &mut Context, argv: Vec<String>) {
+    // Scripts get an exception before the system ends the process.
+    let limit = (os::meminfo("MemTotal") / 2.0).min(MAX_MEMORY);
+    if limit > 0.0 {
+        nw_js::heap::limit_memory(process::rss, limit as usize);
+    }
     web_api::install(ctx);
     add_node(ctx, argv);
     EventLoop::of(ctx).set_uncaught_hook(process::report_error);

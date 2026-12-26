@@ -84,8 +84,8 @@ struct Rope {
 #[derive(Clone)]
 pub struct JsStr(pub(crate) Rc<StrInner>);
 
-/// Longest string allowed, as in QuickJS.
-pub const MAX_LEN: usize = (1 << 30) - 1;
+/// Longest string allowed, as in V8.
+pub const MAX_LEN: usize = (1 << 29) - 24;
 const ROPE_MIN: u32 = 256;
 
 thread_local! {
@@ -367,16 +367,19 @@ impl JsStr {
         }
     }
 
-    /// Adds to the end, in place if nothing else has this string. The caller checks the length.
-    pub(crate) fn append(&mut self, other: &JsStr) {
+    /// Adds to the end, in place if nothing else has this string. False if it made a new one. The
+    /// caller checks the length.
+    pub(crate) fn append(&mut self, other: &JsStr) -> bool {
         if let Some(Flat::Latin1(b)) = other.0.flat.get()
             && let Some(s) = Rc::get_mut(&mut self.0)
             && let Some(rope) = s.rope.get_mut()
         {
             rope.tail.extend_from_slice(b);
             s.len += other.0.len;
+            true
         } else {
             *self = self.concat(other);
+            false
         }
     }
 

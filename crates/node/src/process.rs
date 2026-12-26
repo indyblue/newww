@@ -267,11 +267,7 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             Ok(ctx.new_array(vec![(t.0 as f64).into(), (t.1 as f64).into()]).into())
         }),
         // Resident bytes, or 0 where unknown
-        ("rss", 0, |_, _, _| {
-            let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
-            let pages: f64 = statm.split_whitespace().nth(1).and_then(|n| n.parse().ok()).unwrap_or(0.0);
-            Ok((pages * 4096.0).into())
-        }),
+        ("rss", 0, |_, _, _| Ok((rss() as f64).into())),
         // (of this thread only)
         ("usage", 1, |ctx, _, args| {
             let (user, system, rss) = usage(args.at(0).truthy());
@@ -399,4 +395,10 @@ pub(crate) fn stdio_native(ctx: &mut Context) -> JsResult<Object> {
             Ok(Value::Undefined)
         }),
     ]))
+}
+
+/// Resident bytes, or 0 where that is unknown.
+pub fn rss() -> usize {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
+    statm.split_whitespace().nth(1).and_then(|n| n.parse::<usize>().ok()).unwrap_or(0) * 4096
 }

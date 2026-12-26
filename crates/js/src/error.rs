@@ -64,6 +64,7 @@ impl Context {
                 let t = o.host::<Trace>()?;
                 let mut s = t.head.clone();
                 write_calls(&mut s, t.calls.iter().map(|(code, pc)| (code, *pc)));
+                self.charge(s.len());
                 let s = JsStr::from(s);
                 e.raw_put(&stack_key(), Slot::Value(s.clone().into()), 0);
                 Some(s)
@@ -84,6 +85,7 @@ impl Context {
         if !msg.is_empty() {
             let _ = write!(s, ": {msg}");
         }
+        self.charge(s.len());
         s
     }
     /// `\n    at name (file:line:col)` for each active call.
