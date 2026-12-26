@@ -88,6 +88,11 @@ fn notebook() {
     run("examples/notebook/test.js", "examples/notebook");
 }
 
+#[test]
+fn photos() {
+    run("examples/photos/test.js", "examples/photos");
+}
+
 /// Needs `newww add` in the app's folder.
 #[test]
 fn monitor() {
