@@ -248,7 +248,6 @@ pub struct Page {
     hooks: Rc<Embedder>,
     ctx: Context,
     s: Rc<Shared>,
-    media: MediaContext,
     focused: bool,
     title: (u64, String),
     cursor: String,
@@ -367,7 +366,6 @@ impl Page {
             hooks,
             ctx,
             s,
-            media,
             focused: true,
             title: Default::default(),
             cursor: "default".into(),
@@ -394,7 +392,7 @@ impl Page {
         self.focused
     }
     pub(crate) fn media(&self) -> MediaContext {
-        self.media
+        self.s.view.media.get()
     }
     pub(crate) fn caret(&self) -> Option<Rect> {
         self.caret
@@ -513,7 +511,7 @@ impl Page {
         self.hooks.session.loaded(&url, entry);
         // Frames share symbols and the stack with the page around.
         let ctx = if self.hooks.outer.is_some() { self.ctx.sibling() } else { Context::new() };
-        let (ctx, s) = new_window(ctx, &self.options, &self.hooks, url, self.media);
+        let (ctx, s) = new_window(ctx, &self.options, &self.hooks, url, self.media());
         let old = std::mem::replace(&mut self.ctx, ctx);
         self.s = s;
         if self.hooks.reached.get() {
@@ -643,7 +641,7 @@ impl Page {
             Some(old) => old,
             None => return vec![],
         };
-        let (Some(painted), scale) = (&self.painted, self.media.scale) else { return vec![] };
+        let (Some(painted), scale) = (&self.painted, self.media().scale) else { return vec![] };
         let list = &painted.list;
         let all = canvas.rect();
         let damage = match &old {
@@ -694,7 +692,7 @@ impl Page {
             caret_visible: o.caret_visible,
             scrollbars: true,
             base: o.background,
-            dark: self.media.dark,
+            dark: self.media().dark,
         };
         let mut list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
         if let Some((x, y)) = drag {
@@ -901,13 +899,12 @@ impl Page {
     }
     /// Size in CSS px, and device pixels per CSS px.
     pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
-        self.set_media(MediaContext { width, height, scale, ..self.media });
+        self.set_media(MediaContext { width, height, scale, ..self.media() });
     }
     pub fn set_dark(&mut self, dark: bool) {
-        self.set_media(MediaContext { dark, ..self.media });
+        self.set_media(MediaContext { dark, ..self.media() });
     }
     pub fn set_media(&mut self, media: MediaContext) {
-        self.media = media;
         self.s.set_media(media);
     }
     /// Position of the window and size of the screen, for scripts that ask.

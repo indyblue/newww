@@ -209,10 +209,19 @@ impl Shared {
         self.view.stale.set(true);
         self.hooks.request_frame();
     }
+    /// What media queries ask for. A frame is as large as the page around it says by now.
+    pub fn media(&self) -> MediaContext {
+        let own = self.view.media.get();
+        let around = self.hooks.outer.as_ref().and_then(|o| o.s.upgrade()?.content_rect(o.element));
+        let media = around.map_or(own, |r| MediaContext { width: r.w, height: r.h, ..own });
+        self.set_media(media);
+        media
+    }
     fn update_styles(&self) {
+        let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
-        if styles.needs_update(&doc) {
-            styles.update(&mut doc, &self.view.media.get());
+        if self.view.stale.get() || styles.needs_update(&doc) {
+            styles.update(&mut doc, &media);
         }
     }
     /// Whether the user or a script can focus the element now.
@@ -226,11 +235,12 @@ impl Shared {
     }
     /// Brings layout up to date if anything changed.
     pub fn update_layout(&self) {
+        let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
         if self.view.stale.replace(false) || styles.needs_update(&doc) || doc.needs_relayout() {
             let mut layout = self.view.layout.borrow_mut();
             self.view.epoch.set(self.view.epoch.get() + 1);
-            layout.update(&mut doc, &mut styles, &self.view.media.get());
+            layout.update(&mut doc, &mut styles, &media);
             self.view.laid_out.set(layout.works());
         }
     }
@@ -602,7 +612,7 @@ fn match_media(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let css = str_arg(ctx, args, 0)?;
     let s = shared(ctx);
     let list = MediaQueryList::parse(&css);
-    let matched = Cell::new(list.matches(&s.view.media.get()));
+    let matched = Cell::new(list.matches(&s.media()));
     let o = ctx.new_host(Query { list, matched }, s.proto("MediaQueryList"));
     // Queries nobody listens to and nobody holds can go.
     let mut all = s.view.queries.take();
@@ -815,7 +825,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &query.1,
         &[
             ("matches", |ctx, this, _| {
-                let media = shared(ctx).view.media.get();
+                let media = shared(ctx).media();
                 Ok(this_query(ctx, this)?.list.matches(&media).into())
             }),
             ("media", |ctx, this, _| Ok(js_str(this_query(ctx, this)?.list.css_text()))),

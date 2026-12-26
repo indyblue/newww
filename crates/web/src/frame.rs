@@ -275,7 +275,7 @@ impl Shared {
         self.frame_of(id)?.list.borrow().clone()
     }
     /// Content box in the viewport.
-    fn content_rect(&self, id: NodeId) -> Option<Rect> {
+    pub fn content_rect(&self, id: NodeId) -> Option<Rect> {
         self.with_layout(|l, doc| {
             let (r, u) = (l.bounding_rect(doc, id), l.used(id)?);
             let edge = |i: usize| u.border[i] + u.padding[i];
@@ -412,15 +412,11 @@ impl Page {
         if all.is_empty() {
             return;
         }
-        let (s, own) = (self.shared(), self.media());
-        s.update_layout();
+        let s = self.shared();
         for f in all {
             let size = s.content_rect(f.element).map_or((0.0, 0.0), |r| (r.w, r.h));
             let mut page = f.page.borrow_mut();
-            let media = MediaContext { width: size.0, height: size.1, ..own };
-            if page.media() != media {
-                page.set_media(media);
-            }
+            page.set_media(MediaContext { width: size.0, height: size.1, ..self.media() });
             page.set_visible(s.view.visible.get());
             if page.wants_frame() {
                 page.run_frame();

@@ -115,7 +115,7 @@ impl Exotic for Named {
 
 /// Read-only numbers that depend on the window.
 fn number(name: &str, s: &Shared) -> f64 {
-    let (m, at, screen) = (s.view.media.get(), s.view.screen_position.get(), s.view.screen_size.get());
+    let (m, at, screen) = (s.media(), s.view.screen_position.get(), s.view.screen_size.get());
     match name {
         "innerWidth" | "outerWidth" => m.width as f64,
         "innerHeight" | "outerHeight" => m.height as f64,
