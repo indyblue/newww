@@ -24,6 +24,8 @@ pub(crate) struct FlatRule {
     pub block: Rc<DeclarationBlock>,
     /// Enclosing `@container` conditions.
     pub containers: Rc<[Rc<ContainerCondition>]>,
+    /// In `@starting-style`.
+    pub starting: bool,
     pub has_custom: bool,
     pub has_important: bool,
     pub has_content: bool,
@@ -83,6 +85,8 @@ struct Flattener<'a> {
     context: &'a MediaContext,
     /// `(parent, name)`; index 0 is the unlayered root.
     layers: Vec<(usize, Str)>,
+    /// Inside `@starting-style`.
+    starting: bool,
     order: u32,
     /// Sort keys parallel to `rules`: origin, layer (index until ranked), specificity, order.
     keys: Vec<(Origin, usize, u32, u32)>,
@@ -102,7 +106,7 @@ impl RuleSet {
 
     fn add_scope<'s>(&mut self, sheets: impl Iterator<Item = &'s StyleSheet>, context: &MediaContext) -> usize {
         let layers = vec![(usize::MAX, "".into())];
-        let mut f = Flattener { set: self, rules: Vec::new(), keyframes: FxHashMap::default(), context, layers, order: 0, keys: Vec::new() };
+        let mut f = Flattener { set: self, rules: Vec::new(), keyframes: FxHashMap::default(), context, layers, starting: false, order: 0, keys: Vec::new() };
         for sheet in sheets {
             f.sheet(sheet, 0);
         }
@@ -332,6 +336,11 @@ impl Flattener<'_> {
                     self.set.has_containers = true;
                     self.rules(rules, origin, layer, parent, &inner);
                 }
+                Rule::StartingStyle(rules) => {
+                    let outer = std::mem::replace(&mut self.starting, true);
+                    self.rules(rules, origin, layer, parent, containers);
+                    self.starting = outer;
+                }
                 Rule::Layer { name, rules } => {
                     let layer = self.layer(layer, name);
                     self.rules(rules, origin, layer, parent, containers);
@@ -373,6 +382,7 @@ impl Flattener<'_> {
                 layer: 0,
                 block: rule.style.clone(),
                 containers: containers.clone(),
+                starting: self.starting,
                 has_custom: decls.iter().any(|d| matches!(d.property, DeclaredProperty::Custom(_))),
                 has_important: decls.iter().any(|d| d.important),
                 has_content: decls.iter().any(|d| d.property.name() == "content"),
