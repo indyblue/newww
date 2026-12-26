@@ -61,6 +61,10 @@ test('reading nodes of another window leaves them there', async () => {
   d.body.append(p);
   eq([d.body.textContent, p.parentNode], ['textmoremore', null]);
 });
+test('frameborder', () => {
+  const root = mount('<iframe></iframe><iframe frameborder=0></iframe><iframe frameborder=NO></iframe><iframe frameborder=1></iframe>');
+  eq([...root.children].map(f => getComputedStyle(f).borderTopWidth), ['2px', '0px', '0px', '2px']);
+});
 test('srcdoc', async () => {
   window.seen = [];
   const f = await open({ srcdoc: `<base><title>t</title><script>parent.seen.push(document.readyState, location.href, origin === parent.origin)</` + `script><b id=b>x</b>` });
