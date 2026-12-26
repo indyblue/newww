@@ -408,7 +408,7 @@ impl Context {
                 }
             });
         }
-        let func = self.make_closure(code, imports.into(), None);
+        let func = self.make_closure(code, imports.into());
         let mut frame = self.new_frame(code, Value::Undefined, Vec::new());
         frame.state.cells = m.cells.clone();
         // Runs up to `ModuleBody`: creates functions and dead zones.

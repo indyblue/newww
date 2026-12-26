@@ -14,4 +14,6 @@ hashbrown = { version = "0.16", default-features = false, features = ["inline-mo
 num-bigint = { version = "0.4", default-features = false, features = ["std"] }
 num-traits = { version = "0.2", default-features = false }
 num-integer = { version = "0.1", default-features = false }
+rustc-hash = "2"
+thin-vec = "0.2"
 unicode-segmentation = "1"

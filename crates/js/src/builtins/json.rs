@@ -4,6 +4,7 @@ use crate::shape::Shape;
 use crate::string::MAX_LEN;
 use crate::*;
 use std::rc::Rc;
+use thin_vec::ThinVec;
 
 pub(crate) fn init(ctx: &mut Context) {
     let json = ctx.new_object();
@@ -295,7 +296,7 @@ impl<T: Unit> Parser<'_, T> {
     fn array<R: Recorder>(&mut self) -> JsResult<(Value, R::Node)> {
         self.ctx.check_stack()?;
         self.i += 1;
-        let (mut out, mut nodes) = (Vec::new(), Vec::new());
+        let (mut out, mut nodes) = (ThinVec::new(), Vec::new());
         self.space();
         if self.peek() == 0x5D {
             self.i += 1;
@@ -315,7 +316,7 @@ impl<T: Unit> Parser<'_, T> {
                 }
             }
         }
-        let v = Value::Object(self.ctx.new_array(out));
+        let v = Value::Object(self.ctx.array_of(out));
         let node = R::array(&v, nodes);
         Ok((v, node))
     }
@@ -324,7 +325,7 @@ impl<T: Unit> Parser<'_, T> {
         self.ctx.check_stack()?;
         self.i += 1;
         let mut shape = Shape::root();
-        let mut slots: Vec<Slot> = Vec::with_capacity(self.last_size);
+        let mut slots: ThinVec<Slot> = ThinVec::with_capacity(self.last_size);
         let mut indexed: Vec<(PropKey, Value)> = Vec::new();
         let mut nodes = Vec::new();
         self.space();
@@ -369,7 +370,7 @@ impl<T: Unit> Parser<'_, T> {
             }
         }
         self.last_size = slots.len();
-        let o = Object::with_layout(Kind::Ordinary, Some(self.object_proto.clone()), shape, slots, Vec::new());
+        let o = Object::with_layout(Kind::Ordinary, Some(self.object_proto.clone()), shape, slots, ThinVec::new());
         for (k, v) in indexed {
             o.raw_put(&k, Slot::Value(v), ALL);
         }
@@ -473,7 +474,7 @@ fn raw_json(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         return Err(ctx.syntax_error("Invalid value for JSON.rawJSON"));
     }
     parse_text::<NoRecord>(ctx, &s)?;
-    let o = Object::new(Kind::Host(Box::new(RawJson)), None);
+    let o = Object::new_host(RawJson, None);
     ctx.def(&o, "rawJSON", s, ENUMERABLE);
     ctx.prevent_extensions(&o)?;
     Ok(o.into())

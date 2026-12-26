@@ -86,7 +86,7 @@ fn find(o: &Object, a: &Atom) -> Option<Found> {
         let next = {
             let d = cur.0.d.borrow();
             if let Some(i) = d.shape.find(a) {
-                let plain = match &d.slots[i] {
+                let plain = match d.slots.get(i)? {
                     Slot::Value(Value::Uninit) => return None,
                     Slot::Value(_) => true,
                     _ => false,
@@ -211,9 +211,10 @@ impl Context {
                 && far.check(&o.0.d.borrow(), |d| d.proto.is_none().then_some(())).is_some()
                 && let Some(next) = &*far.next.borrow()
             {
+                o.fill();
                 let d = &mut *o.0.d.borrow_mut();
                 d.shape = next.clone();
-                d.slots.push(Slot::Value(v));
+                d.push_slot(Slot::Value(v));
                 return Ok(());
             }
             if let Some(f) = find(o, &ic.atom) {

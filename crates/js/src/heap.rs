@@ -14,10 +14,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
+use thin_vec::ThinVec;
 
 /// A heap-allocated variable captured by closures.
 pub struct VarCell {
-    pub(crate) v: RefCell<Value>,
+    v: Cell<Value>,
     /// Collection that saw it last, and its node there.
     epoch: Cell<u32>,
     node: Cell<u32>,
@@ -27,16 +28,18 @@ pub type CellRef = Rc<VarCell>;
 
 impl VarCell {
     pub fn new(v: Value) -> CellRef {
-        Rc::new(VarCell { v: RefCell::new(v), epoch: Cell::new(0), node: Cell::new(0) })
+        Rc::new(VarCell { v: Cell::new(v), epoch: Cell::new(0), node: Cell::new(0) })
     }
     #[inline]
     pub fn get(&self) -> Value {
-        self.v.borrow().clone()
+        let v = self.v.take();
+        let copy = v.clone();
+        self.v.set(v);
+        copy
     }
     #[inline]
     pub fn set(&self, v: Value) {
-        let old = self.v.replace(v);
-        drop(old);
+        drop(self.v.replace(v));
     }
 }
 
@@ -104,7 +107,7 @@ impl PartialEq for WeakKey {
     }
 }
 
-type Garbage = (Vec<Slot>, Elems, Option<Object>, Kind);
+type Garbage = (ThinVec<Slot>, Elems, Option<Object>, Kind);
 /// How deeply objects free each other.
 const MAX_DROP_DEPTH: u32 = 32;
 type HostHook = Rc<dyn HostRoots>;
@@ -229,7 +232,7 @@ impl Drop for ObjInner {
             if depth == MAX_DROP_DEPTH {
                 h.queue.borrow_mut().push((
                 std::mem::take(&mut d.slots),
-                std::mem::replace(&mut d.elems, Elems::Dense(Vec::new())),
+                std::mem::replace(&mut d.elems, Elems::Dense(ThinVec::new())),
                 d.proto.take(),
                 std::mem::replace(&mut self.kind, Kind::Ordinary),
                 ));
@@ -244,7 +247,7 @@ impl Drop for ObjInner {
             }
             match &mut d.elems {
                 Elems::Dense(v) => std::mem::take(v).into_iter().for_each(Value::discard),
-                sparse => *sparse = Elems::Dense(Vec::new()),
+                sparse => *sparse = Elems::Dense(ThinVec::new()),
             }
             d.proto = None;
             if !matches!(self.kind, Kind::Ordinary | Kind::Array(_)) {
@@ -306,7 +309,7 @@ impl Tracer {
         // Cells are not registered; they are discovered here.
         if c.epoch.get() != self.epoch {
             if self.marking {
-                return self.value(&c.v.borrow());
+                return self.value(&c.get());
             }
             c.epoch.set(self.epoch);
             c.node.set(self.nodes.len() as u32);
@@ -453,7 +456,7 @@ fn collect_some(all: bool) {
     let first_cell = t.nodes.len() - t.cells.len();
     let mut i = 0;
     while let Some(c) = t.cells.get(i).cloned() {
-        t.node(first_cell + i, 0, |t| t.value(&c.v.borrow()));
+        t.node(first_cell + i, 0, |t| t.value(&c.get()));
         i += 1;
     }
 
