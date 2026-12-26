@@ -129,8 +129,9 @@ fn sanitize(e: &Element, v: String) -> String {
             let max = max.max(min);
             let n = v.trim().parse::<f64>().ok().filter(|n| n.is_finite()).unwrap_or((min + max) / 2.0);
             let step = if e.attr("step") == Some("any") { 0.0 } else { get("step").filter(|s| *s > 0.0).unwrap_or(1.0) };
-            let n = if step > 0.0 { min + ((n.clamp(min, max) - min) / step).round() * step } else { n };
-            let n = if n > max { n - step } else { n.max(min) };
+            let n = n.clamp(min, max);
+            let n = if step > 0.0 { min + ((n - min) / step).round() * step } else { n };
+            let n = if n > max { n - step } else { n };
             // Undo binary rounding such as 0.30000000000000004.
             nw_js::convert::number_to_string((n * 1e9).round() / 1e9)
         }
