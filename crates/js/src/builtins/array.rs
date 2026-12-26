@@ -1167,6 +1167,9 @@ fn sort(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let f = args.at(0);
     check_compare(ctx, f)?;
     let (o, len) = this_len(ctx, this)?;
+    if len < 2 {
+        return Ok(o.into());
+    }
     let mut items = Vec::new();
     let mut k = 0;
     while let Some(v) = next_elem(ctx, &o, &mut k, len)? {
