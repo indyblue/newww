@@ -399,11 +399,6 @@ pub fn adopted(ctx: &mut Context, h: &NodeHost) -> NodeId {
     let s = shared(ctx);
     if Rc::ptr_eq(&h.s, &s) { h.id } else { crate::frame::import_foreign(ctx, &s, h) }
 }
-/// An element argument that has to belong to the window of `ctx`.
-pub fn own_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
-    let h = this_element(ctx, v)?;
-    if Rc::ptr_eq(&h.s, &shared(ctx)) { Ok(h) } else { Err(ctx.type_error("The element belongs to another window; use the class of that window")) }
-}
 /// A required `Node` argument, of any window.
 pub fn any_node_arg<'a>(ctx: &mut Context, args: &'a [Value], i: usize) -> JsResult<&'a NodeHost> {
     args.get(i).and_then(node_of).ok_or_else(|| ctx.type_error(&format!("parameter {} is not of type 'Node'", i + 1)))

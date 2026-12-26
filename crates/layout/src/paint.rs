@@ -28,15 +28,23 @@ pub struct TextRange {
     pub end: Position,
 }
 
+/// How a highlight looks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    /// A color for the text, if it changes, and one for the background.
+    Colors(Option<Color>, Color),
+    /// What the style sheets say for this pseudo-element.
+    Styled(PseudoElement),
+}
+
 /// What to paint besides the document itself.
 #[derive(Clone, Debug)]
 pub struct PaintOptions {
     /// Selected text outside of form controls. Controls show their own selection when focused.
     /// Ranges in the others may be in the value of a control.
     pub selection: Option<TextRange>,
-    /// Marked text such as search results: a color for the text, if it changes, and one for the
-    /// background. Later ones cover earlier ones, the selection covers all.
-    pub highlights: Vec<(TextRange, Option<Color>, Color)>,
+    /// Marked text such as search results. Later ones cover earlier ones, the selection covers all.
+    pub highlights: Vec<(TextRange, Mark)>,
     /// Caret in editable content. The focused text control's caret is found automatically.
     pub caret: Option<Position>,
     /// Off half of the time while blinking.
@@ -1280,6 +1288,8 @@ impl<'a> Painter<'a> {
         let fill = convert::color(style, style.text.fill_color);
         // Highlights and selection, with the color of the text on them.
         let mut picked: Vec<(Rect, Color)> = Vec::new();
+        let mut lines: Vec<(Rect, Vec<Decoration>)> = Vec::new();
+        let el = if b.part == Part::Main { self.doc.flat_parent_element(b.node) } else { Some(b.node) };
         // The place of offsets into the node that fall into this fragment.
         let part = |a: u32, z: u32| {
             let FragKind::Text { start, end, .. } = &f.kind else { return None };
@@ -1296,16 +1306,24 @@ impl<'a> Painter<'a> {
         {
             for &(a, z, i) in marks {
                 if let Some(r) = part(a, z) {
-                    let (_, fg, bg) = &self.opts.highlights[i];
-                    self.list.fill_rect(r, *bg);
-                    picked.extend(fg.map(|c| (r, c)));
+                    let (fg, bg) = match self.opts.highlights[i].1 {
+                        Mark::Colors(fg, bg) => (fg, bg),
+                        Mark::Styled(which) => {
+                            let Some(s) = el.and_then(|e| self.styles.pseudo_style(e, which)) else { continue };
+                            let mut list = Vec::new();
+                            self.decoration(&s, style.font.size, &mut list);
+                            lines.push((r, list));
+                            (Some(convert::color(&s, s.text.color)), convert::color(&s, s.background.color))
+                        }
+                    };
+                    self.list.fill_rect(r, bg);
+                    picked.extend(fg.filter(|&c| c != fill || !picked.is_empty()).map(|c| (r, c)));
                 }
             }
         }
         if let Some((a, z)) = self.selection_of(b)
             && let Some(r) = part(a, z)
         {
-            let el = if b.part == Part::Main { self.doc.flat_parent_element(b.node) } else { Some(b.node) };
             let custom = el.and_then(|e| self.styles.pseudo_style(e, PseudoElement::Selection));
             let dark = fill.luminance() > 0.6;
             let (bg, fg) = match &custom {
@@ -1360,6 +1378,17 @@ impl<'a> Painter<'a> {
             if d.line.contains(TextDecorationLine::LINE_THROUGH) {
                 self.decorate(d, 2, style, run, x, y, f.w);
             }
+        }
+        for (r, list) in lines {
+            self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(Rect { y: r.y - r.h, h: 3.0 * r.h, ..r })));
+            for d in &list {
+                for (l, k) in [(TextDecorationLine::UNDERLINE, 0), (TextDecorationLine::OVERLINE, 1), (TextDecorationLine::LINE_THROUGH, 2)] {
+                    if d.line.contains(l) {
+                        self.decorate(d, k, style, run, x, y, f.w);
+                    }
+                }
+            }
+            self.list.push(Cmd::PopClip);
         }
     }
 

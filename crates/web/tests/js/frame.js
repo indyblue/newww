@@ -165,7 +165,13 @@ test('a page does not contain itself, nodes of other windows', async () => {
   s.textContent = 'body { color: rgb(1, 2, 3) }';
   f.contentDocument.head.append(s);
   eq(f.contentWindow.getComputedStyle(f.contentDocument.body).color, 'rgb(1, 2, 3)');
-  throws(() => new ResizeObserver(() => {}).observe(f.contentDocument.body), 'TypeError');
+  // Observers of this window watch elements there.
+  const box = f.contentDocument.createElement('div');
+  box.style.cssText = 'width: 30px; height: 40px';
+  f.contentDocument.body.append(box);
+  const size = await new Promise(done => new ResizeObserver((l, o) => { o.disconnect(); done(l.map(e => [e.target === box, e.contentRect.width, e.contentRect.height])); }).observe(box));
+  eq(size, [[true, 30, 40]]);
+  eq(await new Promise(done => new IntersectionObserver((l, o) => { o.disconnect(); done(l.map(e => [e.target === box, e.isIntersecting])); }).observe(box)), [[true, true]]);
 });
 test('size, mouse, wheel and keyboard', async () => {
   const f = document.createElement('iframe');

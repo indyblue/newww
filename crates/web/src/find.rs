@@ -6,7 +6,7 @@ use crate::shared::*;
 use nw_dom::values::{Display, Visibility};
 use nw_dom::{Document, NodeId, StyleEngine};
 use nw_gfx::{Color, Rect};
-use nw_layout::TextRange;
+use nw_layout::{Mark, TextRange};
 use std::cmp::Ordering;
 
 const OTHERS: Color = Color::rgb(255, 235, 59);
@@ -123,7 +123,7 @@ fn matches(doc: &Document, styles: &StyleEngine, needle: &[char], match_case: bo
 
 impl Shared {
     /// What to mark for a search, looked up again if the page changed.
-    pub fn found_text(&self) -> Vec<(TextRange, Option<Color>, Color)> {
+    pub fn found_text(&self) -> Vec<(TextRange, Mark)> {
         let mut search = self.search.borrow_mut();
         let Some(f) = &mut *search else { return vec![] };
         let doc = self.doc();
@@ -134,7 +134,7 @@ impl Shared {
             f.of = now;
             f.active = old.map_or(0, |old| f.matches.iter().position(|m| compare(&doc, m.start, old) != Some(Ordering::Less)).unwrap_or(0));
         }
-        let mark = |(i, m): (usize, &TextRange)| (*m, Some(Color::BLACK), if i == f.active { ACTIVE } else { OTHERS });
+        let mark = |(i, m): (usize, &TextRange)| (*m, Mark::Colors(Some(Color::BLACK), if i == f.active { ACTIVE } else { OTHERS }));
         f.matches.iter().enumerate().map(mark).collect()
     }
 }

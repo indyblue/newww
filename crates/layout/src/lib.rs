@@ -17,7 +17,7 @@ mod svgdom;
 mod table;
 mod widgets;
 
-pub use paint::{Hit, PaintOptions, Position, ScrollbarHit, TextRange};
+pub use paint::{Hit, Mark, PaintOptions, Position, ScrollbarHit, TextRange};
 pub use query::{SvgBox, Used};
 
 use nw_dom::values::{ContainerType, Overflow};

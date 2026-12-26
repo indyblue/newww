@@ -437,5 +437,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
 
     let css = ctx.new_object();
     methods(ctx, &css, &[("supports", 1, css_supports), ("escape", 1, css_escape)]);
+    crate::script::members(ctx, &css, "highlight", "", "highlights");
     ctx.def(&ctx.global(), "CSS", css, nw_js::HIDDEN);
 }

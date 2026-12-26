@@ -14,9 +14,9 @@ use crate::layout::{PageLayout, Resources};
 use crate::view::{Layout, NoLayout};
 use nw_dom::{Document, MediaContext, NodeId};
 use nw_gfx::{Canvas, Color, DisplayList, FontContext, IRect, Rect};
-use nw_layout::{PaintOptions, TextRange};
+use nw_layout::{Mark, PaintOptions, TextRange};
 use nw_js::{Context, JsResult, Value};
-use nw_node::event_loop::{self, enter};
+use nw_node::event_loop::{self, LoopHandle, enter};
 use nw_node::events::{EventInit, fire};
 use rustc_hash::FxHashMap;
 pub use nw_node::web_api::ConsoleLevel;
@@ -116,7 +116,7 @@ pub enum Event {
     Title(String),
     Console(ConsoleLevel, String),
     Navigate(Navigation),
-    Open { url: String, target: String, features: String },
+    Open { url: String, target: String, features: String, post: Option<Post> },
     /// A link with `download` was followed. `content` is there if the URL is a blob's.
     Download { url: String, filename: String, content: Option<(std::sync::Arc<[u8]>, String)> },
     Close,
@@ -146,6 +146,7 @@ pub struct Embedder {
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
     storage: Option<PathBuf>,
     frame_preload: Option<Preload>,
+    pub worker_preload: Option<WorkerPreload>,
     /// The page around, if this one is in a frame.
     pub outer: Option<Outer>,
     /// The document of the page.
@@ -181,6 +182,7 @@ impl Embedder {
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
             frame_preload: options.frame_preload.clone(),
+            worker_preload: options.worker_preload,
             outer: outer.map(|o| o.0),
             shown: RefCell::default(),
             reached: Cell::default(),
@@ -208,7 +210,7 @@ impl Embedder {
     pub fn navigate(&self, n: &Navigation) {
         self.emit(match n.target.as_str() {
             "" | "_self" | "_top" | "_parent" => Event::Navigate(n.clone()),
-            t => Event::Open { url: n.url.clone(), target: t.to_owned(), features: String::new() },
+            t => Event::Open { url: n.url.clone(), target: t.to_owned(), features: String::new(), post: n.post.clone() },
         });
     }
 }
@@ -217,6 +219,8 @@ impl Embedder {
 const MAX_RETIRED: usize = 8;
 
 type Preload = Rc<dyn Fn(&mut Context)>;
+/// Gets the loop of the page or worker that started the worker.
+pub type WorkerPreload = fn(&mut Context, LoopHandle);
 pub struct Options {
     pub shell: Rc<dyn Shell>,
     pub fonts: FontContext,
@@ -233,6 +237,8 @@ pub struct Options {
     pub preload: Option<Preload>,
     /// The same for the pages of frames.
     pub frame_preload: Option<Preload>,
+    /// The same for workers, on their thread.
+    pub worker_preload: Option<WorkerPreload>,
     /// Answers questions of debuggers about the page.
     pub inspect: bool,
 }
@@ -248,6 +254,7 @@ impl Default for Options {
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
             preload: None,
             frame_preload: None,
+            worker_preload: None,
             inspect: false,
         }
     }
@@ -283,7 +290,7 @@ struct Painted {
 #[derive(Clone, PartialEq)]
 struct Paint {
     selection: Option<TextRange>,
-    highlights: Vec<(TextRange, Option<Color>, Color)>,
+    highlights: Vec<(TextRange, Mark)>,
     caret: Option<(NodeId, u32)>,
     caret_visible: bool,
     background: Color,
@@ -367,6 +374,7 @@ impl Page {
             user_agent: s.hooks.user_agent(),
             preload: s.hooks.frame_preload.clone(),
             frame_preload: s.hooks.frame_preload.clone(),
+            worker_preload: s.hooks.worker_preload,
             inspect: false,
         };
         let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
@@ -700,7 +708,7 @@ impl Page {
         let caret = selection.filter(|(a, b)| a == b && doc.focused().is_some_and(|f| crate::editing::is_editable(&doc, f))).map(|p| p.0);
         let options = Paint {
             selection: selection.filter(|(a, b)| a != b).map(|(start, end)| TextRange { start, end }),
-            highlights: s.found_text(),
+            highlights: s.highlighted_text().into_iter().chain(s.found_text()).collect(),
             caret,
             caret_visible: self.focused && self.caret_phase().is_multiple_of(2),
             background: self.options.background,
