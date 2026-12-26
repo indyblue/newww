@@ -631,6 +631,9 @@ fn masks_apply_to_backdrop_filters() {
     let c = p.draw(&PaintOptions::default());
     let at = |x: u32, y: u32| c.data[(y * c.w + x) as usize] & 0xffffff;
     assert_eq!([at(10, 10), at(10, 90), at(110, 10)], [0, 0xffffff, 0xffffff]);
+    let p = Page::new("<body style='margin:0;background:#fff'><div style='height:50px;background:#000'></div><div style='position:absolute;top:50px;width:100px;height:50px;backdrop-filter:blur(8px)'></div>");
+    let c = p.draw(&PaintOptions::default());
+    assert_eq!(c.data[(51 * c.w + 50) as usize] & 0xffffff, 0xffffff, "only what is behind the element");
 }
 
 #[test]
@@ -662,4 +665,11 @@ fn pictures_limited_in_percent_do_not_hold_columns_open() {
         img.replace("<img", "<img id=b"),
     ));
     assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2, p.rect("d").2], [100.0, 100.0, 100.0, 300.0]);
+}
+
+#[test]
+fn wrapping_flex_boxes_with_max_width_shrink() {
+    let items = "<b style='width:50px'>x</b>".repeat(9);
+    let p = Page::new(&format!("<div style='display:flex;width:300px'><i style='flex:none;width:100px'></i><div id=a style='width:100%;max-width:350px;display:flex;flex-wrap:wrap'>{items}</div></div>"));
+    assert_eq!(p.rect("a").2, 200.0);
 }

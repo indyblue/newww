@@ -423,6 +423,7 @@ impl Layouter<'_> {
             self.limit_items(id);
         }
         let mut out = match self.t[id].kind {
+            Kind::Flex if i.known_dimensions.width.is_none() && i.available_space.width == AvailableSpace::MinContent => self.smallest_flex(id, i),
             Kind::Flex => taffy::compute_flexbox_layout(self, taffy::NodeId::from(id.ix()), i),
             Kind::Grid => taffy::compute_grid_layout(self, taffy::NodeId::from(id.ix()), i),
             _ => self.compute_block(id, i, bfc),
@@ -458,6 +459,21 @@ impl Layouter<'_> {
                 }
             }
             self.place_marker(id);
+        }
+        out
+    }
+
+    /// Taffy would let lines get as long as `max-width` allows even for the smallest size.
+    fn smallest_flex(&mut self, id: BoxId, i: LayoutInput) -> LayoutOutput {
+        let n = taffy::NodeId::from(id.ix());
+        let auto = taffy::style::LengthPercentageAuto::auto();
+        self.style(n);
+        let swap = |me: &mut Self, v| std::mem::replace(&mut me.t[id].taffy.get_mut().unwrap().max_size.width, v);
+        let limit = swap(self, auto);
+        let mut out = taffy::compute_flexbox_layout(self, n, i);
+        swap(self, limit);
+        if let (SizingMode::InherentSize, Some(max)) = (i.sizing_mode, taffy::MaybeResolve::maybe_resolve(limit, None, |_, _| 0.0)) {
+            out.size.width = out.size.width.min(max);
         }
         out
     }
