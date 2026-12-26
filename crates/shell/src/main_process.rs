@@ -3,14 +3,14 @@
 use crate::data::{Data, install_packing};
 use crate::ui::{Answer, Op, UiHandle};
 use nw_js::{Args, Context, Host, JsResult, Object, Value};
-use nw_node::clone::Message;
 use nw_node::event_loop::{EventLoop, LoopHandle, enter};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Sender, channel as channel_of_one};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What to run, found out by the command line.
 #[derive(Clone, Default)]
@@ -31,6 +31,7 @@ pub struct Bridge {
     replies: RefCell<HashMap<u64, Object>>,
     next: Cell<u64>,
     started: Cell<bool>,
+    lock: RefCell<Option<crate::instance::Lock>>,
 }
 impl Host for Bridge {}
 
@@ -38,20 +39,23 @@ impl Host for Bridge {}
 #[derive(Clone)]
 pub struct MainHandle(LoopHandle);
 
-/// Windows waiting for an answer to `sendSync`.
-static WAITING: Mutex<BTreeMap<u32, Sender<Message>>> = Mutex::new(BTreeMap::new());
+/// Calls of [`MainHandle::ask`] without an answer, by number.
+static WAITING: Mutex<BTreeMap<u32, Sender<Data>>> = Mutex::new(BTreeMap::new());
+static NEXT: AtomicU32 = AtomicU32::new(0);
 
-fn waiting() -> MutexGuard<'static, BTreeMap<u32, Sender<Message>>> {
+fn waiting() -> MutexGuard<'static, BTreeMap<u32, Sender<Data>>> {
     WAITING.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl MainHandle {
-    /// Sends a message of window `id` and blocks until a listener answers. The main process never
-    /// waits for the UI thread, so this cannot lock up.
-    pub fn ask(&self, id: u32, channel: String, m: Message) -> Option<Message> {
+    /// Sends an event of window `id`, with a number for the answer as its last argument, and blocks
+    /// until the answer comes. The main process never waits for the UI thread, so this cannot lock up.
+    pub fn ask(&self, id: u32, name: &'static str, mut args: Vec<Data>) -> Option<Data> {
         let (tx, rx) = channel_of_one();
-        waiting().insert(id, tx);
-        self.emit(id, "ipc-sync", vec![channel.into(), Data::Message(m), Data::Num(id as f64)]);
+        let call = NEXT.fetch_add(1, Ordering::Relaxed);
+        waiting().insert(call, tx);
+        args.push(Data::Num(call as f64));
+        self.emit(id, name, args);
         rx.recv().ok()
     }
     pub fn emit(&self, id: u32, name: &'static str, args: Vec<Data>) {
@@ -80,10 +84,12 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         replies: RefCell::default(),
         next: Cell::new(1),
         started: Cell::new(false),
+        lock: RefCell::default(),
     }));
     let main = include_str!("../js/main.js");
     nw_node::builtin::register_module(ctx, "newww", main);
     nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
+    nw_node::builtin::register_module(ctx, "newww/net", include_str!("../js/net.js"));
     nw_node::builtin::register_module(ctx, "newww/dialog", include_str!("../js/dialog.js"));
     nw_node::builtin::register_module(ctx, "newww/watch", include_str!("../js/watch.js"));
     nw_node::builtin::register_native(ctx, "ui", native);
@@ -139,11 +145,33 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 Ok(p.into())
             }),
             ("answerSync", 2, |ctx, _, args| {
-                let id = ctx.to_u32(args.at(0))?;
-                if let (Data::Message(m), Some(to)) = (Data::from_js(ctx, args.at(1))?, waiting().remove(&id)) {
-                    let _ = to.send(m);
+                let call = ctx.to_u32(args.at(0))?;
+                let answer = Data::from_js(ctx, args.at(1))?;
+                if let Some(to) = waiting().remove(&call) {
+                    let _ = to.send(answer);
                 }
                 Ok(Value::Undefined)
+            }),
+            // (folder, message for the run that has the lock)
+            ("lock", 2, |ctx, _, args| {
+                let (dir, message) = (ctx.to_string(args.at(0))?.to_string(), ctx.to_string(args.at(1))?.to_string());
+                let main = MainHandle(EventLoop::of(ctx).handle());
+                let b = bridge(ctx)?;
+                let mut lock = b.lock.borrow_mut();
+                if lock.is_none() {
+                    *lock = crate::instance::lock(dir.as_ref(), &message, main);
+                }
+                Ok(lock.is_some().into())
+            }),
+            ("unlock", 0, |ctx, _, _| {
+                bridge(ctx)?.lock.take();
+                Ok(Value::Undefined)
+            }),
+            // (file contents, [x, y, w, h] to cut out, [w, h] to scale to): pixel size and PNG data.
+            ("image", 3, |ctx, _, args| {
+                let bytes = Data::from_js(ctx, args.at(0))?;
+                let (cut, size) = (Data::from_js(ctx, args.at(1))?, Data::from_js(ctx, args.at(2))?);
+                image(bytes.bytes().unwrap_or_default(), &cut, &size).unwrap_or(Data::Null).into_js(ctx)
             }),
             // (program, arguments): becomes another run of the program, if that works.
             ("relaunch", 2, |ctx, _, args| {
@@ -175,6 +203,23 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
         ],
     );
     Ok(o)
+}
+
+fn image(bytes: &[u8], cut: &Data, size: &Data) -> Option<Data> {
+    let mut i = Arc::new(nw_gfx::image::decode(bytes).ok()?);
+    let int = |d: &Data, n: usize| d.at(n).num().unwrap_or_default().max(0.0).round() as u32;
+    if !cut.list().is_empty() {
+        let (x, y) = (int(cut, 0).min(i.w), int(cut, 1).min(i.h));
+        let (w, h) = (int(cut, 2).min(i.w - x), int(cut, 3).min(i.h - y));
+        let rows = i.data.chunks(i.w.max(1) as usize).skip(y as usize).take(h as usize);
+        let data = rows.flat_map(|r| &r[x as usize..(x + w) as usize]).copied().collect();
+        i = Arc::new(nw_gfx::Image::from_premul(w, h, data));
+    }
+    if !size.list().is_empty() {
+        i = i.resized(int(size, 0).max(1), int(size, 1).max(1));
+    }
+    let png = nw_gfx::image::encode_png(i.w, i.h, &i.data);
+    Some(crate::data::map([("width", (i.w as f64).into()), ("height", (i.h as f64).into()), ("png", Data::Bytes(png))]))
 }
 
 /// `(id, name, ...args)`

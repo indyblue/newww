@@ -31,6 +31,12 @@ pub trait Host {
     fn resizable(&self, _on: bool) {}
     fn on_top(&self, _on: bool) {}
     fn cursor(&self, _name: &str) {}
+    fn is_maximized(&self) -> bool {
+        false
+    }
+    /// The pointer takes the window along until released, or with a cursor name such as
+    /// `ne-resize` that edge.
+    fn drag(&self, _edge: &str) {}
     /// Where an input method should show its window.
     fn ime_area(&self, _r: nw_gfx::Rect) {}
     /// Shows the parts of the window that `draw` fills in, given `0RGB` pixels and the width.
@@ -90,6 +96,16 @@ pub struct Window {
     dark: bool,
     canvas: Canvas,
     bar: Option<Bar>,
+    bar_shown: bool,
+    /// The Alt key shows and hides the menu bar.
+    bar_auto_hide: bool,
+    /// Alt is down and no other key was pressed since.
+    alt_alone: bool,
+    /// Without a frame, the page moves the window and we resize it.
+    frame: bool,
+    resizable: bool,
+    /// Last press on a drag region, to find double clicks.
+    pressed: Option<Instant>,
     /// Entry under the pointer while no menu is open.
     bar_hover: Option<usize>,
     menu: Option<(Popup, Purpose)>,
@@ -109,12 +125,21 @@ impl Window {
         Look { scale: self.scale, dark: self.dark }
     }
     fn bar_height(&self) -> f32 {
-        if self.bar.is_some() { BAR_HEIGHT } else { 0.0 }
+        if self.bar.is_some() && self.bar_shown { BAR_HEIGHT } else { 0.0 }
     }
     fn emit(&self, name: &'static str, args: Vec<Data>) {
         self.main.emit(self.id, name, args);
     }
 
+    /// The window system reports a new size.
+    pub fn resized(&mut self, width: f64, height: f64) {
+        let maximized = self.host.is_maximized();
+        self.update_state(|s| {
+            // Some window managers report an empty size for minimized windows.
+            s.minimized = width == 0.0 || height == 0.0;
+            (s.width, s.height, s.maximized) = (width, height, maximized);
+        });
+    }
     /// The window system reports a new state.
     pub fn update_state(&mut self, f: impl FnOnce(&mut State)) {
         let old = self.state.clone();
@@ -212,6 +237,11 @@ impl Window {
                 self.bar = (!items.is_empty()).then(|| Bar::new(items));
                 self.fit();
             }
+            "menu-shown" => {
+                (self.bar_shown, self.bar_auto_hide) = (flag, a.at(1).bool() == Some(true));
+                self.close_menu();
+                self.fit();
+            }
             "popup" => {
                 let at = (a.at(1).num().unwrap_or(self.pointer.0 as f64), a.at(2).num().unwrap_or(self.pointer.1 as f64));
                 self.open_menu(Item::list(a.at(0)), at.0 as f32, at.1 as f32, 0.0, None, Purpose::Ask(answer));
@@ -247,7 +277,10 @@ impl Window {
             "min-size" => self.host.min_size(pair.0, pair.1),
             "max-size" => self.host.max_size(pair.0, pair.1),
             "center" => self.host.center(),
-            "resizable" => self.host.resizable(flag),
+            "resizable" => {
+                self.resizable = flag;
+                self.host.resizable(flag);
+            }
             "on-top" => self.host.on_top(flag),
             "title" => self.host.title(&text),
             "background" => self.page.set_background(color(&text)),
@@ -331,6 +364,9 @@ impl Window {
             };
             return self.menu_outcome(r);
         }
+        if !self.frame && self.frameless_mouse(kind, x, y, button) {
+            return;
+        }
         if y < self.bar_height() && kind != MouseKind::Leave {
             if self.bar_hover != bar_entry {
                 self.bar_hover = bar_entry;
@@ -350,6 +386,38 @@ impl Window {
         self.page.mouse(kind, px, py, button, self.modifiers);
         self.after_page();
     }
+    /// Moving and resizing by the window's own parts. Returns whether the page must not see the event.
+    fn frameless_mouse(&mut self, kind: MouseKind, x: f32, y: f32, button: MouseButton) -> bool {
+        const EDGE: f32 = 5.0;
+        let press = kind == MouseKind::Down && button == MouseButton::Left;
+        if self.resizable && !self.state.maximized && !self.state.fullscreen && kind != MouseKind::Leave {
+            let (w, h) = (self.state.width as f32, self.state.height as f32);
+            let ns = if y < EDGE { "n" } else if y >= h - EDGE { "s" } else { "" };
+            let we = if x < EDGE { "w" } else if x >= w - EDGE { "e" } else { "" };
+            if !ns.is_empty() || !we.is_empty() {
+                let edge = format!("{ns}{we}-resize");
+                if press {
+                    self.host.drag(&edge);
+                } else if kind == MouseKind::Move {
+                    self.page.mouse(MouseKind::Leave, 0.0, 0.0, button, self.modifiers);
+                    self.after_page();
+                    self.host.cursor(&edge);
+                }
+                return true;
+            }
+        }
+        if !press || !self.page.is_drag_region(x / self.zoom, (y - self.bar_height()) / self.zoom) {
+            return false;
+        }
+        let double = self.pressed.take().is_some_and(|t| t.elapsed() < Duration::from_millis(400));
+        if double && self.resizable {
+            self.op("maximize", Data::List(vec![(!self.state.maximized).into()]), None);
+        } else {
+            self.pressed = Some(Instant::now());
+            self.host.drag("");
+        }
+        true
+    }
     pub fn drag_files(&mut self, kind: DragKind, x: f32, y: f32, files: &[PathBuf]) {
         self.page.drag_files(kind, x / self.zoom, (y - self.bar_height()) / self.zoom, files);
         self.after_page();
@@ -366,6 +434,10 @@ impl Window {
         self.after_page();
     }
     pub fn key(&mut self, down: bool, k: Key) {
+        let alone = std::mem::replace(&mut self.alt_alone, down && k.key == "Alt");
+        if alone && !down && k.key == "Alt" && self.bar_auto_hide {
+            self.op("menu-shown", Data::List(vec![(!self.bar_shown).into(), true.into()]), None);
+        }
         if let Some((menu, purpose)) = &mut self.menu {
             if !down {
                 return;
@@ -571,7 +643,9 @@ impl Window {
         let w = self.canvas.w as usize;
         let split = self.bar_px() as usize * w;
         let look = self.look();
-        if let Some(bar) = &mut self.bar {
+        if split > 0
+            && let Some(bar) = &mut self.bar
+        {
             let on = match &self.menu {
                 Some((_, Purpose::Bar(i))) => Some(*i),
                 _ => self.bar_hover,
@@ -711,7 +785,7 @@ impl Windows {
             headless: self.headless,
             // Fonts of one page must not show up in another.
             fonts: self.fonts.separate(),
-            ask_main: Box::new(move |channel, m| main.ask(id, channel, m)),
+            ask_main: Box::new(move |name, args| main.ask(id, name, args)),
             wake: std::sync::Arc::new(move || handle.event(Event::Wake)),
         });
         let state = State {
@@ -724,7 +798,15 @@ impl Windows {
             fullscreen: o.get("fullscreen").bool() == Some(true),
             ..Default::default()
         };
+        let frame = o.get("frame").bool() != Some(false);
+        let auto_hide = o.get("autoHideMenuBar").bool() == Some(true);
         let mut w = Window {
+            bar_shown: frame && !auto_hide,
+            bar_auto_hide: frame && auto_hide,
+            alt_alone: false,
+            frame,
+            resizable: o.get("resizable").bool() != Some(false),
+            pressed: None,
             id,
             main: self.main.clone(),
             host,
