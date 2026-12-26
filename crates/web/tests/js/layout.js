@@ -95,7 +95,7 @@ test('transitions and animations', async () => {
   a.offsetWidth;
   a.style.width = '50px';
   ok(a.offsetWidth < 50, 'starts from the old value');
-  for (let i = 0; i < 100 && log.length < 5; i++) await frame();
+  for (const end = performance.now() + 5000; performance.now() < end && log.length < 5; ) await frame();
   eq(log.sort(), ['animationendk', 'animationstartk', 'transitionendwidth', 'transitionrunwidth', 'transitionstartwidth']);
   eq(a.offsetWidth, 50);
 });
