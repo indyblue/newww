@@ -113,6 +113,14 @@ pub const PARTS: &[&str] = &["origin", "protocol", "username", "password", "host
 
 
 impl Shared {
+    /// Whose cookies scripts see, for pages from the network.
+    pub fn cookie_url(&self) -> Option<Url> {
+        let url = self.location.url.borrow();
+        if !self.origin.starts_with("http") {
+            return None;
+        }
+        if url.scheme.starts_with("http") { Some(url.clone()) } else { Url::parse(&self.origin, None) }
+    }
     /// Base for relative URLs: `<base href>` or the document URL.
     pub fn base_url(&self) -> String {
         let url = self.location.url.borrow();
