@@ -119,7 +119,7 @@ impl Shared {
             (url("a", "href"), url("img", "src"))
         };
         let items = link.or(image).map(|u| vec![("text/uri-list".into(), u.clone()), ("text/plain".into(), u)]).unwrap_or_default();
-        let data = crate::editing::new_transfer(ctx, self, items, vec![]);
+        let data = crate::editing::new_transfer(ctx, self, items, vec![], &[]);
         self.drag.image.set(None);
         *self.drag.running.borrow_mut() = Some(Drag { source, data, over: None, effect: "none".into(), picture: None });
         if !self.send(ctx, source, "dragstart", fields) {

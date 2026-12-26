@@ -72,8 +72,13 @@ pub struct Navigation {
     pub url: String,
     /// Window name from `target`; empty for this window.
     pub target: String,
-    /// Body of a form submitted with POST.
-    pub post_body: Option<String>,
+    /// What a form sends with POST.
+    pub post: Option<Post>,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Post {
+    pub content_type: String,
+    pub body: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,6 +145,7 @@ pub struct Embedder {
     /// `sessionStorage` by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
     storage: Option<PathBuf>,
+    frame_preload: Option<Preload>,
     /// The page around, if this one is in a frame.
     pub outer: Option<Outer>,
     /// The document of the page.
@@ -174,6 +180,7 @@ impl Embedder {
             session: Session::default(),
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
+            frame_preload: options.frame_preload.clone(),
             outer: outer.map(|o| o.0),
             shown: RefCell::default(),
             reached: Cell::default(),
@@ -224,6 +231,8 @@ pub struct Options {
     pub user_agent: String,
     /// Runs in every new page after the globals exist and before its scripts.
     pub preload: Option<Preload>,
+    /// The same for the pages of frames.
+    pub frame_preload: Option<Preload>,
     /// Answers questions of debuggers about the page.
     pub inspect: bool,
 }
@@ -238,6 +247,7 @@ impl Default for Options {
             storage: None,
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
             preload: None,
+            frame_preload: None,
             inspect: false,
         }
     }
@@ -295,6 +305,15 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
         None => p.clone(),
     });
+    let databases = (!site.starts_with("opaque:")).then(|| {
+        let name = if origin == "null" { "file".to_owned() } else { origin.replace("://", "-").replace(':', "-") };
+        match &options.storage {
+            Some(p) => p.with_file_name("IndexedDB").join(name).to_string_lossy().into_owned(),
+            // Only for this page and its frames.
+            None => format!("{:p} {name}", Rc::as_ptr(&hooks.session_storage)),
+        }
+    });
+    ctx.set_data(Rc::new(crate::indexeddb::Place(databases)));
     let session_storage = hooks.session_storage.borrow_mut().entry(if site.starts_with("opaque:") { site.clone() } else { origin.clone() }).or_default().clone();
     let setup = Setup {
         hooks: hooks.clone(),
@@ -345,7 +364,8 @@ impl Page {
             media,
             storage: s.hooks.storage.clone(),
             user_agent: s.hooks.user_agent(),
-            preload: None,
+            preload: s.hooks.frame_preload.clone(),
+            frame_preload: s.hooks.frame_preload.clone(),
             inspect: false,
         };
         let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
@@ -418,7 +438,11 @@ impl Page {
 
     /// Replaces the page with the one at `url`. The old one stays until a remote one is there.
     pub fn load(&mut self, url: &str) {
-        self.load_entry(url, None);
+        self.load_entry(url, None, None);
+    }
+    /// Loads the answer to a form.
+    pub fn load_post(&mut self, url: &str, post: Post) {
+        self.load_entry(url, None, Some(post));
     }
     /// Moves in the session history, like the back and forward buttons of a browser.
     pub fn go(&mut self, delta: i64) {
@@ -446,7 +470,7 @@ impl Page {
         });
         free || self.hooks.shell.leave_anyway()
     }
-    fn load_entry(&mut self, url: &str, entry: Option<usize>) {
+    fn load_entry(&mut self, url: &str, entry: Option<usize>, post: Option<Post>) {
         if !self.may_leave() {
             return self.hooks.emit(Event::LoadFailed { url: url.to_owned(), reason: ABORTED.into() });
         }
@@ -458,7 +482,7 @@ impl Page {
             let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
-                move || Reply::remote(&u, &agent),
+                move || Reply::remote(&u, &agent, post),
                 move |_, r| {
                     let r = r.map(|(reply, head)| {
                         if request.is_some() {
@@ -555,6 +579,7 @@ impl Page {
         s.leave_entry(&mut self.ctx);
         s.local_storage.save(&mut self.ctx);
         drop((s.frames.take(), s.closing.take(), s.retired.take()));
+        crate::indexeddb::leave(&mut self.ctx);
         self.routing = Routing::default();
         s.dispose();
     }
@@ -585,7 +610,7 @@ impl Page {
         if let Some(i) = self.hooks.session.travel.take()
             && let Some(url) = self.hooks.session.url(i)
         {
-            self.load_entry(&url, Some(i));
+            self.load_entry(&url, Some(i), None);
             return Some(Instant::now());
         }
         if let Some(due) = self.s.resources.next_frame.get() {
@@ -693,6 +718,8 @@ impl Page {
             scrollbars: true,
             base: o.background,
             dark: self.media().dark,
+            only: None,
+            hidden: s.moving.borrow().clone(),
         };
         let mut list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
         if let Some((x, y)) = drag {

@@ -292,12 +292,14 @@ async function answer(kind, text, value) {
     app.exit(0);
   }
   if (kind === 'files') {
-    const { multiple, directory, accept } = JSON.parse(text);
+    const { multiple, directory, save, accept } = JSON.parse(text);
     const properties = [directory ? 'openDirectory' : 'openFile', multiple && 'multiSelections'].filter(Boolean);
     const extensions = accept.flatMap((a) => (a[0] === '.' ? a.slice(1) : TYPES[a] ?? TYPES[a.split('/')[0] + '/*'] ?? []));
     const filters = extensions.length ? [{ name: extensions.map((e) => '.' + e).join(' '), extensions }, { name: 'All files', extensions: ['*'] }] : [];
-    const { canceled, filePaths } = await fileDialog(undefined, { title: 'Open', properties, filters }, false);
-    process.stdout.write(filePaths.join('\0'));
+    // The page suggests a name, but not a folder.
+    const defaultPath = save ? path.join(os.homedir(), path.basename(value) || 'Untitled') : undefined;
+    const { canceled, filePaths, filePath } = await fileDialog(undefined, { title: save ? 'Save' : 'Open', properties, filters, defaultPath }, save);
+    process.stdout.write(save ? (filePath ?? '') : filePaths.join('\0'));
     app.exit(canceled ? 1 : 0);
   }
   if (kind !== 'prompt') {

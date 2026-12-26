@@ -294,6 +294,9 @@ longhands! {
     BackdropFilter "backdrop-filter" effects.backdrop_filter: crate::effects::Filter;
     MixBlendMode "mix-blend-mode" effects.mix_blend_mode: K<BlendMode>;
     Isolation "isolation" effects.isolation: K<crate::values::Isolation>;
+    ViewTransitionName "view-transition-name" effects.transition_name: Names;
+    ViewTransitionClass "view-transition-class" effects.transition_class: Names;
+    Clip "clip" effects.clip: Clip;
     ClipPath "clip-path" effects.clip_path: K<crate::values::ClipPath>;
     MaskImage "mask-image" effects.mask_images: List<K<Image>>;
     MaskPositionX "mask-position-x" effects.mask_position_x: List<PosX>;

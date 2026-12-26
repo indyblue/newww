@@ -57,6 +57,24 @@ impl Page {
 }
 
 #[test]
+fn around_a_block_in_an_inline_box() {
+    // The inline box is as wide as its line, also as a containing block.
+    let p = Page::new("<div style='margin-left:10px'><code id=a style='position:relative'><span id=b style='display:block;margin-left:30px'>x<i id=c style='position:absolute;left:0;width:20px'>1</i></span></code></div>");
+    assert_eq!(p.rect("a").0, 10.0);
+    assert_eq!(p.rect("a").2, 390.0);
+    assert_eq!(p.rect("b").0, 40.0);
+    assert_eq!(p.rect("c").0, 10.0);
+}
+
+#[test]
+fn fixed_tables_ignore_their_content() {
+    let p = Page::new("<div style='width:200px'><table id=t style='table-layout:fixed;width:100%;border-spacing:0;white-space:nowrap'><tr><td id=a style='width:40%;padding:0'>a<td id=b style='padding:0'>content that is far too long for this column<td style='width:50px;padding:0'>c</table></div>");
+    assert_eq!(p.rect("t").2, 200.0);
+    assert_eq!(p.rect("a").2, 80.0);
+    assert_eq!(p.rect("b").2, 70.0);
+}
+
+#[test]
 fn block_flow_and_margins() {
     let p = Page::new(
         "<div id=a style='height:10px;margin:20px 0'></div><div id=b style='margin:30px 0;padding:5px'><p id=c style='margin:7px;height:3px'></p></div>
@@ -198,6 +216,60 @@ fn scrolling_and_sticky() {
     p.doc.set_scroll(s, 0.0, 0.0);
     let at = p.engine.borrow().reveal(&p.doc, p.id("x"), Rect::new(0.0, 300.0, 10.0, 20.0), None);
     assert_eq!(at, [(s, 0.0, 220.0)]);
+}
+
+#[test]
+fn smallest_sizes() {
+    let p = Page::new(
+        "<div style='display:flex;white-space:pre'><span id=a>ab </span><span id=b style='white-space:pre-wrap'>ab  </span><span id=c style='white-space:normal'>ab </span></div>
+        <div style='display:grid;grid-template-columns:1fr 1fr;width:200px'><canvas id=d width=300 height=30 style='max-width:100%'></canvas><div id=e style='display:flex;flex-direction:column'><canvas width=300 height=30 style='width:100%'></canvas></div></div>",
+    );
+    let c = p.rect("c").2 / 2.0;
+    assert_eq!(["a", "b"].map(|i| (p.rect(i).2 / c).round()), [3.0, 4.0]);
+    assert_eq!(["d", "e"].map(|i| p.rect(i).2), [100.0, 100.0]);
+    let p = Page::new("<div style='display:flex;width:80px'><div id=a><input style='width:100%'></div><b style='flex:none;width:20px'></b></div>");
+    assert_eq!(p.rect("a").2, 60.0);
+}
+
+#[test]
+fn empty_markers() {
+    let p = Page::new("<style>li::marker{content:''}</style><ul style='margin:0'><li id=a>x");
+    assert_eq!(p.rect("a").3, 20.0);
+}
+
+#[test]
+fn items_with_content_keywords_as_limits() {
+    let p = Page::new(
+        "<style>.f{display:flex;width:100px} .f *{word-break:break-word} b{flex:none;width:90px}</style>
+        <div class=f><b></b><div id=a style='display:flex'><i id=b style='min-width:max-content;padding:0 3px'><span>hello world foo</span></i></div></div>
+        <div class=f><div id=c style='max-width:min-content;word-break:normal'>hello world</div></div><div style='width:max-content'><span id=d>hello</span></div>",
+    );
+    let letter = p.rect("d").2 / 5.0;
+    let chars = |id| ((p.rect(id).2 - 6.0) / letter).round();
+    assert_eq!([chars("a"), chars("b")], [15.0, 15.0]);
+    assert_eq!((p.rect("c").2 / letter).round(), 5.0);
+}
+
+#[test]
+fn clipped_and_isolated() {
+    let p = Page::new(
+        "<body style='margin:0;background:#fff'><div style='position:absolute;top:0;width:20px;height:20px;background:#000;clip:rect(5px,20px,20px,0)'></div>
+        <div style='position:absolute;top:0;left:20px;width:20px;height:20px;background:#000;clip:rect(1px 1px 1px 1px)'></div><div style='width:9px;height:9px;margin:30px 0;background:#000;clip:rect(0,0,0,0)'></div>
+        <div style='position:absolute;left:40px;top:0;width:20px;height:20px;isolation:isolate'><p style='margin:0;height:20px;background:#fff;mix-blend-mode:difference'></p></div>",
+    );
+    let at = |c: &nw_gfx::Canvas, x: u32, y: u32| c.data[(y * c.w + x) as usize] & 0xffffff;
+    let c = p.draw(&Default::default());
+    assert_eq!([at(&c, 10, 2), at(&c, 10, 10), at(&c, 30, 10), at(&c, 4, 34), at(&c, 50, 10)], [0xffffff, 0, 0xffffff, 0, 0xffffff]);
+}
+
+#[test]
+fn svg_filters_on_boxes() {
+    let p = Page::new(
+        "<body style='margin:0;background:#fff'><svg width=0 height=0 style='position:absolute'><filter id=f color-interpolation-filters=sRGB><feColorMatrix values='0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 1 0'/></filter></svg>
+        <div style='width:20px;height:20px;background:#f00;filter:url(#f)'></div><svg style='display:block' width=20 height=20><g filter='url(#f)'><rect width=20 height=20 /></g></svg>",
+    );
+    let c = p.draw(&Default::default());
+    assert_eq!([10, 30].map(|y| c.data[y * c.w as usize + 10] & 0xffffff), [0x00ff00; 2]);
 }
 
 #[test]
@@ -532,4 +604,11 @@ fn random_styles_do_not_panic() {
             p.update();
         }
     }
+}
+
+#[test]
+fn grid_items_with_auto_margins_fit_their_area() {
+    let text = "some words ".repeat(20);
+    let p = Page::new(&format!("<div style='display:grid;grid-template-columns:repeat(2,1fr)'><i>x</i><div id=a style='margin:0 auto;display:grid;grid-template-columns:repeat(2,1fr)'><p>{text}<p>{text}</div><i>x</i><div id=b style='margin:0 auto'>{text}</div><i>x</i><div id=c style='margin:0 auto;display:flex'><p>{text}<p>{text}</div></div>"));
+    assert_eq!([p.rect("a").2, p.rect("b").2, p.rect("c").2], [200.0; 3]);
 }

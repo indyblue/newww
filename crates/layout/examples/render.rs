@@ -43,8 +43,8 @@ impl Resources for Files {
         self.cache.borrow_mut().insert(url.into(), pic.clone());
         pic
     }
-    fn font(&self, url: &str) -> Option<Vec<u8>> {
-        self.read(url)
+    fn font(&self, url: &str) -> nw_layout::FontFile {
+        self.read(url).map_or(nw_layout::FontFile::Missing, nw_layout::FontFile::Ready)
     }
 }
 

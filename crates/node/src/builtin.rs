@@ -41,6 +41,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/abort",
     "internal/addons",
     "internal/blob",
+    "internal/compression",
     "internal/console",
     "internal/deep_equal",
     "internal/dom_exception",

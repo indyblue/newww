@@ -382,7 +382,7 @@ impl Shell for Desktop {
         self.closed.borrow_mut().push(id);
     }
     fn choose_files(&self, request: &FileRequest) -> Option<Vec<PathBuf>> {
-        assert_eq!(*request, FileRequest { accept: vec![".txt".into(), "image/*".into()], multiple: true, directory: false });
+        assert_eq!(*request, FileRequest { accept: vec![".txt".into(), "image/*".into()], multiple: true, directory: false, save: None });
         self.files.take()
     }
 }
@@ -435,6 +435,32 @@ const n = new Notification('Hi', { body: 'there', tag: 't', data: 5 }); for (con
 
 /// Files, events for the shell, navigation, storage and input methods.
 /// Serves files over HTTP on this machine, each a little late.
+/// A font whose only character, `a`, is as wide as two of its size.
+fn tiny_font() -> Vec<u8> {
+    let be = |v: &[i32]| v.iter().flat_map(|v| (*v as i16).to_be_bytes()).collect::<Vec<u8>>();
+    let tables: [(&[u8; 4], Vec<u8>); 7] = [
+        (b"cmap", be(&[0, 1, 3, 1, 0, 12, 4, 32, 0, 4, 4, 1, 0, 97, -1, 0, 97, -1, -96, 1, 0, 0])),
+        (b"glyf", be(&[1, 0, 0, 1000, 1000, 2, 0, 0x0101, 0x0100, 0, 1000, 0, 0, 0, 1000])),
+        (b"head", be(&[1, 0, 1, 0, 0, 0, 0x5F0F, 0x3CF5, 0, 1000, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1000, 1000, 0, 8, 2, 0, 0])),
+        (b"hhea", be(&[1, 0, 800, -200, 0, 2000, 0, 0, 1000, 1, 0, 0, 0, 0, 0, 0, 0, 2])),
+        (b"hmtx", be(&[500, 0, 2000, 0])),
+        (b"loca", be(&[0, 0, 15])),
+        (b"maxp", be(&[1, 0, 2, 3, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])),
+    ];
+    let mut head = be(&[1, 0, tables.len() as i32, 64, 2, 48]);
+    let mut body = Vec::new();
+    for (tag, t) in &tables {
+        head.extend_from_slice(*tag);
+        for v in [0, 12 + 16 * tables.len() + body.len(), t.len()] {
+            head.extend((v as u32).to_be_bytes());
+        }
+        body.extend(t);
+        body.resize(body.len().next_multiple_of(4), 0);
+    }
+    head.extend(body);
+    head
+}
+
 fn serve(files: &'static [(&'static str, &'static str)]) -> String {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -460,6 +486,12 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
                     r.read_exact(&mut body).unwrap();
                     std::thread::sleep(Duration::from_millis(if lines[0].contains(".svg") { 1200 } else { 30 }));
                     let path = lines[0].split(' ').nth(1).unwrap().to_owned();
+                    if path.ends_with(".ttf") {
+                        let font = tiny_font();
+                        r.get_mut().write_all(format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", font.len()).as_bytes()).unwrap();
+                        r.get_mut().write_all(&font).unwrap();
+                        continue;
+                    }
                     let (status, text) = match files.iter().find(|f| f.0 == path) {
                         _ if path == "/echo" => ("200 OK", format!("{} {}", lines[0], String::from_utf8_lossy(&body))),
                         Some(f) => ("200 OK", f.1.to_owned()),
@@ -474,12 +506,59 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
     base
 }
 
+/// Turns until a script says yes.
+fn wait_for(page: &mut Page, what: &str) {
+    let start = Instant::now();
+    while string(page, what) != "true" {
+        assert!(start.elapsed() < Duration::from_secs(20), "{what}: {}", string(page, "log.join()"));
+        page.turn();
+        if page.wants_frame() {
+            page.run_frame();
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn web_fonts() {
+    let base = serve(&[(
+        "/",
+        r#"<!DOCTYPE html><style>
+@font-face { font-family: Used; src: url(old.eot) format("embedded-opentype"), url(used.ttf) format("truetype"), url(second.ttf); }
+@font-face { font-family: Unused; src: url(unused.ttf); }
+@font-face { font-family: Parts; src: url(no.ttf); unicode-range: U+400-4FF; }
+@font-face { font-family: Parts; src: url(yes.ttf); unicode-range: U+0-FF; }
+@font-face { font-family: Broken; src: url(broken); }
+span { font: 50px Used, monospace } </style><span id=a>aa</span><span id=b style="font-family: Parts, monospace">a</span>
+<script>window.log = []; window.first = [...document.fonts].length; const width = id => document.getElementById(id).getBoundingClientRect().width;
+document.fonts.addEventListener('loadingdone', e => log.push('done ' + e.fontfaces.length));
+document.fonts.ready.then(f => log.push('ready ' + width('a') + ' ' + width('b') + ' ' + (f === document.fonts)));</script>"#,
+    )]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    wait_for(&mut page, "globalThis.log && log.some(l => l.startsWith('ready'))");
+    assert_eq!(string(&mut page, "first + ':' + log.join()"), "5:done 2,ready 200 100 true");
+    assert_eq!(
+        string(&mut page, "[...document.fonts].map(f => f.family + ' ' + f.status + ' ' + f.unicodeRange).join()"),
+        "Used loaded U+0-10FFFF,Unused unloaded U+0-10FFFF,Parts unloaded U+400-4FF,Parts loaded U+0-FF,Broken unloaded U+0-10FFFF"
+    );
+    string(&mut page, "log.length = 0; document.fonts.load('12px Unused').then(l => log.push(l.length, l[0].status)); document.fonts.load('12px Broken').catch(e => log.push(e.name)); 0");
+    wait_for(&mut page, "log.length > 2 && log.includes('NetworkError')");
+    assert_eq!(string(&mut page, "[document.fonts.check('12px Unused'), document.fonts.check('12px Broken'), document.fonts.check('12px Other')].join()"), "true,false,true");
+    string(&mut page, "log.length = 0; const f = new FontFace('Mine', 'url(mine.ttf)', { weight: 'bold' }); log.push(f.status, f.weight); document.fonts.add(f); f.load().then(f => { b.style.fontFamily = 'Mine'; log.push(f.status, width('b')); document.fonts.delete(f); log.push(width('b') !== 100, document.fonts.has(f)) }); 0");
+    wait_for(&mut page, "log.length > 5");
+    assert_eq!(string(&mut page, "log.join()"), "unloaded,bold,loaded,100,true,false");
+    string(&mut page, "log.length = 0; fetch('x.ttf').then(r => r.arrayBuffer()).then(b => { const f = new FontFace('Bytes', b); log.push(f.status, new FontFace('Bad', new ArrayBuffer(8)).status) }); 0");
+    wait_for(&mut page, "log.length > 1");
+    assert_eq!(string(&mut page, "log.join()"), "loaded,error");
+}
+
 #[test]
 fn network() {
     let base = serve(&[
         ("/", r#"<!DOCTYPE html><title>net</title><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>window.log = [getComputedStyle(document.documentElement).color]</script>
 <script src=one.js></script><script>log.push('inline'); Promise.resolve().then(() => log.push(document.currentScript.localName))</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
-<script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
+<script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg#a><img src=pic.svg#b><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
         ("/a.css", "@import 'b.css';"),
         ("/b.css", ":root { color: rgb(1, 2, 3) }"),
         ("/one.js", "log.push('one ' + document.readyState)"),
@@ -898,6 +977,17 @@ fn frames() {
     let [blue, lime, red, white] = show(&mut page);
     assert_eq!([lime, white], [0x00ff00, 0xffffff]);
     assert!(blue != red && blue != lime && red != lime && blue != white, "{blue:x} {red:x}");
+    // `scrolling=no` keeps the user from scrolling, but not scripts.
+    for (attribute, moved) in [("no", 0.0), ("", 30.0)] {
+        page.eval(&format!("b.scrolling = '{attribute}'; b.contentDocument.body.style.height = '300px'; b.contentWindow.scrollTo(0, 0)")).ok().unwrap();
+        show(&mut page);
+        page.wheel(50.0, 200.0, 0.0, 30.0, Modifiers::default());
+        std::thread::sleep(Duration::from_millis(300));
+        show(&mut page);
+        assert_eq!(page.eval("b.contentWindow.scrollY").ok().and_then(|v| v.as_f64()), Some(moved), "{attribute}");
+    }
+    page.eval("b.contentWindow.scrollTo(0, 0); b.contentDocument.body.style.height = '100px'").ok().unwrap();
+    show(&mut page);
     // Only what changed is painted again.
     page.eval("b.contentDocument.body.style.background = 'white'").ok().unwrap();
     assert_eq!(show(&mut page)[1], 0xffffff);
@@ -932,6 +1022,97 @@ fn frames() {
     assert_eq!(page.title(), "next");
 }
 
+#[test]
+fn forms_are_sent() {
+    let base = serve(&[("/", "<form id=f method=post action=/echo enctype=multipart/form-data><input name=a value='é \"1\"'><input type=file name=file></form><iframe name=in></iframe>")]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/"));
+    wait_for(&mut page, "document.readyState === 'complete' && !!window.f");
+    // Into a frame, with a file.
+    assert_eq!(string(&mut page, "(() => { try { const t = new DataTransfer(); t.items.add(new File(['content'], 'x.txt', { type: 'text/x' })); f.file.files = t.files; f.target = 'in'; f.submit(); return 1 } catch (e) { return e.stack } })()"), "1");
+    wait_for(&mut page, "!!frames[0].document.body?.textContent.includes('POST /echo')");
+    let text = string(&mut page, "frames[0].document.body.textContent");
+    for part in ["name=\"a\"\r\n\r\né \"1\"\r\n", "name=\"file\"; filename=\"x.txt\"\r\nContent-Type: text/x\r\n\r\ncontent\r\n"] {
+        assert!(text.replace("\r\n", "\n").contains(&part.replace("\r\n", "\n")), "{text}");
+    }
+    // The page itself is up to the embedder.
+    page.take_events();
+    page.eval("f.target = ''; f.enctype = ''; f.submit()").ok().unwrap();
+    let events = page.take_events();
+    let sent = events.iter().find_map(|e| if let Event::Navigate(n) = e { Some(n.clone()) } else { None }).unwrap_or_else(|| panic!("{events:?}"));
+    let post = sent.post.unwrap();
+    assert_eq!((post.content_type.as_str(), std::str::from_utf8(&post.body).unwrap()), ("application/x-www-form-urlencoded", "a=%C3%A9+%221%22"));
+    page.load_post(&sent.url, post);
+    wait_for(&mut page, "document.body.textContent.includes('a=%C3%A9')");
+}
+
+/// Chooses in a folder, and lets pages write.
+struct Picker(PathBuf);
+impl Shell for Picker {
+    fn choose_files(&self, r: &FileRequest) -> Option<Vec<PathBuf>> {
+        match &r.save {
+            Some(name) if name.is_empty() => None,
+            Some(name) => Some(vec![self.0.join(name)]),
+            None if r.directory => Some(vec![self.0.join("folder")]),
+            None => Some(vec![self.0.join("read.txt")]),
+        }
+    }
+    fn confirm(&self, text: &str) -> bool {
+        text == "Let http://localhost save changes to “folder”?"
+    }
+}
+#[test]
+fn files_and_folders() {
+    let dir = std::env::temp_dir().join(format!("nw-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("folder/inner")).unwrap();
+    std::fs::write(dir.join("read.txt"), "read me").unwrap();
+    std::fs::write(dir.join("folder/b.json"), "{}").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&dir, dir.join("folder/link")).unwrap();
+    let shell = Rc::new(Picker(dir.clone()));
+    let mut page = Page::new(Options { shell, storage: Some(dir.join("s/localStorage.json")), ..Default::default() });
+    page.load_html(&format!("<script>{}</script>", include_str!("pages/files.js")), "http://localhost/x");
+    wait_for(&mut page, "document.title !== ''");
+    assert_eq!(string(&mut page, "document.title"), "done");
+    assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "HEllo there");
+    assert_eq!(std::fs::read_to_string(dir.join("folder/inner/c")).unwrap(), "c");
+    assert_eq!(std::fs::read(dir.join("s/FileSystem/http-localhost/data")).unwrap(), [1, 2, 9]);
+    assert!(std::fs::read_dir(&dir).unwrap().flatten().all(|f| !f.file_name().to_string_lossy().ends_with(".swap")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn databases_are_kept() {
+    let dir = std::env::temp_dir().join(format!("nw-idb-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |script: &str| {
+        let mut page = Page::new(Options { storage: Some(dir.join("localStorage.json")), ..Default::default() });
+        page.load_html(&format!("<script>const say = t => document.title = t;{script}</script>"), "http://localhost/x");
+        wait_for(&mut page, "document.title !== ''");
+        string(&mut page, "document.title")
+    };
+    let made = "const r = indexedDB.open('a/b', 3);
+        r.onupgradeneeded = () => { const s = r.result.createObjectStore('s', { keyPath: ['x', 'y'] }); s.createIndex('z', 'z'); s.put({ x: 1, y: 2, z: 'é中' }); };
+        r.onsuccess = () => {
+            const tx = r.result.transaction('s', 'readwrite'), s = tx.objectStore('s');
+            s.put({ x: 1, y: 3, z: 'q' }); s.put({ x: 1, y: 4, z: 'q' }); s.delete([1, 3]);
+            tx.oncomplete = () => say('saved');
+        };";
+    assert_eq!(run(made), "saved");
+    let file = dir.join("IndexedDB/http-localhost/a%2Fb.db");
+    let whole = std::fs::read(&file).unwrap();
+    let read = "indexedDB.databases().then(l => {
+        const r = indexedDB.open(l[0].name);
+        r.onsuccess = () => r.result.transaction('s').objectStore('s').index('z').getAll().onsuccess = e => say(l[0].version + JSON.stringify(e.target.result));
+    });";
+    assert_eq!(run(read), r#"3[{"x":1,"y":4,"z":"q"},{"x":1,"y":2,"z":"é中"}]"#);
+    // Half a transaction at the end did not happen.
+    std::fs::write(&file, &whole[..whole.len() - 3]).unwrap();
+    assert_eq!(run(read), r#"3[{"x":1,"y":2,"z":"é中"}]"#);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Nothing of a page stays once another one is loaded.
 #[test]
 fn pages_go_away() {
@@ -964,5 +1145,58 @@ fn pages_go_away() {
     if count(&pages) != before {
         let left = pages.iter().map(|p| (p.0, -count(&[*p]) + count(&[*p])));
         panic!("objects left: {:?}", left.collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn view_transitions() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 200.0, height: 100.0, ..Default::default() }, ..Default::default() });
+    page.load_html(
+        "<!DOCTYPE html><style>body{margin:0;background:red} #a{position:absolute;left:0;top:0;width:40px;height:40px;background:lime;view-transition-name:box;view-transition-class:c d}
+        #a.moved{left:100px} ::view-transition-group(*){animation-duration:100s;animation-delay:-50s;animation-play-state:paused;animation-timing-function:linear} ::view-transition-group(box){--mine:1} ::view-transition-old(*.d):only-child{--mine:2}</style>
+        <div id=a></div><script>go = () => { t = document.startViewTransition(() => { a.classList.add('moved'); document.body.style.background = 'blue' }); t.ready.then(() => log = 'ready', e => log = e.name); t.finished.then(() => log += ' finished'); return 0 }; log = ''</script>",
+        "file:///t.html",
+    );
+    let mut canvas = nw_gfx::Canvas::new(200, 100);
+    let mut show = |page: &mut Page| {
+        for _ in 0..4 {
+            page.turn();
+            if page.wants_frame() {
+                page.run_frame();
+            }
+            page.frame(&mut canvas, false);
+        }
+        [(20, 20), (70, 20), (120, 20), (150, 80)].map(|(x, y)| canvas.data[y * 200 + x] & 0xffffff)
+    };
+    let (red, lime, blue) = (0x0000ff, 0x00ff00, 0xff0000);
+    assert_eq!(show(&mut page), [lime, red, red, red]);
+    page.eval("go()").ok().unwrap();
+    let start = Instant::now();
+    while string(&mut page, "log") != "ready" {
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?} {}", settle(&mut page), string(&mut page, "log + document.visibilityState + document.querySelectorAll('nw-transition *').length"));
+        show(&mut page);
+    }
+    // Half of the way
+    page.eval("q = s => document.querySelector(s)").ok().unwrap();
+    let now = show(&mut page);
+    let mixed = |c: u32| (c & 0xff, c >> 8 & 0xff, c >> 16);
+    assert_eq!((now[0], now[2]), (now[3], now[3]), "{now:x?}");
+    assert_eq!(now[1], lime, "{now:x?}");
+    let (r, g, b) = mixed(now[3]);
+    assert!(r.abs_diff(128) < 3 && b.abs_diff(128) < 3 && g == 0, "{now:x?}");
+    let mine = "getComputedStyle(q('[nw-part=group][name=box]')).getPropertyValue('--mine') + getComputedStyle(q('[nw-part=old][name=box]')).getPropertyValue('--mine')";
+    // Inherited from the group, as there are two pictures
+    assert_eq!(string(&mut page, mine), "11");
+    // Scripts can animate the parts.
+    page.eval("document.documentElement.animate({ opacity: [0, 0] }, { duration: 1e6, pseudoElement: '::view-transition-group(box)' })").ok().unwrap();
+    assert_eq!(show(&mut page)[1], now[3]);
+    page.eval("t.skipTransition()").ok().unwrap();
+    assert_eq!(show(&mut page), [blue, blue, lime, blue]);
+    assert_eq!(string(&mut page, "log + ' ' + document.querySelectorAll('nw-transition').length"), "ready finished 0");
+    // One that runs to its end
+    page.eval("log = ''; document.head.append(Object.assign(document.createElement('style'), { textContent: '::view-transition-group(*){animation:.05s -nw-transition-move}' })); go()").ok().unwrap();
+    while string(&mut page, "log") != "ready finished" {
+        assert!(start.elapsed() < Duration::from_secs(20), "{}", string(&mut page, "log"));
+        show(&mut page);
     }
 }

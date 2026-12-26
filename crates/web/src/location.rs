@@ -113,6 +113,14 @@ pub const PARTS: &[&str] = &["origin", "protocol", "username", "password", "host
 
 
 impl Shared {
+    /// Whose cookies scripts see, for pages from the network.
+    pub fn cookie_url(&self) -> Option<Url> {
+        let url = self.location.url.borrow();
+        if !self.origin.starts_with("http") {
+            return None;
+        }
+        if url.scheme.starts_with("http") { Some(url.clone()) } else { Url::parse(&self.origin, None) }
+    }
     /// Base for relative URLs: `<base href>` or the document URL.
     pub fn base_url(&self) -> String {
         let url = self.location.url.borrow();
@@ -137,12 +145,8 @@ impl Shared {
         let Some(new) = Url::parse(&absolute, None) else {
             return Err(exception(ctx, "SyntaxError", &format!("'{url}' is not a valid URL.")));
         };
-        if new.scheme == "javascript" && !self.runs_scripts() {
-            return Ok(());
-        }
         if new.scheme == "javascript" {
-            let code = crate::url::percent_decode(&absolute["javascript:".len()..]);
-            nw_node::event_loop::enter(ctx, |ctx| ctx.eval(&code, "javascript:").map(drop));
+            self.run_url(ctx, &absolute);
             return Ok(());
         }
         let old = self.location.url.borrow().clone();
@@ -156,10 +160,22 @@ impl Shared {
             return Ok(());
         }
         self.hooks.session.replacing.replace(replace.then(|| absolute.clone()));
-        self.navigate(&crate::Navigation { url: absolute, target: String::new(), post_body: None });
+        self.navigate(&crate::Navigation { url: absolute, target: String::new(), post: None });
         Ok(())
     }
 
+    /// Runs a `javascript:` URL. In a frame, text that it results in becomes the document. Returns
+    /// whether it did.
+    pub fn run_url(self: &Rc<Self>, ctx: &mut Context, url: &str) -> bool {
+        let code = crate::url::percent_decode(url.strip_prefix("javascript:").unwrap_or_default());
+        self.runs_scripts() && nw_node::event_loop::enter(ctx, |ctx| {
+            let result = ctx.eval(&code, "javascript:")?;
+            let Some(html) = result.as_str().filter(|_| self.hooks.outer.is_some()) else { return Ok(false) };
+            crate::frame::write(self, &html.to_string());
+            crate::frame::close(ctx, self);
+            Ok(true)
+        })
+    }
     /// Stores what belongs to the current entry before another one becomes current.
     pub fn leave_entry(&self, ctx: &mut Context) {
         let state = self.location.state.take();
@@ -239,7 +255,7 @@ impl Shared {
     /// `history.go(delta)`: takes effect in a later task.
     pub fn history_go(self: &Rc<Self>, ctx: &mut Context, delta: i64) {
         if delta == 0 {
-            self.hooks.navigate(&crate::Navigation { url: self.location.href(), target: String::new(), post_body: None });
+            self.hooks.navigate(&crate::Navigation { url: self.location.href(), target: String::new(), post: None });
             return;
         }
         let s = self.clone();

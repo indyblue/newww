@@ -413,8 +413,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("embeds", |ctx, this, _| live(ctx, this, |d, n| is("embed")(d, n))),
             ("links", |ctx, this, _| live(ctx, this, |d, n| (is("a")(d, n) || is("area")(d, n)) && d.attr(n, "href").is_some())),
             ("fonts", |ctx, this, _| {
-                let h = this_document(ctx, this)?;
-                Ok(h.s.view.fonts.borrow().clone().map_or(Value::Null, Value::Object))
+                this_document(ctx, this)?;
+                let part = crate::script::part(ctx, "fonts")?;
+                ctx.get(&part, "fonts")
             }),
         ],
     );
@@ -426,11 +427,21 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("body", |ctx, this, _| part(ctx, this, &["body", "frameset"]), set_body),
             (
                 "cookie",
-                |ctx, this, _| Ok(js_str(&this_document(ctx, this)?.s.cookies.borrow().join("; "))),
+                |ctx, this, _| {
+                    let h = this_document(ctx, this)?;
+                    Ok(js_str(&match h.s.cookie_url() {
+                        Some(url) => nw_node::cookies::for_script(&url),
+                        None => h.s.cookies.borrow().join("; "),
+                    }))
+                },
                 |ctx, this, args| {
-                    // Name and value only, for the life of the page.
                     let v = string(ctx, args.at(0))?;
                     let h = this_document(ctx, this)?;
+                    if let Some(url) = h.s.cookie_url() {
+                        nw_node::cookies::set_by_script(&url, &v);
+                        return Ok(U);
+                    }
+                    // Elsewhere name and value only, for the life of the page.
                     let pair = v.split(';').next().unwrap_or("").trim().to_owned();
                     let name = pair.split('=').next().unwrap_or("").to_owned();
                     let gone = v.to_ascii_lowercase().contains("max-age=0") || v.contains("1970");

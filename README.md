@@ -73,7 +73,9 @@ Main process and windows run on separate threads and talk through structured clo
 - Linux is the only system tried so far.
 - No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.
-- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` and the session's request rules do not apply to them. Find in page and the debugger do not look inside.
+- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. Find in page and the debugger do not look inside.
+- IndexedDB keeps a database in memory as a whole while it is open. File System Access handles stored in it do not survive a restart. `OffscreenCanvas` draws in 2D only.
+- View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
 - `Intl` formats like `en-US`.
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
 - Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage and no `mock.module`, and contexts of `node:vm` (about 0.25 MB each) are freed only at the end. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.

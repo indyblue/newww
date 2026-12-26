@@ -149,7 +149,7 @@ impl RuleSet {
                 }
             }
         }
-        self.scopes.get(DOCUMENT)?.keyframes.get(name)
+        [DOCUMENT, UA].iter().find_map(|&s| self.scopes.get(s)?.keyframes.get(name))
     }
 
     pub fn media_flipped(&self, context: &MediaContext) -> bool {

@@ -34,6 +34,8 @@ pub struct Extra {
     pub files: Option<Object>,
     /// 2D context of a canvas.
     pub context: Option<Object>,
+    /// Set with `popoverTargetElement` and `commandForElement`.
+    pub refers: [Option<Object>; 2],
     /// Custom element state: set once the constructor ran.
     pub custom: Option<Rc<crate::custom::Definition>>,
     pub validity_message: String,
@@ -49,6 +51,7 @@ impl Extra {
     fn objects(&self) -> impl Iterator<Item = &Object> {
         [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.options, &self.sheet, &self.files, &self.context]
             .into_iter()
+            .chain(&self.refers)
             .flatten()
     }
 }
@@ -112,6 +115,8 @@ pub struct Shared {
     pub styles: RefCell<StyleEngine>,
     /// `slotchange` events are on their way.
     pub slots_queued: Cell<bool>,
+    /// What a view transition shows instead of the page itself.
+    pub moving: RefCell<Vec<NodeId>>,
     pub hooks: Rc<Embedder>,
     pub resources: Rc<crate::layout::Resources>,
     pub location: crate::location::Location,
@@ -173,6 +178,7 @@ impl Shared {
             custom: Default::default(),
             styles: RefCell::new(StyleEngine::new()),
             slots_queued: Cell::default(),
+            moving: RefCell::default(),
             hooks: setup.hooks,
             resources: setup.resources,
             location: crate::location::Location::new(setup.url),

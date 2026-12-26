@@ -151,6 +151,7 @@ test('scripts and modules', async () => {
   eq((await import('lib')).value, 'module value');
   await add({ src: 'js/shared/classic.js' });
   eq(window.classic, true);
+  eq(await add({ src: '' }).catch(e => e.message), 'failed');
 });
 test('images', async () => {
   const load = src => new Promise(r => { const i = new Image(); i.onload = () => r([i.naturalWidth, i.naturalHeight]); i.src = src; });
