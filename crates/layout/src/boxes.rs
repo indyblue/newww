@@ -1,5 +1,6 @@
-//! The box tree: an arena rebuilt from the DOM on every layout. Expensive results (sizes,
-//! shaped text, lines) are carried over from the previous tree wherever a subtree is unchanged.
+//! The box tree: an arena that lives as long as the page. Every layout rebuilds the boxes on the
+//! way to whatever the DOM marked dirty and takes the other subtrees over as they are. Expensive
+//! results (sizes, shaped text, lines) also move from old to new boxes that turn out the same.
 
 use crate::controls::Control;
 use crate::counters::Counters;
@@ -7,7 +8,7 @@ use crate::inline::{InlineContent, Lines};
 use crate::table::TableInfo;
 use nw_dom::style::{ComputedStyle, FlexGridStyle};
 use nw_dom::values::*;
-use nw_dom::{Document, ElementState, NodeId, NodeKind, PseudoElement, StyleEngine};
+use nw_dom::{Document, Element, ElementState, NodeFlags, NodeId, NodeKind, PseudoElement, StyleEngine};
 use nw_gfx::Rect;
 use rustc_hash::FxHashMap;
 use std::cell::OnceCell;
@@ -153,6 +154,44 @@ pub(crate) struct Data {
     pub cache: crate::cache::Cache,
 }
 
+const NEW: u32 = u32::MAX;
+
+bitflags::bitflags! {
+    /// Reasons why boxes can be out of date though their nodes did not change.
+    #[derive(Clone, Copy, Default, PartialEq, Debug)]
+    struct Marks: u8 {
+        /// Shows counters or quotes.
+        const READS = 1;
+        /// Changes them.
+        const WRITES = 2;
+        /// Depends on a picture that may still arrive or change its size.
+        const VOLATILE = 4;
+    }
+}
+
+bitflags::bitflags! {
+    /// Answers about the style of a box that every pass over the tree asks for.
+    #[derive(Clone, Copy, Default, PartialEq, Debug)]
+    pub(crate) struct Is: u16 {
+        /// The others are valid.
+        const KNOWN = 1;
+        const ABSPOS = 2;
+        const FLOATS = 4;
+        const FIXED = 8;
+        const POSITIONED = 16;
+        const HOLDS_FIXED = 32;
+        const CLIPS_X = 64;
+        const CLIPS_Y = 128;
+        const SCROLLS = 256;
+        const STACKING = 512;
+        const STICKY = 1024;
+        const TRANSFORMED = 2048;
+        const CLIP_PATH = 4096;
+        /// `background-clip: text`
+        const TEXT_BG = 8192;
+    }
+}
+
 /// Intrinsic dimensions of an image or similar, in CSS px.
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub(crate) struct Natural {
@@ -185,8 +224,11 @@ pub(crate) struct LBox {
     pub legend: Option<BoxId>,
     /// A float somewhere below, in the same block formatting context.
     pub has_floats: bool,
-    /// Set when the previous layout's results still apply to the whole subtree.
-    pub clean: bool,
+    is: Is,
+    /// What decides whether the subtree can be reused.
+    marks: Marks,
+    /// The last build this box was part of. 0 for free slots, `NEW` before it is linked.
+    build: u32,
     /// Colspan and rowspan of cells; span of columns.
     pub span: (u16, u16),
     /// Intrinsic size of replaced boxes.
@@ -202,14 +244,95 @@ pub(crate) struct LBox {
 }
 
 impl LBox {
+    fn new(node: NodeId, part: Part, kind: Kind, style: Rc<ComputedStyle>) -> LBox {
+        LBox {
+            node,
+            part,
+            kind,
+            style,
+            parent: BoxId::ROOT,
+            container: BoxId::ROOT,
+            children: Vec::new(),
+            marker: None,
+            ifc: false,
+            inline_level: false,
+            item: false,
+            center: false,
+            top_layer: false,
+            legend: None,
+            has_floats: false,
+            is: Is::empty(),
+            marks: Marks::empty(),
+            build: NEW,
+            span: (1, 1),
+            natural: Natural::default(),
+            cell_border: None,
+            inline_boxes: Vec::new(),
+            inline_abs: false,
+            d: Data::default(),
+            taffy: OnceCell::new(),
+        }
+    }
+    /// Look at the style. While the box is being built this happens on every question.
+    fn find_out(&self) -> Is {
+        let (l, e) = (&self.style.layout, &self.style.effects);
+        if self.is_text() {
+            let mut is = Is::KNOWN;
+            is.set(Is::ABSPOS, self.part == Part::Backdrop);
+            is.set(Is::FIXED | Is::POSITIONED, self.top_layer);
+            return is;
+        }
+        let backdrop = self.part == Part::Backdrop;
+        let mut is = Is::KNOWN;
+        let abspos = backdrop || matches!(l.position, PositionKind::Absolute | PositionKind::Fixed);
+        is.set(Is::ABSPOS, abspos);
+        is.set(Is::FLOATS, l.float != Float::None && !abspos);
+        is.set(Is::FIXED, self.top_layer || backdrop || l.position == PositionKind::Fixed);
+        is.set(Is::POSITIONED, l.position != PositionKind::Static || self.top_layer);
+        is.set(Is::STICKY, l.position == PositionKind::Sticky);
+        is.set(Is::TRANSFORMED, e.has_transform());
+        is.set(Is::CLIP_PATH, e.clip_path != ClipPath::None);
+        is.set(Is::TEXT_BG, self.style.background.color_clip() == GeometryBox::Text);
+        let holds_fixed = e.has_transform()
+            || !e.filter.is_empty()
+            || !e.backdrop_filter.is_empty()
+            || e.perspective.is_some()
+            || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER)
+            || l.contain.intersects(Contain::LAYOUT | Contain::PAINT);
+        is.set(Is::HOLDS_FIXED, holds_fixed);
+        let inline = self.kind == Kind::Inline;
+        if !inline {
+            let paint = l.contain.contains(Contain::PAINT) || matches!(self.kind, Kind::Control(_) | Kind::Replaced(_));
+            is.set(Is::CLIPS_X, paint || l.overflow_x != Overflow::Visible);
+            is.set(Is::CLIPS_Y, paint || l.overflow_y != Overflow::Visible);
+            let s = |o| matches!(o, Overflow::Scroll | Overflow::Auto | Overflow::Hidden);
+            is.set(Is::SCROLLS, s(l.overflow_x) || s(l.overflow_y));
+        }
+        let stacking = self.top_layer
+            || backdrop
+            || matches!(l.position, PositionKind::Fixed | PositionKind::Sticky)
+            || l.z_index != ZIndex::Auto && (l.position != PositionKind::Static || self.item)
+            || e.opacity < 1.0
+            || e.mix_blend_mode != BlendMode::Normal
+            || e.isolation == Isolation::Isolate
+            || e.clip_path != ClipPath::None
+            || e.mask_images.iter().any(|i| *i != Image::None)
+            || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER | WillChange::OPACITY)
+            || !inline && holds_fixed;
+        is.set(Is::STACKING, stacking);
+        is
+    }
+    pub fn is(&self, what: Is) -> bool {
+        if self.is.contains(Is::KNOWN) { self.is.contains(what) } else { self.find_out().contains(what) }
+    }
     pub fn floats(&self) -> bool {
-        self.style.layout.float != Float::None && !self.abspos() && !self.is_text()
+        self.is(Is::FLOATS)
     }
     pub fn abspos(&self) -> bool {
-        self.part == Part::Backdrop || matches!(self.style.layout.position, PositionKind::Absolute | PositionKind::Fixed) && !self.is_text()
+        self.is(Is::ABSPOS)
     }
     pub fn fixed(&self) -> bool {
-        self.top_layer || self.part == Part::Backdrop || self.style.layout.position == PositionKind::Fixed && !self.is_text()
+        self.is(Is::FIXED)
     }
     pub fn is_text(&self) -> bool {
         matches!(self.kind, Kind::Text(_) | Kind::Br)
@@ -219,35 +342,21 @@ impl LBox {
         !self.abspos() && !self.floats()
     }
     pub fn positioned(&self) -> bool {
-        self.style.layout.position != PositionKind::Static && !self.is_text() || self.top_layer
+        self.is(Is::POSITIONED)
     }
     /// Contains absolutely positioned descendants.
     pub fn holds_abspos(&self) -> bool {
         self.positioned() || self.holds_fixed()
     }
     pub fn holds_fixed(&self) -> bool {
-        let e = &self.style.effects;
-        !self.is_text()
-            && (e.has_transform()
-                || !e.filter.is_empty()
-                || !e.backdrop_filter.is_empty()
-                || e.perspective.is_some()
-                || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER)
-                || self.style.layout.contain.intersects(Contain::LAYOUT | Contain::PAINT))
+        self.is(Is::HOLDS_FIXED)
     }
     /// Clips its overflow. The root's overflow is moved to the viewport by the builder.
     pub fn clips(&self) -> (bool, bool) {
-        if self.is_text() || self.kind == Kind::Inline {
-            return (false, false);
-        }
-        let l = &self.style.layout;
-        let paint = l.contain.contains(Contain::PAINT) || matches!(self.kind, Kind::Control(_) | Kind::Replaced(_));
-        (paint || l.overflow_x != Overflow::Visible, paint || l.overflow_y != Overflow::Visible)
+        (self.is(Is::CLIPS_X), self.is(Is::CLIPS_Y))
     }
     pub fn scrolls(&self) -> bool {
-        let l = &self.style.layout;
-        let s = |o| matches!(o, Overflow::Scroll | Overflow::Auto | Overflow::Hidden);
-        !self.is_text() && self.kind != Kind::Inline && (s(l.overflow_x) || s(l.overflow_y))
+        self.is(Is::SCROLLS)
     }
     /// Starts a new block formatting context.
     pub fn bfc_root(&self) -> bool {
@@ -274,21 +383,7 @@ impl LBox {
             || self.style.misc.line_clamp.is_some()
     }
     pub fn stacking(&self) -> bool {
-        if self.is_text() {
-            return false;
-        }
-        let (l, e) = (&self.style.layout, &self.style.effects);
-        self.top_layer
-            || self.part == Part::Backdrop
-            || matches!(l.position, PositionKind::Fixed | PositionKind::Sticky)
-            || l.z_index != ZIndex::Auto && (l.position != PositionKind::Static || self.item)
-            || e.opacity < 1.0
-            || e.mix_blend_mode != BlendMode::Normal
-            || e.isolation == Isolation::Isolate
-            || e.clip_path != ClipPath::None
-            || e.mask_images.iter().any(|i| *i != Image::None)
-            || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER | WillChange::OPACITY)
-            || self.kind != Kind::Inline && self.holds_fixed()
+        self.is(Is::STACKING)
     }
     pub fn z(&self) -> i32 {
         match self.style.layout.z_index {
@@ -309,6 +404,13 @@ pub(crate) struct Tree {
     pub viewport_overflow: (Overflow, Overflow),
     /// The element whose background covers the canvas.
     pub canvas_source: Option<BoxId>,
+    /// `calc()` expressions the boxes' taffy styles refer to.
+    pub calcs: crate::convert::Calcs,
+    /// Slots of `boxes` that are not in use.
+    free: Vec<BoxId>,
+    build: u32,
+    /// Some box shows a counter, so all elements that change counters must be visited.
+    reads: bool,
 }
 
 impl std::ops::Index<BoxId> for Tree {
@@ -337,25 +439,105 @@ pub(crate) struct Builder<'a> {
     pub res: &'a dyn crate::Resources,
     pub tree: Tree,
     counters: Counters,
+    /// For the element being built and its content.
+    marks: Marks,
+    /// Reused something that changes counters.
+    skipped: bool,
     /// Shared by anonymous boxes whose parent has the same style.
     anon: Option<(Rc<ComputedStyle>, Rc<ComputedStyle>)>,
 }
 
 impl<'a> Builder<'a> {
-    pub fn build(doc: &'a Document, styles: &'a StyleEngine, res: &'a dyn crate::Resources) -> Tree {
-        let mut b = Builder { doc, styles, res, tree: Tree::default(), counters: Counters::default(), anon: None };
+    /// Brings `tree` up to date with the document.
+    pub fn update(tree: &mut Tree, doc: &'a Document, styles: &'a StyleEngine, res: &'a dyn crate::Resources) {
+        let mut b = Builder {
+            doc,
+            styles,
+            res,
+            tree: std::mem::take(tree),
+            counters: Counters::default(),
+            marks: Marks::empty(),
+            skipped: false,
+            anon: None,
+        };
+        if b.tree.calcs.len() > 10_000 {
+            b.tree.calcs = Default::default();
+            b.tree.boxes.iter_mut().for_each(|b| b.taffy = OnceCell::new());
+        }
+        b.tree.build += 1;
         let root_style = doc.document_element().and_then(|e| styles.style_of(e)).cloned().unwrap_or_default();
         let mut icb = root_style.inherit();
         Rc::make_mut(&mut icb.layout).display = Display::Block;
-        let root = b.push(doc.root(), Part::Main, Kind::Block, Rc::new(icb));
-        let mut kids = Vec::new();
-        if let Some(e) = doc.document_element() {
-            b.element(e, false, &mut kids);
+        // The root has a fixed place, so an old one has to move.
+        let old = b.push(doc.root(), Part::Main, Kind::Block, Rc::new(icb));
+        b.tree.boxes.swap(old.ix(), BoxId::ROOT.ix());
+        b.document();
+        if b.marks.contains(Marks::READS) && !b.tree.reads && b.skipped {
+            // The first counter to be shown: count again, leaving nothing out.
+            b.tree.reads = true;
+            b.counters = Counters::default();
+            b.document();
         }
-        b.finish(root, kids);
+        b.tree.reads = b.marks.contains(Marks::READS);
         b.propagate_viewport();
+        if old != BoxId::ROOT {
+            carry_over(&mut b.tree, BoxId::ROOT, old);
+        }
         b.link();
-        b.tree
+        b.sweep();
+        *tree = b.tree;
+    }
+
+    fn document(&mut self) {
+        self.marks = Marks::empty();
+        let mut kids = Vec::new();
+        if let Some(e) = self.doc.document_element() {
+            self.element(e, false, &mut kids);
+        }
+        self.finish(BoxId::ROOT, kids);
+    }
+
+    /// The box of an element from the previous build, if it is still right.
+    fn reuse(&mut self, id: NodeId, style: &ComputedStyle, item: bool) -> Option<BoxId> {
+        if self.doc.node(id).flags().intersects(NodeFlags::LAYOUT_ANY) {
+            return None;
+        }
+        let b = *self.tree.by_node.get(&id)?;
+        let x = &self.tree[b];
+        // The borders of cells depend on the whole table.
+        let cell = style.inherited.border_collapse == BorderCollapse::Collapse
+            && matches!(x.kind, Kind::Cell | Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup);
+        let avoid = Marks::READS | Marks::VOLATILE | if self.tree.reads { Marks::WRITES } else { Marks::empty() };
+        // The boxes of the root and the body give their overflow to the viewport.
+        let special = self.doc.document_element() == Some(id) || self.doc.element(id)?.is("body");
+        if x.item != item || x.top_layer || cell || special || x.marks.intersects(avoid) {
+            return None;
+        }
+        self.skipped |= x.marks.contains(Marks::WRITES);
+        self.marks |= x.marks;
+        Some(b)
+    }
+
+    /// Free all boxes that are no longer part of the tree.
+    #[inline(never)]
+    fn sweep(&mut self) {
+        let t = &mut self.tree;
+        let style = t[BoxId::ROOT].style.clone();
+        for i in 1..t.boxes.len() {
+            let b = &mut t.boxes[i];
+            if b.build == t.build || b.build == 0 {
+                continue;
+            }
+            let id = BoxId(i as u32);
+            if let std::collections::hash_map::Entry::Occupied(e) = t.by_node.entry(b.node)
+                && *e.get() == id
+            {
+                e.remove();
+            }
+            *b = LBox::new(b.node, Part::Anon, Kind::Block, style.clone());
+            b.build = 0;
+            t.free.push(id);
+        }
     }
 
     /// Overflow and background of the root (or body) belong to the viewport.
@@ -381,12 +563,19 @@ impl<'a> Builder<'a> {
     }
 
     /// Fill in containing blocks, abspos order and float flags.
+    #[inline(never)]
     fn link(&mut self) {
         let t = &mut self.tree;
         // Parents were pushed before or after their children, so walk explicitly.
         let mut stack = vec![(BoxId::ROOT, BoxId::ROOT, BoxId::ROOT, BoxId::ROOT)];
+        t.abspos.clear();
+        let build = t.build;
         while let Some((id, block, abs, fixed)) = stack.pop() {
             let b = &mut t[id];
+            if b.build == NEW {
+                b.is = b.find_out();
+            }
+            b.build = build;
             b.container = if !b.abspos() {
                 block
             } else if b.top_layer || b.part == Part::Backdrop {
@@ -410,33 +599,13 @@ impl<'a> Builder<'a> {
     }
 
     pub fn push(&mut self, node: NodeId, part: Part, kind: Kind, style: Rc<ComputedStyle>) -> BoxId {
-        let id = BoxId(self.tree.boxes.len() as u32);
-        self.tree.boxes.push(LBox {
-            node,
-            part,
-            kind,
-            style,
-            parent: BoxId::ROOT,
-            container: BoxId::ROOT,
-            children: Vec::new(),
-            marker: None,
-            ifc: false,
-            inline_level: false,
-            item: false,
-            center: false,
-            top_layer: false,
-            legend: None,
-            has_floats: false,
-            clean: false,
-            span: (1, 1),
-            natural: Natural::default(),
-            cell_border: None,
-            inline_boxes: Vec::new(),
-            inline_abs: false,
-            d: Data::default(),
-            taffy: OnceCell::new(),
-        });
-        id
+        let b = LBox::new(node, part, kind, style);
+        if let Some(id) = self.tree.free.pop() {
+            self.tree[id] = b;
+            return id;
+        }
+        self.tree.boxes.push(b);
+        BoxId(self.tree.boxes.len() as u32 - 1)
     }
 
     pub fn anon_style(&mut self, of: &Rc<ComputedStyle>) -> Rc<ComputedStyle> {
@@ -480,21 +649,34 @@ impl<'a> Builder<'a> {
     fn element(&mut self, id: NodeId, item: bool, out: &mut Vec<BoxId>) {
         let Some(style) = self.styles.style_of(id).cloned() else { return };
         let Some(el) = self.doc.element(id) else { return };
-        let mut display = style.layout.display;
-        if display == Display::None {
+        if style.layout.display == Display::None {
             return;
         }
+        if let Some(b) = self.reuse(id, &style, item) {
+            out.push(b);
+            return;
+        }
+        let outer = std::mem::take(&mut self.marks);
         self.counters.enter(el, &style);
+        if Counters::changed_by(el, &style) {
+            self.marks |= Marks::WRITES;
+        }
+        self.element_boxes(id, el, style, item, out);
+        self.counters.leave();
+        self.marks |= outer;
+    }
+
+    fn element_boxes(&mut self, id: NodeId, el: &Element, style: Rc<ComputedStyle>, item: bool, out: &mut Vec<BoxId>) {
+        let mut display = style.layout.display;
         if display == Display::Contents {
             // Replaced elements and controls with `contents` generate nothing.
             if !el.is_svg() && !crate::controls::is_atomic(el) {
                 self.child_nodes(id, &style, item, out);
             }
-            self.counters.leave();
             return;
         }
         let out_of_flow = matches!(style.layout.position, PositionKind::Absolute | PositionKind::Fixed);
-        if item || out_of_flow || style.layout.float != Float::None || out.is_empty() && self.tree.boxes.len() == 1 {
+        if item || out_of_flow || style.layout.float != Float::None || self.doc.document_element() == Some(id) {
             display = display.blockify();
         }
         if el.is("br") {
@@ -502,13 +684,11 @@ impl<'a> Builder<'a> {
             self.tree[b].inline_level = true;
             out.push(b);
             self.tree.by_node.insert(id, b);
-            self.counters.leave();
             return;
         }
         if el.is("wbr") {
             let b = self.text(id, Part::Main, "\u{200b}", &style);
             out.push(b);
-            self.counters.leave();
             return;
         }
         let top = el.is_html() && el.state().intersects(ElementState::MODAL | ElementState::POPOVER_OPEN);
@@ -561,11 +741,11 @@ impl<'a> Builder<'a> {
             }
         }
         self.finish(b, kids);
-        self.counters.leave();
+        self.tree[b].marks = self.marks;
         out.push(b);
     }
 
-    fn natural(&self, b: BoxId, id: NodeId) -> Natural {
+    fn natural(&mut self, b: BoxId, id: NodeId) -> Natural {
         let Kind::Replaced(r) = &self.tree[b].kind else {
             if self.tree[b].kind != Kind::Control(crate::controls::Control::Range) {
                 return Natural::default();
@@ -580,12 +760,14 @@ impl<'a> Builder<'a> {
             Replaced::Image(u) => match self.res.image(u) {
                 Some(p) => p.natural(),
                 None => {
+                    self.marks |= Marks::VOLATILE;
                     // Keep the space described by the attributes while loading.
                     let ratio = attr("width").zip(attr("height")).filter(|(_, h)| *h > 0.0).map(|(w, h)| w / h);
                     Natural { w: Some(0.0), h: Some(0.0), ratio }
                 }
             },
             Replaced::Node => {
+                self.marks |= Marks::VOLATILE;
                 let img = self.res.node_image(id).filter(|_| self.doc.element(id).is_some_and(|e| !e.is("canvas")));
                 let (dw, dh) = img.map_or((300.0, 150.0), |i| (i.w as f32, i.h as f32));
                 fixed(attr("width").unwrap_or(dw), attr("height").unwrap_or(dh))
@@ -636,8 +818,12 @@ impl<'a> Builder<'a> {
         }
         let part = if which == PseudoElement::Before { Part::Before } else { Part::After };
         self.counters.enter_pseudo(&style);
+        if Counters::set_by(&style) {
+            self.marks |= Marks::WRITES;
+        }
         let mut kids = Vec::new();
         for it in items {
+            self.marks |= marks_of(it);
             if let ContentItem::Image(Image::Url(u)) = it {
                 let mut s = style.inherit();
                 Rc::make_mut(&mut s.layout).display = Display::InlineBlock;
@@ -673,13 +859,19 @@ impl<'a> Builder<'a> {
         let mstyle = self.styles.pseudo_style(id, PseudoElement::Marker).unwrap_or_else(|| self.anon_style(style));
         let inside = style.inherited.list_style_position == ListStylePosition::Inside;
         let content = if let Content::Items(items) = &mstyle.misc.content {
+            items.iter().for_each(|i| self.marks |= marks_of(i));
             let t: String = items.iter().map(|i| self.counters.content_text(i, &mstyle, style)).collect();
             Kind::Text(t.into())
         } else if let Image::Url(u) = &style.inherited.list_style_image {
             Kind::Replaced(Replaced::Image(u.clone()))
         } else {
             match crate::counters::marker(&style.inherited.list_style_type, self.counters.list_item()) {
-                Some(k) => k,
+                Some(k) => {
+                    if matches!(k, Kind::Text(_)) {
+                        self.marks |= Marks::READS;
+                    }
+                    k
+                }
                 None => return,
             }
         };
@@ -724,7 +916,10 @@ impl<'a> Builder<'a> {
         };
         let mut floats = false;
         for &k in &kids {
-            self.tree[k].parent = b;
+            let before = std::mem::replace(&mut self.tree[k].parent, b);
+            if self.tree[before].kind.tag() != self.tree[b].kind.tag() {
+                self.tree[k].taffy = OnceCell::new();
+            }
             let k = &self.tree[k];
             floats |= k.floats() || (k.has_floats && (k.kind == Kind::Inline || !k.bfc_root()));
         }
@@ -883,6 +1078,14 @@ impl<'a> Builder<'a> {
     }
 }
 
+fn marks_of(c: &ContentItem) -> Marks {
+    match c {
+        ContentItem::Counter { .. } | ContentItem::Counters { .. } => Marks::READS,
+        ContentItem::OpenQuote | ContentItem::CloseQuote | ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => Marks::READS | Marks::WRITES,
+        _ => Marks::empty(),
+    }
+}
+
 /// Elements that are inline by default. Computed styles of positioned boxes are already
 /// blockified, so this is the best guess at where they would have been in the flow.
 fn is_inline_tag(tag: &str) -> bool {
@@ -958,11 +1161,12 @@ pub(crate) fn same_layout(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> bool 
     Rc::ptr_eq(&a.effects, &b.effects) || e(a) == e(b)
 }
 
-/// Move layout results from `old` into `new` for every unchanged subtree. Boxes that did change
-/// start from scratch, but their unchanged children keep their caches.
-pub(crate) fn carry_over(new: &mut Tree, old: &mut Tree, n: BoxId, o: BoxId) -> bool {
+/// Move layout results from the old box `o` to the new `n`, and likewise for what is inside, for
+/// every unchanged subtree. Boxes that did change start from scratch, but their unchanged children
+/// keep their caches.
+fn carry_over(t: &mut Tree, n: BoxId, o: BoxId) -> bool {
     let own = {
-        let (a, b) = (&new[n], &old[o]);
+        let (a, b) = (&t[n], &t[o]);
         a.kind.same(&b.kind)
             && a.ifc == b.ifc
             && a.inline_level == b.inline_level
@@ -971,40 +1175,45 @@ pub(crate) fn carry_over(new: &mut Tree, old: &mut Tree, n: BoxId, o: BoxId) -> 
             && a.span == b.span
             && a.natural == b.natural
             && a.part == b.part
+            && a.cell_border == b.cell_border
             && same_layout(&a.style, &b.style)
             && a.children.len() == b.children.len()
             && a.marker.is_some() == b.marker.is_some()
     };
     let mut all = own;
-    if let (Some(a), Some(b)) = (new[n].marker, old[o].marker) {
-        all &= carry_over(new, old, a, b);
+    if let (Some(a), Some(b)) = (t[n].marker, t[o].marker) {
+        all &= carry_over(t, a, b);
     }
-    let (nk, ok) = (std::mem::take(&mut new[n].children), std::mem::take(&mut old[o].children));
+    let (nk, ok) = (std::mem::take(&mut t[n].children), std::mem::take(&mut t[o].children));
     let key = |b: &LBox| (b.node, b.part, b.kind.tag());
     let mut j = 0;
     type Key = (NodeId, Part, std::mem::Discriminant<Kind>);
     let mut index: Option<FxHashMap<Key, usize>> = None;
     for &k in &nk {
-        let kk = key(&new[k]);
-        let hit = if j < ok.len() && key(&old[ok[j]]) == kk {
+        // A reused box brings its results along.
+        if ok.get(j) == Some(&k) {
+            j += 1;
+            continue;
+        }
+        let kk = key(&t[k]);
+        let hit = if j < ok.len() && key(&t[ok[j]]) == kk {
             Some(j)
         } else {
             all = false;
-            let ix = index.get_or_insert_with(|| ok.iter().enumerate().map(|(i, &c)| (key(&old[c]), i)).collect());
+            let ix = index.get_or_insert_with(|| ok.iter().enumerate().map(|(i, &c)| (key(&t[c]), i)).collect());
             ix.get(&kk).copied().filter(|&i| i >= j)
         };
         match hit {
             Some(i) => {
-                all &= carry_over(new, old, k, ok[i]);
+                all &= k == ok[i] || carry_over(t, k, ok[i]);
                 j = i + 1;
             }
             None => all = false,
         }
     }
-    new[n].children = nk;
+    t[n].children = nk;
     if all {
-        new[n].d = std::mem::take(&mut old[o].d);
-        new[n].clean = true;
+        t[n].d = std::mem::take(&mut t[o].d);
     }
     all
 }

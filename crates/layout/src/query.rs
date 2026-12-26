@@ -27,10 +27,10 @@ impl LayoutEngine {
     pub(crate) fn scene(&self, doc: &Document) -> Rc<Scene> {
         let mut c = self.scene.borrow_mut();
         match &*c {
-            Some((v, s)) if *v == doc.version() => s.clone(),
+            Some((v, s)) if *v == doc.scroll_version() => s.clone(),
             _ => {
                 let s = Rc::new(Scene::build(&self.tree, doc, self.viewport));
-                *c = Some((doc.version(), s.clone()));
+                *c = Some((doc.scroll_version(), s.clone()));
                 s
             }
         }

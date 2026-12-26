@@ -85,6 +85,7 @@ fn clip_shape(r: RRect) -> ClipShape {
 }
 
 impl Scene {
+    #[inline(never)]
     pub fn build(t: &Tree, doc: &Document, viewport: (f32, f32)) -> Scene {
         let view = Rect { x: 0.0, y: 0.0, w: viewport.0, h: viewport.1 };
         let mut s = Scene {
@@ -126,17 +127,18 @@ impl Scene {
             if b.kind == Kind::Inline {
                 g.off = (off.0 + b.d.rel.0, off.1 + b.d.rel.1);
             }
-            if b.style.layout.position == PositionKind::Sticky {
+            if b.is(Is::STICKY) {
                 let (dx, dy) = s.sticky(t, id, (g.x, g.y), scroller, viewport);
                 (g.x, g.y) = (g.x + dx, g.y + dy);
             }
-            let e = &b.style.effects;
             let mut own = if c == BoxId::ROOT && b.abspos() { 0 } else { cg.inner };
             if b.kind != Kind::Inline {
-                if e.has_transform() {
+                if b.is(Is::TRANSFORMED) {
                     own = s.push(own, PropKind::Transform(geometry::transform_of(b, (g.x, g.y))));
                 }
-                if let Some(c) = clip_path(b, (g.x, g.y), viewport) {
+                if b.is(Is::CLIP_PATH)
+                    && let Some(c) = clip_path(b, (g.x, g.y), viewport)
+                {
                     own = s.push(own, PropKind::Clip(c));
                 }
             }
@@ -162,7 +164,7 @@ impl Scene {
                 g.inner = s.push(own, PropKind::Clip(clip_shape(p)));
             }
             g.scroll = scroll_of(t, doc, id, viewport);
-            if b.style.background.color_clip() == GeometryBox::Text {
+            if b.is(Is::TEXT_BG) {
                 g.text_bg = Some(id);
             } else if b.abspos() || b.floats() {
                 g.text_bg = None;

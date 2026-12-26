@@ -79,7 +79,7 @@ pub struct LayoutEngine {
     /// `@font-face` rules seen, and the urls still to load.
     faces: Vec<Rc<nw_dom::stylesheet::FontFace>>,
     waiting: Vec<usize>,
-    /// Positions on screen, valid for one document version.
+    /// Positions on screen, valid until the next layout or for one `Document::scroll_version`.
     scene: RefCell<Option<(u64, Rc<scene::Scene>)>>,
     ink: paint::InkCache,
     /// The focused control, its caret and the length of its value when the caret was last scrolled into view.
@@ -207,18 +207,13 @@ impl LayoutEngine {
             self.invalidate();
         }
         (self.viewport, self.scale, self.lang) = (viewport, scale, lang);
-        let mut tree = boxes::Builder::build(doc, styles, res);
-        if !self.tree.boxes.is_empty() {
-            boxes::carry_over(&mut tree, &mut self.tree, boxes::BoxId::ROOT, boxes::BoxId::ROOT);
-        }
-        self.tree = tree;
+        boxes::Builder::update(&mut self.tree, doc, styles, res);
         *self.scene.get_mut() = None;
         flow::Layouter {
             t: &mut self.tree,
             fonts: &self.fonts,
             font_cache: &mut self.font_cache,
             lang: &self.lang,
-            calcs: Default::default(),
             viewport,
             content_offset: (0.0, 0.0),
             touched: false,

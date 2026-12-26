@@ -282,20 +282,34 @@ fn snapshot(p: &Page) -> (Vec<String>, Vec<u32>) {
 
 #[test]
 fn incremental_updates_match_a_fresh_layout() {
-    let mut html = String::from("<style>.f{float:left;width:30px;height:25px;background:red}.x{display:flex;gap:4px}.x>*{flex:1}.g{display:grid;grid-template-columns:1fr 2fr}.t{display:table}.t>*{display:table-cell}.a{position:absolute;right:0;top:2px}.r{position:relative}.b{font-weight:bold;padding:3px}.i{display:inline-block;margin:4px}.n{display:none}.w{width:120px}.o{overflow:auto;height:30px}</style><div id=root>");
+    let mut html = String::from("<style>.f{float:left;width:30px;height:25px;background:red}.x{display:flex;gap:4px}.x>*{flex:1}.g{display:grid;grid-template-columns:1fr 2fr}.t{display:table}.t>*{display:table-cell}.a{position:absolute;right:0;top:2px}.r{position:relative}.b{font-weight:bold;padding:3px}.i{display:inline-block;margin:4px}.n{display:none}.w{width:120px}.o{overflow:auto;height:30px}
+        .c{counter-increment:k}.q::before{content:counter(k) open-quote}.z{border-collapse:collapse;border:3px solid}.h{color:red}:checked{color:blue}</style><div id=root>");
     for i in 0..12 {
         html += &format!("<div class='{}'><p>para {i} with <b>some</b> text</p><span>one <i>two</i></span><div>nested<div>deeper</div></div></div>", ["", "x", "g", "t"][i % 4]);
     }
+    html += "<ol><li>one<li>two<ul><li>three</ul></ol><select><option>a<option>bb<option>ccc</select><select multiple><option>a<option>b</select>
+        <input type=checkbox><input type=radio name=r><input type=radio name=r><input value=text><table class=z><tr><td>a<td>b<tr><td>c<td>d</table>";
     let mut p = Page::new(&(html + "</div>"));
     let mut rnd = seeded(7);
-    let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", ""];
+    let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", "", "c", "q", "z", "h"];
     for step in 0..150 {
         let root = p.id("root");
         let all: Vec<NodeId> = p.doc.descendants(root).collect();
         let n = all[rnd(all.len())];
-        let what = match rnd(6) {
+        let what = match rnd(7) {
+            6 => {
+                let e: Vec<NodeId> = all.iter().copied().filter(|&n| p.doc.element(n).is_some_and(|e| e.is("input") || e.is("option") || e.is("select"))).collect();
+                let Some(&n) = e.get(rnd(e.len().max(1))) else { continue };
+                if p.doc.element(n).unwrap().is("select") || p.doc.attr(n, "type").is_none() {
+                    p.doc.set_value(n, ["", "a", "bb"][rnd(3)]);
+                    "value".into()
+                } else {
+                    p.doc.set_checked_exclusive(n, rnd(2) == 0);
+                    "checked".into()
+                }
+            }
             0 | 1 if p.doc.element(n).is_some() => {
-                let c = format!("{} {}", classes[rnd(12)], classes[rnd(12)]);
+                let c = format!("{} {}", classes[rnd(classes.len())], classes[rnd(classes.len())]);
                 p.doc.set_attribute(n, "class", &c);
                 format!("class {c}")
             }

@@ -35,6 +35,16 @@ impl Counters {
         &mut s.last_mut().unwrap().1
     }
 
+    /// Whether [`Counters::enter`] does anything for this element.
+    pub fn changed_by(el: &Element, style: &ComputedStyle) -> bool {
+        style.layout.display == Display::ListItem || matches!(&**el.local_name(), "ol" | "ul" | "menu" | "li") || Self::set_by(style)
+    }
+
+    pub fn set_by(style: &ComputedStyle) -> bool {
+        let m = &style.misc;
+        !(m.counter_reset.is_empty() && m.counter_increment.is_empty() && m.counter_set.is_empty())
+    }
+
     /// Apply an element's counter properties. Pair with [`Counters::leave`].
     pub fn enter(&mut self, el: &Element, style: &ComputedStyle) {
         self.depth += 1;

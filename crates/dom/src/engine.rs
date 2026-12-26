@@ -530,7 +530,7 @@ impl StyleEngine {
             match damage {
                 Damage::Rebuild => doc.mark_boxes_dirty(id),
                 Damage::Relayout => doc.mark_layout_dirty(id),
-                _ => doc.track.version += 1,
+                _ => doc.mark_paint_dirty(id),
             }
         }
         out
