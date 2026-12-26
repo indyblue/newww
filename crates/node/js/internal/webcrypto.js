@@ -36,7 +36,7 @@ const algName = (a) => String(typeof a === 'string' ? a : a?.name).toUpperCase()
 
 const operationError = () => new DOMException('The operation failed for an operation-specific reason', 'OperationError');
 function aes(alg, key, data, usage) {
-  const name = algName(alg), k = raw(key, usage), encrypt = usage === 'encrypt';
+  const name = algName(alg), k = raw(key, usage), encrypt = usage === 'encrypt' || usage === 'wrapKey';
   if (key.algorithm.name !== name) throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
   if (name === 'AES-CTR' && alg.length !== 128) throw unsupported('AES-CTR with a counter shorter than 128 bits');
   const h = c.cipher(`aes-${k.length * 8}-${name.slice(4).toLowerCase()}`, k, bytes(name === 'AES-CTR' ? alg.counter : alg.iv), encrypt);
@@ -63,7 +63,11 @@ function hmac(alg, key, data, usage) {
 
 // ---------------------------------------------------------------- key pairs
 
-const PAIRS = { ECDSA: 'ec', ED25519: 'ed25519', 'RSASSA-PKCS1-V1_5': 'rsa', 'RSA-PSS': 'rsa' };
+const PAIRS = { ECDSA: 'ec', ECDH: 'ec', ED25519: 'ed25519', X25519: 'x25519', 'RSASSA-PKCS1-V1_5': 'rsa', 'RSA-PSS': 'rsa', 'RSA-OAEP': 'rsa' };
+const DERIVING = ['deriveKey', 'deriveBits'];
+/** What private and public keys are for. */
+const PAIR_USAGES = { ECDH: [DERIVING, []], X25519: [DERIVING, []], 'RSA-OAEP': [['decrypt', 'unwrapKey'], ['encrypt', 'wrapKey']] };
+const pairUsages = (name) => PAIR_USAGES[name] ?? [['sign'], ['verify']];
 const PAIR_NAMES = { ED25519: 'Ed25519', 'RSASSA-PKCS1-V1_5': 'RSASSA-PKCS1-v1_5' };
 const lib = () => require('internal/keys');
 /** Errors of the key code, as the web wants them. */
@@ -72,7 +76,8 @@ function dataError(fn) {
 }
 function pairKey(alg, k, type, extractable, usages) {
   const name = algName(alg), algorithm = { name: PAIR_NAMES[name] ?? name };
-  if (usages.some((u) => u !== (type === 'private' ? 'sign' : 'verify'))) throw usageError(`Unsupported key usage for a ${algorithm.name} key`);
+  const allowed = pairUsages(name)[type === 'private' ? 0 : 1];
+  if (usages.some((u) => !allowed.includes(u))) throw usageError(`Unsupported key usage for a ${algorithm.name} key`);
   if (type === 'private' && !usages.length) throw usageError('Usages cannot be empty when importing a private key.');
   if (k.kind === 'ec') algorithm.namedCurve = k.curve;
   if (k.kind === 'rsa') {
@@ -91,7 +96,7 @@ function importPair(format, data, alg, extractable, usages) {
     if (format === 'spki') return decoders.spki(data);
     if (format === 'pkcs8') return decoders.pkcs8(data);
     if (format !== 'raw' || kind === 'rsa') throw unsupported(`Key format ${format}`);
-    if (kind === 'ed25519' && data.length !== 32) throw new Error('Invalid key length');
+    if (kind !== 'ec' && data.length !== 32) throw new Error('Invalid key length');
     return kind === 'ec' ? ecKey(curveOf(alg.namedCurve), undefined, data) : { kind, pub: data };
   });
   if (k.kind !== kind || (kind === 'ec' && k.curve !== alg.namedCurve)) throw new DOMException('Key type mismatch', 'DataError');
@@ -108,11 +113,12 @@ async function generatePair(alg, extractable, usages) {
   const kind = PAIRS[algName(alg)], options = {};
   if (kind === 'ec') options.curve = dataError(() => lib().curveOf(alg.namedCurve));
   if (kind === 'rsa') Object.assign(options, { bits: alg.modulusLength, exponent: bytes(alg.publicExponent).reduce((a, b) => a * 256 + b, 0) });
-  if (!usages.includes('sign')) throw usageError('Usages cannot be empty when creating a key.');
+  const [forPrivate, forPublic] = pairUsages(algName(alg));
+  if (!usages.some((u) => forPrivate.includes(u))) throw usageError('Usages cannot be empty when creating a key.');
   const k = await new Promise((ok, no) => { try { dataError(() => lib().generate(kind, options, ok)); } catch (e) { no(e); } });
   return {
-    publicKey: pairKey(alg, k, 'public', true, usages.filter((u) => u === 'verify')),
-    privateKey: pairKey(alg, k, 'private', extractable, usages.filter((u) => u !== 'verify')),
+    publicKey: pairKey(alg, k, 'public', true, usages.filter((u) => forPublic.includes(u))),
+    privateKey: pairKey(alg, k, 'private', extractable, usages.filter((u) => !forPublic.includes(u))),
   };
 }
 /** Arguments for `sign` and `verify` of the key code, before the data. */
@@ -121,6 +127,19 @@ function pairMethod(alg, key, usage) {
   if (key.algorithm.name.toUpperCase() !== name) throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
   const hash = name === 'ECDSA' ? hashName(alg.hash) : key.algorithm.hash?.name;
   return [k, hash?.toLowerCase().replace('-', ''), { plain: true, padding: name === 'RSA-PSS' ? 6 : 1, saltLength: alg.saltLength }];
+}
+
+function rsa(alg, key, data, usage) {
+  if (key.algorithm.name !== 'RSA-OAEP') throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
+  const k = raw(key, usage), options = { hash: key.algorithm.hash.name.toLowerCase().replace('-', ''), label: alg.label && Buffer.from(bytes(alg.label)) };
+  try { return toBytes(lib()[key.type === 'public' ? 'rsaEncrypt' : 'rsaDecrypt'](k, Buffer.from(bytes(data)), options)).slice().buffer; } catch { throw operationError(); }
+}
+const crypt = (alg, key, data, usage) => (algName(alg) === 'RSA-OAEP' ? rsa : aes)(alg, key, data, usage);
+/** The key a secret is for: how many bits it takes. */
+function bitsFor({ name, length, hash }) {
+  name = String(name).toUpperCase();
+  if (name === 'HKDF' || name === 'PBKDF2') return null;
+  return length ?? (name === 'HMAC' ? (/SHA-(384|512)/.test(hashName(hash)) ? 1024 : 512) : 0);
 }
 
 class SubtleCrypto {
@@ -141,7 +160,7 @@ class SubtleCrypto {
     else if (/^AES-(GCM|CBC|CTR)$/.test(name)) {
       if (![16, 24, 32].includes(k.length)) throw new DOMException('Invalid key length', 'DataError');
       algorithm.length = k.length * 8;
-    } else if (name !== 'PBKDF2') throw unsupported(name);
+    } else if (name !== 'PBKDF2' && name !== 'HKDF') throw unsupported(name);
     return new CryptoKey(make, 'secret', !!extractable, algorithm, [...usages], k);
   }
   async exportKey(format, key) {
@@ -174,15 +193,39 @@ class SubtleCrypto {
     if (algName(alg) !== 'HMAC') throw unsupported(algName(alg));
     return c.timingSafeEqual(hmac(alg, key, data, 'verify'), bytes(signature));
   }
-  async encrypt(alg, key, data) { return aes(alg, key, data, 'encrypt'); }
-  async decrypt(alg, key, data) { return aes(alg, key, data, 'decrypt'); }
-  async deriveBits(alg, key, length) {
-    if (algName(alg) !== 'PBKDF2') throw unsupported(algName(alg));
+  async encrypt(alg, key, data) { return crypt(alg, key, data, 'encrypt'); }
+  async decrypt(alg, key, data) { return crypt(alg, key, data, 'decrypt'); }
+  async wrapKey(format, key, wrapping, alg) {
+    const data = await this.exportKey(format, key);
+    return crypt(alg, wrapping, format === 'jwk' ? toBytes(JSON.stringify(data)) : data, 'wrapKey');
+  }
+  async unwrapKey(format, data, wrapping, alg, keyAlg, extractable, usages) {
+    data = crypt(alg, wrapping, data, 'unwrapKey');
+    return this.importKey(format, format === 'jwk' ? JSON.parse(new TextDecoder().decode(data)) : data, keyAlg, extractable, usages);
+  }
+  async deriveBits(alg, key, length = null) {
+    const name = algName(alg);
+    if (key.algorithm.name.toUpperCase() !== name) throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
+    if (!DERIVING.some((u) => key.usages.includes(u))) throw new DOMException('Unable to use this key to deriveBits', 'InvalidAccessError');
+    if (name === 'ECDH' || name === 'X25519') {
+      if (alg.public?.type !== 'public' || alg.public.algorithm.name !== key.algorithm.name) throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
+      let secret;
+      try { secret = lib().agree(raw(key), raw(alg.public)); } catch { throw operationError(); }
+      if (length > secret.length * 8) throw operationError();
+      const out = new Uint8Array(secret.subarray(0, length === null ? undefined : Math.ceil(length / 8)));
+      if (length % 8) out[out.length - 1] &= 0xFF00 >> length % 8;
+      return out.buffer;
+    }
+    if (length === null || length % 8) throw operationError();
+    if (name === 'HKDF') {
+      try { return require('crypto').hkdfSync(hashName(alg.hash).replace('-', ''), raw(key), bytes(alg.salt), bytes(alg.info), length / 8); } catch { throw operationError(); }
+    }
+    if (name !== 'PBKDF2') throw unsupported(name);
     const k = raw(key), salt = bytes(alg.salt), hash = hashName(alg.hash);
     return new Promise((ok, no) => c.pbkdf2(hash, k, salt, alg.iterations, length / 8, (r) => (r ? ok(r.buffer) : no(operationError()))));
   }
   async deriveKey(alg, key, derived, extractable, usages) {
-    return this.importKey('raw', await this.deriveBits(alg, key, derived.length ?? 512), derived, extractable, usages);
+    return this.importKey('raw', await this.deriveBits(alg, key, bitsFor(typeof derived === 'string' ? { name: derived } : derived)), derived, extractable, usages);
   }
   get [Symbol.toStringTag]() { return 'SubtleCrypto'; }
 }

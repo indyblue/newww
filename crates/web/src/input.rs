@@ -64,6 +64,10 @@ const PLAIN: EventInit = EventInit { bubbles: false, cancelable: false, composed
 pub struct State {
     pub pos: Cell<(f64, f64)>,
     buttons: Cell<u32>,
+    /// The pointer is over the page, at `pos`.
+    pub inside: Cell<bool>,
+    /// Layout and document version for which `hover` is right.
+    hovered_at: Cell<(u64, u64)>,
     modifiers: Cell<Modifiers>,
     /// Where the button went down.
     pressed: Cell<Option<NodeId>>,
@@ -84,6 +88,10 @@ pub struct State {
     pub composing: Cell<bool>,
     /// Length of the unfinished text before the caret.
     pub composed: Cell<u32>,
+    /// A `beforeinput` event is under way.
+    pub announcing: Cell<bool>,
+    /// `execCommand` is running.
+    pub commanding: Cell<bool>,
     /// Elements whose `click()` is running.
     clicking: RefCell<Vec<NodeId>>,
     /// Pressed with the space key.
@@ -314,6 +322,23 @@ fn mouse_target(s: &Shared, hit: Option<NodeId>) -> Option<NodeId> {
     let id = if doc.node(id).is_element() { id } else { doc.flat_parent_element(id)? };
     let outside = modal.is_some_and(|m| !doc.flat_ancestors(id).any(|n| n == m));
     if outside { doc.document_element() } else { Some(id) }
+}
+
+/// The page changed or scrolled under a pointer that did not move.
+pub fn rehover(ctx: &mut Context, s: &Rc<Shared>) {
+    // Scrolling changes only the version.
+    let now = (s.view.epoch.get(), s.doc().version());
+    if s.input.hovered_at.replace(now) == now || !s.input.inside.get() {
+        return;
+    }
+    if s.input.buttons.get() != 0 || s.input.capture.get().is_some() || s.is_dragging() {
+        return;
+    }
+    let (x, y) = s.input.pos.get();
+    let hit = s.hit_test(x, y);
+    s.input.over_text.set(hit.as_ref().is_some_and(|h| h.text.is_some()));
+    let target = mouse_target(s, hit.map(|h| h.node));
+    hover(ctx, s, target);
 }
 
 /// Whether a drag inside the page used the event.

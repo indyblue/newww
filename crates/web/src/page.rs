@@ -538,6 +538,7 @@ impl Page {
     /// Mouse input in CSS px. For moves, `button` is ignored.
     pub fn mouse(&mut self, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers) {
         self.task(|ctx, s| {
+            s.input.inside.set(kind != MouseKind::Leave);
             let hit = if kind == MouseKind::Leave { None } else { s.hit_test(x, y) };
             crate::input::mouse(ctx, s, kind, x, y, button, modifiers, hit);
         });
@@ -551,6 +552,7 @@ impl Page {
     }
     /// As [`Page::mouse`], for a known target instead of the one under the pointer.
     pub fn mouse_at(&mut self, target: NodeId, kind: MouseKind, button: MouseButton, modifiers: Modifiers) {
+        self.s.input.inside.set(false);
         self.task(|ctx, s| crate::input::mouse(ctx, s, kind, 0.0, 0.0, button, modifiers, Some(crate::view::Hit { node: target, text: None, scrollbar: None })));
     }
     /// Positive deltas scroll down and right, in CSS px.
