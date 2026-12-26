@@ -31,10 +31,8 @@ pub(crate) enum Resume {
     Return,
 }
 
-pub(crate) struct Frame {
-    pub code: Rc<FunctionCode>,
-    /// Parameters and locals, then the operand stack.
-    pub stack: Vec<Value>,
+/// State of an activation apart from its stack.
+pub(crate) struct State {
     pub cells: Vec<CellRef>,
     pub this: Value,
     pub new_target: Value,
@@ -49,13 +47,22 @@ pub(crate) struct Frame {
     delegate_await: bool,
 }
 
+/// An activation that can be set aside: a generator, async function or module.
+pub(crate) struct Frame {
+    pub code: Rc<FunctionCode>,
+    /// Parameters and locals, then the operand stack.
+    pub stack: Vec<Value>,
+    pub state: State,
+}
+
 impl Frame {
     pub fn trace(&self, t: &mut Tracer) {
         t.values(&self.stack);
-        t.values(&self.args);
-        self.cells.iter().for_each(|c| t.cell(c));
-        t.value(&self.this);
-        t.value(&self.new_target);
+        let s = &self.state;
+        t.values(&s.args);
+        s.cells.iter().for_each(|c| t.cell(c));
+        t.value(&s.this);
+        t.value(&s.new_target);
     }
 }
 
@@ -66,39 +73,41 @@ fn two(a: &Value, b: &Value) -> Option<(f64, f64)> {
 impl Context {
     // ------------------------------------------------------------ frames and calls
 
-    pub(crate) fn new_frame(&mut self, code: &Rc<FunctionCode>, this: &Value, args: &[Value], new_target: Value) -> Frame {
-        self.build_frame(code, this.clone(), args.iter().cloned(), new_target)
+    pub(crate) fn new_frame(&mut self, code: &Rc<FunctionCode>, this: Value, args: Vec<Value>, new_target: Value) -> Box<Frame> {
+        let mut stack = args;
+        let state = self.begin(code, &mut stack, 0, this, new_target);
+        Box::new(Frame { code: code.clone(), stack, state })
     }
-    fn build_frame(&mut self, code: &Rc<FunctionCode>, this: Value, args: impl ExactSizeIterator<Item = Value>, new_target: Value) -> Frame {
-        let mut stack = self.frame_pool.pop().unwrap_or_default();
-        let nparams = code.nparams as usize;
-        let mut all = Vec::new();
-        if code.uses_args {
-            all.extend(args);
-            stack.extend(all.iter().take(nparams).cloned());
-        } else {
-            stack.extend(args.take(nparams));
+    /// Turns arguments on the stack from `base` into the locals of a new activation.
+    #[inline]
+    fn begin(&mut self, code: &FunctionCode, stack: &mut Vec<Value>, base: usize, this: Value, new_target: Value) -> State {
+        let args = if code.uses_args { stack[base..].to_vec() } else { Vec::new() };
+        if stack.len() > base + code.nparams as usize {
+            stack.truncate(base + code.nparams as usize);
         }
-        stack.resize(code.nlocals as usize, Value::Undefined);
-        let this = if code.uses_this && !code.strict && !this.is_object() && !this.is_uninit() {
-            match this {
-                Value::Undefined | Value::Null => self.global().into(),
-                v => self.to_object(&v).map_or(Value::Undefined, Value::Object),
-            }
+        stack.resize(base + code.nlocals as usize, Value::Undefined);
+        let this = if code.uses_this && !code.strict && !this.is_object() { self.coerce_this(this) } else { this };
+        let cells = if code.ncells == 0 {
+            Vec::new()
         } else {
-            this
+            (0..code.ncells).map(|_| VarCell::new(Value::Undefined)).collect()
         };
-        Frame {
-            code: code.clone(),
-            stack,
-            cells: (0..code.ncells).map(|_| VarCell::new(Value::Undefined)).collect(),
+        State {
+            cells,
             this,
             new_target,
-            args: all,
+            args,
             handlers: Vec::new(),
             pc: 0,
             delegate: Resume::Next,
             delegate_await: false,
+        }
+    }
+    fn coerce_this(&mut self, this: Value) -> Value {
+        match this {
+            Value::Undefined | Value::Null => self.global().into(),
+            Value::Uninit => this,
+            v => self.to_object(&v).map_or(Value::Undefined, Value::Object),
         }
     }
 
@@ -120,33 +129,46 @@ impl Context {
         self.with_realm(realm, f)
     }
 
-    fn enter(&mut self, o: &Object, c: &Closure, this: Value, args: impl ExactSizeIterator<Item = Value>, new_target: Value) -> JsResult<Value> {
+    /// Calls a bytecode function with its arguments on the stack from `base`. The caller
+    /// removes what is left there.
+    fn enter(&mut self, o: &Object, c: &Closure, stack: &mut Vec<Value>, base: usize, this: Value, new_target: Value) -> JsResult<Value> {
         self.check_stack()?;
         self.count_interrupt()?;
         self.in_realm(&c.realm, |ctx| {
-            let mut frame = ctx.build_frame(&c.code, this, args, new_target);
-            if c.code.is_generator || c.code.is_async {
+            let code = &c.code;
+            if code.is_generator || code.is_async {
+                let args = stack.split_off(base);
+                let frame = ctx.new_frame(code, this, args, new_target);
                 return ctx.start_suspendable(o, c, frame);
             }
-            let r = ctx.run(o, &mut frame);
-            if ctx.frame_pool.len() < 64 {
-                frame.stack.clear();
-                ctx.frame_pool.push(frame.stack);
-            }
+            let mut state = ctx.begin(code, stack, base, this, new_target);
+            ctx.activations.push(Activation { code: code.clone(), pc: 0 });
+            let r = ctx.run_loop(o, code, stack, base, &mut state, None);
+            ctx.activations.pop();
             match r? {
                 Exit::Return(v) => Ok(v),
                 _ => Err(ctx.type_error("function suspended unexpectedly")),
             }
         })
     }
+    /// Same, for arguments that are not on a stack yet.
+    fn enter_args(&mut self, o: &Object, c: &Closure, args: &[Value], this: Value, new_target: Value) -> JsResult<Value> {
+        let mut stack = self.stack_pool.pop().unwrap_or_default();
+        stack.extend_from_slice(args);
+        let r = self.enter(o, c, &mut stack, 0, this, new_target);
+        stack.clear();
+        if self.stack_pool.len() < 64 {
+            self.stack_pool.push(stack);
+        }
+        r
+    }
     #[inline(never)]
-    fn start_suspendable(&mut self, o: &Object, c: &Closure, frame: Frame) -> JsResult<Value> {
-        let mut frame = Box::new(frame);
+    fn start_suspendable(&mut self, o: &Object, c: &Closure, mut frame: Box<Frame>) -> JsResult<Value> {
         if !c.code.is_generator {
             return Ok(self.start_async(o, frame));
         }
         // Binds parameters, up to `InitialYield`.
-        self.run(o, &mut frame)?;
+        self.resume_frame(o, &mut frame, Resume::Next, Value::Undefined, true)?;
         let proto = match self.get(o, K::prototype)? {
             Value::Object(p) => p,
             _ => self.intr(if c.code.is_async { I::AsyncGeneratorP } else { I::GeneratorP }),
@@ -184,7 +206,7 @@ impl Context {
         let Value::Object(o) = f else { return Err(self.not_callable(f)) };
         match o.kind() {
             Kind::Function(c) if !c.code.is_class => {
-                self.enter(o, c, this.clone(), args.iter().cloned(), Value::Undefined)
+                self.enter_args(o, c, args, this.clone(), Value::Undefined)
             }
             Kind::Function(c) => self.in_realm(&c.realm, |ctx| Err(ctx.class_call_error(c))),
             Kind::Native(n) => {
@@ -213,7 +235,7 @@ impl Context {
             match o.kind() {
                 Kind::Function(c) if !c.code.is_class => {
                     let this = std::mem::take(&mut stack[at]);
-                    let r = self.enter(o, c, this, stack.drain(at + 2..), Value::Undefined);
+                    let r = self.enter(o, c, stack, at + 2, this, Value::Undefined);
                     stack.truncate(at);
                     return r;
                 }
@@ -236,14 +258,8 @@ impl Context {
         self.check_stack()?;
         match f.kind() {
             Kind::Function(c) if c.code.is_ctor => {
-                if c.code.is_derived {
-                    return self.enter(f, c, Value::Uninit, args.iter().cloned(), nt.into());
-                }
-                let proto = self.proto_from_ctor(Some(nt), I::ObjectP)?;
-                let this = Object::new(Kind::Ordinary, Some(proto));
-                self.run_fields(&this, c)?;
-                let r = self.enter(f, c, Value::Object(this.clone()), args.iter().cloned(), nt.into())?;
-                Ok(if r.is_object() { r } else { this.into() })
+                let mut stack = args.to_vec();
+                self.construct_closure(f, c, &mut stack, 0, nt)
             }
             Kind::Native(n) if f.is_constructor() => self.enter_native(n, &Value::Undefined, args, Some(nt)),
             Kind::Bound(b) if f.is_constructor() => {
@@ -261,6 +277,23 @@ impl Context {
                 Err(self.type_error(&format!("{name} is not a constructor")))
             }
         }
+    }
+    /// Constructs with the arguments on the stack from `base`.
+    fn construct_closure(&mut self, f: &Object, c: &Closure, stack: &mut Vec<Value>, base: usize, nt: &Object) -> JsResult<Value> {
+        if c.code.is_derived {
+            return match self.enter(f, c, stack, base, Value::Uninit, nt.into())? {
+                Value::Uninit => Err(self.reference_error(
+                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor",
+                )),
+                v if !v.is_object() => Err(self.type_error("Derived constructors may only return object or undefined")),
+                v => Ok(v),
+            };
+        }
+        let proto = self.proto_from_ctor(Some(nt), I::ObjectP)?;
+        let this = Object::new(Kind::Ordinary, Some(proto));
+        self.run_fields(&this, c)?;
+        let r = self.enter(f, c, stack, base, Value::Object(this.clone()), nt.into())?;
+        Ok(if r.is_object() { r } else { this.into() })
     }
     fn construct_value(&mut self, f: &Value, args: &[Value], nt: Option<&Object>) -> JsResult<Value> {
         match f {
@@ -305,27 +338,20 @@ impl Context {
 
     // ------------------------------------------------------------ running
 
-    fn run(&mut self, func: &Object, frame: &mut Frame) -> JsResult<Exit> {
-        self.activations.push(Activation { code: frame.code.clone(), pc: 0 });
-        let r = self.run_loop(func, frame, None);
-        self.activations.pop();
-        r
-    }
-
     /// Continues a frame. With `start` it has not run yet, or stopped at `InitialYield` or
     /// `ModuleBody`, and `v` is ignored.
     pub(crate) fn resume_frame(&mut self, func: &Object, frame: &mut Frame, mode: Resume, v: Value, start: bool) -> JsResult<Exit> {
         self.check_stack()?;
         let mut thrown = None;
         if !start {
-            let op = frame.code.ops[frame.pc as usize - 1];
+            let op = frame.code.ops[frame.state.pc as usize - 1];
             if op == Op::DelegateYield {
-                if frame.code.is_async && mode == Resume::Return && !frame.delegate_await {
-                    frame.delegate_await = true;
+                if frame.code.is_async && mode == Resume::Return && !frame.state.delegate_await {
+                    frame.state.delegate_await = true;
                     return Ok(Exit::Await(v));
                 }
-                let awaited = std::mem::take(&mut frame.delegate_await);
-                frame.delegate = if awaited && mode == Resume::Next { Resume::Return } else { mode };
+                let awaited = std::mem::take(&mut frame.state.delegate_await);
+                frame.state.delegate = if awaited && mode == Resume::Next { Resume::Return } else { mode };
                 frame.stack.push(v);
             } else if mode == Resume::Throw {
                 thrown = Some(v);
@@ -334,26 +360,32 @@ impl Context {
                 if let Op::Yield(next) = op
                     && mode == Resume::Next
                 {
-                    frame.pc = next;
+                    frame.state.pc = next;
                 }
             }
         }
         let Kind::Function(c) = func.kind() else { return Err(Value::Undefined) };
         self.in_realm(&c.realm, |ctx| {
-            ctx.activations.push(Activation { code: frame.code.clone(), pc: frame.pc });
-            let r = ctx.run_loop(func, frame, thrown);
+            ctx.activations.push(Activation { code: frame.code.clone(), pc: frame.state.pc });
+            let Frame { code, stack, state } = frame;
+            let r = ctx.run_loop(func, code, stack, 0, state, thrown);
             ctx.activations.pop();
             r
         })
     }
 
-    fn run_loop(&mut self, func: &Object, frame: &mut Frame, thrown: Option<Value>) -> JsResult<Exit> {
+    fn run_loop(
+        &mut self,
+        func: &Object,
+        code: &FunctionCode,
+        stack: &mut Vec<Value>,
+        base: usize,
+        frame: &mut State,
+        thrown: Option<Value>,
+    ) -> JsResult<Exit> {
         let Kind::Function(closure) = func.kind() else { return Err(Value::Undefined) };
-        let code = frame.code.clone();
-        let code = &*code;
         let ops = &code.ops[..];
         let ups = &closure.cells[..];
-        let stack = &mut frame.stack;
         let cells = &mut frame.cells;
         let handlers = &mut frame.handlers;
         let mut pc = frame.pc as usize;
@@ -417,7 +449,8 @@ impl Context {
                             _ => None,
                         };
                         if let Some(v) = fast {
-                            *a = v;
+                            a.store(v);
+                            std::mem::forget(b);
                         } else if let Some((x, y)) = two(a, &b) {
                             #[allow(clippy::redundant_closure_call)]
                             let v = Value::num($float(x, y));
@@ -436,7 +469,8 @@ impl Context {
                         if let (Value::Int(x), Value::Int(y)) = (&*a, &b) {
                             #[allow(clippy::redundant_closure_call)]
                             let v = $int(*x as i32, *y as i32);
-                            *a = v;
+                            a.store(v);
+                            std::mem::forget(b);
                         } else {
                             let a = std::mem::take(a);
                             let v = ok!(self.arith($op, &a, &b));
@@ -449,7 +483,11 @@ impl Context {
                         let b = pop!();
                         let a = pop!();
                         match (&a, &b) {
-                            (Value::Int(x), Value::Int(y)) => x $op y,
+                            (Value::Int(x), Value::Int(y)) => {
+                                let r = x $op y;
+                                std::mem::forget((a, b));
+                                r
+                            }
                             _ => match two(&a, &b) {
                                 Some((x, y)) => x $op y,
                                 None => matches!(ok!(self.compare(&a, &b)), Some($ord)),
@@ -484,6 +522,79 @@ impl Context {
                     let op = ops[pc];
                     pc += 1;
                     match op {
+                        Op::GetLoc2(a, b) => {
+                            let v = stack[base + a as usize].clone();
+                            stack.push(v);
+                            let v = stack[base + b as usize].clone();
+                            stack.push(v);
+                        }
+                        Op::GetLocField(a, i) => {
+                            let ic = &code.ics[i as usize];
+                            let o = &stack[base + a as usize];
+                            let v = match Context::ic_get(o, ic) {
+                                Some(v) => v,
+                                None => ok!(self.get_field(o, ic)),
+                            };
+                            stack.push(v);
+                        }
+                        Op::GetThisField(i) => {
+                            let ic = &code.ics[i as usize];
+                            let v = match Context::ic_get(&frame.this, ic) {
+                                Some(v) => v,
+                                None => ok!(self.get_field(&frame.this, ic)),
+                            };
+                            stack.push(v);
+                        }
+                        Op::AddInt(i) => {
+                            let a = top!();
+                            if let Value::Int(x) = a {
+                                let v = Value::from(*x + i as i64);
+                                a.store(v);
+                            } else {
+                                let a = std::mem::take(a);
+                                let v = ok!(self.add(&a, &Value::int(i)));
+                                *top!() = v;
+                            }
+                        }
+                        Op::SubInt(i) => {
+                            let a = top!();
+                            if let Value::Int(x) = a {
+                                let v = Value::from(*x - i as i64);
+                                a.store(v);
+                            } else {
+                                let a = std::mem::take(a);
+                                let v = ok!(self.arith(Op::Sub, &a, &Value::int(i)));
+                                *top!() = v;
+                            }
+                        }
+                        Op::JumpNotLtInt(i, l) => {
+                            let a = pop!();
+                            let lt = match &a {
+                                Value::Int(x) => {
+                                    let r = *x < i as i64;
+                                    std::mem::forget(a);
+                                    r
+                                }
+                                _ => ok!(self.compare(&a, &Value::int(i as i32))) == Some(Ordering::Less),
+                            };
+                            if !lt {
+                                pc = l as usize;
+                            }
+                        }
+                        Op::JumpNotStrictEqInt(i, l) => {
+                            let a = pop!();
+                            let eq = match &a {
+                                Value::Int(x) => {
+                                    let r = *x == i as i64;
+                                    std::mem::forget(a);
+                                    r
+                                }
+                                a => a.strict_eq(&Value::int(i as i32)),
+                            };
+                            if !eq {
+                                pc = l as usize;
+                            }
+                        }
                         Op::Undef => stack.push(Value::Undefined),
                         Op::Null => stack.push(Value::Null),
                         Op::True => stack.push(Value::TRUE),
@@ -494,7 +605,7 @@ impl Context {
                         Op::This => stack.push(frame.this.clone()),
 
                         // ---------------------------------------- stack
-                        Op::Drop => drop(stack.pop()),
+                        Op::Drop => pop!().discard(),
                         Op::Dup => {
                             let v = top!().clone();
                             stack.push(v);
@@ -542,23 +653,23 @@ impl Context {
 
                         // ---------------------------------------- variables
                         Op::GetLoc(i) => {
-                            let v = stack[i as usize].clone();
+                            let v = stack[base + i as usize].clone();
                             stack.push(v);
                         }
                         Op::GetLocCheck(i) => {
-                            let v = checked!(stack[i as usize].clone());
+                            let v = checked!(stack[base + i as usize].clone());
                             stack.push(v);
                         }
                         Op::PutLoc(i) => {
                             let v = pop!();
-                            stack[i as usize] = v;
+                            stack[base + i as usize].store(v);
                         }
                         Op::PutLocCheck(i) => {
-                            checked!(&stack[i as usize]);
+                            checked!(&stack[base + i as usize]);
                             let v = pop!();
-                            stack[i as usize] = v;
+                            stack[base + i as usize] = v;
                         }
-                        Op::UninitLoc(i) => stack[i as usize] = Value::Uninit,
+                        Op::UninitLoc(i) => stack[base + i as usize] = Value::Uninit,
                         Op::GetCell(i) => stack.push(cells[i as usize].get()),
                         Op::GetCellCheck(i) => {
                             let v = checked!(cells[i as usize].get());
@@ -594,7 +705,7 @@ impl Context {
                             ups[i as usize].set(pop!());
                         }
                         Op::ParamToCell(p, c) => {
-                            cells[c as usize].set(std::mem::take(&mut stack[p as usize]));
+                            cells[c as usize].set(std::mem::take(&mut stack[base + p as usize]));
                         }
                         Op::ThrowConst(_) => throw!(type_error, "Assignment to constant variable."),
                         Op::CheckThisUninit => {
@@ -987,7 +1098,13 @@ impl Context {
                         }
                         Op::New(n) => {
                             let at = stack.len() - n as usize - 1;
-                            let v = ok!(self.construct_value(&stack[at], &stack[at + 1..], None));
+                            let f = stack[at].clone();
+                            let v = match &f {
+                                Value::Object(o) if let Kind::Function(c) = o.kind() && c.code.is_ctor => {
+                                    ok!(self.construct_closure(o, c, stack, at + 1, o))
+                                }
+                                _ => ok!(self.construct_value(&f, &stack[at + 1..], None)),
+                            };
                             stack.truncate(at);
                             stack.push(v);
                         }
@@ -1059,7 +1176,9 @@ impl Context {
                             let a = top!();
                             match (&*a, &b) {
                                 (Value::Int(x), Value::Int(y)) => {
-                                    *a = Value::from(x + y);
+                                    let v = Value::from(x + y);
+                                    a.store(v);
+                                    std::mem::forget(b);
                                 }
                                 (Value::String(x), Value::String(y)) => {
                                     if x.len() + y.len() > MAX_STRING {
@@ -1214,14 +1333,14 @@ impl Context {
                         }
                         Op::IncLoc(i) | Op::DecLoc(i) => {
                             let d = if matches!(op, Op::IncLoc(_)) { 1 } else { -1 };
-                            let a = &mut stack[i as usize];
+                            let a = &mut stack[base + i as usize];
                             if let Value::Int(n) = a
                                 && let Some(r) = (*n as i32).checked_add(d)
                             {
                                 *n = r as i64;
                             } else {
                                 let a = a.clone();
-                                stack[i as usize] = ok!(self.increment(&a, d));
+                                stack[base + i as usize] = ok!(self.increment(&a, d));
                             }
                         }
 
@@ -1232,12 +1351,18 @@ impl Context {
                             pc = l as usize;
                         }
                         Op::JumpIf(l) => {
-                            if pop!().truthy() {
+                            let v = pop!();
+                            let t = v.truthy();
+                            v.discard();
+                            if t {
                                 pc = l as usize;
                             }
                         }
                         Op::JumpIfNot(l) => {
-                            if !pop!().truthy() {
+                            let v = pop!();
+                            let t = v.truthy();
+                            v.discard();
+                            if !t {
                                 pc = l as usize;
                             }
                         }
@@ -1316,18 +1441,8 @@ impl Context {
                         }
                         Op::CtorResult => {
                             let (this, v) = (pop!(), pop!());
-                            if v.is_object() {
-                                stack.push(v);
-                            } else if !v.is_undefined() {
-                                throw!(type_error, "Derived constructors may only return object or undefined");
-                            } else if this.is_uninit() {
-                                throw!(
-                                    reference_error,
-                                    "Must call super constructor in derived class before accessing 'this' or returning from derived constructor"
-                                );
-                            } else {
-                                stack.push(this);
-                            }
+                            // `construct_closure` rejects what is not an object, in the caller's realm.
+                            stack.push(if v.is_undefined() { this } else { v });
                         }
                         Op::Throw => {
                             let e = pop!();

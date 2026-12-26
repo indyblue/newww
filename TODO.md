@@ -32,13 +32,13 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [ ] `add` command: download npm packages, never run install scripts
 
 ## 3. Renderer
-- [ ] HTML parsing (`html5ever`) and our DOM tree
-- [ ] CSS parsing (`cssparser`, `selectors`), our cascade, variables, media queries
+- [x] HTML parsing (`html5ever`) and our DOM tree
+- [x] CSS parsing (`cssparser`, `selectors`), our cascade, variables, media queries
 - [ ] Layout: `taffy` for boxes, our inline text flow, positioned, scrolling
 - [ ] Text: font lookup, shaping, wrapping, fallback
 - [ ] Painting (`tiny-skia`): backgrounds, borders, radius, shadows, gradients, images, transforms, opacity
 - [ ] Headless render to PNG
-- [ ] CSS transitions and animations
+- [x] CSS transitions and animations
 - [ ] SVG basics, canvas 2D
 
 ## 4. DOM bindings

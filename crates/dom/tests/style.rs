@@ -625,3 +625,22 @@ fn random_edits_stay_consistent() {
         }
     }
 }
+
+#[test]
+fn monospace_size() {
+    let size = |css: &str| Page::css(css, "<p><code id=c>x</code></p>").get("#c", "font-size");
+    for (css, want) in [
+        ("", "13px"),
+        ("body { font-size: 200% }", "26px"),
+        ("body { font: 14px Arial }", "14px"),
+        ("body { font: 14px Arial } p { font-size: 2em }", "28px"),
+        ("body { font-size: 14px } p { font-size: medium }", "13px"),
+        ("code { font-size: 1em }", "13px"),
+        ("code { font-size: 12px }", "12px"),
+        ("body { font-family: monospace } code { font-size: medium }", "13px"),
+        ("body { font-family: monospace } code { font-family: serif }", "16px"),
+        ("body { font-family: monospace } code { font: medium serif }", "16px"),
+    ] {
+        assert_eq!(size(css), want, "{css}");
+    }
+}

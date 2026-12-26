@@ -415,13 +415,21 @@ impl Context {
             if o.raw_get(&key).is_some() {
                 return Err(self.type_error("Cannot initialize a private field twice on the same object"));
             }
+            self.check_private_extensible(o)?;
             o.raw_put(&key, Slot::Value(v), WRITABLE);
+        }
+        Ok(())
+    }
+    fn check_private_extensible(&mut self, o: &Object) -> JsResult<()> {
+        if o.has_flag(NOT_EXTENSIBLE) {
+            return Err(self.type_error("Cannot define a private member on a non-extensible object"));
         }
         Ok(())
     }
     pub(crate) fn define_private_method(&mut self, o: &Value, name: &Value, f: Value, kind: u8) -> JsResult<()> {
         let key = private_key(name);
         let (Value::Object(o), Value::Object(func)) = (o, &f) else { return Ok(()) };
+        self.check_private_extensible(o)?;
         let old = o.raw_get(&key);
         if kind == 0 {
             if old.is_some() {

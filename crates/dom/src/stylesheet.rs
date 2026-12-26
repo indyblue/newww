@@ -5,6 +5,7 @@ use crate::media::{Condition, MediaQueryList, condition, squeeze};
 use crate::properties::{LonghandId, PropertyId, Value};
 use crate::selector::{SelectorList, list_to_css, parse_list};
 use crate::shorthand::{ShorthandId, prototype};
+use crate::style::FontSizeBasis;
 use crate::values::Str;
 use cssparser::{
     AtRuleParser, CowRcStr, DeclarationParser, Delimiter, ParseError, Parser, ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser,
@@ -61,6 +62,15 @@ impl Typed {
 
     pub(crate) fn deps(&self) -> Deps {
         self.deps
+    }
+
+    /// For `font-size`; `None` for a size relative to another one, which keeps the basis.
+    pub(crate) fn font_size_basis(&self) -> Option<FontSizeBasis> {
+        if self.deps.intersects(Deps::FONT | Deps::ROOT_FONT | Deps::METRICS) {
+            return None;
+        }
+        let keyword = self.css.as_ref().is_some_and(|c| c.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-'));
+        Some(if keyword { FontSizeBasis::Keyword } else { FontSizeBasis::Fixed })
     }
 
     fn css(&self) -> String {

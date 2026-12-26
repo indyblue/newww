@@ -910,7 +910,6 @@ pub enum ListStyleType {
     Disc,
     None,
     /// A named counter style other than `disc`, lower-case (`decimal`, `lower-roman`, ...).
-    /// `format_counter` implements the common ones.
     Named(Str),
     String(Str),
 }

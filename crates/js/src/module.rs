@@ -233,6 +233,10 @@ impl Context {
             }
             let mut loaded = Vec::new();
             for r in &m.info.requests {
+                if let Some((k, _)) = r.attributes.iter().find(|(k, _)| !JsStr::from_utf16(k).eq_str("type")) {
+                    let k = JsStr::from_utf16(k);
+                    return Err(self.syntax_error(&format!("Import attribute '{k}' is not supported")));
+                }
                 let attrs: Vec<_> =
                     r.attributes.iter().map(|(k, v)| (JsStr::from_utf16(k), JsStr::from_utf16(v))).collect();
                 let dep = self.load_module(&JsStr::from_utf16(&r.specifier), &m.name, &attrs)?;
@@ -350,8 +354,8 @@ impl Context {
             });
         }
         let func = self.make_closure(code, imports.into(), None);
-        let mut frame = Box::new(self.new_frame(code, &Value::Undefined, &[], Value::Undefined));
-        frame.cells = m.cells.clone();
+        let mut frame = self.new_frame(code, Value::Undefined, Vec::new(), Value::Undefined);
+        frame.state.cells = m.cells.clone();
         // Runs up to `ModuleBody`: creates functions and dead zones.
         self.resume_frame(&func, &mut frame, Resume::Next, Value::Undefined, true)?;
         *m.func.borrow_mut() = Some(func);
@@ -411,7 +415,7 @@ impl Context {
                 self.reject_promise(&p, e);
             }
             Ok(()) => {
-                if root.async_order.get() == 0 {
+                if root.async_order.get() == 0 || root.status.get() == Status::Evaluated {
                     self.resolve_promise(&p, Value::Undefined);
                 }
             }
@@ -547,12 +551,12 @@ impl Context {
         }
         *m.error.borrow_mut() = Some(e.clone());
         m.status.set(Status::Evaluated);
+        if let Some(p) = m.promise.borrow().clone() {
+            self.reject_promise(&p, e.clone());
+        }
         let parents = m.async_parents.borrow().clone();
         for p in parents {
             self.async_module_failed(&p, e.clone());
-        }
-        if let Some(p) = m.promise.borrow().clone() {
-            self.reject_promise(&p, e);
         }
     }
 
@@ -561,10 +565,25 @@ impl Context {
     pub(crate) fn import_dynamic(&mut self, spec: &JsStr, referrer: &str, attrs: &[(JsStr, JsStr)]) -> JsResult<Object> {
         let m = self.load_module(spec, referrer, attrs)?;
         self.load_requests(&m)?;
-        self.link(&m)?;
-        let done = self.evaluate_module(&m);
         let p = self.new_promise();
-        let (a, b) = (p.clone(), p.clone());
+        // Evaluation waits for a job, so it never runs in the middle of another module.
+        let loaded = self.new_promise();
+        self.resolve_promise(&loaded, Value::Undefined);
+        let out = p.clone();
+        let run = self.new_closure("", 0, move |ctx, _, _| {
+            if let Err(e) = ctx.link(&m) {
+                ctx.reject_promise(&out, e);
+            } else {
+                ctx.finish_import(&m, &out);
+            }
+            Ok(Value::Undefined)
+        });
+        self.promise_then(&loaded, Some(run), None);
+        Ok(p)
+    }
+    fn finish_import(&mut self, m: &Rc<Module>, p: &Object) {
+        let done = self.evaluate_module(m);
+        let (m, a, b) = (m.clone(), p.clone(), p.clone());
         let ok = self.new_closure("", 0, move |ctx, _, _| {
             let ns = ctx.namespace_of(&m);
             ctx.resolve_promise(&a, ns.into());
@@ -575,7 +594,6 @@ impl Context {
             Ok(Value::Undefined)
         });
         self.promise_then(&done, Some(ok), Some(err));
-        Ok(p)
     }
     /// `import(specifier, options)`: every failure becomes a rejection.
     pub(crate) fn import_call(&mut self, spec: &Value, options: &Value, referrer: &str) -> Value {

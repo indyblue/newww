@@ -10,7 +10,7 @@ use std::rc::Rc;
 ///
 /// Every payload is 8 bytes wide, so that the compiler passes values in two registers. The
 /// interpreter is about twice as slow without that.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub enum Value {
     #[default]
     Undefined,
@@ -56,7 +56,49 @@ impl Bool {
 /// `Err` holds the thrown value.
 pub type JsResult<T> = Result<T, Value>;
 
+impl Clone for Value {
+    /// The commonest types come first and inline; a jump table would be slower.
+    #[inline(always)]
+    fn clone(&self) -> Value {
+        if let Value::Int(i) = self {
+            Value::Int(*i)
+        } else if let Value::Object(o) = self {
+            Value::Object(o.clone())
+        } else {
+            self.clone_other()
+        }
+    }
+}
+
 impl Value {
+    #[inline(never)]
+    fn clone_other(&self) -> Value {
+        match self {
+            Value::Undefined => Value::Undefined,
+            Value::Null => Value::Null,
+            Value::Bool(b) => Value::Bool(*b),
+            Value::Int(i) => Value::Int(*i),
+            Value::Float(f) => Value::Float(*f),
+            Value::String(s) => Value::String(s.clone()),
+            Value::Symbol(s) => Value::Symbol(s.clone()),
+            Value::BigInt(b) => Value::BigInt(b.clone()),
+            Value::Object(o) => Value::Object(o.clone()),
+            Value::Uninit => Value::Uninit,
+        }
+    }
+    /// Drops the value, skipping the call for types that own nothing.
+    #[inline(always)]
+    pub(crate) fn discard(self) {
+        if let Value::String(_) | Value::Symbol(_) | Value::BigInt(_) | Value::Object(_) = self {
+            drop(self);
+        } else {
+            std::mem::forget(self);
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn store(&mut self, v: Value) {
+        std::mem::replace(self, v).discard();
+    }
     pub const TRUE: Value = Value::Bool(Bool::True);
     pub const FALSE: Value = Value::Bool(Bool::False);
 
