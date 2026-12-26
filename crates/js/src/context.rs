@@ -236,6 +236,9 @@ pub struct Context {
     pub loader: Option<Rc<dyn ModuleLoader>>,
     /// Called for unhandled promise rejections.
     pub on_rejection: Option<RejectionHook>,
+    /// Value that promise reactions carry from where they were made to where they run, for
+    /// `AsyncLocalStorage`. Embedders do the same for their callbacks.
+    pub async_context: Value,
     /// Polled during long loops and regex matches; true aborts with an uncatchable error.
     pub interrupt: Option<Rc<dyn Fn() -> bool>>,
     pub(crate) interrupt_count: u32,
@@ -281,6 +284,7 @@ impl Context {
             kept_alive: Vec::new(),
             loader: None,
             on_rejection: None,
+            async_context: Value::Undefined,
             interrupt: None,
             interrupt_count: 0,
             can_block: true,
@@ -678,6 +682,7 @@ impl Drop for Context {
         self.async_waits.clear();
         self.kept_alive.clear();
         self.on_rejection = None;
+        self.async_context = Value::Undefined;
         self.loader = None;
         self.data.clear();
         for r in self.realms.iter().filter_map(|r| r.upgrade()) {
