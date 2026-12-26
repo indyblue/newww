@@ -1139,7 +1139,7 @@ fn custom_highlights() {
          ::highlight(find) { background: rgb(255, 255, 0) }
          ::highlight(over) { background: rgb(0, 255, 0) }
          ::highlight(error) { text-decoration: underline 4px rgb(255, 0, 0); text-underline-offset: 8px }</style>
-         <p id=p style='margin: 0'>████ ████ <a id=a href=x>████</a></p>
+         <p id=p style='margin: 0'>▄▄▄▄ ▄▄▄▄ <a id=a href=x>▄▄▄▄</a></p>
          <script>const range = (n, a, z) => { const r = new Range(); r.setStart(n, a); r.setEnd(n, z); return r };
          const box = r => { const b = r.getBoundingClientRect(); return b.x + b.width / 2 - 5 };
          const first = range(p.firstChild, 0, 4), link = range(a.firstChild, 0, 4), h = new Highlight(first, link);
@@ -1152,15 +1152,15 @@ fn custom_highlights() {
         let mut canvas = nw_gfx::Canvas::new(400, 100);
         page.frame(&mut canvas, true);
         let [first, second, link] = ["first", "range(p.firstChild, 5, 9)", "link"].map(|r| page.eval(&format!("box({r})")).ok().and_then(|v| v.as_f64()).unwrap() as usize);
-        // Above the letters, in them, and below.
+        // In the upper half of the text, which is empty, in the lower one, and below.
         let at = |x: usize, y: usize| canvas.data[y * 400 + x] & 0xFFFFFF;
-        [at(first, 3), at(first, 22), at(second, 3), at(link, 3), at(link, 22), at(link, 37)]
+        [at(first, 13), at(first, 25), at(second, 13), at(link, 13), at(link, 25), at(link, 37)]
     };
     // Blue comes first in the pixels.
     let (white, yellow, green, red, blue) = (0xFFFFFF, 0x00FFFF, 0x00FF00, 0x0000FF, 0xFF0000);
     assert_eq!(look("0"), [yellow, 0, white, yellow, blue, red]);
-    assert_eq!(look("CSS.highlights.set('over', new Highlight(first)); CSS.highlights.delete('error')"), [green, 0, white, yellow, blue, yellow]);
-    assert_eq!(look("h.priority = 1; first.setStart(p.firstChild, 5); first.setEnd(p.firstChild, 9)"), [yellow, 0, yellow, yellow, blue, yellow]);
+    assert_eq!(look("CSS.highlights.set('over', new Highlight(first)); CSS.highlights.delete('error')"), [green, 0, white, yellow, blue, white]);
+    assert_eq!(look("h.priority = 1; first.setStart(p.firstChild, 5); first.setEnd(p.firstChild, 9)"), [yellow, 0, yellow, yellow, blue, white]);
     assert_eq!(string(&mut page, "[CSS.highlights.size, h.size, getComputedStyle(a, '::highlight(find)').backgroundColor].join()"), "2,2,rgb(255, 255, 0)");
 }
 
