@@ -47,6 +47,23 @@ test('cancel, reverse, keyframes', async () => {
   throws(() => d.animate([], -1), 'TypeError');
   throws(() => d.animate([{ offset: 2 }], 1), 'TypeError');
 });
+test('effects add up', () => {
+  const d = document.createElement('div');
+  d.style.cssText = 'transform: translateX(10px); opacity: .25; width: 5px';
+  document.body.append(d);
+  const x = () => [new DOMMatrix(getComputedStyle(d).transform).e, getComputedStyle(d).opacity, getComputedStyle(d).width].join();
+  const a = d.animate({ transform: ['translateX(0px)', 'translateX(100px)'], opacity: [0, 0.5], width: ['0px', '10px'] }, { duration: 1000, composite: 'add' });
+  a.pause();
+  a.currentTime = 500;
+  eq(x(), '60,0.5,5px');
+  const b = d.animate([{ transform: 'translateX(5px)', composite: 'add' }, { transform: 'translateX(0px)' }], 1000);
+  b.pause();
+  b.currentTime = 0;
+  eq(x(), '65,0.5,5px');
+  a.cancel();
+  b.cancel();
+  d.remove();
+});
 test('CSS transitions are listed', async () => {
   const d = box();
   css(d);

@@ -94,7 +94,8 @@ class KeyframeEffect extends AnimationEffect {
     return { iteration, progress: reverse ? 1 - progress : progress };
   }
   _css() {
-    return this.#frames.map(f => [f.computedOffset, Object.keys(f).filter(p => !special.has(p) && p !== 'computedOffset').map(p => `${kebab(p)}:${f[p]};`).join('') + (f.easing === 'linear' ? '' : `animation-timing-function:${f.easing}`)]);
+    const composite = f => (f.composite === 'auto' ? this.composite : f.composite);
+    return this.#frames.map(f => [f.computedOffset, Object.keys(f).filter(p => !special.has(p) && p !== 'computedOffset').map(p => `${kebab(p)}:${f[p]};`).join('') + (f.easing === 'linear' ? '' : `animation-timing-function:${f.easing};`) + (composite(f) === 'replace' ? '' : `animation-composition:${composite(f)}`)]);
   }
 }
 
