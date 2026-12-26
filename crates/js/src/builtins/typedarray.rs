@@ -776,7 +776,7 @@ fn join(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     }
     Ok(out.finish().into())
 }
-fn to_locale_string(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
+fn to_locale_string(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (t, len) = validate(ctx, this, false)?;
     let mut out = StrBuilder::new();
     for i in 0..len {
@@ -784,7 +784,7 @@ fn to_locale_string(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Va
             out.push_unit(b',' as u16);
         }
         if let Some(v) = t.get(i) {
-            let s = ctx.invoke(&v, "toLocaleString", &[])?;
+            let s = ctx.invoke(&v, "toLocaleString", &[args.at(0).clone(), args.at(1).clone()])?;
             out.push(&ctx.to_string(&s)?);
         }
     }

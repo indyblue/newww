@@ -95,7 +95,7 @@ impl Zone {
         if let Some(z) = ZONES.with_borrow(|z| z.get(name).cloned()) {
             return Some(z);
         }
-        let read = || Zone::read(name).or_else(|| Zone::read(&proper_name(name)?));
+        let read = || Zone::read(name).filter(|_| !name.is_empty()).or_else(|| Zone::read(&proper_name(name)?));
         let z = Rc::new(Zone::offset_name(name).or_else(read)?);
         ZONES.with_borrow_mut(|m| m.insert(name.into(), z.clone()));
         Some(z)
@@ -107,7 +107,11 @@ impl Zone {
             b'-' => -1,
             _ => return None,
         };
-        let digits: String = name[1..].chars().filter(|&c| c != ':').collect();
+        let digits = match name[1..].split_once(':') {
+            Some((h, m)) if h.len() == 2 && m.len() == 2 => format!("{h}{m}"),
+            Some(_) => return None,
+            None => name[1..].into(),
+        };
         if !matches!(digits.len(), 2 | 4) || !digits.bytes().all(|c| c.is_ascii_digit()) {
             return None;
         }
@@ -287,6 +291,21 @@ pub(super) fn gmt_name(offset: i32, long: bool) -> String {
         (h, 0) => format!("GMT{sign}{h}"),
         (h, m) => format!("GMT{sign}{h}:{m:02}"),
     }
+}
+
+/// Names of all zones that are not another name of one.
+pub(super) fn primary_names() -> Vec<String> {
+    let mut list: Vec<String> = names().values().filter(|(name, primary)| name == primary).map(|n| n.0.clone()).collect();
+    list.sort_unstable();
+    list
+}
+/// Names of the zones of a country, by its two letters.
+pub(super) fn of_country(country: &str) -> Vec<String> {
+    let file = std::fs::read_to_string(format!("{ZONE_DIR}zone.tab")).unwrap_or_default();
+    let mut list: Vec<String> =
+        file.lines().filter_map(|l| l.strip_prefix(country)?.strip_prefix('\t')?.split('\t').nth(1)).map(String::from).collect();
+    list.sort_unstable();
+    list
 }
 
 /// Names of the system's zones by their lower case, each with the zone it is another name of.

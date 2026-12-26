@@ -300,12 +300,7 @@ pub(super) fn init(ctx: &mut Context, temporal: &Object) {
             }),
             ("toLocaleString", 0, |ctx, t, a| {
                 let z = this!(ctx, t, Zoned);
-                if let Value::Object(o) = a.at(1)
-                    && !ctx.get(o, "timeZone")?.is_undefined()
-                {
-                    return Err(ctx.type_error("The time zone is that of the date and time"));
-                }
-                plain::instant_locale_text(ctx, z.ns, a, Some(&z.zone))
+                plain::locale_text(ctx, Item::Zoned(z), a, true, true)
             }),
             ("toJSON", 0, |ctx, t, _| {
                 let z = this!(ctx, t, Zoned);

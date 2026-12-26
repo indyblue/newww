@@ -10,9 +10,11 @@ mod relative;
 mod zone;
 mod zoned;
 
+use super::intl::Moment;
 use crate::function::{NativeCtor, NativeFn};
 use crate::*;
 use iso::*;
+pub(super) use iso::Rounding;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use zone::TimeZone;
@@ -59,6 +61,14 @@ use this;
 fn item(v: &Value) -> Option<&Item> {
     v.as_object()?.host::<Item>()
 }
+/// The time that a value stands for, for `Intl`.
+pub(super) fn moment(v: &Value) -> Option<(f64, Moment)> {
+    item(v)?.moment()
+}
+/// The parts of a duration, or of what can be made one.
+pub(super) fn duration_record(ctx: &mut Context, v: &Value) -> JsResult<[f64; 10]> {
+    Ok(duration::to_duration(ctx, v)?.0)
+}
 
 impl Context {
     /// Failures of calculations are RangeErrors.
@@ -98,6 +108,21 @@ impl Item {
     }
     fn value(self, ctx: &mut Context) -> JsResult<Value> {
         self.create(ctx, None)
+    }
+    /// The time in milliseconds, as if it were in UTC if it has no zone.
+    fn moment(&self) -> Option<(f64, Moment)> {
+        let noon = |d: &Date| d.at(DAY / 2).utc();
+        let (ns, kind) = match self {
+            Item::Instant(ns) => (*ns, Moment::Instant),
+            Item::Zoned(z) => (z.ns, Moment::Zoned),
+            Item::DateTime(t) => (t.utc(), Moment::PlainDateTime),
+            Item::Date(d) => (noon(d), Moment::PlainDate),
+            Item::Time(t) => (*t, Moment::PlainTime),
+            Item::YearMonth(d) => (noon(d), Moment::PlainYearMonth),
+            Item::MonthDay(d) => (noon(d), Moment::PlainMonthDay),
+            Item::Duration(_) => return None,
+        };
+        Some((ns.div_euclid(Unit::Millisecond.len()) as f64, kind))
     }
 }
 

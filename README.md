@@ -77,13 +77,14 @@ Main process and windows run on separate threads and talk through structured clo
 - `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools show their elements and requests, but the console and debugger do not look inside.
 - IndexedDB keeps a database in memory as a whole while it is open. File System Access handles stored in it do not survive a restart. `OffscreenCanvas` draws in 2D only.
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
-- `Intl` formats like `en-US`.
+- `Intl` knows 62 locales and the calendars that count months as the Gregorian does. Without a locale it formats like `en-US`, whatever the system's language. Words are split without a dictionary, which does not work for Thai, Chinese and Japanese, and Chinese is sorted by code point.
+- `Temporal` has the ISO calendar only, and takes time zones from the system (`/usr/share/zoneinfo`).
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
 - Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
 
 ## Conformance
 
-test262: 45,369 of 45,375 tests pass. 5,300 tests of `Intl`, `Temporal` and unfinished proposals are skipped.
+test262: 51,314 of 51,375 tests pass, `Intl` and `Temporal` included; most of the others need calendars that we do not have. 665 tests of unfinished proposals and 2,071 of `Temporal` with other calendars are skipped.
 
 Node's own tests for the modules below: 1,466 of 2,483 pass (59%). 57 are skipped, and those of V8, of Node's insides and of unplanned modules are left out. A file with one failing check counts as failed, and the tests are those of Node's main branch, newer than the version 22 that we follow.
 
@@ -110,4 +111,4 @@ Crates do what is not the point of this project: `html5ever`, `cssparser` and `s
 
 ## License
 
-MIT. `crates/js` and `crates/regexp` contain code ported from [QuickJS](https://bellard.org/quickjs/), copyright Fabrice Bellard and Charlie Gordon; see `LICENSE-QUICKJS` there.
+MIT. `crates/js` and `crates/regexp` contain code ported from [QuickJS](https://bellard.org/quickjs/), copyright Fabrice Bellard and Charlie Gordon; see `LICENSE-QUICKJS` there. The data of `Intl` in `crates/js` comes from the [Unicode CLDR](https://cldr.unicode.org/); see `LICENSE-UNICODE` there.

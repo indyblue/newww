@@ -323,7 +323,7 @@ fn date_class(ctx: &mut Context, temporal: &Object) {
             }),
             ("toLocaleString", 0, |ctx, t, a| {
                 let d = this!(ctx, t, Date);
-                locale_text(ctx, d.at(DAY / 2), a, true, false)
+                locale_text(ctx, Item::Date(d), a, true, false)
             }),
             ("toJSON", 0, |ctx, t, _| Ok(date_text(this!(ctx, t, Date)).into())),
         ],
@@ -357,16 +357,11 @@ fn date_to_zoned(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Va
     Item::Zoned(Zoned { ns, zone }).value(ctx)
 }
 
-/// Formats as `Date` does, as if the time were in UTC.
-fn locale_text(ctx: &mut Context, t: DateTime, args: &[Value], date: bool, time: bool) -> JsResult<Value> {
-    let ms = t.utc().div_euclid(Unit::Millisecond.len()) as f64;
-    date_to_locale_string(ctx, ms, args.at(0), args.at(1), (date, time), Some(&TimeZone::utc().id()))
-}
-/// Formats an instant, in its own time zone if it has one.
-pub(super) fn instant_locale_text(ctx: &mut Context, ns: i128, args: &[Value], zone: Option<&TimeZone>) -> JsResult<Value> {
-    let ms = ns.div_euclid(Unit::Millisecond.len()) as f64;
-    let zone = zone.map(TimeZone::id);
-    date_to_locale_string(ctx, ms, args.at(0), args.at(1), (true, true), zone.as_deref())
+/// Formats as `Date` does.
+pub(super) fn locale_text(ctx: &mut Context, item: Item, args: &[Value], date: bool, time: bool) -> JsResult<Value> {
+    let Some(moment) = item.moment() else { return Ok(Value::Undefined) };
+    let zone = if let Item::Zoned(z) = item { Some(z.zone.id()) } else { None };
+    date_to_locale_string(ctx, moment, args.at(0), args.at(1), (date, time), zone.as_deref())
 }
 
 // ---------------------------------------------------------------- PlainTime
@@ -444,8 +439,8 @@ fn time_class(ctx: &mut Context, temporal: &Object) {
                 Ok(time_text(round(t, p.step, mode) % DAY, p.digits).into())
             }),
             ("toLocaleString", 0, |ctx, t, a| {
-                let t = time_of(ctx, t)?;
-                locale_text(ctx, t, a, false, true)
+                let t = this!(ctx, t, Time);
+                locale_text(ctx, Item::Time(t), a, false, true)
             }),
             ("toJSON", 0, |ctx, t, _| Ok(time_text(this!(ctx, t, Time), Digits::Auto).into())),
         ],
@@ -542,7 +537,7 @@ fn date_time_class(ctx: &mut Context, temporal: &Object) {
             }),
             ("toLocaleString", 0, |ctx, t, a| {
                 let t = this!(ctx, t, DateTime);
-                locale_text(ctx, t, a, true, true)
+                locale_text(ctx, Item::DateTime(t), a, true, true)
             }),
             ("toJSON", 0, |ctx, t, _| {
                 let t = this!(ctx, t, DateTime);
@@ -642,7 +637,7 @@ fn year_month_class(ctx: &mut Context, temporal: &Object) {
             }),
             ("toLocaleString", 0, |ctx, t, a| {
                 let d = this!(ctx, t, YearMonth);
-                locale_text(ctx, d.at(DAY / 2), a, true, false)
+                locale_text(ctx, Item::YearMonth(d), a, true, false)
             }),
             ("toJSON", 0, |ctx, t, _| Ok(year_month_text(this!(ctx, t, YearMonth), "").into())),
             ("toPlainDate", 1, |ctx, t, a| {
@@ -707,7 +702,7 @@ fn month_day_class(ctx: &mut Context, temporal: &Object) {
             }),
             ("toLocaleString", 0, |ctx, t, a| {
                 let d = this!(ctx, t, MonthDay);
-                locale_text(ctx, d.at(DAY / 2), a, true, false)
+                locale_text(ctx, Item::MonthDay(d), a, true, false)
             }),
             ("toJSON", 0, |ctx, t, _| Ok(month_day_text(this!(ctx, t, MonthDay), "").into())),
             ("toPlainDate", 1, |ctx, t, a| {

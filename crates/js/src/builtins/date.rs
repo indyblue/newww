@@ -380,7 +380,7 @@ fn to_json(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
 
 fn to_locale(ctx: &mut Context, this: &Value, args: &[Value], date: bool, time: bool) -> JsResult<Value> {
     let t = this_time(ctx, this)?.get();
-    super::intl::date_to_locale_string(ctx, t, args.at(0), args.at(1), (date, time), None)
+    super::intl::date_to_locale_string(ctx, (t, super::intl::Moment::Date), args.at(0), args.at(1), (date, time), None)
 }
 
 fn to_primitive(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {

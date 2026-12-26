@@ -90,7 +90,7 @@ impl Unit {
 // ---------------------------------------------------------------- rounding
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Rounding {
+pub(in crate::builtins) enum Rounding {
     Ceil,
     Floor,
     Expand,

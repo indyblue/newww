@@ -20,6 +20,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] test262 runner: parallel, filter, per-test timeout
 - [x] QuickJS's own tests passing
 - [x] 90% or more of core test262 (excluding `Intl`)
+- [x] `Temporal` with the ISO calendar; `Intl` with CLDR data for 62 locales, made by `crates/js/tools/locales.js`
 
 ## 2. Node-style runtime
 - [x] Event loop, timers, microtasks

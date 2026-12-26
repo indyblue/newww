@@ -135,7 +135,7 @@ pub(super) fn init(ctx: &mut Context, temporal: &Object) {
             }),
             ("toLocaleString", 0, |ctx, t, a| {
                 let ns = this!(ctx, t, Instant);
-                plain::instant_locale_text(ctx, ns, a, None)
+                plain::locale_text(ctx, Item::Instant(ns), a, true, true)
             }),
             ("toJSON", 0, |ctx, t, _| {
                 let ns = this!(ctx, t, Instant);

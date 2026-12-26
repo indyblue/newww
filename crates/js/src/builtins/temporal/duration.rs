@@ -4,6 +4,7 @@ use super::options::*;
 use super::relative::{Origin, Precision};
 use super::zoned::{Relative, relative_to};
 use super::*;
+use crate::builtins::intl::duration_to_locale_string;
 
 /// Names of the parts and where they are, in alphabetical order.
 const PARTS: [(&str, usize); 10] = [
@@ -290,7 +291,10 @@ pub(super) fn init(ctx: &mut Context, temporal: &Object) {
                 to_text(ctx, d, a.at(0))
             }),
             ("toJSON", 0, |ctx, t, _| Ok(text(&this!(ctx, t, Duration), Digits::Auto).into())),
-            ("toLocaleString", 0, |ctx, t, _| Ok(text(&this!(ctx, t, Duration), Digits::Auto).into())),
+            ("toLocaleString", 0, |ctx, t, a| {
+                this!(ctx, t, Duration);
+                duration_to_locale_string(ctx, t, a.at(0), a.at(1))
+            }),
         ],
     );
     macro_rules! parts {
