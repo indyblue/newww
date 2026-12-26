@@ -422,7 +422,7 @@ pub struct DataTransfer {
     items: RefCell<Vec<(String, String)>>,
 }
 impl Host for DataTransfer {}
-fn new_transfer(ctx: &mut Context, s: &Shared, text: Option<&str>) -> Object {
+pub fn new_transfer(ctx: &mut Context, s: &Shared, text: Option<&str>) -> Object {
     let t = DataTransfer { items: RefCell::new(text.map(|t| ("text/plain".into(), t.into())).into_iter().collect()) };
     ctx.new_host(t, s.proto("DataTransfer"))
 }

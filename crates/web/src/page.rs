@@ -1,6 +1,7 @@
 //! A window's page as the shell sees it.
 
 use crate::bind::*;
+use crate::desktop::{DragKind, FileRequest, Notification};
 use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 use crate::shared::*;
 use crate::storage::Store;
@@ -39,6 +40,13 @@ pub trait Shell {
         String::new()
     }
     fn clipboard_write(&self, _text: &str) {}
+    /// Tell clicks and closing with [`Page::notification`].
+    fn notify(&self, _n: &Notification) {}
+    fn close_notification(&self, _id: u32) {}
+    /// Asks the user for files. `None` if they cancel.
+    fn choose_files(&self, _request: &FileRequest) -> Option<Vec<PathBuf>> {
+        None
+    }
 }
 impl Shell for () {}
 
@@ -389,6 +397,16 @@ impl Page {
         self.task(|ctx, s| crate::input::mouse(ctx, s, kind, 0.0, 0.0, button, modifiers, Some(crate::view::Hit { node: target, text: None, scrollbar: None })));
     }
     /// Positive deltas scroll down and right, in CSS px.
+    /// Files dragged in from other applications. Returns whether the page takes them there.
+    pub fn drag_files(&mut self, kind: DragKind, x: f64, y: f64, paths: &[PathBuf]) -> bool {
+        let s = self.s.clone();
+        let hit = if kind == DragKind::Leave { None } else { s.hit_test(x, y).map(|h| h.node) };
+        self.enter(|ctx| crate::input::drag_files(ctx, &s, kind, x, y, hit, paths))
+    }
+    /// The user clicked or closed a notification.
+    pub fn notification(&mut self, id: u32, clicked: bool) {
+        self.task(|ctx, s| crate::desktop::notification_event(ctx, s, id, clicked));
+    }
     pub fn wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers) {
         self.task(|ctx, s| {
             let hit = s.hit_test(x, y).map(|h| h.node);

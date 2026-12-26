@@ -273,6 +273,11 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
                 nw_node::event_loop::report_uncaught(ctx, &e);
             }
         }
+        ("input", "file") => {
+            if let Err(e) = crate::desktop::choose_files(ctx, s, id) {
+                nw_node::event_loop::report_uncaught(ctx, &e);
+            }
+        }
         ("input", "checkbox" | "radio") => {
             let now = s.doc().element(id).unwrap().state().contains(ElementState::CHECKED);
             if connected && was_checked != Some(now) {

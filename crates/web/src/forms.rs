@@ -159,6 +159,7 @@ impl Shared {
             (live, e.is("input") && control_type(e) == "file", e.is("select"), if live { sanitize(e, v) } else { v })
         };
         if file {
+            crate::desktop::set_files(&self.wrap(id), None);
             if !v.is_empty() {
                 return Err(exception(ctx, "InvalidStateError", "This input element accepts a filename, which may only be set to the empty string."));
             }
@@ -792,8 +793,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 if control_type(h.s.doc().element(h.id).unwrap()) != "file" {
                     return Ok(Value::Null);
                 }
-                // Choosing files is up to the shell's dialogs, so this list is always empty.
-                Ok(ctx.new_array(vec![]).into())
+                Ok(crate::desktop::files(ctx, h)?.into())
             }),
             ("list", |ctx, this, _| {
                 let h = this_element(ctx, this)?;
