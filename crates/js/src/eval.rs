@@ -72,6 +72,7 @@ impl Context {
             names: Rc::new(Vec::new()),
             strict: false,
             in_function: false,
+            in_params: false,
             allow_super_prop: false,
             allow_super_call: false,
             forbid_arguments: false,

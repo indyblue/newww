@@ -61,7 +61,7 @@ pub(crate) fn init(ctx: &mut Context) {
         &math,
         &[
             ("abs", 1, |c, _, a| match a.at(0) {
-                Value::Int(i) if *i != i32::MIN => Ok(Value::Int(i.abs())),
+                Value::Int(i) if *i > i32::MIN as i64 => Ok(Value::Int(i.abs())),
                 v => Ok(Value::num(c.to_number(v)?.abs())),
             }),
             ("ceil", 1, |c, _, a| match a.at(0) {
@@ -79,7 +79,7 @@ pub(crate) fn init(ctx: &mut Context) {
             ("max", 2, |c, _, a| extreme(c, a, f64::NEG_INFINITY, |x, y| x > y || (x == 0.0 && y == 0.0 && y.is_sign_negative()))),
             ("min", 2, |c, _, a| extreme(c, a, f64::INFINITY, |x, y| x < y || (x == 0.0 && y == 0.0 && x.is_sign_negative()))),
             ("pow", 2, |c, _, a| Ok(Value::num(pow(c.to_number(a.at(0))?, c.to_number(a.at(1))?)))),
-            ("random", 0, |_, _, _| Ok(Value::Float(random()))),
+            ("random", 0, |_, _, _| Ok(Value::float(random()))),
             ("sumPrecise", 1, sum_precise),
         ],
     );

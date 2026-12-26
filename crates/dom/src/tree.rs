@@ -92,6 +92,8 @@ bitflags! {
         const LAYOUT_DESCENDANT = 32;
         /// Boxes must be rebuilt: children or `display` changed (implies `LAYOUT_DIRTY`).
         const BOXES_DIRTY = 64;
+        /// Only the animated values on top of this element's style changed.
+        const STYLE_ANIMATED = 128;
     }
 
     /// State that selectors can match and that is not an attribute.

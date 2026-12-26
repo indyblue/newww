@@ -37,9 +37,15 @@ pub(crate) struct Tracking {
     pub version: u64,
     /// `<style>`/`<link>`/`<base>` elements were added, removed or edited.
     pub sheets_changed: bool,
+    /// Roots of subtrees that left the document since the last style update.
+    pub removed: Vec<NodeId>,
     /// Roots of detached trees that may have become unreachable.
     pub garbage: Vec<NodeId>,
 }
+
+/// Everything that makes the style engine visit a node.
+pub(crate) const STYLE_FLAGS: NodeFlags =
+    NodeFlags::STYLE_DIRTY.union(NodeFlags::STYLE_DESCENDANT).union(NodeFlags::STYLE_SUBTREE).union(NodeFlags::STYLE_ANIMATED);
 
 impl Document {
     // -----------------------------------------------------------------------------------------
@@ -370,8 +376,8 @@ impl Document {
 
     fn link(&mut self, parent: NodeId, child: NodeId, before: Option<NodeId>) {
         let prev = match before {
-            Some(b) => std::mem::replace(&mut self.node_mut(b).prev_sibling, Some(child)),
-            None => std::mem::replace(&mut self.node_mut(parent).last_child, Some(child)),
+            Some(b) => self.node_mut(b).prev_sibling.replace(child),
+            None => self.node_mut(parent).last_child.replace(child),
         };
         match prev {
             Some(p) => self.node_mut(p).next_sibling = Some(child),
@@ -402,6 +408,7 @@ impl Document {
         }
         if self.is_connected(parent) {
             self.set_connected(id, false);
+            self.track.removed.push(id);
             self.children_changed(parent);
         }
     }
@@ -1043,6 +1050,10 @@ impl Document {
         self.mark(id, own, NodeFlags::STYLE_DESCENDANT);
     }
 
+    pub(crate) fn mark_animated(&mut self, id: NodeId) {
+        self.mark(id, NodeFlags::STYLE_ANIMATED, NodeFlags::STYLE_DESCENDANT);
+    }
+
     pub fn mark_layout_dirty(&mut self, id: NodeId) {
         self.mark(id, NodeFlags::LAYOUT_DIRTY, NodeFlags::LAYOUT_DESCENDANT);
     }
@@ -1053,7 +1064,7 @@ impl Document {
     }
 
     pub(crate) fn clear_style_flags(&mut self, id: NodeId) {
-        self.node_mut(id).flags -= NodeFlags::STYLE_DIRTY | NodeFlags::STYLE_DESCENDANT | NodeFlags::STYLE_SUBTREE;
+        self.node_mut(id).flags -= STYLE_FLAGS;
     }
 
     /// Clear one node's layout flags, once layout has dealt with it.

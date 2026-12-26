@@ -197,7 +197,7 @@ fn char_at(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
 }
 fn char_code_at(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (s, i) = unit_index(ctx, this, args)?;
-    Ok(i.map_or(Value::Float(f64::NAN), |i| Value::Int(s.at(i) as i32)))
+    Ok(i.map_or(Value::float(f64::NAN), |i| Value::int(s.at(i) as i32)))
 }
 fn code_point_at(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let (s, i) = unit_index(ctx, this, args)?;
@@ -383,7 +383,7 @@ fn ends_with(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value>
 }
 
 fn position(i: Option<usize>) -> Value {
-    i.map_or(Value::Int(-1), Value::from)
+    i.map_or(Value::int(-1), Value::from)
 }
 fn index_of(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let s = this_str(ctx, this)?;

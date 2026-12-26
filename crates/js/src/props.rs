@@ -246,7 +246,7 @@ impl Context {
                 return Ok(p);
             }
             (Kind::Proxy(p), _) if !is_private(key) => return self.proxy_get_own(p, key),
-            (Kind::Namespace(_), PropKey::Atom(a)) if a.is_string() => {
+            (Kind::Namespace(_), _) if key.is_string() => {
                 let p = o.raw_get(key);
                 if let Some(Prop { slot: s @ Slot::Cell(_), flags }) = &p {
                     let v = self.slot_value(s, None, o)?;
@@ -522,7 +522,7 @@ impl Context {
                     return Ok(true);
                 }
             }
-            (Kind::Namespace(_), PropKey::Atom(a)) if a.is_string() => {
+            (Kind::Namespace(_), _) if key.is_string() => {
                 let Some(cur) = self.get_own(o, key)? else { return Ok(false) };
                 let Slot::Value(v) = &cur.slot else { return Ok(false) };
                 return Ok(d.configurable != Some(true)

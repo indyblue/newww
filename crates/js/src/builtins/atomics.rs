@@ -106,7 +106,7 @@ fn is_lock_free(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value>
 fn pause(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     match args.at(0) {
         Value::Undefined | Value::Int(_) => {}
-        Value::Float(f) if f.is_finite() && f.fract() == 0.0 => {}
+        Value::Float(f) if f.get().is_finite() && f.get().fract() == 0.0 => {}
         _ => return Err(ctx.type_error("Atomics.pause needs an integral number")),
     }
     std::hint::spin_loop();
@@ -275,7 +275,7 @@ fn notify(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         Value::Undefined => f64::INFINITY,
         v => ctx.to_integer(v)?.max(0.0),
     };
-    let Some(mem) = t.buf().shared_mem() else { return Ok(Value::Int(0)) };
+    let Some(mem) = t.buf().shared_mem() else { return Ok(Value::int(0)) };
     let at = t.offset + i * t.ty.size();
     let mut n = 0usize;
     let mut all = lock(&WAITERS);

@@ -377,6 +377,7 @@ impl Context {
             ns.raw_put(&PropKey::from_js(&n), Slot::Cell(cell), WRITABLE | ENUMERABLE);
         }
         self.def(&ns, Sym::ToStringTag, "Module", 0);
+        ns.set_flag(NOT_EXTENSIBLE);
         ns
     }
 

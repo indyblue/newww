@@ -402,7 +402,7 @@ fn combinator_inner(ctx: &mut Context, c: &Value, iterable: &Value, kind: Combin
 /// Shared state of `all` etc: [values array, remaining count (array of one), resolve, reject]
 fn combinator_loop(ctx: &mut Context, c: &Value, it: &IterRecord, kind: Combinator, resolve: &Value, res: Value, rej: Value) -> JsResult<()> {
     let values = ctx.new_array(Vec::new());
-    let remaining = ctx.new_array(vec![Value::Int(1)]);
+    let remaining = ctx.new_array(vec![Value::int(1)]);
     let mut index = 0i32;
     loop {
         let Some(v) = ctx.iter_step(it)? else {
@@ -427,10 +427,10 @@ fn combinator_loop(ctx: &mut Context, c: &Value, it: &IterRecord, kind: Combinat
                         Value::from(&remaining),
                         res.clone(),
                         rej.clone(),
-                        Value::Int(index),
-                        Value::Int(how),
+                        Value::int(index),
+                        Value::int(how),
                         Value::from(&done),
-                        Value::Int(kind as i32),
+                        Value::int(kind as i32),
                     ];
                     ctx.new_data_function("", 1, element_done, data).into()
                 };
@@ -455,7 +455,7 @@ fn count(remaining: &Object, delta: i32) -> i32 {
     remaining
         .with_dense_mut(|v| {
             let n = v[0].as_f64().unwrap_or(0.0) as i32 + delta;
-            v[0] = Value::Int(n);
+            v[0] = Value::int(n);
             n
         })
         .unwrap_or(0)
