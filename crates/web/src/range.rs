@@ -778,6 +778,18 @@ fn selection_class(ctx: &mut Context, s: &Rc<Shared>) {
             ("empty", 0, clear),
             ("collapse", 1, collapse),
             ("setPosition", 1, collapse),
+            ("modify", 0, |ctx, _, args| {
+                let mut words = [String::new(), String::new(), String::new()];
+                for (i, w) in words.iter_mut().enumerate() {
+                    *w = string(ctx, args.at(i))?.to_ascii_lowercase();
+                }
+                let s = shared(ctx);
+                let [alter, to, unit] = words;
+                if matches!(&*alter, "move" | "extend") && matches!(&*to, "forward" | "backward" | "left" | "right") {
+                    crate::rich::modify(ctx, &s, alter == "extend", matches!(&*to, "backward" | "left"), &unit);
+                }
+                Ok(U)
+            }),
             ("collapseToStart", 0, |ctx, _, _| collapse_to(ctx, false)),
             ("collapseToEnd", 0, |ctx, _, _| collapse_to(ctx, true)),
             ("extend", 1, |ctx, _, args| {

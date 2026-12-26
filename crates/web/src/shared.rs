@@ -100,6 +100,8 @@ pub struct Shared {
     pub svg_tags: RefCell<FxHashMap<LocalName, Object>>,
     /// All class prototypes by class name.
     pub classes: RefCell<FxHashMap<&'static str, Object>>,
+    /// Exports of the parts written in JS, see `script`.
+    pub parts: RefCell<FxHashMap<&'static str, Object>>,
     /// Bumped by every DOM mutation, for live collections.
     pub version: Cell<u64>,
     pub custom: crate::custom::Registry,
@@ -144,6 +146,7 @@ impl Shared {
             html_tags: RefCell::default(),
             svg_tags: RefCell::default(),
             classes: RefCell::default(),
+            parts: RefCell::default(),
             version: Cell::new(1),
             custom: Default::default(),
             styles: RefCell::new(StyleEngine::new()),
@@ -259,6 +262,7 @@ impl Shared {
         self.html_tags.take();
         self.svg_tags.take();
         self.classes.take();
+        self.parts.take();
         self.custom.clear();
         self.location.clear();
         self.view.clear();

@@ -72,6 +72,10 @@ pub trait Layout {
     fn bounding_rect(&self, _doc: &Document, _node: NodeId) -> Rect {
         Rect::default()
     }
+    /// Geometry inside an inline `<svg>`.
+    fn svg_box(&self, _doc: &Document, _styles: &StyleEngine, _node: NodeId) -> Option<nw_layout::SvgBox> {
+        None
+    }
     fn offset_parent(&self, _doc: &Document, _node: NodeId) -> Option<NodeId> {
         None
     }
@@ -210,6 +214,24 @@ impl Shared {
     pub fn with_layout<T>(&self, f: impl FnOnce(&dyn Layout, &Document) -> T) -> T {
         self.update_layout();
         f(&**self.view.layout.borrow(), &self.doc())
+    }
+
+    pub fn svg_box(&self, id: NodeId) -> Option<nw_layout::SvgBox> {
+        if !self.doc().element(id)?.is_svg() {
+            return None;
+        }
+        self.update_layout();
+        self.view.layout.borrow().svg_box(&self.doc(), &self.styles.borrow(), id)
+    }
+    /// `getClientRects`
+    pub fn client_rects(&self, id: NodeId) -> Vec<Rect> {
+        let boxed = self.with_layout(|l, doc| l.has_box(id).then(|| l.client_rects(doc, id)));
+        boxed.unwrap_or_else(|| self.svg_box(id).map(|b| b.rect).into_iter().collect())
+    }
+    /// `getBoundingClientRect`
+    pub fn bounding_rect(&self, id: NodeId) -> Rect {
+        let boxed = self.with_layout(|l, doc| l.has_box(id).then(|| l.bounding_rect(doc, id)));
+        boxed.or_else(|| self.svg_box(id).map(|b| b.rect)).unwrap_or_default()
     }
 
     pub fn hit_test(&self, x: f64, y: f64) -> Option<Hit> {
@@ -546,14 +568,10 @@ pub fn rect_list(ctx: &mut Context, s: &Shared, rects: Vec<Rect>) -> Value {
     a.into()
 }
 
-/// `getBBox()`, taken from the rendered box.
+/// `getBBox()`
 pub fn svg_bbox(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    let r = h.s.with_layout(|l, doc| {
-        let svg = doc.ancestors_or_self(h.id).filter(|&n| doc.element(n).is_some_and(|e| &**e.local_name() == "svg")).last();
-        let (r, o) = (l.bounding_rect(doc, h.id), svg.map(|s| l.bounding_rect(doc, s)).unwrap_or_default());
-        Rect::new(r.x - o.x, r.y - o.y, r.w, r.h)
-    });
+    let r = h.s.svg_box(h.id).map(|b| b.bbox).unwrap_or_default();
     Ok(rect_object(ctx, &h.s, r))
 }
 
@@ -776,12 +794,12 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &[
             ("getBoundingClientRect", 0, |ctx, this, _| {
                 let h = this_element(ctx, this)?;
-                let r = h.s.with_layout(|l, doc| l.bounding_rect(doc, h.id));
+                let r = h.s.bounding_rect(h.id);
                 Ok(rect_object(ctx, &h.s, r))
             }),
             ("getClientRects", 0, |ctx, this, _| {
                 let h = this_element(ctx, this)?;
-                let r = h.s.with_layout(|l, doc| l.client_rects(doc, h.id));
+                let r = h.s.client_rects(h.id);
                 Ok(rect_list(ctx, &h.s, r))
             }),
             ("scroll", 0, |ctx, this, args| element_scroll(ctx, this, args, false)),

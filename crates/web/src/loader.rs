@@ -415,6 +415,11 @@ pub struct Modules {
 fn in_package(url: &str) -> bool {
     url.starts_with("file:") && url.contains("/node_modules/")
 }
+/// Style sheets and pictures, which pages can import like with a bundler.
+fn is_asset(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map_or("", |p| p.1);
+    matches!(ext, "css" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" | "ttf" | "woff" | "woff2")
+}
 impl ModuleLoader for Modules {
     fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String> {
         let spec = specifier.to_string();
@@ -461,7 +466,7 @@ impl ModuleLoader for Modules {
             return self.fallback.load(ctx, name, attributes);
         }
         let path = file_url_to_path(name);
-        if let Some(path) = path.as_ref().filter(|_| in_package(name)) {
+        if let Some(path) = path.as_ref().filter(|p| in_package(name) && !is_asset(p)) {
             let m = self.fallback.load(ctx, path, attributes)?;
             let g = ctx.global();
             return Ok(match m {
@@ -491,7 +496,7 @@ impl ModuleLoader for Modules {
                     return Ok(ModuleSource::Synthetic(vec![]));
                 }
                 "json" => return fetch(&s.hooks, name).map(ModuleSource::Json).map_err(|e| ctx.type_error(&e)),
-                "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" => {
+                _ if is_asset(&path) => {
                     return Ok(ModuleSource::Synthetic(vec![("default".into(), js_str(name))]));
                 }
                 _ => {}

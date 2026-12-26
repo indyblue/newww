@@ -123,3 +123,46 @@ test('up and down in contenteditable', async () => {
   await input.key('ArrowUp');
   eq(at(), 'abcd3');
 });
+test('svg geometry', async () => {
+  mount(`<div style="position:absolute;left:10px;top:20px"><svg id=s width=200 height=100 viewBox="0 0 100 50" style="display:block">
+    <g id=g transform="translate(10,5)"><rect id=r x=0 y=0 width=20 height=10 stroke=red stroke-width=2></rect><circle id=c cx=40 cy=10 r=5></circle></g>
+    <path id=p d="M0 40h30v5" fill=none stroke=blue></path><rect id=over width=100 height=50 fill=none></rect></svg></div>`);
+  const box = e => { const b = e.getBoundingClientRect(); return [b.x, b.y, b.width, b.height].map(Math.round); };
+  eq(box(s), [10, 20, 200, 100]);
+  eq(box(r), [28, 28, 44, 24], 'with the stroke');
+  const b = g.getBBox();
+  eq([b.x, b.y, b.width, b.height], [0, 0, 45, 15], 'without');
+  eq(box(c), [100, 40, 20, 20]);
+  eq([[40, 40], [110, 50], [101, 41], [40, 100], [40, 90], [205, 115]].map(p => document.elementFromPoint(...p).id), ['r', 'c', 's', 'p', 's', 's']);
+  const m = r.getScreenCTM();
+  eq([m.a, m.d, m.e, m.f], [2, 2, 30, 30]);
+  eq([r.getCTM().e, r.getCTM().f], [20, 10]);
+  const at = Object.assign(s.createSVGPoint(), { x: 40, y: 40 }).matrixTransform(m.inverse());
+  eq([at.x, at.y], [5, 5]);
+  let hit;
+  c.addEventListener('click', e => (hit = e.target));
+  await input.click(c);
+  eq(hit, c);
+  over.setAttribute('pointer-events', 'all');
+  eq(document.elementFromPoint(40, 40), over);
+});
+test('Selection.modify and lines', async () => {
+  mount('<div id=e contenteditable style="font:20px monospace;width:130px"><p>aaaa bbbb cccc dddd</p><p>next</p></div>');
+  const sel = getSelection(), text = e.firstChild.firstChild;
+  sel.collapse(text, 7);
+  sel.modify('move', 'backward', 'lineboundary');
+  eq(sel.focusOffset, 0);
+  sel.modify('extend', 'forward', 'word');
+  eq(sel.toString().trim(), 'aaaa');
+  sel.modify('move', 'forward', 'character');
+  ok(sel.isCollapsed && sel.focusOffset >= 4, 'collapses to the end');
+  sel.modify('move', 'forward', 'line');
+  ok(sel.focusOffset > 9 && sel.focusNode === text, 'next line');
+  sel.modify('move', 'forward', 'documentboundary');
+  eq([sel.focusNode.data, sel.focusOffset], ['next', 4]);
+  sel.collapse(text, 12);
+  e.focus();
+  sel.collapse(text, 12);
+  await input.key('Home');
+  eq(sel.focusOffset, 10, 'start of the wrapped line');
+});

@@ -726,6 +726,31 @@ fn svg_owner(ctx: &mut Context, this: &Value, outermost: bool) -> R {
     };
     Ok(node_value(&h.s, found))
 }
+/// Methods and getters of an SVG element that `svg.js` implements.
+fn svg_members(tag: &str) -> (&'static str, &'static str) {
+    const SHAPE: &str = "getTotalLength getPointAtLength";
+    match tag {
+        "svg" => (
+            "createSVGPoint createSVGMatrix createSVGRect createSVGNumber createSVGLength createSVGTransform createSVGTransformFromMatrix",
+            "x y width height viewBox",
+        ),
+        "rect" => (SHAPE, "x y width height rx ry"),
+        "circle" => (SHAPE, "cx cy r"),
+        "ellipse" => (SHAPE, "cx cy rx ry"),
+        "line" => (SHAPE, "x1 y1 x2 y2"),
+        "polyline" | "polygon" => (SHAPE, "points"),
+        "path" => (SHAPE, ""),
+        "text" | "tspan" | "textPath" => ("getComputedTextLength getNumberOfChars", ""),
+        "image" | "use" => ("", "x y width height href"),
+        "a" => ("", "href"),
+        "linearGradient" => ("", "x1 y1 x2 y2 href gradientTransform"),
+        "radialGradient" => ("", "cx cy r href gradientTransform"),
+        "pattern" => ("", "x y width height viewBox href patternTransform"),
+        "foreignObject" | "mask" | "filter" => ("", "x y width height"),
+        "symbol" | "marker" => ("", "viewBox"),
+        _ => ("", ""),
+    }
+}
 /// `className` of SVG elements is an object.
 fn svg_class_name(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let o = ctx.new_object();
@@ -936,6 +961,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
     let graphics = class(ctx, "SVGGraphicsElement", Some((&svg.0, &svg.1)), 0, illegal);
     getters(ctx, &graphics.1, &[("farthestViewportElement", |ctx, this, _| svg_owner(ctx, this, true))]);
     methods(ctx, &graphics.1, &[("getBBox", 0, crate::view::svg_bbox)]);
+    crate::script::members(ctx, &graphics.1, "svg", "getCTM getScreenCTM", "transform");
     for (list, parent) in [(SVG_GRAPHICS, &graphics), (SVG_OTHER, &svg)] {
         for tag in list.split_ascii_whitespace() {
             let mut name = format!("SVG{}{}Element", tag[..1].to_ascii_uppercase(), &tag[1..]);
@@ -943,6 +969,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
                 name = if tag == "svg" { "SVGSVGElement".into() } else { "SVGTSpanElement".into() };
             }
             let (_, proto) = class(ctx, &name, Some((&parent.0, &parent.1)), 0, illegal);
+            let (methods, getters) = svg_members(tag);
+            crate::script::members(ctx, &proto, "svg", methods, getters);
             s.svg_tags.borrow_mut().insert(tag.into(), proto);
         }
     }

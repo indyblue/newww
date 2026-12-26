@@ -24,6 +24,7 @@ mod popover;
 mod range;
 mod reflect;
 mod rich;
+mod script;
 mod shared;
 mod storage;
 mod style;
@@ -78,5 +79,6 @@ fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     loader::setup(ctx, s);
     desktop::setup(ctx, s);
     canvas::setup(ctx, s);
+    script::setup(ctx, s);
     nw_node::events::set_event_hooks(ctx, events::Hooks::new(s));
 }

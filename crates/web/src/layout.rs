@@ -148,6 +148,9 @@ impl Layout for PageLayout {
     fn bounding_rect(&self, doc: &Document, node: NodeId) -> Rect {
         self.engine.bounding_rect(doc, node)
     }
+    fn svg_box(&self, doc: &Document, styles: &StyleEngine, node: NodeId) -> Option<nw_layout::SvgBox> {
+        self.engine.svg_box(doc, styles, node)
+    }
     fn offset_parent(&self, doc: &Document, node: NodeId) -> Option<NodeId> {
         self.engine.offset_parent(doc, node)
     }

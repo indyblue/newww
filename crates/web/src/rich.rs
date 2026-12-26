@@ -289,6 +289,60 @@ fn vertical(s: &Shared, host: NodeId, at: Point, up: bool) -> Option<Point> {
     None
 }
 
+/// Start or end of the line shown around a position.
+fn line_edge(s: &Shared, host: NodeId, at: Point, end: bool) -> Option<Point> {
+    let (x, y) = s.with_layout(|l, doc| {
+        let block = block_of(doc, host, at.0).unwrap_or(host);
+        let (r, b) = (l.caret_rect(doc, at)?, l.bounding_rect(doc, block));
+        Some((if end { b.right() - 1.0 } else { b.x + 1.0 }, r.y + r.h / 2.0))
+    })?;
+    s.position_at(x as f64, y as f64, Some(host))
+}
+
+/// `Selection.modify()`
+pub fn modify(ctx: &mut Context, s: &Rc<Shared>, extend: bool, back: bool, unit: &str) {
+    let Some((anchor, at)) = s.anchor_focus() else { return };
+    let host = {
+        let doc = s.doc();
+        match doc.ancestors_or_self(at.0).take_while(|&n| editing::is_editable(&doc, n)).last().or(doc.body()) {
+            Some(h) => h,
+            None => return,
+        }
+    };
+    if !extend && anchor != at && unit == "character" {
+        if let Some((a, b)) = s.selected_range() {
+            let to = if back { a } else { b };
+            s.select(ctx, to, to);
+        }
+        return;
+    }
+    let to = match unit {
+        "character" | "word" => return range::move_caret(ctx, s, host, extend, |text, p| editing::step(text, p, back, unit == "word")),
+        "line" => vertical(s, host, at, back),
+        "lineboundary" => match line_edge(s, host, at, !back) {
+            Some(to) => Some(to),
+            None => {
+                let edge = |text: &str, p| editing::line_at(text, p, true);
+                return range::move_caret(ctx, s, host, extend, |text, p| if back { edge(text, p).0 } else { edge(text, p).1 });
+            }
+        },
+        "documentboundary" => {
+            let doc = s.doc();
+            let mut texts = doc.descendants(host).filter(|&n| doc.text(n).is_some());
+            if back { texts.next().map(|t| (t, 0)) } else { texts.last().map(|t| (t, range::length(&doc, t))) }
+        }
+        _ => {
+            let doc = s.doc();
+            let block = block_of(&doc, host, at.0).unwrap_or(host);
+            let mut texts = doc.descendants(block).filter(|&n| doc.text(n).is_some());
+            if back { texts.next().map(|t| (t, 0)) } else { texts.last().map(|t| (t, range::length(&doc, t))) }
+        }
+    };
+    if let Some(to) = to {
+        s.select(ctx, if extend { anchor } else { to }, to);
+    }
+}
+
 pub fn key(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, k: &Key) -> bool {
     let m = k.modifiers;
     match k.key.as_str() {
@@ -304,12 +358,12 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, k: &Key) -> bool {
             }
             true
         }
-        "ArrowLeft" | "ArrowRight" | "Home" | "End" => {
-            range::move_caret(ctx, s, host, m.shift, |text, at| match k.key.as_str() {
-                "Home" => editing::line_at(text, at, true).0,
-                "End" => editing::line_at(text, at, true).1,
-                key => editing::step(text, at, key == "ArrowLeft", m.ctrl),
-            });
+        "ArrowLeft" | "ArrowRight" => {
+            modify(ctx, s, m.shift, k.key == "ArrowLeft", if m.ctrl { "word" } else { "character" });
+            true
+        }
+        "Home" | "End" => {
+            modify(ctx, s, m.shift, k.key == "Home", if m.ctrl { "documentboundary" } else { "lineboundary" });
             true
         }
         t if t.chars().count() == 1 && !m.meta && m.ctrl == m.alt => insert(ctx, s, host, t, "insertText"),
