@@ -8,13 +8,16 @@ use nw_js::{Args, Value};
 use nw_layout::PaintOptions;
 use std::sync::Arc;
 
+/// An element, its name, classes and place
+type Named = (NodeId, String, String, Rect);
+
 impl Shared {
     fn window_rect(&self) -> Rect {
         let m = self.view.media.get();
         Rect::new(0.0, 0.0, m.width, m.height)
     }
-    /// Elements with a `view-transition-name` on screen, their name, classes and place.
-    fn named_elements(&self) -> Vec<(NodeId, String, String, Rect)> {
+    /// Elements with a `view-transition-name` on screen.
+    fn named_elements(&self) -> Vec<Named> {
         self.update_layout();
         let (doc, styles) = (self.doc(), self.styles.borrow());
         let layout = self.view.layout.borrow();
@@ -66,7 +69,7 @@ pub const NATIVE: Methods = &[
         s.update_layout();
         let media = s.view.media.get();
         let doc = s.doc();
-        let only = Some(h.id).filter(|_| doc.document_element() != Some(h.id));
+        let only = (doc.document_element() != Some(h.id)).then_some(h.id);
         let options = PaintOptions { caret_visible: false, dark: media.dark, base: if only.is_some() { Color::TRANSPARENT } else { Color::WHITE }, only, hidden, ..Default::default() };
         let mut list = DisplayList::new();
         list.push(Cmd::PushTransform(Affine::translate(-r[0], -r[1])));
