@@ -7,16 +7,6 @@ use crate::object::*;
 use crate::shape::*;
 use crate::*;
 
-/// Fallback until the compiler provides the inherent method, which takes precedence.
-trait DynamicFunction {
-    fn dynamic_function(&mut self, args: &[Value], nt: Option<&Object>, is_async: bool, is_gen: bool) -> JsResult<Value>;
-}
-impl DynamicFunction for Context {
-    fn dynamic_function(&mut self, _: &[Value], _: Option<&Object>, _: bool, _: bool) -> JsResult<Value> {
-        Err(self.type_error("Function constructor is not available"))
-    }
-}
-
 pub(crate) fn init(ctx: &mut Context) {
     // Function.prototype is itself a function, and the prototype of every other one.
     let f = NativeFunc {

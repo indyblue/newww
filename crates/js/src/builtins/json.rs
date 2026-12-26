@@ -375,7 +375,7 @@ impl<T: Unit> Parser<'_, T> {
 }
 
 /// `JSON.parse` without a reviver.
-pub(super) fn parse_plain(ctx: &mut Context, text: &JsStr) -> JsResult<Value> {
+pub(crate) fn parse_plain(ctx: &mut Context, text: &JsStr) -> JsResult<Value> {
     Ok(parse_text::<NoRecord>(ctx, text)?.0)
 }
 

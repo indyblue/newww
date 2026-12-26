@@ -24,7 +24,10 @@ mod typedarray;
 mod tz;
 mod weak;
 
+pub(crate) use generator::async_from_sync::wrap as async_from_sync;
 pub(crate) use iterator::array_iterator_next;
+pub(crate) use json::parse_plain as json_parse;
+pub(crate) use math::pow;
 pub(crate) use regexp::{RegExpStatics, new_regexp};
 pub(crate) use weak::run_finalizer;
 

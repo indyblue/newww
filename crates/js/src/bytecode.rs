@@ -12,7 +12,6 @@ use std::rc::Rc;
 /// operands are binding ids and jump operands are label ids; finalization rewrites both.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Op {
-    Nop,
     // Constants
     Undef,
     Null,
@@ -31,6 +30,10 @@ pub(crate) enum Op {
     Dup2,
     /// [a b -> b a]
     Swap,
+    /// [a b c -> a b c a b c]
+    Dup3,
+    /// Copies the value `n` places below the top
+    Pick(u32),
     /// [a b -> b]
     Nip,
     /// [a b -> b a b]
@@ -73,17 +76,17 @@ pub(crate) enum Op {
     PutUp(u32),
     PutUpCheck(u32),
     InitUp(u32),
-    /// Derived constructor: `this` was bound twice.
-    CheckThisUninit(u32),
-    CheckThisUninitLoc(u32),
-    CheckThisUninitCell(u32),
-    CheckThisUninitUp(u32),
+    /// `++` / `--` on a variable whose value is not needed
+    IncBind(u32),
+    DecBind(u32),
     /// Moves parameter `.0` into cell `.1`.
     ParamToCell(u16, u32),
     /// Assignment to a constant: throws a TypeError naming atom `.0`.
     ThrowConst(u32),
-    /// [v -> v] throws a ReferenceError if `this` is uninitialized
-    ThrowReference(u32),
+    /// [this -> ] throws unless Uninit: `super()` called twice
+    CheckThisUninit,
+    /// [this -> this] throws if Uninit
+    CheckThis,
     // Globals; operand is an inline cache index
     GetGlobal(u32),
     GetGlobalOrUndef(u32),
@@ -91,7 +94,9 @@ pub(crate) enum Op {
     PutGlobal(u32),
     /// [v ->] first assignment of a script-level let/const/class
     InitGlobalLex(u32),
-    /// [-> bool]
+    /// [f ->] creates a global function; the operand is an atom index
+    DefineGlobalFunc(u32),
+    /// [-> bool]; the operand is an atom index
     DeleteName(u32),
     // Dynamic scopes: `with` objects and eval variable objects
     /// [obj -> v] and jump when obj has the property, else [obj ->]
@@ -181,25 +186,21 @@ pub(crate) enum Op {
     /// [obj key v -> obj]
     DefineIndex,
     /// [obj key f -> obj]; kind 0 method, 1 getter, 2 setter
+    /// (+4: name the function after the key). Sets the home object.
     DefineMethod { kind: u8, enumerable: bool },
     /// [obj v -> obj]
     SetProto,
     /// [home f -> home f]
     SetHome,
-    /// [home x f -> home x f]
-    SetHome2,
-    /// [f -> f] names an anonymous function
-    SetName(u32),
     /// [key f -> key f]
     SetNameComputed(u8),
     /// [-> f]
     Closure(u32),
     /// [heritage ctor -> ctor proto]; heritage is Uninit without `extends`
     DefineClass,
-    /// [ctor proto -> ctor proto] the function on top is the field initializer
     /// [ctor proto f -> ctor proto]
     SetFields,
-    /// [obj -> obj] runs the class field initializer of the active function on obj
+    /// [obj func -> obj] runs the field initializer of a class constructor
     RunFields,
     Regexp(u32),
     TemplateObject(u32),
@@ -212,9 +213,11 @@ pub(crate) enum Op {
     New(u32),
     /// [f arr -> r]
     NewSpread,
-    /// [func newTarget args.. -> r]
+    /// [func -> parent constructor]
+    SuperCtor,
+    /// [parent newTarget args.. -> r]
     SuperCall(u32),
-    /// [func newTarget arr -> r]
+    /// [parent newTarget arr -> r]
     SuperCallSpread,
     /// [this f args.. -> r], a direct eval when f is the intrinsic; scope index
     Eval { argc: u16, scope: u32 },
@@ -286,17 +289,17 @@ pub(crate) enum Op {
     JumpIfDefinedKeep(u32),
     Return,
     ReturnUndef,
-    /// Derived constructor return: [v this -> ] checks
-    CheckCtorReturn,
+    /// [v this -> r] result of a derived constructor
+    CtorResult,
     Throw,
-    /// Throws a TypeError with constant message
-    ThrowType(u32),
+    /// Throws a ReferenceError with a constant message
+    ThrowRef(u32),
+    /// [v -> object]
+    ToObjectOp,
     PushHandler(u32),
     PopHandler,
     Gosub(u32),
     Ret,
-    /// [v -> v] throws if not an object
-    CheckObject,
     /// [v -> v] throws if nullish (destructuring)
     CheckNotNullish,
 
@@ -320,8 +323,8 @@ pub(crate) enum Op {
     IterRest(u32),
     /// [iter next -> ] calls return
     IterClose,
-    /// [iter next -> ] on a throw completion; errors are ignored
-    IterCloseSilent,
+    /// [iter next e -> ] closes silently and rethrows e
+    IterCloseThrow,
     /// [iter next -> result] async close: calls return, result to await, or Uninit
     AsyncIterClose,
     /// [awaited -> ] checks that the result is an object unless Uninit was given
@@ -346,7 +349,7 @@ pub(crate) enum Op {
 
     // Prologue
     Arguments,
-    /// Mapped arguments; the operand is the number of mapped parameters, cells start at 0
+    /// Arguments aliasing parameters through `FunctionCode::mapped`
     MappedArguments,
     /// [-> array] of arguments from index
     Rest(u32),
@@ -388,7 +391,7 @@ pub(crate) struct EvalName {
 pub(crate) enum EvalNameKind {
     /// Assignable; the flag says the temporal dead zone must be checked.
     Var { check: bool, lexical: bool },
-    Const { silent: bool },
+    Const { silent: bool, check: bool },
     With,
     /// Eval variable object; closest one receives `var` declarations.
     VarObject,
@@ -455,6 +458,8 @@ impl Source {
 /// Names a script declares globally, checked and created before it runs.
 #[derive(Default)]
 pub(crate) struct GlobalDecls {
+    /// Created by an eval, so configurable.
+    pub deletable: bool,
     /// (name, is const)
     pub lexicals: Vec<(Atom, bool)>,
     pub functions: Vec<Atom>,
@@ -479,13 +484,18 @@ pub struct FunctionCode {
     pub(crate) module_cells: Vec<(Rc<str>, u32)>,
     /// Parameters with a frame slot of their own.
     pub(crate) nparams: u32,
+    /// Cell of each parameter aliased by `arguments`.
+    pub(crate) mapped: Box<[Option<u32>]>,
     /// Frame slots including parameters.
     pub(crate) nlocals: u32,
     pub(crate) ncells: u32,
     pub(crate) name: JsStr,
     pub(crate) length: u32,
+    /// Uses `arguments` or a rest parameter.
+    pub(crate) uses_args: bool,
+    /// Uses `this`, which sloppy code coerces to an object.
+    pub(crate) uses_this: bool,
     pub(crate) strict: bool,
-    pub(crate) is_arrow: bool,
     pub(crate) is_async: bool,
     pub(crate) is_generator: bool,
     pub(crate) is_class: bool,
