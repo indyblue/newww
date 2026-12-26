@@ -32,6 +32,7 @@ pub struct Bridge {
     next: Cell<u64>,
     started: Cell<bool>,
     lock: RefCell<Option<crate::instance::Lock>>,
+    shortcuts: RefCell<crate::global::Shortcuts>,
 }
 impl Host for Bridge {}
 
@@ -85,6 +86,7 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         next: Cell::new(1),
         started: Cell::new(false),
         lock: RefCell::default(),
+        shortcuts: RefCell::default(),
     }));
     let main = include_str!("../js/main.js");
     nw_node::builtin::register_module(ctx, "newww", main);
@@ -169,6 +171,23 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                     *lock = crate::instance::lock(dir.as_ref(), &message, main);
                 }
                 Ok(lock.is_some().into())
+            }),
+            ("register", 1, |ctx, _, args| {
+                let name = ctx.to_string(args.at(0))?.to_string();
+                let main = MainHandle(EventLoop::of(ctx).handle());
+                let b = bridge(ctx)?;
+                let ok = b.shortcuts.borrow_mut().register(&name, b.info.headless, main);
+                Ok(ok.into())
+            }),
+            ("unregister", 1, |ctx, _, args| {
+                let name = ctx.to_string(args.at(0))?.to_string();
+                bridge(ctx)?.shortcuts.borrow_mut().unregister(&name);
+                Ok(Value::Undefined)
+            }),
+            ("pointer", 0, |ctx, _, _| {
+                let headless = bridge(ctx)?.info.headless;
+                let at = if headless { None } else { crate::global::pointer() };
+                at.map_or(Data::Null, |(x, y)| crate::data::map([("x", x.into()), ("y", y.into())])).into_js(ctx)
             }),
             ("unlock", 0, |ctx, _, _| {
                 bridge(ctx)?.lock.take();

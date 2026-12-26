@@ -1,7 +1,7 @@
 //! Real windows, through winit and softbuffer.
 
 use super::keys::{dom_code, dom_key};
-use super::window::{Host, Window, Windows};
+use super::window::{Host, Screen, Window, Windows};
 use super::{Event, UiHandle};
 use crate::data::Data;
 use nw_gfx::IRect;
@@ -16,7 +16,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
-use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Theme, Window as OsWindow, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Theme, UserAttentionType, Window as OsWindow, WindowAttributes, WindowId, WindowLevel};
 
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<OsWindow>>;
 
@@ -78,6 +78,15 @@ impl Host for Desktop {
     }
     fn resizable(&self, on: bool) {
         self.os.set_resizable(on);
+    }
+    fn flash(&self, on: bool) {
+        self.os.request_user_attention(on.then_some(UserAttentionType::Informational));
+    }
+    fn hittable(&self, on: bool) {
+        let _ = self.os.set_cursor_hittest(on);
+    }
+    fn icon(&self, file: &str) {
+        self.os.set_window_icon(icon(file));
     }
     fn on_top(&self, on: bool) {
         self.os.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
@@ -221,10 +230,17 @@ impl ApplicationHandler<Event> for App {
         if std::mem::replace(&mut self.started, true) {
             return;
         }
-        let monitor = target.primary_monitor().or_else(|| target.available_monitors().next());
-        let (size, scale) = monitor.map_or(((1920, 1080).into(), 1.0), |m| (m.size(), m.scale_factor()));
-        let dark = target.system_theme() == Some(Theme::Dark);
-        self.ui.ready(size.width as f64 / scale, size.height as f64 / scale, scale, dark);
+        let main = target.primary_monitor();
+        let mut monitors: Vec<_> = target.available_monitors().collect();
+        monitors.sort_by_key(|m| Some(m) != main.as_ref());
+        let screens: Vec<_> = monitors
+            .iter()
+            .map(|m| {
+                let (at, size, scale) = (m.position(), m.size(), m.scale_factor());
+                Screen { x: at.x as f64 / scale, y: at.y as f64 / scale, width: size.width as f64 / scale, height: size.height as f64 / scale, scale }
+            })
+            .collect();
+        self.ui.ready(&screens, target.system_theme() == Some(Theme::Dark));
     }
     fn new_events(&mut self, _: &ActiveEventLoop, _: StartCause) {}
 
@@ -339,7 +355,8 @@ fn handle(w: &mut Window, at: &mut (f32, f32), e: WindowEvent) {
             let (dx, dy) = if w.modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
             w.wheel(at.0, at.1, -dx, -dy);
         }
-        WindowEvent::KeyboardInput { event, .. } => {
+        // Synthetic: keys that were down already when the window got the focus.
+        WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
             let k = Key { key: dom_key(&event.logical_key), code: dom_code(&event.physical_key), repeat: event.repeat, modifiers: w.modifiers };
             w.key(event.state == ElementState::Pressed, k);
         }

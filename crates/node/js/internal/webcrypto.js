@@ -60,6 +60,69 @@ function hmac(alg, key, data, usage) {
   c.update(h, bytes(data));
   return c.digest(h);
 }
+
+// ---------------------------------------------------------------- key pairs
+
+const PAIRS = { ECDSA: 'ec', ED25519: 'ed25519', 'RSASSA-PKCS1-V1_5': 'rsa', 'RSA-PSS': 'rsa' };
+const PAIR_NAMES = { ED25519: 'Ed25519', 'RSASSA-PKCS1-V1_5': 'RSASSA-PKCS1-v1_5' };
+const lib = () => require('internal/keys');
+/** Errors of the key code, as the web wants them. */
+function dataError(fn) {
+  try { return fn(); } catch (e) { throw new DOMException(e.message, e.code === 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM' ? 'NotSupportedError' : 'DataError'); }
+}
+function pairKey(alg, k, type, extractable, usages) {
+  const name = algName(alg), algorithm = { name: PAIR_NAMES[name] ?? name };
+  if (usages.some((u) => u !== (type === 'private' ? 'sign' : 'verify'))) throw usageError(`Unsupported key usage for a ${algorithm.name} key`);
+  if (type === 'private' && !usages.length) throw usageError('Usages cannot be empty when importing a private key.');
+  if (k.kind === 'ec') algorithm.namedCurve = k.curve;
+  if (k.kind === 'rsa') {
+    const { n, e } = lib().toJwk({ ...k, priv: undefined }), { fromString } = native('encoding');
+    const modulus = fromString(n, 'base64url');
+    Object.assign(algorithm, { modulusLength: modulus.length * 8 - Math.clz32(modulus[0]) + 24, publicExponent: fromString(e, 'base64url'), hash: { name: hashName(alg.hash) } });
+  }
+  return new CryptoKey(make, type, type === 'public' || !!extractable, algorithm, [...usages], type === 'public' ? { ...k, priv: undefined } : k);
+}
+const usageError = (message) => new DOMException(message, 'SyntaxError');
+function importPair(format, data, alg, extractable, usages) {
+  const { decoders, fromJwk, ecKey, curveOf } = lib(), kind = PAIRS[algName(alg)];
+  const k = dataError(() => {
+    if (format === 'jwk') return fromJwk(data);
+    data = Buffer.from(bytes(data));
+    if (format === 'spki') return decoders.spki(data);
+    if (format === 'pkcs8') return decoders.pkcs8(data);
+    if (format !== 'raw' || kind === 'rsa') throw unsupported(`Key format ${format}`);
+    if (kind === 'ed25519' && data.length !== 32) throw new Error('Invalid key length');
+    return kind === 'ec' ? ecKey(curveOf(alg.namedCurve), undefined, data) : { kind, pub: data };
+  });
+  if (k.kind !== kind || (kind === 'ec' && k.curve !== alg.namedCurve)) throw new DOMException('Key type mismatch', 'DataError');
+  return pairKey(alg, k, k.priv ? 'private' : 'public', extractable, usages);
+}
+function exportPair(format, key, k) {
+  const { encoders, toJwk } = lib(), wanted = { spki: 'public', raw: 'public', pkcs8: 'private' }[format];
+  if (format === 'jwk') return { ...toJwk(k), key_ops: key.usages, ext: key.extractable };
+  if (!wanted || (format === 'raw' && k.kind === 'rsa')) throw unsupported(`Key format ${format}`);
+  if (wanted !== key.type) throw new DOMException(`Unable to export a ${key.type} key as ${format}`, 'InvalidAccessError');
+  return toBytes(format === 'raw' ? k.pub : encoders[format](k)).slice().buffer;
+}
+async function generatePair(alg, extractable, usages) {
+  const kind = PAIRS[algName(alg)], options = {};
+  if (kind === 'ec') options.curve = dataError(() => lib().curveOf(alg.namedCurve));
+  if (kind === 'rsa') Object.assign(options, { bits: alg.modulusLength, exponent: bytes(alg.publicExponent).reduce((a, b) => a * 256 + b, 0) });
+  if (!usages.includes('sign')) throw usageError('Usages cannot be empty when creating a key.');
+  const k = await new Promise((ok, no) => { try { dataError(() => lib().generate(kind, options, ok)); } catch (e) { no(e); } });
+  return {
+    publicKey: pairKey(alg, k, 'public', true, usages.filter((u) => u === 'verify')),
+    privateKey: pairKey(alg, k, 'private', extractable, usages.filter((u) => u !== 'verify')),
+  };
+}
+/** Arguments for `sign` and `verify` of the key code, before the data. */
+function pairMethod(alg, key, usage) {
+  const name = algName(alg), k = raw(key, usage);
+  if (key.algorithm.name.toUpperCase() !== name) throw new DOMException('Key algorithm mismatch', 'InvalidAccessError');
+  const hash = name === 'ECDSA' ? hashName(alg.hash) : key.algorithm.hash?.name;
+  return [k, hash?.toLowerCase().replace('-', ''), { plain: true, padding: name === 'RSA-PSS' ? 6 : 1, saltLength: alg.saltLength }];
+}
+
 class SubtleCrypto {
   async digest(alg, data) {
     const h = c.hash(hashName(alg));
@@ -68,6 +131,7 @@ class SubtleCrypto {
   }
   async importKey(format, data, alg, extractable, usages) {
     const name = algName(alg);
+    if (Object.hasOwn(PAIRS, name)) return importPair(format, data, alg, extractable, usages);
     let k;
     if (format === 'raw') k = bytes(data);
     else if (format === 'jwk' && data.kty === 'oct') k = native('encoding').fromString(data.k, 'base64url');
@@ -83,20 +147,30 @@ class SubtleCrypto {
   async exportKey(format, key) {
     const k = raw(key);
     if (!key.extractable) throw new DOMException('key is not extractable', 'InvalidAccessError');
+    if (key.type !== 'secret') return exportPair(format, key, k);
     if (format === 'raw') return k.slice().buffer;
     if (format === 'jwk') return { kty: 'oct', k: native('encoding').toString(k, 'base64url'), ext: true, key_ops: key.usages };
     throw unsupported(`Key format ${format}`);
   }
   async generateKey(alg, extractable, usages) {
     const name = algName(alg);
+    if (Object.hasOwn(PAIRS, name)) return generatePair(alg, extractable, usages);
     const bits = name === 'HMAC' ? alg.length ?? (/SHA-(384|512)/.test(hashName(alg.hash)) ? 1024 : 512) : alg.length;
     return this.importKey('raw', c.randomFill(new Uint8Array(bits / 8)), alg, extractable, usages);
   }
   async sign(alg, key, data) {
+    if (Object.hasOwn(PAIRS, algName(alg))) {
+      const [k, hash, options] = pairMethod(alg, key, 'sign');
+      return dataError(() => toBytes(lib().sign(k, hash, bytes(data), options)).slice().buffer);
+    }
     if (algName(alg) !== 'HMAC') throw unsupported(algName(alg));
     return hmac(alg, key, data, 'sign').buffer;
   }
   async verify(alg, key, signature, data) {
+    if (Object.hasOwn(PAIRS, algName(alg))) {
+      const [k, hash, options] = pairMethod(alg, key, 'verify');
+      return dataError(() => lib().verify(k, hash, bytes(data), bytes(signature), options));
+    }
     if (algName(alg) !== 'HMAC') throw unsupported(algName(alg));
     return c.timingSafeEqual(hmac(alg, key, data, 'verify'), bytes(signature));
   }
@@ -123,4 +197,4 @@ class Crypto {
   randomUUID() { return c.randomUUID(); }
   get [Symbol.toStringTag]() { return 'Crypto'; }
 }
-module.exports = { crypto: new Crypto(), Crypto, CryptoKey, SubtleCrypto };
+module.exports = { crypto: new Crypto(), Crypto, CryptoKey, SubtleCrypto, raw };

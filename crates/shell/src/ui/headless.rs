@@ -1,6 +1,6 @@
 //! Windows without a screen, for tests and screenshots.
 
-use super::window::{Host, Windows};
+use super::window::{Host, Screen, Windows};
 use super::{Event, UiHandle};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Instant;
@@ -12,7 +12,7 @@ impl Host for Nowhere {}
 pub fn run(handle: &UiHandle, mut ui: Windows) {
     let (tx, rx) = channel();
     handle.connect(move |e| drop(tx.send(e)));
-    ui.ready(1920.0, 1080.0, 1.0, false);
+    ui.ready(&[Screen { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0, scale: 1.0 }], false);
     loop {
         let deadline = ui.turn();
         let event = match deadline {

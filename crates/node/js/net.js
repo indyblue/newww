@@ -305,8 +305,10 @@ Object.assign(Server.prototype, {
       this._connections++;
       this._sockets.add(s);
       if (this._options.noDelay) s.setNoDelay(true);
-      if (this.pauseOnConnect) s.pause(); else s.read(0);
+      if (this.pauseOnConnect) s.pause();
       this.emit('connection', s);
+      // Not sooner: a TLS socket that takes over on the next tick must see the first bytes.
+      if (!this.pauseOnConnect) nextTick(() => { if (!s.destroyed) s.read(0); });
     } else if (kind === 'error') this.emit('error', describe(v));
     return undefined;
   },

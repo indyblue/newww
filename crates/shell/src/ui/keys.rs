@@ -55,6 +55,11 @@ pub fn key_named(name: &str) -> String {
         "end" => "End",
         "pageup" => "PageUp",
         "pagedown" => "PageDown",
+        "volumeup" => "AudioVolumeUp",
+        "volumedown" => "AudioVolumeDown",
+        "volumemute" => "AudioVolumeMute",
+        "medianexttrack" => "MediaTrackNext",
+        "mediaprevioustrack" => "MediaTrackPrevious",
         _ => return name.into(),
     };
     named.into()

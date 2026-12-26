@@ -10,15 +10,23 @@ workspace = true
 [dependencies]
 aes = "0.9"
 brotli-decompressor = "6.4"
+num-bigint = { version = "0.4", default-features = false, features = ["std"] }
 nw-js.workspace = true
 ghash = "0.6"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 httparse = { version = "1.10", default-features = false, features = ["std"] }
 mio = { version = "1.2", default-features = false, features = ["net", "os-poll"] }
 ring = "0.17"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "column_decltype", "column_metadata", "functions"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+scoped-tls-hkt = { version = "0.1", optional = true }
+self_cell = { version = "1.3", optional = true }
 webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", default-features = false, features = ["feature", "fs", "hostname", "inotify", "net", "process", "resource", "signal", "term", "time", "user"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
+
+[features]
+# node:sqlite. Compiles SQLite, which is C.
+sqlite = ["dep:rusqlite", "dep:scoped-tls-hkt", "dep:self_cell"]

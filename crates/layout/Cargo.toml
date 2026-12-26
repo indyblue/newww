@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 nw-dom.workspace = true
 nw-gfx.workspace = true
+bitflags = "2"
 rustc-hash = "2"
 taffy = { version = "0.17", default-features = false, features = ["std", "flexbox", "grid", "calc", "content_size"] }
 unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }

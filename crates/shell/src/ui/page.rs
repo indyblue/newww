@@ -166,6 +166,7 @@ impl Page {
                     nw_node::modules::modules(ctx).node_env.replace("production".into());
                 }
                 let argv = || std::env::args().collect();
+                nw_node::process::process(ctx).kind.set(Some("renderer"));
                 if node {
                     let file = file_of_page(ctx);
                     nw_node::install_node(ctx, argv(), &file);

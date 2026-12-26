@@ -1,5 +1,5 @@
 // The shell's own features, each as one test. Run by tests/js.rs.
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut, shell } = require('electron');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const assert = require('assert');
@@ -151,6 +151,39 @@ const tests = {
     assert.strictEqual(picked, 1);
     win.setMenuBarVisibility(false);
     assert.strictEqual(await height(), 300);
+  },
+  async 'keys before the page'() {
+    const win = await open('<script>var keys = []; onkeydown = (e) => keys.push(e.key)</script>');
+    const press = (keyCode, ...modifiers) => win.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+    let count = 0;
+    assert.strictEqual(globalShortcut.register('Ctrl+Shift+K', () => count++), true);
+    assert.strictEqual(globalShortcut.isRegistered('Ctrl+Shift+K'), true);
+    const seen = [];
+    const listener = (e, input) => (seen.push(input.key), input.key === 'x' && e.preventDefault());
+    win.webContents.on('before-input-event', listener);
+    await sleep(5);
+    press('K', 'control', 'shift');
+    press('x');
+    press('y');
+    assert.deepStrictEqual(await win.js('keys'), ['y']);
+    assert.deepStrictEqual([count, seen], [1, ['x', 'y']]);
+    win.webContents.off('before-input-event', listener);
+    globalShortcut.unregisterAll();
+    await sleep(5);
+    press('x');
+    press('K', 'control', 'shift');
+    assert.deepStrictEqual(await win.js('keys'), ['y', 'x', 'K']);
+    assert.strictEqual(seen.length, 2);
+  },
+  async 'trash'() {
+    process.env.XDG_DATA_HOME = path.join(dir, 'share');
+    for (const text of ['one', 'two']) await shell.trashItem(write('old ä.txt', text));
+    const trash = path.join(dir, 'share/Trash');
+    assert.strictEqual(fs.readFileSync(path.join(trash, 'files/old ä.2.txt'), 'utf8'), 'two');
+    assert.match(fs.readFileSync(path.join(trash, 'info/old ä.txt.trashinfo'), 'utf8'), /^\[Trash Info\]\nPath=\/.*old%20%C3%A4\.txt\nDeletionDate=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\n$/);
+    assert.ok(!fs.existsSync(path.join(dir, 'old ä.txt')));
+    await assert.rejects(shell.trashItem(path.join(dir, 'none')), /ENOENT/);
+    assert.deepStrictEqual(fs.readdirSync(path.join(trash, 'info')).length, 2);
   },
   async 'pictures'() {
     const win = await open('<style>html { background: #f00 }</style>');

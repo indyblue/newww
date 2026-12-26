@@ -344,8 +344,8 @@ fn bare(ctx: &mut Context, spec: &str, dir: &Path, kind: Kind) -> JsResult<Optio
 /// Full name of the module `spec` refers to from the file `parent`: a path, or `node:x`.
 pub fn resolve(ctx: &mut Context, spec: &str, parent: &str, kind: Kind) -> JsResult<String> {
     if let Some(name) = spec.strip_prefix("node:") {
-        if !builtin::is_builtin(ctx, name) {
-            return Err(coded_error(ctx, "ERR_UNKNOWN_BUILTIN_MODULE", &format!("No such built-in module: {spec}")));
+        if !builtin::is_builtin(ctx, spec) {
+            return Err(builtin::unknown(ctx, name));
         }
         return Ok(spec.into());
     }
@@ -620,7 +620,7 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         }),
         ("isBuiltin", 1, |ctx, _, args| {
             let name = string_arg(ctx, args.at(0))?;
-            Ok(builtin::is_builtin(ctx, name.strip_prefix("node:").unwrap_or(&name)).into())
+            Ok(builtin::is_builtin(ctx, &name).into())
         }),
         ("builtins", 0, |ctx, _, _| {
             let l = builtin::names(ctx).into_iter().map(Value::from).collect();
