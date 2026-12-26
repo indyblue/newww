@@ -17,6 +17,7 @@ mod svgdom;
 mod table;
 mod widgets;
 
+pub use controls::{is_list_box, option_label, placeholder};
 pub use paint::{Hit, PaintOptions, Position, ScrollbarHit, TextRange};
 pub use query::{SvgBox, Used};
 

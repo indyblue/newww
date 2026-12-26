@@ -26,7 +26,7 @@ add_completion_callback((tests, status) => {
 "#;
 /// Whether a page is ready to have its picture taken. Only layout finds out which fonts it needs.
 const READY: &str = "document.documentElement.offsetHeight >= 0 && document.readyState === 'complete' && document.fonts.status === 'loaded' && \
-    !document.documentElement.classList.contains('reftest-wait')";
+    !document.documentElement.classList.contains('reftest-wait') && [...document.images].every(i => i.complete)";
 /// `[href, is it a mismatch]` of the references, then `[text, 0]` of the hints about fuzziness.
 const LINKS: &str = "JSON.stringify([[...document.querySelectorAll('link[rel=match], link[rel=mismatch]')].map(l => l.rel + ' ' + l.href), \
     [...document.querySelectorAll('meta[name=fuzzy]')].map(m => m.content)].map(l => l.join('\\n')))";

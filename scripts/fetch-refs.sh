@@ -52,6 +52,10 @@ git -C $wpt sparse-checkout set --no-cone --stdin <<'E'
 !/css/css-values/urls/
 /fonts/ahem.css
 /fonts/Ahem.ttf
+/fonts/noto/noto-sans-v8-latin-regular.woff
+/fonts/noto/NotoNaskhArabic-regular.woff2
+/fonts/mplus-1p-regular.woff
+/fonts/GentiumPlus-R.woff
 /common/blank.html
 /common/reftest-wait.js
 /common/rendering-utils.js

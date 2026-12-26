@@ -873,7 +873,7 @@ impl Css for OverflowClipMargin {
         }
     }
     fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        (a.edge == b.edge).then(|| Self { edge: a.edge, margin: a.margin + (b.margin - a.margin) * t })
+        (a.edge == b.edge).then_some(Self { edge: a.edge, margin: a.margin + (b.margin - a.margin) * t })
     }
 }
 

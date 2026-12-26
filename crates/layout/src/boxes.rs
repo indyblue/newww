@@ -318,7 +318,7 @@ impl LBox {
             || l.containment().intersects(Contain::LAYOUT | Contain::PAINT);
         is.set(Is::HOLDS_FIXED, holds_fixed);
         let inline = self.kind == Kind::Inline;
-        if !inline {
+        if !matches!(self.kind, Kind::Inline | Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup) {
             let paint = l.containment().contains(Contain::PAINT) || matches!(self.kind, Kind::Control(_) | Kind::Replaced(_));
             is.set(Is::CLIPS_X, paint || l.overflow_x != Overflow::Visible);
             is.set(Is::CLIPS_Y, paint || l.overflow_y != Overflow::Visible);
