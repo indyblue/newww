@@ -98,6 +98,7 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         // Always on here.
         ("@electron/remote/main", "module.exports = { initialize() {}, enable() {}, isInitialized: () => true };"),
         ("newww/dialog", include_str!("../js/dialog.js")),
+        ("newww/compat", include_str!("../js/compat.js")),
         ("newww/print", include_str!("../js/print.js")),
         ("newww/watch", include_str!("../js/watch.js")),
         ("newww/dbus", include_str!("../js/dbus.js")),

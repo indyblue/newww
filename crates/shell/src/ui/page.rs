@@ -48,7 +48,8 @@ pub enum PageEvent {
     Zoom(f32),
     Caret(Rect),
     Select { rect: Rect, options: Vec<(String, bool)>, selected: Option<usize> },
-    EditMenu { can_copy: bool, can_edit: bool },
+    /// Where, and what is there.
+    ContextMenu(f32, f32, Box<nw_web::MenuTarget>),
     Notify(nw_web::Notification),
     CloseNotification(u32),
 }
@@ -250,6 +251,24 @@ impl Page {
             self.page.remove_css(id);
         }
     }
+    pub fn history(&self) -> nw_web::HistoryPosition {
+        self.page.history()
+    }
+    pub fn history_urls(&self) -> Vec<Data> {
+        (0..).map_while(|i| self.page.history_url(i)).map(Data::from).collect()
+    }
+    pub fn go(&mut self, delta: i64) {
+        self.page.go(delta);
+    }
+    pub fn clear_history(&mut self) {
+        self.page.clear_history();
+    }
+    pub fn find(&mut self, text: &str, forward: bool, match_case: bool) -> nw_web::Found {
+        self.page.find(text, forward, match_case)
+    }
+    pub fn stop_find(&mut self, select: bool) {
+        self.page.stop_find(select);
+    }
     pub fn pdf(&mut self, options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
         self.page.pdf(options, backgrounds)
     }
@@ -401,7 +420,7 @@ impl Page {
                     let options = options.into_iter().map(|o| (o.label, o.enabled)).collect();
                     PageEvent::Select { rect, options, selected }
                 }
-                Event::EditMenu { can_copy, can_edit, .. } => PageEvent::EditMenu { can_copy, can_edit },
+                Event::EditMenu { x, y, target, .. } => PageEvent::ContextMenu(x as f32, y as f32, target),
             });
         }
         out

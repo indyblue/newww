@@ -109,6 +109,13 @@ declare module 'newww' {
     close(): void;
     destroy(): void;
     isDestroyed(): boolean;
+    /** Windows with `modal: true` keep their parent from taking input. A window closes its children. */
+    getParentWindow(): BrowserWindow | null;
+    setParentWindow(parent: BrowserWindow | null): void;
+    getChildWindows(): BrowserWindow[];
+    isModal(): boolean;
+    setEnabled(on: boolean): void;
+    isEnabled(): boolean;
     show(): void;
     hide(): void;
     focus(): void;
@@ -205,6 +212,10 @@ declare module 'newww' {
     loadURL: BrowserWindow['loadURL'];
     loadHTML: BrowserWindow['loadHTML'];
     reload(): void;
+    /** Marks the text in the page and goes to it. The same text again goes to the next place. Answered by `found-in-page`. */
+    findInPage(text: string, options?: { forward?: boolean; matchCase?: boolean }): number;
+    stopFindInPage(action: 'clearSelection' | 'keepSelection' | 'activateSelection'): void;
+    readonly navigationHistory: NavigationHistory;
     send(channel: string, ...args: any[]): void;
     /** The ports arrive as `event.ports`. */
     postMessage(channel: string, message: any, transfer?: MessagePortMain[]): void;
@@ -254,9 +265,50 @@ declare module 'newww' {
     on(event: 'render-process-gone', listener: (event: object, details: { reason: 'crashed'; exitCode: number }) => void): this;
     /** Before the page sees a key, unless prevented. */
     on(event: 'before-input-event', listener: (event: Preventable, input: KeyInput) => void): this;
+    on(event: 'found-in-page', listener: (event: object, result: FoundInPageResult) => void): this;
+    /** Without a listener, right clicks on editable or selected text show a menu for editing. */
+    on(event: 'context-menu', listener: (event: object, params: ContextMenuParams) => void): this;
+    /** The address changed without another document, by `history.pushState()` or a fragment. */
+    on(event: 'did-navigate-in-page', listener: (event: object, url: string, isMainFrame: boolean) => void): this;
+    on(event: 'did-navigate', listener: (event: object, url: string) => void): this;
     on(event: 'will-navigate', listener: (event: Preventable, url: string) => void): this;
     on(event: 'console-message', listener: (event: { level: string; message: string }) => void): this;
     on(event: 'destroyed', listener: () => void): this;
+  }
+  export interface NavigationHistory {
+    canGoBack(): boolean;
+    canGoForward(): boolean;
+    canGoToOffset(offset: number): boolean;
+    goBack(): void;
+    goForward(): void;
+    goToOffset(offset: number): void;
+    goToIndex(index: number): void;
+    getActiveIndex(): number;
+    length(): number;
+    getEntryAtIndex(index: number): { url: string; title: string } | null;
+    getAllEntries(): { url: string; title: string }[];
+    clear(): void;
+  }
+  export interface FoundInPageResult {
+    requestId: number;
+    matches: number;
+    /** Counts from 1. */
+    activeMatchOrdinal: number;
+    selectionArea: Rectangle;
+    finalUpdate: boolean;
+  }
+  export interface ContextMenuParams {
+    x: number;
+    y: number;
+    linkURL: string;
+    linkText: string;
+    srcURL: string;
+    pageURL: string;
+    mediaType: 'none' | 'image' | 'audio' | 'video' | 'canvas';
+    hasImageContents: boolean;
+    selectionText: string;
+    isEditable: boolean;
+    editFlags: Record<'canUndo' | 'canRedo' | 'canCut' | 'canCopy' | 'canPaste' | 'canDelete' | 'canSelectAll', boolean>;
   }
   export interface NativeImage {
     toPNG(): Buffer;
@@ -271,6 +323,9 @@ declare module 'newww' {
     createEmpty(): NativeImage;
     /** Empty if the file cannot be read. */
     createFromPath(path: string): NativeImage;
+    /** Rows of BGRA pixels. */
+    createFromBitmap(buffer: Uint8Array, options: { width: number; height: number }): NativeImage;
+    createThumbnailFromPath(path: string, size: { width: number; height: number }): Promise<NativeImage>;
     createFromBuffer(buffer: Uint8Array): NativeImage;
     createFromDataURL(url: string): NativeImage;
   };
