@@ -235,13 +235,9 @@ impl Drop for ObjInner {
             if self.header.has_weak.get() {
                 let info = h.weak.borrow_mut().remove(&(self as *const ObjInner as usize));
                 if let Some(info) = info {
-                    let mut out = h.finalized.borrow_mut();
-                    for (reg, held, _) in info.finalizers {
-                        if let Some(reg) = reg.upgrade() {
-                            out.push((Object(reg), held));
-                        }
-                    }
-                    drop(out);
+                    // Held values of registries that are gone die here, with finalizers of their own.
+                    let due: Vec<_> = info.finalizers.into_iter().filter_map(|(reg, held, _)| Some((Object(reg.upgrade()?), held))).collect();
+                    h.finalized.borrow_mut().extend(due);
                     drop(info.values);
                 }
             }

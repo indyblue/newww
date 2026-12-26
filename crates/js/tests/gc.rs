@@ -57,3 +57,21 @@ fn old_cycles_go_in_the_end() {
     run(&mut ctx, "for (let k = 0; k < 12; k++) { list = []; for (let i = 0; i < 10000; i++) list.push(pair()) }");
     assert!(live_objects() < 260_000, "{}", live_objects());
 }
+
+#[test]
+fn held_values_die_with_finalizers_of_their_own() {
+    let mut ctx = Context::new();
+    // The first registry is gone when `target` dies, so that the held object dies with it.
+    run(
+        &mut ctx,
+        "var told = [], outer = new FinalizationRegistry(v => told.push(v));
+        (() => {
+            let target = {};
+            let held = () => { let held = {}; outer.register(held, 'held'); return held };
+            new FinalizationRegistry(() => told.push('never')).register(target, held());
+        })()",
+    );
+    collect();
+    run(&mut ctx, "");
+    run(&mut ctx, "if (told.join() !== 'held') throw told.join()");
+}
