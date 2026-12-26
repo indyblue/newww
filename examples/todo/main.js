@@ -1,5 +1,5 @@
 // Main process: the window, the menu, and the list on disk.
-const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, clipboard, Notification } = require('newww');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, clipboard, Notification, Tray } = require('newww');
 const fs = require('fs');
 const path = require('path');
 const { share } = require('./share');
@@ -43,6 +43,7 @@ function createWindow() {
     minWidth: 380,
     minHeight: 420,
     title: 'Todo',
+    icon: 'icon.png',
     backgroundColor: load().theme === 'dark' ? '#16181d' : '#f4f5f7',
     webPreferences: { preload: path.join(__dirname, 'preload.js') },
   });
@@ -189,6 +190,24 @@ ipcMain.handle('menu', (_event, todo) => {
   });
 });
 
+/** The icon in the desktop's tray, on desktops that have one. */
+let tray;
+function createTray() {
+  tray = new Tray('icon.png');
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'Show', click: () => (win.show(), win.focus()) },
+      { label: 'New Todo', click: () => (win.show(), win.focus(), send('new')()) },
+      { label: 'Mini Window', click: toggleMini },
+      { type: 'separator' },
+      { role: 'quit' },
+    ]),
+  );
+  tray.on('click', () => (win.isVisible() ? win.hide() : win.show()));
+  countInTray(load());
+}
+const countInTray = ({ todos }) => tray?.setToolTip(`Todo: ${todos.filter((t) => !t.done).length} open`);
+
 /** One reminder per day for what is due. */
 let reminded;
 function remind() {
@@ -214,11 +233,13 @@ ipcMain.handle('save', (_event, state) => {
   save(state);
   for (const w of [stats, mini]) w?.webContents.send('change', state);
   shared?.update();
+  countInTray(state);
 });
 
 app.whenReady().then(() => {
   createWindow();
   if (process.env.TODO_QUIET) return;
+  createTray();
   remind();
   setInterval(remind, 60_000).unref();
 });
