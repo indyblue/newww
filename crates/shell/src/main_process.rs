@@ -67,6 +67,7 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
     nw_node::builtin::register_module(ctx, "newww", main);
     nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
     nw_node::builtin::register_module(ctx, "newww/dialog", include_str!("../js/dialog.js"));
+    nw_node::builtin::register_module(ctx, "newww/watch", include_str!("../js/watch.js"));
     nw_node::builtin::register_native(ctx, "ui", native);
 }
 
@@ -95,6 +96,7 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                     ("version", i.version.into()),
                     ("packaged", i.packaged.into()),
                     ("headless", i.headless.into()),
+                    ("args", Data::List(std::env::args().skip(1).map(Into::into).collect())),
                 ]);
                 d.into_js(ctx)
             }),
@@ -117,6 +119,24 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 b.replies.borrow_mut().insert(id, p.clone());
                 b.ui.send(op);
                 Ok(p.into())
+            }),
+            // (program, arguments): becomes another run of the program, if that works.
+            ("relaunch", 2, |ctx, _, args| {
+                let program = ctx.to_string(args.at(0))?.to_string();
+                let mut list = Vec::new();
+                for a in ctx.list_from_array_like(args.at(1))? {
+                    list.push(ctx.to_string(&a)?.to_string());
+                }
+                let mut c = std::process::Command::new(program);
+                c.args(list);
+                #[cfg(unix)]
+                let e = Some(std::os::unix::process::CommandExt::exec(&mut c));
+                #[cfg(not(unix))]
+                let e = c.spawn().err();
+                if let Some(e) = e {
+                    eprintln!("newww: cannot start again: {e}");
+                }
+                Ok(Value::Undefined)
             }),
             ("quit", 0, |ctx, _, _| {
                 bridge(ctx)?.ui.quit();

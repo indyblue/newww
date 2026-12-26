@@ -4,8 +4,10 @@ Desktop apps from HTML, CSS and JavaScript, like Electron, but with everything w
 
 ```sh
 cargo run -- examples/todo                          # the demo, in a window
+cargo run --features typescript -- examples/monitor # React and TypeScript, after `newww add` in that folder
 cargo run -- --shot todo.png examples/todo          # the same without a screen
 cargo run -- --headless --require examples/todo/test.js examples/todo   # its automated test
+cargo run -- --watch examples/todo                  # reload on changes while developing
 cargo run -- script.js                              # a script, as with node
 cargo run -- --help
 ```
