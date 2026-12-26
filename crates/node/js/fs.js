@@ -2,14 +2,14 @@
 const process = require('process');
 const n = native('fs');
 const {
-  codedError, invalidArgType, invalidArgValue, outOfRange, checkBoolean, checkFunction, checkInteger, checkObject, checkOneOf, checkSignal, AbortError,
+  codedError, invalidArgType, invalidArgValue, outOfRange, checkBoolean, checkFunction, checkInteger, checkObject, checkOneOf, checkSignal, AbortError, invalidThis,
 } = require('internal/errors');
 const { Buffer } = require('buffer');
 const kFd = Symbol.for('newww.fs.fd');
 
 const mac = native('os').platform === 'darwin';
 const constants = {
-  UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2, O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2,
+  __proto__: null, UV_FS_SYMLINK_DIR: 1, UV_FS_SYMLINK_JUNCTION: 2, O_RDONLY: 0, O_WRONLY: 1, O_RDWR: 2,
   UV_DIRENT_UNKNOWN: 0, UV_DIRENT_FILE: 1, UV_DIRENT_DIR: 2, UV_DIRENT_LINK: 3, UV_DIRENT_FIFO: 4, UV_DIRENT_SOCKET: 5, UV_DIRENT_CHAR: 6, UV_DIRENT_BLOCK: 7,
   S_IFMT: 61440, S_IFREG: 32768, S_IFDIR: 16384, S_IFCHR: 8192, S_IFBLK: 24576, S_IFIFO: 4096, S_IFLNK: 40960, S_IFSOCK: 49152,
   ...(mac
@@ -48,7 +48,7 @@ function toFlags(f, fallback = 'r') {
 function toMode(m, fallback, name = 'mode') {
   if (m == null && fallback !== undefined) return fallback;
   if (typeof m === 'string') { if (!/^[0-7]+$/.test(m)) throw invalidArgValue(name, m, 'must be a 32-bit unsigned integer or an octal string'); m = parseInt(m, 8); }
-  checkInteger(m, name, 0, 2 ** 32 - 1);
+  checkInteger(m, name, 0, 2 ** 31 - 1);
   return m;
 }
 function toFd(fd) {
@@ -132,7 +132,8 @@ class Dirent {
 // result]. The synchronous, callback and promise functions are all made from it.
 const stat = (op, arg) => (p, o) => {
   const quiet = o?.throwIfNoEntry === false;
-  return [op, [arg(p)], (a) => (o?.bigint ? new BigIntStats(a) : new Stats(a)), quiet ? (e) => { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return undefined; throw e; } : undefined];
+  checkSignal(o?.signal);
+  return [op, [arg(p)], (a) => (o?.bigint ? new BigIntStats(a) : new Stats(a)), quiet ? (e) => { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return undefined; throw e; } : undefined, o?.signal];
 };
 /** Where to write: null or anything else that is no number is "where the file is". */
 const position = (p) => (p == null || typeof p === 'object' ? null : (p = Number(p), p >= 0 ? p : null));
@@ -144,7 +145,8 @@ function readPosition(p, length) {
     if (p < -1n || p > max) throw outOfRange('position', `>= -1 && <= ${max}`, p);
   } else if (typeof p === 'number') checkInteger(p, 'position', -1);
   else throw invalidArgType('position', ['integer', 'bigint'], p);
-  return p < 0 ? null : Number(p);
+  // One that rounds up to 2 ** 63 would be negative for the system.
+  return p < 0 ? null : Math.min(Number(p), 2 ** 63 - 2 ** 32);
 }
 const viewOf = (b, types = ['Buffer', 'TypedArray', 'DataView']) => { if (!ArrayBuffer.isView(b)) throw invalidArgType('buffer', types, b); return new Uint8Array(b.buffer, b.byteOffset, b.byteLength); };
 const viewsOf = (list) => {
@@ -155,6 +157,7 @@ function readArgs(fd, buffer, offset, length, pos) {
   fd = toFd(fd);
   if (buffer != null && typeof buffer === 'object' && !ArrayBuffer.isView(buffer)) ({ buffer = Buffer.alloc(16384), offset, length, position: pos } = buffer);
   else if (buffer == null) buffer = Buffer.alloc(16384);
+  else if (arguments.length === 3 && offset != null) { checkObject(offset, 'options'); ({ offset, length, position: pos } = offset); }
   else if (offset !== null && typeof offset === 'object') ({ offset, length, position: pos } = offset);
   const view = viewOf(buffer);
   offset ??= 0;
@@ -177,6 +180,7 @@ function writeArgs(fd, data, offset, length, pos) {
   checkInteger(length, 'length', 0, view.length - offset);
   return ['write', [fd, view.subarray(offset, offset + length), position(pos)], (bytesWritten) => ({ bytesWritten, buffer: data })];
 }
+let warned = false;
 const ops = {
   access: (p, mode) => ['access', [toPath(p), smallMode(mode)]],
   open: (p, flags, mode) => ['open', [toPath(p), toFlags(flags), toMode(mode, 0o666)]],
@@ -207,7 +211,7 @@ const ops = {
   stat: stat('stat', (p) => toPath(p)),
   lstat: stat('lstat', (p) => toPath(p)),
   fstat: stat('fstat', toFd),
-  statfs: (p, o) => ['statfs', [toPath(p)], (a) => Object.fromEntries(['type', 'bsize', 'blocks', 'bfree', 'bavail', 'files', 'ffree'].map((k, i) => [k, o?.bigint ? BigInt(a[i]) : a[i]]))],
+  statfs: (p, o) => ['statfs', [toPath(p)], (a) => Object.fromEntries(['type', 'bsize', 'frsize', 'blocks', 'bfree', 'bavail', 'files', 'ffree'].map((k, i) => [k, o?.bigint ? BigInt(a[i]) : a[i]]))],
   readdir(p, o) {
     o = options(o);
     p = toPath(p);
@@ -217,11 +221,15 @@ const ops = {
     return ['readdirTypes', [p, !!o.recursive], ([names, types]) => names.map((x, i) => new Dirent(name(path.basename(x)), x.includes('/') ? path.join(p, path.dirname(x)) : p, types[i]))];
   },
   mkdir(p, o) {
-    const { recursive = false, mode } = typeof o === 'object' && o !== null ? o : { mode: o };
+    const own = typeof o === 'object' && o !== null, { recursive = false, mode } = own ? o : { mode: o };
     checkBoolean(recursive, 'options.recursive');
-    return ['mkdir', [toPath(p), toMode(mode, 0o777), recursive]];
+    return ['mkdir', [toPath(p), toMode(mode, 0o777, own ? 'options.mode' : 'mode'), recursive]];
   },
-  mkdtemp(prefix, o) { return ['mkdtemp', [toPath(prefix, 'prefix')], nameDecoder(options(o).encoding)]; },
+  mkdtemp(prefix, o) {
+    const p = toPath(prefix, 'prefix');
+    if (p.endsWith('X') && !warned) { warned = true; process.emitWarning('mkdtemp() templates ending with X are not portable. For details see: https://nodejs.org/api/fs.html'); }
+    return ['mkdtemp', [p], nameDecoder(options(o).encoding ?? (prefix instanceof Uint8Array ? 'buffer' : undefined))];
+  },
   rmdir: (p, o) => (o?.recursive ? ['rm', [toPath(p), true, false]] : ['rmdir', [toPath(p)]]),
   rm: (p, o) => ['rm', [toPath(p), !!o?.recursive, !!o?.force], undefined, (e) => {
     if (e.code !== 'EISDIR') throw e;
@@ -287,6 +295,11 @@ for (const [name, prepare] of Object.entries(ops)) {
   const sync = `${name}Sync`;
   fs[sync] = { [sync](...args) { const r = runSync(prepare(...args)); return pair ? r[pair[0]] : r; } }[sync];
 }
+fs.mkdtempDisposableSync = (prefix, o) => {
+  const path = fs.mkdtempSync(prefix, o), full = require('path').resolve(path);
+  const remove = () => fs.rmSync(full, { recursive: true, force: true });
+  return { path, remove, [Symbol.dispose]: remove };
+};
 fs.realpath.native = fs.realpath;
 fs.realpathSync.native = fs.realpathSync;
 fs.existsSync = (p) => { try { return n.sync('exists', toPath(p)) === 1; } catch { return false; } };
@@ -301,30 +314,44 @@ fs.openAsBlob = async (p, o) => new Blob([await runPromise(ops.readFile(p))], o)
 // ---------------------------------------------------------------- directories
 
 class Dir {
-  #list; #closed = false;
-  constructor(path, list) { this.path = path; this.#list = list; }
+  #path; #list; #closed = false; #busy = 0;
+  constructor(path, list) {
+    if (list === undefined) throw codedError(TypeError, 'ERR_MISSING_ARGS', 'The "handle" argument must be specified');
+    this.#path = path;
+    this.#list = list;
+  }
+  get path() { if (!(#path in this)) throw invalidThis('Dir'); return this.#path; }
   #check() { if (this.#closed) throw codedError(Error, 'ERR_DIR_CLOSED', 'Directory handle was closed'); }
-  readSync() { this.#check(); return this.#list.shift() ?? null; }
+  #next() { this.#check(); return this.#list.shift() ?? null; }
+  #end() { this.#check(); this.#closed = true; }
+  #sync(f) {
+    this.#check();
+    if (this.#busy) throw codedError(Error, 'ERR_DIR_CONCURRENT_OPERATION', 'Cannot do synchronous work on directory handle with concurrent asynchronous operations');
+    return f();
+  }
   #async(f, cb) {
     if (cb !== undefined) checkFunction(cb);
-    const p = (async () => f())();
+    this.#busy++;
+    const p = (async () => { await undefined; this.#busy--; return f(); })();
     if (!cb) return p;
     p.then((v) => cb(null, v), cb);
     return undefined;
   }
-  read(cb) { return this.#async(() => this.readSync(), cb); }
-  closeSync() { this.#check(); this.#closed = true; }
-  close(cb) { return this.#async(() => this.closeSync(), cb); }
-  async *entries() { try { for (let e; (e = this.readSync());) yield e; } finally { if (!this.#closed) this.closeSync(); } }
+  readSync() { return this.#sync(() => this.#next()); }
+  read(cb) { return this.#async(() => this.#next(), cb); }
+  closeSync() { return this.#sync(() => this.#end()); }
+  close(cb) { return this.#async(() => this.#end(), cb); }
+  async *entries() { try { for (let e; (e = this.#next());) yield e; } finally { this.#closed = true; } }
   [Symbol.asyncIterator]() { return this.entries(); }
-  async [Symbol.asyncDispose]() { if (!this.#closed) this.closeSync(); }
+  [Symbol.dispose]() { if (!this.#closed) this.closeSync(); }
+  async [Symbol.asyncDispose]() { if (!this.#closed) await this.close(); }
 }
 const dirOptions = (o) => {
   if (o && 'bufferSize' in o) checkInteger(o.bufferSize, 'options.bufferSize', 1, 2 ** 32 - 1);
   return { ...options(o), withFileTypes: true };
 };
 fs.opendirSync = (p, o) => new Dir(toPath(p), fs.readdirSync(p, dirOptions(o)));
-fs.opendir = (p, o, cb = o) => { checkFunction(cb, 'cb'); fs.readdir(p, dirOptions(o), (e, l) => (e ? cb(e) : cb(null, new Dir(toPath(p), l)))); };
+fs.opendir = (p, o, cb = o) => { checkFunction(cb); fs.readdir(p, dirOptions(o), (e, l) => (e ? cb(e) : cb(null, new Dir(toPath(p), l)))); };
 
 const cpError = (code, message, why, path) => codedError(Error, code, `${message}: cp returned ${code.replace(/^ERR_FS_(CP_)?/, '')} (${why}) ${path}`, { syscall: 'cp', path });
 const cpInvalid = (why, to) => cpError('ERR_FS_CP_EINVAL', 'Invalid src or dest', why, to);
@@ -351,6 +378,7 @@ function* copyTree(from, to, o, top = true) {
     // Neither below itself, nor below a link to itself.
     let into = top && inside(path.resolve(to), path.resolve(from));
     if (top) for (let p = path.dirname(path.resolve(to)); !into && p !== path.dirname(p); p = path.dirname(p)) into = same(yield ops.stat(p, { throwIfNoEntry: false }));
+    if (d && top && o.errorOnExist && !o.force) throw cpError('ERR_FS_CP_EEXIST', 'Target already exists', `${to} already exists`, to);
     if (into) throw cpInvalid(`cannot copy ${from} to a subdirectory of self ${to}`, to);
     if (!o.recursive) throw cpError('ERR_FS_EISDIR', 'Recursive option not enabled, cannot copy a directory', `${from} is a directory (not copied)`, from);
     if (!d) yield ops.mkdir(to, { recursive: true });
@@ -358,6 +386,7 @@ function* copyTree(from, to, o, top = true) {
     if (!d) yield ops.chmod(to, s.mode & 0o7777);
   } else {
     if (d?.isDirectory()) throw cpError('ERR_FS_CP_NON_DIR_TO_DIR', 'Cannot overwrite directory with non-directory', `cannot overwrite directory ${to} with non-directory ${from}`, to);
+    if (o.sync && !top && (s.isSocket() || s.isFIFO())) return;
     if (s.isSocket()) throw cpError('ERR_FS_CP_SOCKET', 'Cannot copy a socket file', `cannot copy a socket file: ${to}`, to);
     if (s.isFIFO()) throw cpError('ERR_FS_CP_FIFO_PIPE', 'Cannot copy a FIFO pipe', `cannot copy a FIFO pipe: ${to}`, to);
     if (!d) yield ops.mkdir(path.dirname(to), { recursive: true });
@@ -384,7 +413,7 @@ function* copyTree(from, to, o, top = true) {
 }
 fs.cpSync = (from, to, o) => {
   o = cpOptions(o);
-  const it = copyTree(toPath(from, 'src'), toPath(to, 'dest'), o);
+  const it = copyTree(toPath(from, 'src'), toPath(to, 'dest'), { ...o, sync: true });
   for (let r = it.next(); !r.done;) {
     if (r.value.promise) throw codedError(TypeError, 'ERR_INVALID_RETURN_VALUE', 'Expected boolean to be returned from the "filter" function');
     let v, e;
@@ -408,17 +437,28 @@ fs.cp = (from, to, o, cb = o) => {
 
 // ---------------------------------------------------------------- watching
 
+/** Whether events of a file are not wanted: by a function, an expression, a pattern, or a list of these. */
+function ignored(rule, name = 'options.ignore') {
+  if (Array.isArray(rule)) { const all = rule.map((r, i) => ignored(r, `${name}[${i}]`)); return (f) => all.some((is) => is(f)); }
+  if (typeof rule === 'function') return rule;
+  if (rule instanceof RegExp) return (f) => { rule.lastIndex = 0; return rule.test(f); };
+  if (typeof rule !== 'string') throw invalidArgType(name, ['string', 'RegExp', 'Function'], rule);
+  if (rule === '') throw invalidArgValue(name, rule, 'must be a non-empty string');
+  const { matches } = require('internal/glob');
+  return (f) => matches(rule.includes('/') ? f : require('path').basename(f), rule, true);
+}
 const lazyClass = (name, make) => require('internal/lazy')(fs, name, make);
 lazyClass('FSWatcher', () => {
   const EventEmitter = require('events');
   return class FSWatcher extends EventEmitter {
     #id; #path; #timer;
-    constructor(path, { recursive = false, persistent = true, encoding, signal } = {}) {
+    constructor(path, { recursive = false, persistent = true, encoding, signal, ignore } = {}) {
       super();
       checkBoolean(persistent, 'options.persistent');
       checkBoolean(recursive, 'options.recursive');
       this.#path = path;
-      const name = nameDecoder(encoding), notify = (event, file) => this.emit('change', event, name(file));
+      const skip = ignore == null ? () => false : ignored(ignore);
+      const name = nameDecoder(encoding), notify = (event, file) => { if (!skip(file)) this.emit('change', event, name(file)); };
       this.#id = n.watch(path, recursive, notify);
       if (this.#id === undefined) this.#poll(notify);
       // Something has to keep the loop alive: a timer that never matters.
