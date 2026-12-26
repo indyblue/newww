@@ -14,7 +14,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Lexer and parser, with early errors
 - [ ] Bytecode compiler and interpreter
 - [ ] Closures, classes, destructuring, generators, async, modules, eval
-- [ ] Regex: `libregexp` port as its own crate, with interrupt support
+- [x] Regex: `libregexp` port as its own crate, with interrupt support
 - [ ] Built-ins: Object, Function, Array, String, Number, Math, BigInt, Date, JSON, Symbol, Promise, Map/Set, Weak*, typed arrays, Proxy, Reflect
 - [ ] Rust embedding API
 - [ ] test262 runner: parallel, filter, per-test timeout
