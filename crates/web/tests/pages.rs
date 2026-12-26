@@ -931,3 +931,38 @@ fn frames() {
     settle(&mut page);
     assert_eq!(page.title(), "next");
 }
+
+/// Nothing of a page stays once another one is loaded.
+#[test]
+fn pages_go_away() {
+    let pages = [
+        ("text", "<p>text</p>"),
+        ("listeners", "<button id=b>x</button><script>b.onclick = () => b; b.addEventListener('click', e => (window.last = e)); b.click(); addEventListener('resize', () => b)</script>"),
+        ("form", "<form id=f><input name=a value=1><select name=s><option>2</select></form><script>window.d = new FormData(f); f.elements; f.onsubmit = () => d</script>"),
+        ("canvas", "<canvas id=c></canvas><script>const x = c.getContext('2d'); x.fillRect(0, 0, 9, 9); x.fillStyle = x.createLinearGradient(0, 0, 1, 1); window.x2 = x</script>"),
+        ("elements", "<x-a></x-a><script>customElements.define('x-a', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<slot></slot>'; this.shadowRoot.me = this; } })</script>"),
+        ("observers", "<div id=d></div><script>for (const [C, ...o] of [[MutationObserver, { childList: true }], [ResizeObserver], [IntersectionObserver]]) { const m = new C(() => m); m.observe(d, ...o); window[C.name + 1] = m }</script>"),
+        ("styles", "<style>p { color: red }</style><p id=p>x<script>window.r = document.styleSheets[0].cssRules[0]; r.style.color = 'blue'; window.s = getComputedStyle(p); window.q = matchMedia('(width > 1px)'); q.onchange = () => q; p.animate([{ opacity: 0 }, { opacity: 1 }], 1000).onfinish = () => p</script>"),
+        ("ranges", "<p id=p>text</p><script>getSelection().selectAllChildren(p); window.w = document.createTreeWalker(p, 4, () => 1); window.range = document.createRange(); range.setStart(p, 0); window.o = p.childNodes; o.me = o</script>"),
+        ("timers", "<script>setInterval(() => window, 1e6); requestAnimationFrame(() => window); window.p = new Promise(() => {}); p.then(() => window); queueMicrotask(() => window)</script>"),
+        ("data", "<script>const m = new Map([[1, window]]); m.set(m, m); window.b = new Blob(['x']); window.x = new XMLHttpRequest(); x.onload = () => x; window.c = new MessageChannel(); c.port1.onmessage = () => c; window.a = new AbortController(); a.signal.onabort = () => a; localStorage.a = 1</script>"),
+        ("frame", "<iframe id=i srcdoc='<p>x<script>parent.inner = document</script>'></iframe><script>i.onload = () => (window.d = i.contentDocument)</script>"),
+        ("module", "<script type=module>export const a = 1; const url = import.meta.url; window.f = () => import(url)</script>"),
+        ("fetch", "<script>fetch('data:text/plain,x').then(r => r.text()).then(t => (window.t = t))</script>"),
+    ];
+    let mut page = Page::new(Options::default());
+    let mut count = |some: &[(&str, &str)]| {
+        for (_, html) in some.iter().chain(&[("", "")]) {
+            page.load_html(html, "file:///page.html");
+            settle(&mut page);
+        }
+        nw_js::heap::collect();
+        nw_js::heap::live_objects() as i64
+    };
+    // What is made once does not count.
+    let before = count(&pages);
+    if count(&pages) != before {
+        let left = pages.iter().map(|p| (p.0, -count(&[*p]) + count(&[*p])));
+        panic!("objects left: {:?}", left.collect::<Vec<_>>());
+    }
+}
