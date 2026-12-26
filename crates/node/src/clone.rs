@@ -82,6 +82,13 @@ struct Writer {
 fn clone_error(ctx: &mut Context, what: &str) -> Value {
     dom_exception(ctx, "DataCloneError", &format!("{what} could not be cloned."))
 }
+/// Registered symbols of what `markAsUncloneable` and `markAsUntransferable` leave on an object.
+pub const UNCLONEABLE: &str = "newww.uncloneable";
+pub const UNTRANSFERABLE: &str = "newww.untransferable";
+pub fn is_marked(ctx: &mut Context, o: &Object, mark: &str) -> JsResult<bool> {
+    let key = PropKey::from(ctx.symbol_for(mark.into()));
+    ctx.has_own(o, key)
+}
 
 impl Writer {
     fn val(&mut self, ctx: &mut Context, v: &Value) -> JsResult<Val> {
@@ -113,6 +120,9 @@ impl Writer {
         Ok(out)
     }
     fn fill(&mut self, ctx: &mut Context, o: &Object) -> JsResult<Obj> {
+        if !matches!(o.kind(), Kind::ArrayBuffer(_) | Kind::TypedArray(_) | Kind::Proxy(_)) && is_marked(ctx, o, UNCLONEABLE)? {
+            return Err(clone_error(ctx, "#<Object>"));
+        }
         Ok(match o.kind() {
             Kind::Array(_) => Obj::Array(o.array_len().unwrap_or(0), self.props(ctx, o)?),
             Kind::Date(t) => Obj::Date(t.get()),
@@ -167,6 +177,14 @@ impl Writer {
                         out.push(self.val(ctx, &v)?);
                     }
                     Obj::Set(out)
+                }
+                "MessagePort" => {
+                    let text = if ports::is_port(o) {
+                        "Object that needs transfer was found in message but not listed in transferList"
+                    } else {
+                        "Cannot clone object of unsupported type."
+                    };
+                    return Err(dom_exception(ctx, "DataCloneError", text));
                 }
                 name => match self.made(ctx, o, false)? {
                     Some(made) => made,
@@ -230,10 +248,16 @@ pub fn serialize(ctx: &mut Context, v: &Value, transfer: &[Value]) -> JsResult<M
             None => None,
         };
         let Some(o) = ok else {
+            if t.as_object().is_some_and(|o| o.class_name() == "MessagePort") {
+                return Err(dom_exception(ctx, "DataCloneError", "MessagePort in transfer list is already detached"));
+            }
             return Err(clone_error(ctx, "Value in transfer list"));
         };
+        if is_marked(ctx, o, UNTRANSFERABLE)? {
+            return Err(clone_error(ctx, "An untransferable object"));
+        }
         if w.seen.contains_key(&o.addr()) {
-            return Err(clone_error(ctx, "Duplicate value in transfer list"));
+            return Err(dom_exception(ctx, "DataCloneError", &format!("Transfer list contains duplicate {}", o.class_name())));
         }
         w.obj(o);
     }
@@ -254,6 +278,10 @@ pub fn serialize(ctx: &mut Context, v: &Value, transfer: &[Value]) -> JsResult<M
 }
 
 impl Message {
+    /// Whether this carries the port that `core` sends to, so that nobody could ever get it.
+    pub fn carries_target(&self, core: &PortCore) -> bool {
+        self.objects.iter().any(|o| matches!(o, Obj::Port(p) if p.is_peer(core)))
+    }
     /// Rebuilds the value in a context, which may be on another thread. Also returns the
     /// transferred ports, for `MessageEvent.ports`.
     pub fn deserialize(self, ctx: &mut Context) -> JsResult<(Value, Vec<Value>)> {

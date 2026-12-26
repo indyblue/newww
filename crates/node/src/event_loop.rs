@@ -163,6 +163,8 @@ pub struct EventLoop {
     /// Whether rejections are reported in a task, as in browsers, and if so, whether it is on its way.
     rejection_task: Cell<Option<bool>>,
     refs: Cell<usize>,
+    /// Work on other threads that has not come back.
+    jobs: Cell<usize>,
     next_id: Cell<u64>,
     checking: Cell<bool>,
     stopped: Cell<bool>,
@@ -208,6 +210,7 @@ impl EventLoop {
             rejections: RefCell::default(),
             rejection_task: Cell::new(None),
             refs: Cell::new(0),
+            jobs: Cell::new(0),
             next_id: Cell::new(1),
             checking: Cell::new(false),
             stopped: Cell::new(false),
@@ -280,6 +283,11 @@ impl EventLoop {
             || !self.ticks.borrow().is_empty()
             || self.timers.borrow().values().any(|t| t.refed)
     }
+    /// How many timers and immediates keep [`run`] going, and how much work other threads have.
+    pub fn active(&self) -> [usize; 3] {
+        let timers = self.timers.borrow().values().filter(|t| t.refed).count();
+        [timers, self.immediates.borrow().iter().filter(|i| i.1).count(), self.jobs.get()]
+    }
     /// Makes [`run`] return after the current callback.
     pub fn stop(&self) {
         self.stopped.set(true);
@@ -321,6 +329,7 @@ impl EventLoop {
     ) -> Pending {
         let pending = Pending::default();
         pending.set_ref(self, refed);
+        self.jobs.set(self.jobs.get() + 1);
         let own = pending.clone();
         let id = Rc::new(Cell::new(0));
         let id2 = id.clone();
@@ -328,6 +337,7 @@ impl EventLoop {
         let tx = self.channel(move |ctx, v: T| {
             let l = EventLoop::of(ctx);
             own.finish(&l);
+            l.jobs.set(l.jobs.get() - 1);
             l.close(id2.get());
             if let Some(d) = done.take() {
                 enter(ctx, |ctx| {

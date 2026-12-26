@@ -184,6 +184,7 @@ function parseArgs({ args = process.argv.slice(2), options = {}, strict = true, 
   return wantTokens ? { values, positionals, tokens } : { values, positionals };
 }
 function parseEnv(text) {
+  checkString(text, 'content');
   const out = { __proto__: null };
   const re = /^\s*(?:export\s+)?([\w.-]+)\s*=[^\S\n]*("(?:\\"|[^"])*"|'[^']*'|`[^`]*`|[^#\n]*)?.*$/gm;
   for (const [, k, raw = ''] of text.replace(/\r\n?/g, '\n').matchAll(re)) {

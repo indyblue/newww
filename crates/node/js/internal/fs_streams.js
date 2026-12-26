@@ -2,7 +2,7 @@
 const { Buffer } = require('buffer');
 const process = require('process');
 const fs = require('fs');
-const { Readable, Writable, finished } = require('stream');
+const { Readable, Writable, finished, getDefaultHighWaterMark } = require('stream');
 const { codedError, invalidArgType, outOfRange, checkBoolean, checkFunction, checkInteger } = require('internal/errors');
 const { options, toPath, toFlags, toMode, kFd } = fs[Symbol.for('newww.fs')];
 
@@ -67,7 +67,7 @@ const accessor = { get() { return this.fd === null; }, configurable: true };
 
 function ReadStream(path, o) {
   if (!(this instanceof ReadStream)) return new ReadStream(path, o);
-  o = options(o, { highWaterMark: 65536, emitClose: true });
+  o = options(o, { highWaterMark: getDefaultHighWaterMark(false), emitClose: true });
   setup(this, path, o, 'r', ['read']);
   this.end = o.end ?? Infinity;
   if (this.end !== Infinity) range(this.end, 'end');
@@ -80,7 +80,7 @@ Object.setPrototypeOf(ReadStream.prototype, Readable.prototype);
 Object.setPrototypeOf(ReadStream, Readable);
 Object.assign(ReadStream.prototype, shared, {
   _read(n) {
-    n = Math.min(n, this.end - (this.pos ?? this.bytesRead) + 1);
+    n = Math.min(n || 65536, this.end - (this.pos ?? this.bytesRead) + 1);
     if (n <= 0) { this.push(null); return; }
     const buf = Buffer.allocUnsafe(n);
     this._busy = true;
@@ -116,29 +116,31 @@ Object.setPrototypeOf(WriteStream, Writable);
 Object.assign(WriteStream.prototype, shared, {
   _write(data, enc, cb) {
     if (!(data instanceof Uint8Array)) { cb(invalidArgType('data', ['string', 'Buffer'], data)); return; }
-    this._writeAll(data, (done) => this._fs.write(this.fd, data, 0, data.length, this.pos, done), cb);
+    this._writeAll(data, cb);
   },
   _writev(list, cb) {
     const all = list.map((x) => x.chunk);
     if (!this._fs.writev) { this._write(Buffer.concat(all), 'buffer', cb); return; }
-    this._writeAll(all, (done) => this._fs.writev(this.fd, all, this.pos, done), cb);
+    this._writeAll(all, cb);
   },
-  /** One call of `write`, then others for what it left. */
-  _writeAll(data, write, cb, idle = 0) {
-    this._busy = true;
-    write((e, n) => {
+  /** Writes a buffer or a list of them, again for what a call left. */
+  _writeAll(data, cb, idle = 0) {
+    const several = Array.isArray(data);
+    const done = (e, n) => {
       this._busy = false;
       if (e?.code === 'EAGAIN') { e = null; n = 0; }
       if (this.destroyed) { cb(e); this.emit('_idle', e); return; }
       if (e) { cb(e); return; }
       this.bytesWritten += n;
       if (this.pos !== undefined) this.pos += n;
-      const all = Array.isArray(data) ? Buffer.concat(data) : data;
+      const all = several ? Buffer.concat(data) : data;
       if (n >= all.length) { cb(); return; }
       if (n === 0 && ++idle > 5) { cb(codedError(Error, 'EAGAIN', 'EAGAIN: write failed after retries', { syscall: 'write' })); return; }
       const rest = all.subarray(n);
-      this._writeAll(rest, (done) => this._fs.write(this.fd, rest, 0, rest.length, this.pos, done), cb, n === 0 ? idle : 0);
-    });
+      this._writeAll(several ? [rest] : rest, cb, n === 0 ? idle : 0);
+    };
+    this._busy = true;
+    if (several) this._fs.writev(this.fd, data, this.pos, done); else this._fs.write(this.fd, data, 0, data.length, this.pos, done);
   },
   _final(cb) { if (this.flush && this.fd !== null) this._fs.fsync(this.fd, cb); else cb(); },
   close(cb) {

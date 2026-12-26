@@ -68,6 +68,7 @@ function checkNumber(n, name, min, max) {
   if (n < min || n > max || ((min !== undefined || max !== undefined) && Number.isNaN(n))) throw outOfRange(name, [min !== undefined && `>= ${min}`, max !== undefined && `<= ${max}`].filter(Boolean).join(' && '), n);
 }
 const checkOneOf = (v, name, all) => { if (!all.includes(v)) throw invalidArgValue(name, v, `must be one of: ${all.map((x) => (typeof x === 'string' ? `'${x}'` : String(x))).join(', ')}`); };
+const illegalConstructor = () => codedError(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
 const invalidThis = (name) => codedError(TypeError, 'ERR_INVALID_THIS', `Value of "this" must be of type ${name}`);
 /** Throws unless there are as many arguments as names. */
 function checkCount(args, ...names) {
@@ -75,4 +76,4 @@ function checkCount(args, ...names) {
   const all = names.map((n) => `"${n}"`), last = all.pop();
   throw codedError(TypeError, 'ERR_MISSING_ARGS', `The ${all.length ? `${all.join(', ')}${all.length > 1 ? ',' : ''} and ` : ''}${last} argument${all.length ? 's' : ''} must be specified`);
 }
-module.exports = { invalidThis, checkCount, describe, checkBoolean, checkObject, checkNumber, checkOneOf, codedError, invalidArgType, invalidArgValue, outOfRange, AbortError, checkFunction, checkString, checkInteger, checkSignal };
+module.exports = { illegalConstructor, invalidThis, checkCount, describe, checkBoolean, checkObject, checkNumber, checkOneOf, codedError, invalidArgType, invalidArgValue, outOfRange, AbortError, checkFunction, checkString, checkInteger, checkSignal };

@@ -190,6 +190,10 @@ pub(crate) fn timers_native(ctx: &mut Context) -> JsResult<Object> {
             EventLoop::of(ctx).set_timer_ref(id, args.at(1).truthy());
             Ok(Value::Undefined)
         }),
+        ("active", 0, |ctx, _, _| {
+            let counts = EventLoop::of(ctx).active().map(|n| (n as f64).into());
+            Ok(ctx.new_array(counts.to_vec()).into())
+        }),
         ("setImmediateRef", 2, |ctx, _, args| {
             let id = timer_id(ctx, args.at(0))?.unwrap_or(0);
             EventLoop::of(ctx).set_immediate_ref(id, args.at(1).truthy());
@@ -337,7 +341,7 @@ const LAZY: &[(&str, &[&str])] = &[
     ("internal/webcrypto", &["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]),
     ("internal/websocket", &["WebSocket"]),
     ("internal/web_streams", &[
-        "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController",
+        "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableStreamDefaultController",
         "ReadableByteStreamController", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController",
         "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy",
         "TextEncoderStream", "TextDecoderStream",

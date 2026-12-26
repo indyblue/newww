@@ -2,7 +2,8 @@
 //! example, and shows the pass rate for each module.
 //!
 //! They run in a sandbox of `bwrap`: some send signals to all processes, which must not get out.
-//! Only the scratch folder can be written, and there is no network but the loopback device.
+//! They see the system's programs, the project and nothing else of this machine; only the scratch folder
+//! and the current one can be written, and there is no network but the loopback device.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -187,10 +188,13 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let exe = std::env::current_exe().unwrap_or_default();
-    let scratch = exe.with_file_name("node-tests");
-    if std::env::var_os("NODE_TESTS_SANDBOX").is_none() {
-        return sandbox(&exe, &scratch, &here);
-    }
+    // Set in the sandbox.
+    let Some(scratch) = std::env::var_os("NODE_TESTS_SCRATCH").map(PathBuf::from) else {
+        let scratch = exe.with_file_name(format!("node-tests-{}", std::process::id()));
+        let code = sandbox(&exe, &scratch, &here, &root);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return code;
+    };
 
     let begin = Instant::now();
     let tests = find(&root, &o);
@@ -210,17 +214,24 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn sandbox(exe: &Path, scratch: &PathBuf, here: &Path) -> ExitCode {
-    let _ = std::fs::remove_dir_all(scratch);
-    if let Err(e) = std::fs::create_dir_all(scratch) {
+fn sandbox(exe: &Path, scratch: &Path, here: &Path, root: &Path) -> ExitCode {
+    if let Err(e) = std::fs::create_dir(scratch) {
         eprintln!("{}: {e}", scratch.display());
         return ExitCode::from(2);
     }
     let mut c = Command::new("bwrap");
-    c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--unshare-pid", "--unshare-net", "--die-with-parent"]);
+    for dir in ["/usr", "/etc", "/bin", "/sbin", "/lib", "/lib64"] {
+        c.args(["--ro-bind-try", dir, dir]);
+    }
+    c.args(["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--unshare-pid", "--unshare-net", "--die-with-parent"]);
+    // The JS files next to the crate, for NEWWW_JS_DIR.
+    let own = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in exe.parent().into_iter().chain([root, own]) {
+        c.arg("--ro-bind").args([dir, dir]);
+    }
     // The folder that `--save` writes to, and the one for the tests.
     c.arg("--bind").args([here, here]).arg("--bind").args([scratch, scratch]);
-    c.args(["--setenv", "NODE_TESTS_SANDBOX", "1"]).arg(exe).args(std::env::args_os().skip(1));
+    c.args(["--setenv", "NODE_TESTS_SCRATCH"]).args([scratch, exe]).args(std::env::args_os().skip(1));
     match c.status() {
         Ok(s) => ExitCode::from(s.code().map_or(1, |c| c as u8)),
         Err(e) => {

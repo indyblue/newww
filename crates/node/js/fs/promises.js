@@ -27,6 +27,11 @@ api.writeFile = async function writeFile(p, data, o) {
 };
 api.appendFile = async function appendFile(p, data, o) { return api.writeFile(p, data, options(o, { flag: 'a' })); };
 api.opendir = async (p, o) => new (fs.Dir)(toPath(p), await api.readdir(p, dirOptions(o)));
+api.mkdtempDisposable = async (prefix, o) => {
+  const path = await api.mkdtemp(prefix, o), full = require('path').resolve(path);
+  const remove = () => api.rm(full, { recursive: true, force: true });
+  return { __proto__: null, path, remove, [Symbol.asyncDispose]: remove };
+};
 api.glob = (pattern, o) => require('internal/glob').glob(pattern, o);
 api.watch = async function* (p, o) {
   if (o !== undefined) checkObject(o, 'options');

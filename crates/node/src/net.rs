@@ -301,7 +301,7 @@ impl Socket {
             Err(e) => {
                 // Tell the other side why.
                 let _ = tls.write_tls(&mut self.io);
-                let code = tls_code(&e);
+                let code = tls::code(&e);
                 return Err((tls::invalid(e), "tls", Some(code)));
             }
         };
@@ -344,22 +344,7 @@ fn secure(c: &Connection, check: Option<&Check>) -> Secure {
             Connection::Client(_) => None,
         },
         certificates: chain.iter().map(|c| c.to_vec()).collect(),
-        problem: check.and_then(|c| c.run(chain).err()).map(|e| (tls_code(&e), e.to_string())),
-    }
-}
-/// Node's (that is, OpenSSL's) names for what can be wrong with a certificate.
-fn tls_code(e: &rustls::Error) -> &'static str {
-    use rustls::CertificateError as C;
-    match e {
-        rustls::Error::InvalidCertificate(c) => match c {
-            C::Expired | C::ExpiredContext { .. } => "CERT_HAS_EXPIRED",
-            C::NotValidYet | C::NotValidYetContext { .. } => "CERT_NOT_YET_VALID",
-            C::UnknownIssuer => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-            C::InvalidPurpose | C::InvalidPurposeContext { .. } => "INVALID_PURPOSE",
-            _ => "CERT_REJECTED",
-        },
-        rustls::Error::AlertReceived(_) => "ERR_SSL_ALERT",
-        _ => "EPROTO",
+        problem: check.and_then(|c| c.run(chain).err()).map(|e| (tls::code(&e), e.to_string())),
     }
 }
 
@@ -685,12 +670,13 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let s = unix_connect(&path).map_err(|e| io_error(ctx, &e, "connect", Some(&path)))?;
             Ok(open(ctx, id, args.at(1).clone(), |tx| Command::Connect(Stream::Unix(s), tx)))
         }),
-        // (address, port, callback) -> [handle, address, port, family]
-        ("listen", 3, |ctx, _, args| {
+        // (address, port, callback, whether others may listen there too, whether to refuse IPv4 on ::)
+        // -> [handle, address, port, family]
+        ("listen", 5, |ctx, _, args| {
             let (ip, port) = (string_arg(ctx, args.at(0))?, ctx.to_u32(args.at(1))? as u16);
             let addr = address(ctx, &ip, port)?;
             let id = start(ctx)?;
-            let bound = TcpListener::bind(addr).and_then(|l| Ok((l.local_addr()?, l)));
+            let bound = listen(addr, args.at(3).truthy(), args.at(4).truthy()).and_then(|l| Ok((l.local_addr()?, l)));
             let (own, l) = bound.map_err(|e| io_error(ctx, &e, "listen", None))?;
             let h = open(ctx, id, args.at(2).clone(), |tx| Command::Listen(Listener::Tcp(l), tx));
             let family = if own.is_ipv4() { "IPv4" } else { "IPv6" };
@@ -798,6 +784,14 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let list = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|c| uint8_array(ctx, c.to_vec())).collect();
             Ok(ctx.new_array(list).into())
         }),
+        ("systemCertificates", 0, |ctx, _, _| {
+            let list = tls::system_roots().iter().map(|c| uint8_array(ctx, c.to_vec())).collect();
+            Ok(ctx.new_array(list).into())
+        }),
+        ("setDefaultCertificates", 1, |ctx, _, args| {
+            tls::set_default_roots(string_arg(ctx, args.at(0))?.as_bytes()).map_err(|e| tls_error(ctx, &e))?;
+            Ok(Value::Undefined)
+        }),
         // Two connected sockets: (callback of the first, callback of the second) -> [handle, handle]
         ("pair", 2, |ctx, _, args| {
             let (a, b) = UnixStream::pair().map_err(|e| io_error(ctx, &e, "socketpair", None))?;
@@ -839,7 +833,8 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         ("isIP", 1, |ctx, _, args| {
             let s = string_arg(ctx, args.at(0))?;
             // Only IPv6 addresses may name an interface.
-            let s = s.split_once('%').filter(|x| x.0.contains(':') && !x.1.is_empty()).map_or(s.as_str(), |x| x.0);
+            let is_name = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+            let s = s.split_once('%').filter(|x| x.0.contains(':') && is_name(x.1)).map_or(s.as_str(), |x| x.0);
             Ok(match s.parse::<std::net::IpAddr>() {
                 Ok(std::net::IpAddr::V4(_)) => 4,
                 Ok(_) => 6,
@@ -848,6 +843,21 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             .into())
         }),
     ]))
+}
+fn listen(at: SocketAddr, reuse_port: bool, only_v6: bool) -> io::Result<TcpListener> {
+    if !reuse_port && !only_v6 {
+        return TcpListener::bind(at);
+    }
+    let s = socket2::Socket::new(Domain::for_address(at), Type::STREAM, None)?;
+    s.set_nonblocking(true)?;
+    s.set_reuse_address(true)?;
+    s.set_reuse_port(reuse_port)?;
+    if at.is_ipv6() {
+        s.set_only_v6(only_v6)?;
+    }
+    s.bind(&at.into())?;
+    s.listen(1024)?;
+    Ok(TcpListener::from_std(s.into()))
 }
 fn connect_from(own: SocketAddr, to: SocketAddr) -> io::Result<TcpStream> {
     let s = socket2::Socket::new(Domain::for_address(to), Type::STREAM, None)?;

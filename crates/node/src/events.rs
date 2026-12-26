@@ -22,15 +22,18 @@ pub enum Field {
     Null,
     /// Any value, undefined by default.
     Undefined,
+    /// The ports of a message.
+    Ports,
 }
 impl Field {
-    fn default(self) -> Value {
+    fn default(self, ctx: &Context) -> Value {
         match self {
             Field::Num(n) => Value::num(n),
             Field::Str(s) => Value::str(s),
             Field::Bool(b) => b.into(),
             Field::Null => Value::Null,
             Field::Undefined => Value::Undefined,
+            Field::Ports => ctx.new_array(Vec::new()).into(),
         }
     }
     fn convert(self, ctx: &mut Context, v: Value) -> JsResult<Value> {
@@ -39,6 +42,13 @@ impl Field {
             Field::Str(_) => ctx.to_string(&v)?.into(),
             Field::Bool(_) => v.truthy().into(),
             Field::Null | Field::Undefined => v,
+            Field::Ports => {
+                let l = ctx.iterate_to_vec(&v)?;
+                if !l.iter().all(|p| p.as_object().is_some_and(|o| o.class_name() == "MessagePort")) {
+                    return Err(ctx.type_error("MessageEvent constructor: eventInitDict.ports must only have instances of MessagePort."));
+                }
+                ctx.new_array(l).into()
+            }
         })
     }
 }
@@ -571,7 +581,7 @@ pub fn fire(ctx: &mut Context, target: &Object, class: &str, ty: &str, init: Eve
     dispatch(ctx, target, &e)
 }
 fn make(ctx: &mut Context, class: Rc<EventClass>, proto: Object, ty: JsStr) -> Object {
-    let values = class.fields.iter().map(|f| f.1.default()).collect();
+    let values = class.fields.iter().map(|f| f.1.default(ctx)).collect();
     let ev = Event {
         ty: RefCell::new(ty),
         bubbles: Cell::default(),
@@ -888,7 +898,7 @@ pub(crate) fn install(ctx: &mut Context) {
         })
     });
     define_event_class(ctx, "MessageEvent", "Event", &[
-        ("data", Null), ("origin", Str("")), ("lastEventId", Str("")), ("source", Null), ("ports", Null),
+        ("data", Null), ("origin", Str("")), ("lastEventId", Str("")), ("source", Null), ("ports", Ports),
     ]);
     define_event_class(ctx, "ErrorEvent", "Event", &[
         ("message", Str("")), ("filename", Str("")), ("lineno", Num(0.0)), ("colno", Num(0.0)), ("error", Undefined),

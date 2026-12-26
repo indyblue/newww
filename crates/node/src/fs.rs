@@ -324,7 +324,7 @@ fn op(name: &str) -> Option<(&'static str, Op)> {
         "fstat" => ("fstat", |a| Ok(stat(&a.file(0)?.metadata()?))),
         "statfs" => ("statfs", |a| {
             let s = nix::sys::statvfs::statvfs(a.path(0))?;
-            Ok(Out::Nums(vec![0.0, s.fragment_size() as f64, s.blocks() as f64, s.blocks_free() as f64, s.blocks_available() as f64, s.files() as f64, s.files_free() as f64]))
+            Ok(Out::Nums(vec![0.0, s.block_size() as f64, s.fragment_size() as f64, s.blocks() as f64, s.blocks_free() as f64, s.blocks_available() as f64, s.files() as f64, s.files_free() as f64]))
         }),
         // (path, recursive)
         "readdir" => ("scandir", |a| Ok(Out::Names(read_dir(a.path(0), a.flag(1))?.into_iter().map(|e| e.0).collect()))),

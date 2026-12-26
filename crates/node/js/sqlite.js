@@ -1,7 +1,7 @@
 'use strict';
 const { Buffer } = require('buffer');
 const n = native('sqlite');
-const { codedError, invalidArgType, checkFunction, checkString, checkInteger } = require('internal/errors');
+const { codedError, illegalConstructor, invalidArgType, checkFunction, checkString, checkInteger } = require('internal/errors');
 const invalidState = (msg) => codedError(Error, 'ERR_INVALID_STATE', msg);
 const make = Symbol('make');
 const BIGINTS = 1, ARRAYS = 2;
@@ -82,7 +82,7 @@ class StatementSync {
   /** Names by position, or null if no parameter has one. */
   #names;
   constructor(token, db, sql, options) {
-    if (token !== make) throw codedError(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+    if (token !== make) throw illegalConstructor();
     this.#db = db;
     this.#sql = sql;
     this.#s = n.prepare(db, sql);

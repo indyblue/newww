@@ -177,12 +177,41 @@ fn window_size() -> (u32, u32) {
 // ---------------------------------------------------------------- bindings
 
 /// CPU time in microseconds (user, system) and the peak resident size in kilobytes.
-fn usage() -> (f64, f64, f64) {
+fn usage(of_thread: bool) -> (f64, f64, f64) {
     use nix::sys::resource::{UsageWho, getrusage};
     use nix::sys::time::TimeValLike;
-    getrusage(UsageWho::RUSAGE_SELF).map_or((0.0, 0.0, 0.0), |u| {
+    #[cfg(target_os = "linux")]
+    let who = if of_thread { UsageWho::RUSAGE_THREAD } else { UsageWho::RUSAGE_SELF };
+    #[cfg(not(target_os = "linux"))]
+    let (who, _) = (UsageWho::RUSAGE_SELF, of_thread);
+    getrusage(who).map_or((0.0, 0.0, 0.0), |u| {
         (u.user_time().num_microseconds() as f64, u.system_time().num_microseconds() as f64, u.max_rss() as f64)
     })
+}
+/// Changes whose rights the process has.
+fn set_ids(which: &str, ids: &[u32], user: &str) -> nix::Result<()> {
+    use nix::unistd::{Gid, Uid};
+    let id = ids.first().copied().unwrap_or(0);
+    match which {
+        "setuid" => unistd::setuid(Uid::from_raw(id)),
+        "seteuid" => unistd::seteuid(Uid::from_raw(id)),
+        "setgid" => unistd::setgid(Gid::from_raw(id)),
+        "setegid" => unistd::setegid(Gid::from_raw(id)),
+        #[cfg(target_os = "linux")]
+        "setgroups" => unistd::setgroups(&ids.iter().map(|id| Gid::from_raw(*id)).collect::<Vec<_>>()),
+        #[cfg(target_os = "linux")]
+        _ => unistd::initgroups(&std::ffi::CString::new(user).unwrap_or_default(), Gid::from_raw(id)),
+        #[cfg(not(target_os = "linux"))]
+        _ => Err(nix::errno::Errno::ENOSYS),
+    }
+}
+/// The number of a user or group with a name.
+fn named_id(name: &str, group: bool) -> Option<u32> {
+    if group {
+        unistd::Group::from_name(name).ok()?.map(|g| g.gid.as_raw())
+    } else {
+        unistd::User::from_name(name).ok()?.map(|u| u.uid.as_raw())
+    }
 }
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
@@ -243,8 +272,9 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let pages: f64 = statm.split_whitespace().nth(1).and_then(|n| n.parse().ok()).unwrap_or(0.0);
             Ok((pages * 4096.0).into())
         }),
-        ("usage", 0, |ctx, _, _| {
-            let (user, system, rss) = usage();
+        // (of this thread only)
+        ("usage", 1, |ctx, _, args| {
+            let (user, system, rss) = usage(args.at(0).truthy());
             Ok(ctx.new_array(vec![user.into(), system.into(), rss.into()]).into())
         }),
         ("exit", 1, |ctx, _, args| {
@@ -265,6 +295,35 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         ("ids", 0, |ctx, _, _| {
             let ids = [unistd::getuid().as_raw(), unistd::geteuid().as_raw(), unistd::getgid().as_raw(), unistd::getegid().as_raw()];
             Ok(ctx.new_array(ids.map(Into::into).to_vec()).into())
+        }),
+        ("groups", 0, |ctx, _, _| {
+            #[cfg(target_os = "linux")]
+            let l = unistd::getgroups().unwrap_or_default().iter().map(|g| g.as_raw().into()).collect();
+            #[cfg(not(target_os = "linux"))]
+            let l = vec![unistd::getgid().as_raw().into()];
+            Ok(ctx.new_array(l).into())
+        }),
+        // (name, whether it is a group's) -> number or undefined
+        ("namedId", 2, |ctx, _, args| {
+            let name = string_arg(ctx, args.at(0))?;
+            Ok(named_id(&name, args.at(1).truthy()).map_or(Value::Undefined, Into::into))
+        }),
+        // (function of Node, numbers, name of the user) -> error number
+        ("setIds", 3, |ctx, _, args| {
+            let which = string_arg(ctx, args.at(0))?;
+            let ids = ctx.list_from_array_like(args.at(1))?.iter().map(|v| ctx.to_u32(v)).collect::<JsResult<Vec<_>>>()?;
+            let user = string_arg(ctx, args.at(2))?;
+            Ok(set_ids(&which, &ids, &user).err().map_or(0, |e| -(e as i32)).into())
+        }),
+        // (file, arguments, environment as `name=value`): only returns when it fails, with the error number
+        ("execve", 3, |ctx, _, args| {
+            let mut texts = |i: usize| -> JsResult<Vec<std::ffi::CString>> {
+                let l = ctx.list_from_array_like(args.at(i))?;
+                l.iter().map(|v| Ok(std::ffi::CString::new(string_arg(ctx, v)?).unwrap_or_default())).collect()
+            };
+            let (argv, env) = (texts(1)?, texts(2)?);
+            let file = std::ffi::CString::new(string_arg(ctx, args.at(0))?).unwrap_or_default();
+            Ok(unistd::execve(&file, &argv, &env).err().map_or(0, |e| -(e as i32)).into())
         }),
         // (number, callback) -> id
         ("watchSignal", 2, |ctx, _, args| {

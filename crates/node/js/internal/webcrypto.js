@@ -17,7 +17,7 @@ const make = Symbol('make');
 class CryptoKey {
   #k;
   constructor(token, type, extractable, algorithm, usages, raw) {
-    if (token !== make) throw new TypeError('Illegal constructor');
+    if (token !== make) throw require('internal/errors').illegalConstructor();
     this.#k = { type, extractable, algorithm, usages, raw };
   }
   get type() { return this.#k.type; }

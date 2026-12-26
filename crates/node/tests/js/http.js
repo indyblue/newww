@@ -117,7 +117,7 @@ test('100-continue, early hints and trailers', () => serve((req, res) => {
   req.end('go');
   const [res] = await once(req, 'response');
   assert.equal(await text(res), 'go');
-  assert.deepEqual(res.trailers, { 'x-sum': '7' });
+  assert.deepEqual({ ...res.trailers }, { 'x-sum': '7' });
   assert.deepEqual(seen, [100, 103]);
 }));
 test('upgrade and CONNECT', () => {
