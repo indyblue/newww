@@ -124,13 +124,19 @@ pub(crate) struct Lines {
     pub lines: Vec<Line>,
     pub frags: Vec<Frag>,
     pub h: f32,
-    /// Right-most content edge.
+    /// Left-most and right-most content edges.
+    pub x0: f32,
     pub w: f32,
     /// What the first line refers to, if it has a style of its own.
     pub first: Option<Rc<InlineContent>>,
 }
 
 impl Lines {
+    pub fn measure(&mut self) {
+        self.x0 = self.lines.iter().map(|l| l.x0).fold(0.0, f32::min);
+        self.w = self.lines.iter().map(|l| l.x1).fold(0.0, f32::max);
+    }
+
     /// The content that the fragments of a line refer to; `all` is that of the other lines.
     pub fn content<'a>(&'a self, line: usize, all: &'a InlineContent) -> &'a InlineContent {
         self.first.as_deref().filter(|_| line == 0).unwrap_or(all)
@@ -1273,7 +1279,7 @@ impl Layouter<'_> {
         let trailing = if l.at_top { Margins::ZERO } else { l.above };
         if perform {
             lines.h = y;
-            lines.w = lines.lines.iter().map(|l| l.x1).fold(0.0, f32::max);
+            lines.measure();
             // Inline boxes get the bounds of their fragments, for geometry queries and as
             // containing blocks.
             for (i, &b) in boxes.iter().enumerate() {

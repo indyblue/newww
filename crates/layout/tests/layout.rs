@@ -190,7 +190,7 @@ fn scrolling_and_sticky() {
     assert_eq!(p.rect("x").1, -30.0);
     p.doc.set_scroll(s, 0.0, 9999.0);
     assert_eq!(p.engine.borrow().scroll_offset(&p.doc, s), (0.0, 420.0));
-    assert_eq!(p.engine.borrow().scroll_range(&p.doc, s, true), (0.0, 420.0));
+    assert_eq!(p.engine.borrow().scroll_range(&p.doc, s, true), ((0.0, 0.0), (0.0, 420.0)));
     // The scrollbar is on top of the sticky header.
     let hit = p.engine.borrow().hit_test(&p.doc, &p.styles, 396.0, 5.0).unwrap();
     assert_eq!(hit.node, s);

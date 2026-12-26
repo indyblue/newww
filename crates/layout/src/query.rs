@@ -370,15 +370,18 @@ impl LayoutEngine {
         id.map_or((0.0, 0.0), |i| self.scene(doc).geo[i.ix()].scroll)
     }
 
-    /// How far `node` scrolls by user input or by scripts: (horizontal, vertical).
-    pub fn scroll_range(&self, doc: &Document, node: NodeId, user: bool) -> (f32, f32) {
+    /// The smallest and largest offsets that `node` scrolls to by user input or by scripts:
+    /// (horizontal, vertical).
+    pub fn scroll_range(&self, doc: &Document, node: NodeId, user: bool) -> ((f32, f32), (f32, f32)) {
         let root = Some(node) == doc.document_element();
         let id = if root { Some(BoxId::ROOT) } else { self.tree.by_node.get(&node).copied() };
-        let Some(b) = id.map(|i| &self.tree[i]) else { return (0.0, 0.0) };
+        let Some(id) = id else { return Default::default() };
+        let b = &self.tree[id];
         let (ox, oy) = if root { self.tree.viewport_overflow } else { (b.style.layout.overflow_x, b.style.layout.overflow_y) };
         let ok = |o| matches!(o, Overflow::Auto | Overflow::Scroll) || !user && o == Overflow::Hidden;
         let c = self.client_box(doc, node);
-        (if ok(ox) { (b.d.scroll_w - c.w).max(0.0) } else { 0.0 }, if ok(oy) { (b.d.scroll_h - c.h).max(0.0) } else { 0.0 })
+        let (x, y) = crate::scene::scroll_limits(&self.tree, id, c.w, c.h);
+        (if ok(ox) { x } else { (0.0, 0.0) }, if ok(oy) { y } else { (0.0, 0.0) })
     }
 
     /// `grid-template-columns` or `grid-template-rows` with the sizes the tracks of a grid have.
@@ -439,8 +442,8 @@ impl LayoutEngine {
             let nearest = |a: f32, z: f32, v0: f32, v1: f32| if a < v0 { a - v0 } else if z > v1 { (z - v1).min(a - v0) } else { 0.0 };
             let (dx, dy) = (nearest(rect.x, rect.right(), view.x, view.right()), axis(rect.y, rect.bottom(), view.y, view.bottom()));
             let pad = if control { (b.d.padding.w(), b.d.padding.h()) } else { (0.0, 0.0) };
-            let (mx, my) = ((b.d.scroll_w - view.w - pad.0).max(0.0), (b.d.scroll_h - view.h - pad.1).max(0.0));
-            let (nx, ny) = ((g.scroll.0 + dx).clamp(0.0, mx), (g.scroll.1 + dy).clamp(0.0, my));
+            let (rx, ry) = crate::scene::scroll_limits(&self.tree, id, view.w + pad.0, view.h + pad.1);
+            let (nx, ny) = ((g.scroll.0 + dx).clamp(rx.0, rx.1), (g.scroll.1 + dy).clamp(ry.0, ry.1));
             if (nx, ny) != g.scroll {
                 out.push((n, nx, ny));
                 (rect.x, rect.y) = (rect.x - (nx - g.scroll.0), rect.y - (ny - g.scroll.1));

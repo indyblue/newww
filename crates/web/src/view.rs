@@ -108,9 +108,10 @@ pub trait Layout {
     fn scroll_offset(&self, _doc: &Document, _node: NodeId) -> (f32, f32) {
         (0.0, 0.0)
     }
-    /// How far a node scrolls, by the user or by scripts, which also move `overflow: hidden`.
-    fn scroll_range(&self, _doc: &Document, _node: NodeId, _user: bool) -> (f32, f32) {
-        (0.0, 0.0)
+    /// The smallest and largest offsets on both axes that the user can scroll a node to, or
+    /// scripts, which also move `overflow: hidden`.
+    fn scroll_range(&self, _doc: &Document, _node: NodeId, _user: bool) -> ((f32, f32), (f32, f32)) {
+        Default::default()
     }
     fn used(&self, _node: NodeId) -> Option<Used> {
         None
@@ -316,9 +317,8 @@ impl Shared {
     /// Scrolls a node, clamped to its content. `scroll` fires in the next frame.
     pub fn scroll_node(&self, id: NodeId, x: f32, y: f32) -> bool {
         let (old, new) = self.with_layout(|l, doc| {
-            let (size, view) = (l.scroll_size(doc, id), l.client_box(doc, id));
-            let max = ((size.0 - view.w).max(0.0), (size.1 - view.h).max(0.0));
-            (l.scroll_offset(doc, id), (x.clamp(0.0, max.0), y.clamp(0.0, max.1)))
+            let range = l.scroll_range(doc, id, false);
+            (l.scroll_offset(doc, id), (x.clamp(range.0.0, range.0.1), y.clamp(range.1.0, range.1.1)))
         });
         if old == new {
             return false;
@@ -343,7 +343,7 @@ impl Shared {
     /// Scrolls the innermost box around `id` that can still move in that direction.
     pub fn scroll_chain(self: &Rc<Self>, id: NodeId, dx: f32, dy: f32) -> bool {
         let found = self.with_layout(|l, doc| {
-            let room = |at: f32, max: f32, d: f32| d > 0.0 && at < max - 0.5 || d < 0.0 && at > 0.5;
+            let room = |at: f32, range: (f32, f32), d: f32| d > 0.0 && at < range.1 - 0.5 || d < 0.0 && at > range.0 + 0.5;
             let styles = self.styles.borrow();
             for n in doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()) {
                 let (range, at) = (l.scroll_range(doc, n, true), l.scroll_offset(doc, n));

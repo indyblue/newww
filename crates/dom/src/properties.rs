@@ -203,7 +203,11 @@ longhands! {
     PaddingBottom "padding-bottom" layout.padding.bottom: PosLp;
     PaddingLeft "padding-left" layout.padding.left: PosLp;
     VerticalAlign "vertical-align" layout.vertical_align: K<crate::values::VerticalAlign>;
+    OverflowClipMargin "overflow-clip-margin" layout.overflow_clip_margin: K<crate::values::OverflowClipMargin>;
     Contain "contain" layout.contain: K<crate::values::Contain>;
+    ContainIntrinsicWidth "contain-intrinsic-width" layout.contain_intrinsic_width: K<crate::values::ContainIntrinsicSize>;
+    ContainIntrinsicHeight "contain-intrinsic-height" layout.contain_intrinsic_height: K<crate::values::ContainIntrinsicSize>;
+    ContentVisibility "content-visibility" layout.content_visibility: K<crate::values::ContentVisibility>;
     ContainerType "container-type" layout.container_type: K<crate::values::ContainerType>;
     ContainerName "container-name" layout.container_name: Names;
     ObjectFit "object-fit" layout.object_fit: K<crate::values::ObjectFit>;
@@ -494,6 +498,7 @@ const LOGICAL: &[LogicalGroup] = &[
     axes!("inline-size", "block-size", Width Height),
     axes!("min-inline-size", "min-block-size", MinWidth MinHeight),
     axes!("max-inline-size", "max-block-size", MaxWidth MaxHeight),
+    axes!("contain-intrinsic-inline-size", "contain-intrinsic-block-size", ContainIntrinsicWidth ContainIntrinsicHeight),
     axes!("overflow-inline", "overflow-block", OverflowX OverflowY),
     axes!("overscroll-behavior-inline", "overscroll-behavior-block", OverscrollBehaviorX OverscrollBehaviorY),
     LogicalGroup {

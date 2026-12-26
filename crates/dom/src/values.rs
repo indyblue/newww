@@ -180,6 +180,10 @@ pub enum Size {
 }
 
 impl Size {
+    /// Does it depend on the content?
+    pub fn is_intrinsic(&self) -> bool {
+        matches!(self, Self::MinContent | Self::MaxContent | Self::FitContent(_))
+    }
     pub fn is_auto(&self) -> bool {
         matches!(self, Self::Auto)
     }
@@ -253,6 +257,7 @@ keywords! {
     Visibility { Visible = "visible", Hidden = "hidden", Collapse = "collapse" }
     ObjectFit { Fill = "fill", Contain = "contain", Cover = "cover", None = "none", ScaleDown = "scale-down" }
     Isolation { Auto = "auto", Isolate = "isolate" }
+    ContentVisibility { Visible = "visible", Auto = "auto", Hidden = "hidden" }
     ContainerType { Normal = "normal", Size = "size", InlineSize = "inline-size" }
     BreakValue {
         Auto = "auto", Avoid = "avoid", Always = "always", Page = "page", Left = "left", Right = "right", Column = "column",
@@ -332,6 +337,27 @@ pub enum VerticalAlign {
     Bottom,
     /// Percentages refer to the line height.
     Length(LengthPercentage),
+}
+
+/// How far content shows beyond a box with `overflow: clip`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverflowClipMargin {
+    pub edge: GeometryBox,
+    pub margin: f32,
+}
+
+impl Default for OverflowClipMargin {
+    fn default() -> Self {
+        Self { edge: GeometryBox::PaddingBox, margin: 0.0 }
+    }
+}
+
+/// What stands in for the content of a box with size containment. `auto` asks for the size it had
+/// when it was last visible, which only matters for boxes that skip their content.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContainIntrinsicSize {
+    pub auto: bool,
+    pub length: Option<f32>,
 }
 
 bitflags! {

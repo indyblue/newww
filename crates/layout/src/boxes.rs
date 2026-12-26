@@ -315,11 +315,11 @@ impl LBox {
             || e.perspective.is_some()
             || e.transform_style == TransformStyle::Preserve3d
             || e.will_change.intersects(WillChange::TRANSFORM | WillChange::FILTER)
-            || l.contain.intersects(Contain::LAYOUT | Contain::PAINT);
+            || l.containment().intersects(Contain::LAYOUT | Contain::PAINT);
         is.set(Is::HOLDS_FIXED, holds_fixed);
         let inline = self.kind == Kind::Inline;
         if !inline {
-            let paint = l.contain.contains(Contain::PAINT) || matches!(self.kind, Kind::Control(_) | Kind::Replaced(_));
+            let paint = l.containment().contains(Contain::PAINT) || matches!(self.kind, Kind::Control(_) | Kind::Replaced(_));
             is.set(Is::CLIPS_X, paint || l.overflow_x != Overflow::Visible);
             is.set(Is::CLIPS_Y, paint || l.overflow_y != Overflow::Visible);
             let s = |o| matches!(o, Overflow::Scroll | Overflow::Auto | Overflow::Hidden);
@@ -410,7 +410,7 @@ impl LBox {
             || l.display == Display::FlowRoot
             || !matches!(l.overflow_x, Overflow::Visible | Overflow::Clip)
             || !matches!(l.overflow_y, Overflow::Visible | Overflow::Clip)
-            || l.contain.intersects(Contain::LAYOUT | Contain::PAINT)
+            || l.containment().intersects(Contain::LAYOUT | Contain::PAINT)
             || self.style.misc.line_clamp.is_some()
     }
     pub fn stacking(&self) -> bool {
@@ -445,6 +445,12 @@ pub(crate) struct Tree {
 }
 
 impl Tree {
+    /// Does content that is too wide stick out to the left?
+    pub fn scrolls_left(&self, id: BoxId) -> bool {
+        let id = if id == BoxId::ROOT { self[id].children.first().copied().unwrap_or(id) } else { id };
+        self[id].style.text.direction == Direction::Rtl
+    }
+
     /// The text box at an offset into a text node, or the one in a text control.
     pub fn text_box(&self, node: NodeId, at: u32) -> Option<BoxId> {
         let id = *self.by_node.get(&node)?;
@@ -781,7 +787,9 @@ impl<'a> Builder<'a> {
             if display == Display::ListItem {
                 self.list_marker(b, id, &style, &mut kids);
             }
-            self.child_nodes(id, &style, is_item_parent, &mut kids);
+            if style.layout.content_visibility != ContentVisibility::Hidden {
+                self.child_nodes(id, &style, is_item_parent, &mut kids);
+            }
             if el.is("fieldset") && self.tree[b].kind == Kind::Block {
                 self.tree[b].legend = kids.iter().copied().find(|&k| {
                     let k = &self.tree[k];

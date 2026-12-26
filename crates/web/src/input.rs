@@ -648,14 +648,14 @@ fn scrollbar(s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButto
         return kind != MouseKind::Move;
     }
     let (now, range, view) = s.with_layout(|l, doc| (l.scroll_offset(doc, id), l.scroll_range(doc, id, true), l.client_box(doc, id)));
-    let (at, max, page) = if b.vertical { (now.1, range.1, view.h) } else { (now.0, range.0, view.w) };
+    let (at, range, page) = if b.vertical { (now.1, range.1, view.h) } else { (now.0, range.0, view.w) };
     if b.at < b.thumb.0 || b.at > b.thumb.1 {
         let to = if b.at < b.thumb.0 { at - page * 0.875 } else { at + page * 0.875 };
         if b.vertical { s.scroll_node(id, now.0, to) } else { s.scroll_node(id, to, now.1) };
         return true;
     }
     let free = (b.track - (b.thumb.1 - b.thumb.0)).max(1.0);
-    let per_px = (max / free) as f64;
+    let per_px = ((range.1 - range.0) / free) as f64;
     let along = if b.vertical { y } else { x };
     let grab = along - if per_px > 0.0 { at as f64 / per_px } else { 0.0 };
     s.input.dragging.set(Some((id, b.vertical, grab, per_px)));

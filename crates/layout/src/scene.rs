@@ -88,9 +88,15 @@ pub(crate) fn scroll_of(t: &Tree, doc: &Document, id: BoxId, viewport: (f32, f32
     if x == 0.0 && y == 0.0 {
         return (0.0, 0.0);
     }
-    let (mx, my) = ((b.d.scroll_w - w).max(0.0), (b.d.scroll_h - h).max(0.0));
-    let rtl = b.style.text.direction == Direction::Rtl;
-    (if rtl { x.clamp(-mx, 0.0) } else { x.clamp(0.0, mx) }, y.clamp(0.0, my))
+    let (rx, ry) = scroll_limits(t, id, w, h);
+    (x.clamp(rx.0, rx.1), y.clamp(ry.0, ry.1))
+}
+
+/// The smallest and largest scroll offsets on both axes, for a view of `w` by `h`.
+pub(crate) fn scroll_limits(t: &Tree, id: BoxId, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
+    let d = &t[id].d;
+    let (mx, my) = ((d.scroll_w - w).round().max(0.0), (d.scroll_h - h).round().max(0.0));
+    (if t.scrolls_left(id) { (-mx, 0.0) } else { (0.0, mx) }, (0.0, my))
 }
 
 fn clip_shape(r: RRect) -> ClipShape {
@@ -162,10 +168,16 @@ impl Scene {
             let (cx, cy) = b.clips();
             if cx || cy {
                 let r = Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h };
-                let mut p = geometry::rounded(&b.style, r).inset(b.d.border.top, b.d.border.right, b.d.border.bottom, b.d.border.left);
-                if matches!(b.kind, Kind::Replaced(_)) {
+                let l = &b.style.layout;
+                let beyond = if b.scrolls() || matches!(b.kind, Kind::Replaced(_) | Kind::Control(_)) { Default::default() } else { l.overflow_clip_margin };
+                let mut p = geometry::rounded(&b.style, r);
+                if beyond.edge != GeometryBox::BorderBox {
+                    p = p.inset(b.d.border.top, b.d.border.right, b.d.border.bottom, b.d.border.left);
+                }
+                if beyond.edge == GeometryBox::ContentBox || matches!(b.kind, Kind::Replaced(_)) {
                     p = p.inset(b.d.padding.top, b.d.padding.right, b.d.padding.bottom, b.d.padding.left);
                 }
+                p = p.outset(beyond.margin);
                 if !(cx && cy) {
                     const FAR: f32 = 1e5;
                     let mut r = p.rect;
@@ -287,7 +299,9 @@ impl Scene {
         let mut area = geometry::inset(Rect { x: cg.x, y: cg.y, w: cd.w, h: cd.h }, &cd.border.plus(&cd.padding));
         if around == scroller {
             // The whole scrolled content is available.
-            area = Rect { x: area.x - cg.scroll.0, y: area.y - cg.scroll.1, w: area.w.max(cd.scroll_w), h: area.h.max(cd.scroll_h) };
+            let w = area.w.max(cd.scroll_w);
+            let x = if t.scrolls_left(around) { area.right() - w } else { area.x };
+            area = Rect { x: x - cg.scroll.0, y: area.y - cg.scroll.1, w, h: area.h.max(cd.scroll_h) };
         }
         let axis = |pos: f32, size: f32, m0: f32, m1: f32, v0: f32, v1: f32, a0: f32, a1: f32, s: Option<f32>, e: Option<f32>| {
             let mut p = pos;

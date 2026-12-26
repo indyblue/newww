@@ -304,7 +304,7 @@ impl Layouter<'_> {
                 }
             }
         }
-        lines.w = lines.lines.iter().map(|l| l.x1).fold(0.0, f32::max);
+        lines.measure();
         lines.h = lines.lines.iter().map(|l| l.y + l.h).fold(0.0, f32::max);
         let w = lines.w;
         let d = &mut self.t[kid].d;

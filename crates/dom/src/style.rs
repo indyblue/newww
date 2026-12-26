@@ -300,6 +300,7 @@ pub struct BoxStyle {
     pub z_index: ZIndex,
     pub overflow_x: Overflow,
     pub overflow_y: Overflow,
+    pub overflow_clip_margin: OverflowClipMargin,
     pub box_sizing: BoxSizing,
     pub width: Size,
     pub height: Size,
@@ -313,6 +314,9 @@ pub struct BoxStyle {
     pub padding: Sides<LengthPercentage>,
     pub vertical_align: VerticalAlign,
     pub contain: Contain,
+    pub contain_intrinsic_width: ContainIntrinsicSize,
+    pub contain_intrinsic_height: ContainIntrinsicSize,
+    pub content_visibility: ContentVisibility,
     pub container_type: ContainerType,
     pub container_name: Rc<[Str]>,
     pub object_fit: ObjectFit,
@@ -320,6 +324,23 @@ pub struct BoxStyle {
     pub break_before: BreakValue,
     pub break_after: BreakValue,
     pub break_inside: BreakValue,
+}
+
+impl BoxStyle {
+    /// `contain` with what other properties add to it.
+    pub fn containment(&self) -> Contain {
+        let container = match self.container_type {
+            ContainerType::Normal => Contain::empty(),
+            ContainerType::InlineSize => Contain::INLINE_SIZE,
+            ContainerType::Size => Contain::SIZE,
+        };
+        let skipped = match self.content_visibility {
+            ContentVisibility::Visible => Contain::empty(),
+            ContentVisibility::Auto => Contain::LAYOUT | Contain::PAINT,
+            ContentVisibility::Hidden => Contain::LAYOUT | Contain::PAINT | Contain::SIZE,
+        };
+        self.contain | container | skipped
+    }
 }
 
 impl Default for BoxStyle {
@@ -334,6 +355,7 @@ impl Default for BoxStyle {
             z_index: ZIndex::Auto,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
+            overflow_clip_margin: Default::default(),
             box_sizing: BoxSizing::ContentBox,
             width: Size::Auto,
             height: Size::Auto,
@@ -346,6 +368,9 @@ impl Default for BoxStyle {
             padding: Default::default(),
             vertical_align: Default::default(),
             contain: Default::default(),
+            contain_intrinsic_width: Default::default(),
+            contain_intrinsic_height: Default::default(),
+            content_visibility: ContentVisibility::Visible,
             container_type: Default::default(),
             container_name: Rc::new([]),
             object_fit: ObjectFit::Fill,

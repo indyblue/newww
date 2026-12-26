@@ -395,12 +395,23 @@ pub(crate) fn taffy_style(b: &LBox, c: &Calcs) -> Box<Style> {
     Box::new(out)
 }
 
+/// The size of the content of a box with size containment, no matter what is in it.
+pub(crate) fn contained(b: &LBox) -> (Option<f32>, Option<f32>) {
+    let l = &b.style.layout;
+    let c = l.containment();
+    if !c.intersects(Contain::SIZE | Contain::INLINE_SIZE) || matches!(b.kind, Kind::Inline | Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup | Kind::Cell | Kind::Caption) {
+        return (None, None);
+    }
+    let size = |v: &ContainIntrinsicSize| v.length.unwrap_or(0.0);
+    (Some(size(&l.contain_intrinsic_width)), c.contains(Contain::SIZE).then(|| size(&l.contain_intrinsic_height)))
+}
+
 /// Preferred width / height ratio.
 pub(crate) fn ratio(b: &LBox) -> Option<f32> {
     let a = &b.style.layout.aspect_ratio;
-    let natural = matches!(b.kind, Kind::Replaced(_)).then_some(b.natural.ratio).flatten();
+    let natural = matches!(b.kind, Kind::Replaced(_)).then_some(b.natural.ratio).flatten().filter(|_| contained(b).0.is_none());
     let own = a.ratio.filter(|r| r.0 > 0.0 && r.1 > 0.0).map(|r| r.0 / r.1);
-    if a.auto { natural.or(own) } else { own }
+    if a.auto { natural.or(own) } else { own.or(natural) }
 }
 
 /// Whether the ratio is that of the border box. With `auto` it is always that of the content.

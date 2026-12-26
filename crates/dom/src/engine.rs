@@ -1371,7 +1371,7 @@ fn diff(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> Damage {
     let mut raise = |d: Damage| damage = damage.max(d);
     if a.layout != b.layout {
         let (x, y) = (&a.layout, &b.layout);
-        let boxes = |l: &crate::style::BoxStyle| (l.display, l.position, l.float);
+        let boxes = |l: &crate::style::BoxStyle| (l.display, l.position, l.float, l.content_visibility);
         raise(if boxes(x) != boxes(y) {
             Damage::Rebuild
         } else if differs_beyond!(x, y; z_index, object_fit, object_position) {
