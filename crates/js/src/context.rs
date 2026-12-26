@@ -3,9 +3,9 @@
 use crate::atom::{Atom, PropKey};
 use crate::bytecode::FunctionCode;
 use crate::function::*;
-use crate::heap::CellRef;
 use crate::module::{Module, ModuleLoader};
 use crate::object::*;
+use crate::ops::Lexicals;
 use crate::shape::{CONFIG, HIDDEN, Shape};
 use crate::string::JsStr;
 use crate::value::{JsResult, Value};
@@ -158,6 +158,12 @@ pub enum I {
     Float64Array,
     BigInt64Array,
     BigUint64Array,
+    IntlNumberFormatP,
+    IntlDateTimeFormatP,
+    IntlCollatorP,
+    IntlPluralRulesP,
+    IntlRelativeTimeFormatP,
+    IntlListFormatP,
     Count,
 }
 
@@ -165,10 +171,11 @@ pub enum I {
 pub struct Realm {
     pub(crate) global: RefCell<Option<Object>>,
     intrinsics: RefCell<Vec<Option<Object>>>,
-    /// Top-level let/const/class of scripts. The flag marks constants.
-    pub(crate) lexicals: RefCell<HashMap<Atom, (CellRef, bool)>>,
+    pub(crate) lexicals: RefCell<Lexicals>,
     pub(crate) modules: RefCell<HashMap<JsStr, Rc<Module>>>,
     pub(crate) fn_shapes: [Rc<Shape>; 2],
+    /// Last match, for `RegExp.$1` etc.
+    pub(crate) regexp_statics: RefCell<crate::builtins::RegExpStatics>,
     /// Embedder data for this realm.
     pub host: RefCell<Option<Rc<dyn Any>>>,
 }
@@ -237,6 +244,8 @@ pub struct Context {
     pub(crate) frame_pool: Vec<Vec<Value>>,
     pub(crate) async_ids: Cell<u64>,
     data: HashMap<TypeId, Rc<dyn Any>>,
+    /// Every realm made here, to take apart at the end.
+    realms: Vec<std::rc::Weak<Realm>>,
 }
 
 fn stack_pointer() -> usize {
@@ -277,6 +286,7 @@ impl Context {
             frame_pool: Vec::new(),
             async_ids: Cell::new(1),
             data: HashMap::new(),
+            realms: Vec::new(),
         };
         ctx.set_stack_size(6 << 20);
         ctx.init_realm();
@@ -293,14 +303,16 @@ impl Context {
         Rc::new(Realm {
             global: RefCell::new(None),
             intrinsics: RefCell::new(vec![None; I::Count as usize]),
-            lexicals: RefCell::new(HashMap::new()),
+            lexicals: RefCell::default(),
             modules: RefCell::new(HashMap::new()),
             fn_shapes: [plain, ctor],
+            regexp_statics: RefCell::default(),
             host: RefCell::new(None),
         })
     }
 
     fn init_realm(&mut self) {
+        self.realms.push(Rc::downgrade(&self.realm));
         let object_p = Object::new(Kind::Ordinary, None);
         self.realm.set_intr(I::ObjectP, &object_p);
         let global = Object::new(Kind::Ordinary, Some(object_p));
@@ -326,6 +338,9 @@ impl Context {
     /// Stack bytes JS may use, counted from the caller's frame.
     pub fn set_stack_size(&mut self, bytes: usize) {
         self.stack_limit = stack_pointer().saturating_sub(bytes);
+    }
+    pub(crate) fn stack_left(&self) -> usize {
+        stack_pointer().saturating_sub(self.stack_limit)
     }
     #[inline]
     pub(crate) fn check_stack(&mut self) -> JsResult<()> {
@@ -650,5 +665,27 @@ impl<T: ToKey + ?Sized> ToKey for &T {
     #[inline]
     fn to_key(&self, ctx: &Context) -> PropKey {
         (**self).to_key(ctx)
+    }
+}
+
+/// Realms, functions and globals refer to each other through plain `Rc`s, so take them apart.
+impl Drop for Context {
+    fn drop(&mut self) {
+        self.jobs.clear();
+        self.async_waits.clear();
+        self.kept_alive.clear();
+        self.on_rejection = None;
+        self.loader = None;
+        self.data.clear();
+        for r in self.realms.iter().filter_map(|r| r.upgrade()) {
+            for m in r.modules.take().values() {
+                m.dispose();
+            }
+            r.lexicals.take().cells.iter().for_each(|(c, _)| c.set(Value::Undefined));
+            drop(r.intrinsics.take());
+            drop(r.global.take());
+            drop(r.host.take());
+        }
+        crate::heap::collect();
     }
 }

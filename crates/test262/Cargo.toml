@@ -9,7 +9,3 @@ workspace = true
 
 [dependencies]
 nw-js.workspace = true
-
-[features]
-# Off until `nw-js` can run scripts; then this feature goes away.
-engine = []

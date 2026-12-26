@@ -3,12 +3,8 @@
 //! The tests run in a child process on all cores. If the engine takes the whole process down
 //! (native stack overflow, out of memory), the parent finds the culprit and carries on.
 
-#![cfg_attr(not(feature = "engine"), allow(dead_code))]
-
-#[cfg(feature = "engine")]
 mod host;
 mod meta;
-#[cfg(feature = "engine")]
 mod worker;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -379,10 +375,7 @@ fn main() -> ExitCode {
         }
     };
     if o.child {
-        #[cfg(feature = "engine")]
         worker::child_main(o);
-        #[cfg(not(feature = "engine"))]
-        return ExitCode::from(3);
     }
     let start = Instant::now();
     let tests = find_tests(&o);

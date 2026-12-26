@@ -415,10 +415,10 @@ impl CollIter {
 /// Steps a Map or Set iterator whose `next` is the built-in one, without a result object. The
 /// outer None means the slow path is needed.
 #[inline]
-pub(crate) fn fast_step(ctx: &Context, it: &IterRecord) -> Option<Option<Value>> {
-    let c = it.iter.host::<CollIter>()?;
+pub(crate) fn fast_step(ctx: &Context, iter: &Object, next: &Value) -> Option<Option<Value>> {
+    let c = iter.host::<CollIter>()?;
     let native = if c.set { iter_next::<true> } else { iter_next::<false> };
-    Context::is_native_fn(&it.next, native).then(|| c.step(ctx))
+    Context::is_native_fn(next, native).then(|| c.step(ctx))
 }
 
 fn iter_next<const SET: bool>(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {

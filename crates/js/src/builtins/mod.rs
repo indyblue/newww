@@ -3,6 +3,7 @@
 mod array;
 mod atomics;
 mod bigint;
+mod boolean;
 mod collections;
 mod date;
 mod error;
@@ -10,6 +11,7 @@ mod from_async;
 mod function;
 mod generator;
 mod global;
+mod intl;
 mod iterator;
 mod json;
 mod math;
@@ -20,11 +22,16 @@ mod regexp;
 mod string;
 mod symbol;
 mod typedarray;
+mod tz;
 mod weak;
 
 pub(crate) use atomics::AsyncWait;
 pub(crate) use collections::fast_step;
+pub(crate) use generator::async_from_sync::wrap as async_from_sync;
 pub(crate) use iterator::array_iterator_next;
+pub(crate) use json::parse_plain as json_parse;
+pub(crate) use math::pow;
+pub(crate) use regexp::{RegExpStatics, new_regexp};
 pub(crate) use weak::run_finalizer;
 
 use crate::context::Context;
@@ -43,10 +50,12 @@ pub(crate) fn init(ctx: &mut Context) {
     string::init(ctx);
     number::init(ctx);
     bigint::init(ctx);
+    boolean::init(ctx);
     math::init(ctx);
     date::init(ctx);
     regexp::init(ctx);
     json::init(ctx);
+    intl::init(ctx);
     collections::init(ctx);
     weak::init(ctx);
     typedarray::init(ctx);

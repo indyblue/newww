@@ -840,7 +840,7 @@ impl Context {
             return Err(self.type_error("Property description must be an object"));
         };
         let mut d = Desc::default();
-        let mut field = |ctx: &mut Context, k: K| -> JsResult<Option<Value>> {
+        let field = |ctx: &mut Context, k: K| -> JsResult<Option<Value>> {
             Ok(if ctx.has_property(o, k)? { Some(ctx.get(o, k)?) } else { None })
         };
         d.enumerable = field(self, K::enumerable)?.map(|v| v.truthy());
@@ -865,7 +865,7 @@ impl Context {
     /// FromPropertyDescriptor for a complete property.
     pub fn from_prop(&mut self, p: &Prop) -> Object {
         let o = self.new_object();
-        let mut set = |k: K, v: Value| self.def(&o, k, v, ALL);
+        let set = |k: K, v: Value| self.def(&o, k, v, ALL);
         match &p.slot {
             Slot::Accessor(a) => {
                 set(K::get, a.get.clone().into());

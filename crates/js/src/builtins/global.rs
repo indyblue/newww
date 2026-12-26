@@ -8,6 +8,8 @@ use crate::*;
 
 pub(crate) fn init(ctx: &mut Context) {
     let g = ctx.global();
+    let eval = ctx.method(&g, K::eval, 1, |ctx, _, a| ctx.indirect_eval(a.at(0)));
+    ctx.realm.set_intr(I::Eval, &eval);
     ctx.def(&g, K::globalThis, &g, HIDDEN);
     ctx.def(&g, K::Infinity, f64::INFINITY, 0);
     ctx.def(&g, K::NaN, f64::NAN, 0);

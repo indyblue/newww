@@ -880,13 +880,19 @@ fn with(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     }
     let mut b = t.bytes();
     let s = t.ty.size();
-    let lost = len - (b.len() / s).min(len);
-    b.resize((len - lost) * s, 0);
-    // Elements lost while converting read as undefined, which becomes NaN or 0.
+    if b.len() < len * s && t.ty.is_bigint() {
+        // Elements lost while converting read as undefined.
+        return Err(ctx.type_error("Cannot convert undefined to a BigInt"));
+    }
+    b.truncate(len * s);
     let gap = t.ty.write(&Value::Float(f64::NAN));
-    (0..lost).for_each(|_| b.extend_from_slice(&gap[..s]));
-    let i = i as usize * s;
-    b[i..i + s].copy_from_slice(&t.ty.write(&v)[..s]);
+    while b.len() < len * s {
+        b.extend_from_slice(&gap[..s]);
+    }
+    let at = i as usize * s;
+    if at < b.len() {
+        b[at..at + s].copy_from_slice(&t.ty.write(&v)[..s]);
+    }
     Ok(ctx.new_typed_array(t.ty, b).into())
 }
 
@@ -1407,12 +1413,11 @@ fn view_buffer(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> 
 }
 fn view_byte_length(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     let v = this_view(ctx, this)?;
-    Ok(view_len(ctx, v)?.into())
+    Ok(v.len().unwrap_or(0).into())
 }
 fn view_byte_offset(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     let v = this_view(ctx, this)?;
-    view_len(ctx, v)?;
-    Ok(v.offset.into())
+    Ok(v.len().map_or(0, |_| v.offset).into())
 }
 /// Checks an access of `size` bytes and returns its start within the view.
 fn view_access(ctx: &mut Context, v: &ViewData, at: f64, size: usize) -> JsResult<usize> {
