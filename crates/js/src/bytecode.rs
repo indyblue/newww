@@ -579,12 +579,20 @@ pub(crate) struct TemplateLit {
     pub object: RefCell<Option<crate::Object>>,
 }
 
+const CHUNK: usize = 1024;
+
+fn utf16_units(text: &[u8]) -> u32 {
+    text.iter().map(|&b| (b & 0xC0 != 0x80) as u32 + (b >= 0xF0) as u32).sum()
+}
+
 /// Source text of a compiled unit.
 pub struct Source {
     pub name: String,
     /// WTF-8.
     pub text: Vec<u8>,
     pub(crate) lines: OnceCell<Vec<u32>>,
+    /// UTF-16 units before every [`CHUNK`] bytes
+    pub(crate) units: OnceCell<Vec<u32>>,
     /// Bytes added before and after the file's own text
     pub(crate) hidden: (u32, u32),
     /// Made by `eval` or `Function` in the file `name`
@@ -602,6 +610,7 @@ impl Source {
             name: name.into(),
             text,
             lines: OnceCell::new(),
+            units: OnceCell::new(),
             hidden: (0, 0),
             is_eval: false,
             debug: false,
@@ -642,7 +651,22 @@ impl Source {
     pub fn line_col(&self, pos: u32) -> (u32, u32) {
         let lines = self.lines();
         let i = lines.partition_point(|&s| s <= pos).max(1) - 1;
-        (i as u32 + 1, nw_syntax::line_col(&self.text[lines[i] as usize..], pos.saturating_sub(lines[i])).1)
+        (i as u32 + 1, self.units_before(pos).saturating_sub(self.units_before(lines[i])) + 1)
+    }
+    /// UTF-16 units before a byte offset. Minified files have lines of megabytes.
+    fn units_before(&self, pos: u32) -> u32 {
+        let units = self.units.get_or_init(|| {
+            let mut n = 0;
+            let add = |c| {
+                let before = n;
+                n += utf16_units(c);
+                before
+            };
+            self.text.chunks(CHUNK).map(add).collect()
+        });
+        let pos = (pos as usize).min(self.text.len());
+        let i = pos / CHUNK;
+        units.get(i).map_or_else(|| utf16_units(&self.text[..pos]), |n| n + utf16_units(&self.text[i * CHUNK..pos]))
     }
 }
 
