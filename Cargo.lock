@@ -1425,6 +1425,7 @@ dependencies = [
  "num-traits",
  "nw-regexp",
  "nw-syntax",
+ "unicode-segmentation",
 ]
 
 [[package]]

@@ -167,6 +167,9 @@ pub enum I {
     IntlPluralRulesP,
     IntlRelativeTimeFormatP,
     IntlListFormatP,
+    IntlSegmenterP,
+    IntlSegmentsP,
+    IntlSegmentIteratorP,
     Count,
 }
 
