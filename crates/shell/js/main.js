@@ -161,6 +161,7 @@ class WebContents extends EventEmitter {
   #url = '';
   #title = '';
   #openHandler = null;
+  #notifications = new Map();
   #loads = [];
   ipc = new IpcMain();
   constructor(win) {
@@ -278,6 +279,19 @@ class WebContents extends EventEmitter {
         break;
       case 'console':
         this.emit('console-message', { level: args[0], message: args[1] }, args[0], args[1]);
+        break;
+      case 'notify': {
+        const [id, options] = args;
+        const report = (clicked) => this.isDestroyed() || this.#op('notification', id, clicked);
+        const n = new Notification({ ...options, icon: options.icon.replace(/^file:\/\//, '') });
+        n.on('click', () => report(true));
+        for (const e of ['close', 'failed']) n.on(e, () => (this.#notifications.delete(id), report(false)));
+        this.#notifications.set(id, n);
+        n.show();
+        break;
+      }
+      case 'close-notification':
+        this.#notifications.get(args[0])?.close();
         break;
       case 'navigate':
         if (emitCancelable(this, 'will-navigate', args[0])) this.loadURL(args[0]).catch(() => {});
@@ -560,6 +574,29 @@ class IpcMain extends EventEmitter {
 }
 const ipcMain = new IpcMain();
 
+/** `sendSync`: the window waits until a listener sets `event.returnValue`. */
+function onIpcSync(win, channel, args, call) {
+  const sender = win.webContents;
+  let answered = false;
+  const event = {
+    sender,
+    senderId: sender.id,
+    reply: (c, ...a) => sender.send(c, ...a),
+    get returnValue() {},
+    set returnValue(value) {
+      if (answered) return;
+      answered = true;
+      ui.answerSync(call, ui.pack(value));
+    },
+  };
+  try {
+    const heard = [sender.ipc, ipcMain].filter((ipc) => ipc.emit(channel, event, ...args));
+    if (!heard.length) event.returnValue = null;
+  } catch (e) {
+    event.returnValue = null;
+    throw e;
+  }
+}
 function onIpc(win, channel, args, call) {
   const sender = win.webContents;
   const event = { sender, senderId: sender.id, reply: (c, ...a) => sender.send(c, ...a) };
@@ -609,7 +646,8 @@ ui.onEvent((id, name, ...args) => {
   }
   const win = windows.get(id);
   if (!win) return;
-  if (name === 'ipc') onIpc(win, args[0], ui.unpack(args[1]), args[2]);
+  if (name === 'ipc-sync') onIpcSync(win, args[0], ui.unpack(args[1]), args[2]);
+  else if (name === 'ipc') onIpc(win, args[0], ui.unpack(args[1]), args[2]);
   else win._event(name, args);
 });
 

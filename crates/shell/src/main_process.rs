@@ -3,11 +3,14 @@
 use crate::data::{Data, install_packing};
 use crate::ui::{Answer, Op, UiHandle};
 use nw_js::{Args, Context, Host, JsResult, Object, Value};
+use nw_node::clone::Message;
 use nw_node::event_loop::{EventLoop, LoopHandle, enter};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::{Sender, channel as channel_of_one};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// What to run, found out by the command line.
 #[derive(Clone, Default)]
@@ -35,7 +38,22 @@ impl Host for Bridge {}
 #[derive(Clone)]
 pub struct MainHandle(LoopHandle);
 
+/// Windows waiting for an answer to `sendSync`.
+static WAITING: Mutex<BTreeMap<u32, Sender<Message>>> = Mutex::new(BTreeMap::new());
+
+fn waiting() -> MutexGuard<'static, BTreeMap<u32, Sender<Message>>> {
+    WAITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl MainHandle {
+    /// Sends a message of window `id` and blocks until a listener answers. The main process never
+    /// waits for the UI thread, so this cannot lock up.
+    pub fn ask(&self, id: u32, channel: String, m: Message) -> Option<Message> {
+        let (tx, rx) = channel_of_one();
+        waiting().insert(id, tx);
+        self.emit(id, "ipc-sync", vec![channel.into(), Data::Message(m), Data::Num(id as f64)]);
+        rx.recv().ok()
+    }
     pub fn emit(&self, id: u32, name: &'static str, args: Vec<Data>) {
         self.0.post(move |ctx| {
             let Some(b) = ctx.data::<Bridge>() else { return };
@@ -119,6 +137,13 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 b.replies.borrow_mut().insert(id, p.clone());
                 b.ui.send(op);
                 Ok(p.into())
+            }),
+            ("answerSync", 2, |ctx, _, args| {
+                let id = ctx.to_u32(args.at(0))?;
+                if let (Data::Message(m), Some(to)) = (Data::from_js(ctx, args.at(1))?, waiting().remove(&id)) {
+                    let _ = to.send(m);
+                }
+                Ok(Value::Undefined)
             }),
             // (program, arguments): becomes another run of the program, if that works.
             ("relaunch", 2, |ctx, _, args| {

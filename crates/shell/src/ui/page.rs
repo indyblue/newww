@@ -5,7 +5,7 @@ use nw_gfx::{Canvas, Color, FontContext, IRect, Rect};
 use nw_js::{Args, Context, JsResult, JsStr, Object, Value};
 use nw_node::clone::{self, Message};
 use nw_node::event_loop::EventLoop;
-use nw_web::{Composition, ConsoleLevel, Event, Key, Modifiers, MouseButton, MouseKind};
+use nw_web::{Composition, ConsoleLevel, DragKind, Event, FileRequest, Key, Modifiers, MouseButton, MouseKind};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -20,8 +20,12 @@ pub struct PageOptions {
     pub storage: Option<PathBuf>,
     pub background: Color,
     pub dark: bool,
+    /// Packages get `production` as `NODE_ENV`.
+    pub production: bool,
     pub headless: bool,
     pub fonts: FontContext,
+    /// Sends a message to the main process and waits for the answer.
+    pub ask_main: Box<dyn Fn(String, Message) -> Option<Message>>,
     /// Wakes the UI thread for this page.
     pub wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -42,12 +46,15 @@ pub enum PageEvent {
     Caret(Rect),
     Select { rect: Rect, options: Vec<(String, bool)>, selected: Option<usize> },
     EditMenu { can_copy: bool, can_edit: bool },
+    Notify(nw_web::Notification),
+    CloseNotification(u32),
 }
 
 pub type Reply = Box<dyn FnOnce(Result<Data, String>)>;
 
 /// Shared by the page's contexts and the window.
 struct Bridge {
+    ask_main: Box<dyn Fn(String, Message) -> Option<Message>>,
     events: RefCell<Vec<PageEvent>>,
     /// Handlers set by `js/renderer.js` in the current context.
     on_message: RefCell<Option<Object>>,
@@ -60,6 +67,7 @@ struct Bridge {
 /// Immediate answers for the page.
 struct Shell {
     headless: bool,
+    bridge: Rc<Bridge>,
 }
 
 impl Shell {
@@ -67,7 +75,7 @@ impl Shell {
     fn ask(&self, kind: &str, text: &str, default: &str) -> Option<String> {
         if self.headless {
             println!("[{kind}] {text}");
-            return (kind != "prompt").then(String::new);
+            return matches!(kind, "alert" | "confirm").then(String::new);
         }
         let out = std::process::Command::new(std::env::current_exe().ok()?).args(["--ask", kind, text, default]).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches('\n').to_string())
@@ -82,6 +90,18 @@ impl nw_web::Shell for Shell {
     }
     fn prompt(&self, text: &str, default: &str) -> Option<String> {
         self.ask("prompt", text, default)
+    }
+    fn choose_files(&self, r: &FileRequest) -> Option<Vec<PathBuf>> {
+        let accept: Vec<String> = r.accept.iter().map(|a| format!("{a:?}")).collect();
+        let options = format!(r#"{{"multiple":{},"directory":{},"accept":[{}]}}"#, r.multiple, r.directory, accept.join(","));
+        let picked = self.ask("files", &options, "")?;
+        Some(picked.split('\0').filter(|p| !p.is_empty()).map(PathBuf::from).collect())
+    }
+    fn notify(&self, n: &nw_web::Notification) {
+        self.bridge.events.borrow_mut().push(PageEvent::Notify(n.clone()));
+    }
+    fn close_notification(&self, id: u32) {
+        self.bridge.events.borrow_mut().push(PageEvent::CloseNotification(id));
     }
     fn clipboard_read(&self) -> String {
         crate::clipboard::read()
@@ -105,15 +125,16 @@ pub struct Page {
 impl Page {
     pub fn new(o: PageOptions) -> Page {
         let bridge = Rc::new(Bridge {
+            ask_main: o.ask_main,
             events: RefCell::default(),
             on_message: RefCell::default(),
             on_reply: RefCell::default(),
             calls: Cell::new(0),
             zoom: Cell::new(1.0),
         });
-        let (b, preload, node, wake) = (bridge.clone(), o.preload, o.node, o.wake);
+        let (b, preload, node, wake, production) = (bridge.clone(), o.preload, o.node, o.wake, o.production);
         let options = nw_web::Options {
-            shell: Rc::new(Shell { headless: o.headless }),
+            shell: Rc::new(Shell { headless: o.headless, bridge: bridge.clone() }),
             fonts: o.fonts,
             media: nw_dom::MediaContext { dark: o.dark, ..Default::default() },
             background: o.background,
@@ -128,20 +149,21 @@ impl Page {
                 nw_node::builtin::register_module(ctx, "newww", include_str!("../../js/renderer.js"));
                 nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
                 nw_node::builtin::register_native(ctx, "page", native);
-                if node || preload.is_some() {
-                    nw_node::install_node(ctx, std::env::args().collect());
+                if production {
+                    nw_node::modules::modules(ctx).node_env.replace("production".into());
                 }
-                if let Some(p) = &preload
-                    && let Err(e) = nw_node::require_from(ctx, p)
-                {
-                    nw_node::event_loop::report_uncaught(ctx, &e);
+                let argv = || std::env::args().collect();
+                if node {
+                    nw_node::install_node(ctx, argv());
                 }
-                if !node && preload.is_some() {
-                    // Only the preload script may use these. Libraries also take them for a sign of Node.
-                    let g = ctx.global();
-                    for name in ["require", "process", "Buffer", "global"] {
-                        let _ = ctx.delete(&g, name);
+                match &preload {
+                    Some(p) if node => {
+                        if let Err(e) = nw_node::require_from(ctx, p) {
+                            nw_node::event_loop::report_uncaught(ctx, &e);
+                        }
                     }
+                    Some(p) => nw_node::run_preload(ctx, argv(), p),
+                    None => {}
                 }
             })),
             ..Default::default()
@@ -177,15 +199,15 @@ impl Page {
     /// Runs a script; `done` gets the result, awaited if it is a promise, as a [`Message`].
     pub fn eval(&mut self, code: &str, done: Reply) {
         let done = Rc::new(RefCell::new(Some(done)));
-        let r = self.page.eval(code);
         let finish = move |ctx: &mut Context, r: JsResult<Value>| {
             let r = r.and_then(|v| clone::serialize(ctx, &v, &[]));
             if let Some(f) = done.take() {
                 f(r.map(Data::Message).map_err(|e| ctx.describe_error(&e)));
             }
         };
+        // In one go, so that a rejection has its handler before it is reported.
         self.page.enter(|ctx| {
-            let v = match r {
+            let v = match ctx.eval(code.as_bytes(), "eval") {
                 Ok(v) => v,
                 Err(e) => {
                     finish(ctx, Err(e));
@@ -247,6 +269,13 @@ impl Page {
     }
     pub fn edit(&mut self, command: &str) {
         self.page.edit(command);
+    }
+    /// Files dragged from other programs. Returns whether the page takes them.
+    pub fn drag_files(&mut self, k: DragKind, x: f32, y: f32, files: &[PathBuf]) -> bool {
+        self.page.drag_files(k, x as f64, y as f64, files)
+    }
+    pub fn notification(&mut self, id: u32, clicked: bool) {
+        self.page.notification(id, clicked);
     }
     /// The drop-down closed, with the picked option if any.
     pub fn select_closed(&mut self, i: Option<usize>) {
@@ -352,6 +381,17 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 b.calls.set(b.calls.get() + call.is_some() as usize);
                 b.events.borrow_mut().push(PageEvent::Message(channel, m, call));
                 Ok(Value::Undefined)
+            }),
+            ("sendSync", 2, |ctx, _, args| {
+                let b = bridge(ctx)?;
+                let channel = ctx.to_string(args.at(0))?.to_string();
+                let Data::Message(m) = Data::from_js(ctx, args.at(1))? else {
+                    return Err(ctx.type_error("expected a packed message"));
+                };
+                match (b.ask_main)(channel, m) {
+                    Some(m) => Data::Message(m).into_js(ctx),
+                    None => Err(ctx.error("the main process is gone")),
+                }
             }),
             ("onMessage", 1, |ctx, _, args| {
                 *bridge(ctx)?.on_message.borrow_mut() = args.at(0).as_object().cloned();

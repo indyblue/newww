@@ -7,9 +7,10 @@ use super::{Answer, Event, Op, UiHandle};
 use crate::data::{Data, map};
 use crate::main_process::MainHandle;
 use nw_gfx::{Canvas, Color, FontContext, IRect, pt};
-use nw_web::{Key, Modifiers, MouseButton, MouseKind};
+use nw_web::{DragKind, Key, Modifiers, MouseButton, MouseKind};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const FRAME: Duration = Duration::from_micros(16_600);
@@ -185,6 +186,7 @@ impl Window {
             "edit" => self.edit(&text),
             "input" => self.synthetic_input(a.at(0)),
             "crash" => panic!("asked to crash"),
+            "notification" => self.page.notification(pair.0 as u32, a.at(1).bool() == Some(true)),
             "settle" => self.settling.extend(answer),
             "capture" => {
                 self.frame(true);
@@ -296,6 +298,12 @@ impl Window {
             "keyDown" | "rawKeyDown" => self.key(true, key),
             "keyUp" => self.key(false, key),
             "char" => self.page.text(code),
+            // Ours: files dropped from outside.
+            "dropFiles" => {
+                let files: Vec<_> = e.get("files").list().iter().filter_map(|f| f.str().map(Into::into)).collect();
+                self.drag_files(DragKind::Over, x, y, &files);
+                self.drag_files(DragKind::Drop, x, y, &files);
+            }
             _ => {}
         }
         self.modifiers = old;
@@ -340,6 +348,10 @@ impl Window {
         }
         let (px, py) = (x / self.zoom, (y - self.bar_height()) / self.zoom);
         self.page.mouse(kind, px, py, button, self.modifiers);
+        self.after_page();
+    }
+    pub fn drag_files(&mut self, kind: DragKind, x: f32, y: f32, files: &[PathBuf]) {
+        self.page.drag_files(kind, x / self.zoom, (y - self.bar_height()) / self.zoom, files);
         self.after_page();
     }
     /// Positive deltas scroll down and right.
@@ -464,6 +476,11 @@ impl Window {
                     let call = call.map_or(Data::Null, |c| Data::Num(c as f64));
                     self.emit("ipc", vec![channel.into(), Data::Message(m), call]);
                 }
+                PageEvent::Notify(n) => {
+                    let options = map([("title", n.title.into()), ("body", n.body.into()), ("icon", n.icon.into()), ("silent", n.silent.into())]);
+                    self.emit("notify", vec![(n.id as f64).into(), options]);
+                }
+                PageEvent::CloseNotification(id) => self.emit("close-notification", vec![(id as f64).into()]),
                 PageEvent::Close => self.close_requested(),
                 PageEvent::Cursor(name) => self.host.cursor(&name),
                 PageEvent::Zoom(z) => self.op("zoom", Data::List(vec![(z as f64).into()]), None),
@@ -626,12 +643,13 @@ pub struct Windows {
     fonts: FontContext,
     pub all: BTreeMap<u32, Window>,
     scale: f32,
+    production: bool,
     dark: bool,
     headless: bool,
 }
 
 impl Windows {
-    pub fn new(handle: UiHandle, main: MainHandle) -> Windows {
+    pub fn new(handle: UiHandle, main: MainHandle, production: bool) -> Windows {
         Windows {
             handle,
             main,
@@ -639,6 +657,7 @@ impl Windows {
             all: BTreeMap::new(),
             scale: 1.0,
             dark: false,
+            production,
             headless: true,
         }
     }
@@ -681,15 +700,18 @@ impl Windows {
         };
         let num = |k: &str, d: f64| o.get(k).num().unwrap_or(d);
         let handle = self.handle.clone();
+        let main = self.main.clone();
         let page = Page::new(PageOptions {
             preload: o.get("preload").str().map(Into::into),
             node: o.get("nodeIntegration").bool() == Some(true),
             storage: o.get("storage").str().map(Into::into),
             background: o.get("backgroundColor").str().map_or(Color::WHITE, color),
             dark: self.dark,
+            production: self.production,
             headless: self.headless,
             // Fonts of one page must not show up in another.
             fonts: self.fonts.separate(),
+            ask_main: Box::new(move |channel, m| main.ask(id, channel, m)),
             wake: std::sync::Arc::new(move || handle.event(Event::Wake)),
         });
         let state = State {

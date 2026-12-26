@@ -11,6 +11,7 @@ const HELP: &str = "\
 newww - desktop apps from HTML, CSS and JavaScript
 
   newww [options] <app>       run an app folder (package.json with \"main\"), a script or a page
+  newww -e <code>             run a line of JavaScript; -p also prints its value
   newww add [packages]        install npm packages into ./node_modules (no scripts are run)
   newww package <app> [dir]   make a folder that runs without newww installed
   newww types [dir]           write the type definitions for the newww module
@@ -74,6 +75,7 @@ pub fn main() -> i32 {
                 continue;
             }
             "--ask" => return ask(&args[i + 2..]),
+            "-e" | "-p" | "--eval" | "--print" => return evaluate(&args[i + 1..]),
             "add" => return add(&args[i + 2..]),
             "package" => return crate::package::package(&args[i + 2..]),
             "types" => return write_types(args.get(i + 2).map_or(".", String::as_str)),
@@ -87,6 +89,18 @@ pub fn main() -> i32 {
     }
     print!("{HELP}");
     0
+}
+
+/// `-e code args` and `-p code args`.
+fn evaluate(args: &[String]) -> i32 {
+    let Some(code) = args.get(1) else { return fail(format!("{} needs code", args[0])) };
+    let mut ctx = Context::new();
+    let mut argv = vec![std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned()];
+    argv.extend_from_slice(&args[2..]);
+    nw_node::install(&mut ctx, argv);
+    let print = args[0].contains('p');
+    nw_node::eval(&mut ctx, &if print { format!("console.log((0, eval)({code:?}))") } else { code.clone() });
+    nw_node::run(&mut ctx)
 }
 
 /// The app next to a packaged executable.

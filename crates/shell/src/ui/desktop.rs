@@ -5,12 +5,13 @@ use super::window::{Host, Window, Windows};
 use super::{Event, UiHandle};
 use crate::data::Data;
 use nw_gfx::IRect;
-use nw_web::{Composition, Key, Modifiers, MouseButton, MouseKind};
+use nw_web::{Composition, DragKind, Key, Modifiers, MouseButton, MouseKind};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, MouseScrollDelta, StartCause, WindowEvent};
@@ -117,6 +118,8 @@ struct App {
     ids: HashMap<WindowId, u32>,
     pointer: HashMap<WindowId, (f32, f32)>,
     started: bool,
+    /// Files dropped on a window: which one, where the pointer was last, and when.
+    dropped: Option<(u32, (f32, f32), Instant, Vec<PathBuf>)>,
 }
 
 fn open(target: &ActiveEventLoop, context: &softbuffer::Context<OwnedDisplayHandle>, o: &Data) -> Option<Desktop> {
@@ -168,10 +171,26 @@ fn icon(path: &str) -> Option<Icon> {
 impl App {
     /// Runs due work and sets the alarm for the next time.
     fn turn(&mut self, target: &ActiveEventLoop) {
-        target.set_control_flow(match self.ui.turn() {
+        const PATIENCE: Duration = Duration::from_millis(100);
+        if self.dropped.as_ref().is_some_and(|d| d.2.elapsed() >= PATIENCE) {
+            self.drop_files(None);
+        }
+        let drop = self.dropped.as_ref().map(|d| d.2 + PATIENCE);
+        target.set_control_flow(match self.ui.turn().into_iter().chain(drop).min() {
             Some(t) if t <= Instant::now() => ControlFlow::Poll,
             Some(t) => ControlFlow::WaitUntil(t),
             None => ControlFlow::Wait,
+        });
+    }
+}
+
+impl App {
+    fn drop_files(&mut self, at: Option<(f32, f32)>) {
+        let Some((id, old, _, files)) = self.dropped.take() else { return };
+        let (x, y) = at.unwrap_or(old);
+        self.ui.with(id, |w| {
+            w.drag_files(DragKind::Over, x, y, &files);
+            w.drag_files(DragKind::Drop, x, y, &files);
         });
     }
 }
@@ -224,6 +243,21 @@ impl ApplicationHandler<Event> for App {
         }
         let Some(&id) = self.ids.get(&os_id) else { return };
         let at = self.pointer.entry(os_id).or_default();
+        match e {
+            // One event per file, without a position: that follows with the next pointer event.
+            WindowEvent::DroppedFile(f) => {
+                self.dropped.get_or_insert_with(|| (id, *at, Instant::now(), Vec::new())).3.push(f);
+                return;
+            }
+            WindowEvent::CursorMoved { position, .. } if self.dropped.is_some() => {
+                let scale = self.ui.all.get(&id).map_or(1.0, Window::scale);
+                *at = (position.x as f32 / scale, position.y as f32 / scale);
+                let at = *at;
+                self.drop_files(Some(at));
+                return;
+            }
+            _ => {}
+        }
         self.ui.with(id, |w| handle(w, at, e));
     }
     fn about_to_wait(&mut self, target: &ActiveEventLoop) {
@@ -292,6 +326,8 @@ fn handle(w: &mut Window, at: &mut (f32, f32), e: WindowEvent) {
             let k = Key { key: dom_key(&event.logical_key), code: dom_code(&event.physical_key), repeat: event.repeat, modifiers: w.modifiers };
             w.key(event.state == ElementState::Pressed, k);
         }
+        WindowEvent::HoveredFile(f) => w.drag_files(DragKind::Over, at.0, at.1, &[f]),
+        WindowEvent::HoveredFileCancelled => w.drag_files(DragKind::Leave, at.0, at.1, &[]),
         WindowEvent::Ime(ime) => composition(w, ime),
         _ => {}
     }
@@ -327,7 +363,7 @@ pub fn run(handle: &UiHandle, mut ui: Windows) -> Result<(), Box<dyn std::error:
     // Fails only after the loop ended.
     handle.connect(move |e| drop(proxy.send_event(e)));
     ui.desktop();
-    let mut app = App { ui, context, ids: HashMap::new(), pointer: HashMap::new(), started: false };
+    let mut app = App { ui, context, ids: HashMap::new(), pointer: HashMap::new(), started: false, dropped: None };
     events.run_app(&mut app)?;
     Ok(())
 }
