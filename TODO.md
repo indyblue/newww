@@ -39,7 +39,8 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Painting (`tiny-skia`): backgrounds, borders, radius, shadows, gradients, images, transforms, opacity
 - [x] Headless render to PNG
 - [x] CSS transitions and animations
-- [ ] SVG basics, canvas 2D
+- [x] SVG basics, multi-column text
+- [ ] Canvas 2D: drawing is done (`Canvas2d` in `crates/gfx`), `getContext` still has to use it
 
 ## 4. DOM bindings
 - [x] Node, Element, Document, classList, style, attributes
