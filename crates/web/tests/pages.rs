@@ -570,6 +570,7 @@ fn network() {
         ("/m/late2.js", "log.push('late2')"),
         ("/pic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#),
         ("/two", "<title>two</title>"),
+        ("/old", "<meta charset=windows-1251><title>é</title>"),
     ]);
     let mut page = Page::new(Options::default());
     page.load(&format!("{base}/"));
@@ -607,6 +608,8 @@ fn network() {
         log.push(x.status, x.responseText, x.getResponseHeader('X-Test'));
         const s = new XMLHttpRequest(); s.open('GET', 'm/b.js', false); s.send(); log.push(s.responseText.length);
         const j = new XMLHttpRequest(); j.responseType = 'json'; j.open('GET', 'data:application/json,{"a":1}'); j.send(); await new Promise(r => (j.onload = r)); log.push(j.response.a);
+        const p = new XMLHttpRequest(); p.upload.onprogress = e => log.push(e.loaded + '/' + e.total); p.open('POST', 'echo'); p.send(new URLSearchParams({ a: 1 }));
+        await new Promise(r => (p.onload = r)); log.push(p.responseText.slice(-3)); try { p.responseType = 'json'; } catch (e) { log.push(e.name); } p.abort(); log.push(p.status + p.responseText);
         log.push((await fetch('nothing')).status, await (await fetch('/one.js')).text().then(t => t.length));
         const u = URL.createObjectURL(new Blob(['log.push("blob")'], { type: 'text/javascript' })); await import(u); log.push(window.log.at(-1));
         out = log.join(' ');
@@ -617,7 +620,7 @@ fn network() {
             break;
         }
     }
-    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 404 38 blob");
+    assert_eq!(string(&mut page, "String(out)"), "r1 l1 r2 r3 r4 l4 l4 200 POST /echo HTTP/1.1 body yes 13 1 3/3 a=1 InvalidStateError 0 404 38 blob");
 
     // Back and forward across documents.
     let title = |page: &mut Page, want: &str| {
@@ -644,6 +647,8 @@ fn network() {
     page.go(2);
     title(&mut page, "two");
     assert!(!page.can_go(1));
+    page.load(&format!("{base}/old"));
+    title(&mut page, "Г©");
 }
 
 #[test]

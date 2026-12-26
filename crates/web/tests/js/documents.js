@@ -164,6 +164,15 @@ test('FileReader', async () => {
   const files = new DataTransfer().files;
   eq([files instanceof FileList, files.length, files.item(0), [...files].length], [true, 0, null, 0]);
 });
+test('TextDecoder for other encodings', () => {
+  const decode = (label, bytes, options) => new TextDecoder(label, options).decode(new Uint8Array(bytes));
+  eq([decode('shift_jis', [0x93, 0xfa, 0x96, 0x7b]), decode('gb2312', [0xd6, 0xd0]), decode('cp1251', [0xcf, 0xf0])], ['日本', '中', 'Пр']);
+  eq([new TextDecoder('latin1').encoding, new TextDecoder('GBK').encoding], ['windows-1252', 'gbk']);
+  const d = new TextDecoder('euc-kr');
+  eq(d.decode(new Uint8Array([0xc7]), { stream: true }) + d.decode(new Uint8Array([0xd1])), '한');
+  throws(() => decode('utf-16le', [0, 0xd8], { fatal: true }), 'TypeError');
+  throws(() => new TextDecoder('klingon'), 'RangeError');
+});
 test('variables of handlers in attributes', () => {
   const root = mount('<form id=f><input name=q value=1 onclick="ran = [value, q === this, form.id, title, typeof remove, event.type]"></form>');
   document.title = 'T';
