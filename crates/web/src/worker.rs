@@ -91,7 +91,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         if let Some(f) = preload {
             f(ctx, page.clone());
         }
-        crate::script::globals(ctx, &["animate", "fonts", "platform", "shadow", "socket", "svg", "xpath"]);
+        crate::script::globals(ctx, &["animate", "fonts", "media", "platform", "shadow", "socket", "svg", "webaudio", "xpath"]);
         enter(ctx, |ctx| {
             let port = message.deserialize(ctx)?.0;
             let scope = crate::script::part(ctx, "worker_scope")?;

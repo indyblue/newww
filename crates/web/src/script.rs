@@ -34,14 +34,21 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/indexeddb.js"),
         "indexedDB IDBFactory IDBDatabase IDBTransaction IDBObjectStore IDBIndex IDBCursor IDBCursorWithValue IDBKeyRange IDBRecord IDBRequest IDBOpenDBRequest IDBVersionChangeEvent DOMStringList",
     ),
+    ("media", include_str!("js/media.js"), "Audio MediaError TextTrack TextTrackList TimeRanges"),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
     ("transition", include_str!("js/transition.js"), "ViewTransition"),
-    ("platform", include_str!("js/platform.js"), "PermissionStatus TextTrack TextTrackList TimeRanges"),
+    ("platform", include_str!("js/platform.js"), "PermissionStatus"),
     ("reader", include_str!("js/reader.js"), "FileReader FileList"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
     // Only for pages that are debugged.
     ("socket", include_str!("js/socket.js"), "WebSocket"),
     ("svg", include_str!("js/svg.js"), "SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGAnimatedTransformList SVGLength SVGTransform SVGTransformList"),
+    #[cfg(feature = "audio")]
+    (
+        "webaudio",
+        include_str!("js/webaudio.js"),
+        "AudioContext webkitAudioContext BaseAudioContext AudioBuffer AudioParam AudioNode AudioDestinationNode AudioScheduledSourceNode AudioBufferSourceNode GainNode OscillatorNode AnalyserNode MediaElementAudioSourceNode",
+    ),
     ("worker", include_str!("js/worker.js"), "Worker"),
     ("worker_scope", include_str!("js/worker_scope.js"), ""),
     ("xpath", include_str!("js/xpath.js"), "XPathEvaluator XPathExpression XPathResult"),
@@ -75,6 +82,16 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
         "format" => methods(ctx, &native, crate::rich::NATIVE),
         "highlight" => methods(ctx, &native, &[("set", 1, crate::range::set_highlights)]),
         "indexeddb" => methods(ctx, &native, crate::indexeddb::NATIVE),
+        "media" => {
+            methods(ctx, &native, &[("shadow", 1, crate::shadow::internal)]);
+            #[cfg(feature = "audio")]
+            methods(ctx, &native, crate::audio::MEDIA);
+        }
+        #[cfg(feature = "audio")]
+        "webaudio" => {
+            methods(ctx, &native, crate::audio::MEDIA);
+            methods(ctx, &native, crate::audio::GRAPH);
+        }
         "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
         "transition" => methods(ctx, &native, crate::transition::NATIVE),
         _ => {}
@@ -99,6 +116,18 @@ pub fn members(ctx: &mut Context, proto: &Object, part: &str, methods: &str, get
     }
     for name in getters.split_ascii_whitespace() {
         data_accessor(ctx, proto, name, call_part, None, vec![js_str(part), js_str(name)]);
+    }
+}
+
+/// Properties that can be written, too. A part exports `name` to read and `set name` to write.
+pub fn accessors(ctx: &mut Context, proto: &Object, part: &str, names: &str) {
+    for name in names.split_ascii_whitespace() {
+        let data = vec![js_str(part), js_str(name)];
+        let set = |ctx: &mut Context, this: &Value, args: &[Value], d: &[Value]| {
+            let name = format!("set {}", string(ctx, &d[1])?);
+            call_part(ctx, this, args, &[d[0].clone(), js_str(&name)])
+        };
+        data_accessor(ctx, proto, name, call_part, Some(set), data);
     }
 }
 

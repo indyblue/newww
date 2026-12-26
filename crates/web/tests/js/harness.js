@@ -55,9 +55,11 @@ function mount(html = '') {
   document.body.innerHTML = `<div id="root">${html}</div>`;
   return document.getElementById('root');
 }
+let currentTest = '';
 async function runTests() {
   const failures = [];
   for (const [name, f] of tests) {
+    currentTest = name;
     try {
       await f();
     } catch (e) {

@@ -63,6 +63,11 @@ pub trait Shell {
     fn choose_files(&self, _request: &FileRequest) -> Option<Vec<PathBuf>> {
         None
     }
+    /// Where sound goes. By default nobody hears it.
+    #[cfg(feature = "audio")]
+    fn sound(&self) -> nw_audio::Open {
+        Box::new(|| Box::new(nw_audio::Silent::default()))
+    }
 }
 impl Shell for () {}
 
@@ -604,6 +609,8 @@ impl Page {
         s.local_storage.save(&mut self.ctx);
         drop((s.frames.take(), s.closing.take(), s.retired.take()));
         crate::indexeddb::leave(&mut self.ctx);
+        #[cfg(feature = "audio")]
+        crate::audio::leave(&mut self.ctx);
         self.routing = Routing::default();
         s.dispose();
     }

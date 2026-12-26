@@ -58,7 +58,14 @@ impl Document {
     /// `None` if the element cannot be a host or already is one.
     pub fn attach_shadow(&mut self, host: NodeId, options: ShadowOptions) -> Option<NodeId> {
         let e = self.element(host)?;
-        if !e.is_html() || e.shadow.is_some() || !(e.name.local.contains('-') || HOSTS.contains(&&*e.name.local)) {
+        if !e.is_html() || !(e.name.local.contains('-') || HOSTS.contains(&&*e.name.local)) {
+            return None;
+        }
+        self.attach_internal_shadow(host, options)
+    }
+    /// The same for any element. For what browsers build from other elements themselves.
+    pub fn attach_internal_shadow(&mut self, host: NodeId, options: ShadowOptions) -> Option<NodeId> {
+        if self.element(host)?.shadow.is_some() {
             return None;
         }
         let root = self.alloc(NodeKind::Shadow(Box::new(ShadowRoot { host, options, manual: Vec::new(), slots: RefCell::default() })));

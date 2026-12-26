@@ -2,6 +2,8 @@
 //! layout meet. A shell creates one [`Page`] per window.
 
 mod animate;
+#[cfg(feature = "audio")]
+mod audio;
 mod bind;
 mod canvas;
 mod collection;
@@ -47,6 +49,8 @@ mod window;
 mod worker;
 mod xml;
 
+#[cfg(feature = "audio")]
+pub use nw_audio;
 pub use desktop::{DragKind, FileRequest, Notification};
 pub use find::Found;
 pub use location::Position as HistoryPosition;
