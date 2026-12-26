@@ -649,7 +649,9 @@ impl<'l, 'a> Renderer<'l, 'a> {
             Some(l) => (&mut l.px[..], l.rect),
             None => (&mut self.base_px[..], self.base_rect),
         };
-        let src = c.rect.outset(ext).intersect(&rect);
+        // What is next to the element does not shine in.
+        let behind = snap_rect(&ctm.map_rect(&l.backdrop_shape.rect), true).union(&c.rect);
+        let src = c.rect.outset(ext).intersect(&behind).intersect(&rect);
         if src.is_empty() || c.rect.is_empty() {
             return;
         }
