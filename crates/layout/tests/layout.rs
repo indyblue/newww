@@ -2,7 +2,7 @@
 
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};
 use nw_gfx::{Canvas, Color, FontContext, IRect, Rect, render};
-use nw_layout::{LayoutEngine, PaintOptions, TextRange};
+use nw_layout::{LayoutEngine, Mark, PaintOptions, TextRange};
 use std::cell::RefCell;
 
 thread_local! {
@@ -533,7 +533,7 @@ fn highlights() {
     let t = ends("a");
     let (yellow, green) = (Color::rgb(255, 255, 0), Color::rgb(0, 200, 0));
     let range = |start, end| TextRange { start, end };
-    let opts = PaintOptions { highlights: vec![(range((t[0], 2), (t[2], 3)), None, yellow), (range((t[1], 0), (t[1], 2)), Some(green), Color::BLACK)], ..Default::default() };
+    let opts = PaintOptions { highlights: vec![(range((t[0], 2), (t[2], 3)), Mark::Colors(None, yellow)), (range((t[1], 0), (t[1], 2)), Mark::Colors(Some(green), Color::BLACK))], ..Default::default() };
     let c = p.draw(&opts);
     let w = p.rect("a").2 / 400.0 * 9.6;
     // At the top of the line there is only background.
@@ -735,7 +735,7 @@ fn positioned_in_wrapped_inline_boxes() {
 
 #[test]
 fn clips_end_inside_faded_inline_boxes() {
-    let mut p = Page::new(
+    let p = Page::new(
         "<p style='margin:0'><span style='opacity:.5'>x<b style='display:inline-block;overflow:hidden;width:10px;height:10px;text-indent:99px'>word</b></span><i id=t style='display:inline-block;width:20px;height:20px;background:red'></i></p>",
     );
     let c = p.draw(&PaintOptions::default());
