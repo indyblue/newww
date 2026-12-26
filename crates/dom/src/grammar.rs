@@ -337,8 +337,8 @@ fn family(p: &mut Parser) -> Res<FontFamily> {
     if let Some(g) = GenericFamily::from_name(&name) {
         return Ok(FontFamily::Generic(g));
     }
-    // The de facto generic names of the big platforms.
-    if name.eq_ignore_ascii_case("-apple-system") || name.eq_ignore_ascii_case("BlinkMacSystemFont") {
+    // The de facto generic names of macOS. Elsewhere Chrome skips them.
+    if cfg!(target_os = "macos") && (name.eq_ignore_ascii_case("-apple-system") || name.eq_ignore_ascii_case("BlinkMacSystemFont")) {
         return Ok(FontFamily::Generic(GenericFamily::SystemUi));
     }
     if CssWide::from_name(&name).is_some() { bad() } else { Ok(FontFamily::Named(name.as_str().into())) }

@@ -250,6 +250,10 @@ const tests = {
     clipboard.clear();
     assert.deepStrictEqual([clipboard.readText(), clipboard.readImage().isEmpty(), clipboard.availableFormats()], ['', true, []]);
   },
+  async 'settling in spite of an endless animation'() {
+    const win = await open('<style>@keyframes a { to { transform: rotate(1turn) } } p { animation: a 1s infinite }</style><p>x</p>');
+    await win.webContents.settle();
+  },
   async 'dropped files'() {
     const win = await open(`<div id=zone style="height:200px"></div><script>
       var names = [];

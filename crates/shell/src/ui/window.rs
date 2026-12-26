@@ -125,7 +125,8 @@ pub struct Window {
     pub modifiers: Modifiers,
     /// An input method is composing text.
     pub composing: bool,
-    settling: Vec<Answer>,
+    /// Who waits for the page to have nothing left to do, and since when.
+    settling: Vec<(Instant, Answer)>,
 }
 
 impl Window {
@@ -240,7 +241,7 @@ impl Window {
             "input" => self.synthetic_input(a.at(0)),
             "crash" => panic!("asked to crash"),
             "notification" => self.page.notification(pair.0 as u32, a.at(1).bool() == Some(true)),
-            "settle" => self.settling.extend(answer),
+            "settle" => self.settling.extend(answer.map(|a| (Instant::now(), a))),
             "capture" => {
                 self.frame(true);
                 let mut out = Canvas::new(self.canvas.w, self.full_height());
@@ -662,8 +663,10 @@ impl Window {
             deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
         // With a menu open, the page may be waiting for the choice.
-        if !self.settling.is_empty() && !self.redraw && (self.menu.is_some() || self.page.is_settled()) {
-            self.settling.drain(..).for_each(|a| a.send(Ok(Data::Null)));
+        // Endless animations and polling do not count forever.
+        let waited = self.settling.first().is_some_and(|s| s.0.elapsed() > Duration::from_secs(2));
+        if !self.settling.is_empty() && !self.redraw && (self.menu.is_some() || self.page.is_settled() || waited && self.page.is_loaded()) {
+            self.settling.drain(..).for_each(|(_, a)| a.send(Ok(Data::Null)));
         }
         deadline
     }
