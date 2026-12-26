@@ -308,7 +308,7 @@ pub fn write_request(out: &mut impl Write, r: &Request) -> io::Result<()> {
     for (k, v) in &r.headers {
         add(k, v);
     }
-    for (k, v) in [("accept", "*/*"), ("user-agent", "newww"), ("accept-encoding", "gzip, deflate"), ("connection", "keep-alive")] {
+    for (k, v) in [("accept", "*/*"), ("user-agent", "node"), ("accept-encoding", "gzip, deflate"), ("connection", "keep-alive")] {
         if header(&r.headers, k).is_none() {
             add(k, v);
         }

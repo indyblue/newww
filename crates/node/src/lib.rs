@@ -12,6 +12,7 @@ mod fetch;
 mod fs;
 pub mod http_client;
 pub mod modules;
+pub mod npm;
 mod os;
 mod pipe;
 pub mod pool;
@@ -23,6 +24,7 @@ pub mod url;
 pub mod util;
 pub mod web_api;
 mod websocket;
+mod zlib;
 
 pub use runtime::{eval, exit_code, install, install_node, require_from, run, run_main};
 
@@ -44,6 +46,7 @@ fn native_init(name: &str) -> Option<builtin::NativeInit> {
         "timers" => web_api::timers_native,
         "url" => url::native,
         "websocket" => websocket::native,
+        "zlib" => zlib::native,
         _ => return None,
     })
 }

@@ -432,6 +432,54 @@ fn derive(alg: &str, password: &[u8], salt: &[u8], rounds: u32, len: usize) -> O
     Some(out)
 }
 
+/// scrypt, RFC 7914.
+fn scrypt(password: &[u8], salt: &[u8], n: usize, r: usize, p: usize, len: usize) -> Option<Vec<u8>> {
+    let mut blocks = derive("sha256", password, salt, 1, p * 128 * r)?;
+    for b in blocks.chunks_exact_mut(128 * r) {
+        let mut x: Vec<u32> = b.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
+        let mut memory = Vec::with_capacity(n * x.len());
+        for _ in 0..n {
+            memory.extend_from_slice(&x);
+            x = block_mix(&x);
+        }
+        for _ in 0..n {
+            let j = x[x.len() - 16] as usize & (n - 1);
+            let row = &memory[j * x.len()..][..x.len()];
+            x.iter_mut().zip(row).for_each(|(a, b)| *a ^= b);
+            x = block_mix(&x);
+        }
+        b.as_chunks_mut::<4>().0.iter_mut().zip(x).for_each(|(b, x)| *b = x.to_le_bytes());
+    }
+    derive("sha256", password, &blocks, 1, len)
+}
+fn block_mix(b: &[u32]) -> Vec<u32> {
+    let (blocks, _) = b.as_chunks::<16>();
+    let mut x = blocks[blocks.len() - 1];
+    let mut out = vec![0; b.len()];
+    for (i, block) in blocks.iter().enumerate() {
+        x.iter_mut().zip(block).for_each(|(a, b)| *a ^= b);
+        salsa20_8(&mut x);
+        // Even blocks go to the first half, odd ones to the second.
+        let at = (i / 2 + (i & 1) * blocks.len() / 2) * 16;
+        out[at..at + 16].copy_from_slice(&x);
+    }
+    out
+}
+fn salsa20_8(b: &mut [u32; 16]) {
+    const COLUMNS: [[usize; 4]; 4] = [[0, 4, 8, 12], [5, 9, 13, 1], [10, 14, 2, 6], [15, 3, 7, 11]];
+    const ROWS: [[usize; 4]; 4] = [[0, 1, 2, 3], [5, 6, 7, 4], [10, 11, 8, 9], [15, 12, 13, 14]];
+    let mut x = *b;
+    for _ in 0..4 {
+        for [p, q, r, s] in COLUMNS.into_iter().chain(ROWS) {
+            x[q] ^= x[p].wrapping_add(x[s]).rotate_left(7);
+            x[r] ^= x[q].wrapping_add(x[p]).rotate_left(9);
+            x[s] ^= x[r].wrapping_add(x[q]).rotate_left(13);
+            x[p] ^= x[s].wrapping_add(x[r]).rotate_left(18);
+        }
+    }
+    b.iter_mut().zip(x).for_each(|(b, x)| *b = b.wrapping_add(x));
+}
+
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
     Ok(functions(ctx, &[
         // (algorithm, key | undefined); null for unknown algorithms
@@ -487,6 +535,27 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
                 return Ok(finish(ctx, derive(&alg, &pass, &salt, rounds, len)));
             }
             EventLoop::of(ctx).spawn_blocking(move || derive(&alg, &pass, &salt, rounds, len), move |ctx, r| {
+                let v = finish(ctx, r);
+                if let Err(e) = ctx.call(&cb, &Value::Undefined, &[v]) {
+                    crate::event_loop::report_uncaught(ctx, &e);
+                }
+            });
+            Ok(Value::Undefined)
+        }),
+        // (password, salt, N, r, p, length, callback | undefined)
+        ("scrypt", 7, |ctx, _, args| {
+            let (pass, salt) = (bytes_arg(ctx, args.at(0))?, bytes_arg(ctx, args.at(1))?);
+            let mut nums = [0; 4];
+            for (i, n) in nums.iter_mut().enumerate() {
+                *n = ctx.to_u32(args.at(2 + i))? as usize;
+            }
+            let [n, r, p, len] = nums;
+            let cb = args.at(6).clone();
+            let finish = |ctx: &mut Context, r: Option<Vec<u8>>| r.map_or(Value::Null, |b| uint8_array(ctx, b));
+            if cb.is_undefined() {
+                return Ok(finish(ctx, scrypt(&pass, &salt, n, r, p, len)));
+            }
+            EventLoop::of(ctx).spawn_blocking(move || scrypt(&pass, &salt, n, r, p, len), move |ctx, r| {
                 let v = finish(ctx, r);
                 if let Err(e) = ctx.call(&cb, &Value::Undefined, &[v]) {
                     crate::event_loop::report_uncaught(ctx, &e);
@@ -589,6 +658,10 @@ mod tests {
         back.extend(d.update(&out[20..]));
         back.extend(d.finish().expect("padding").0);
         assert_eq!(hex_encode(&back), "6bc1bee22e409f96e93d7e117393172a");
+
+        // From this implementation, after it had passed the (slow) vector with N = 1024 of RFC 7914.
+        let k = scrypt(b"password", b"NaCl", 16, 8, 2, 16).expect("scrypt");
+        assert_eq!(hex_encode(&k), "d8d4867127a6369b5f4ff8bb96fffc9d");
 
         let mut h = Hasher::new("md5", Some(b"Jefe")).expect("hash");
         h.update(b"what do ya want for nothing?");

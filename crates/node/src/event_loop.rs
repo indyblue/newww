@@ -79,7 +79,9 @@ impl<T: Send + 'static> Sender<T> {
             if let Some(h) = h
                 && let Some(f) = h.downcast_ref::<Handler<T>>()
             {
+                let outer = std::mem::replace(&mut ctx.async_context, f.1.clone());
                 f.0(ctx, v);
+                ctx.async_context = outer;
             }
         });
     }
@@ -93,7 +95,8 @@ impl<T: Send + 'static> Sender<T> {
 }
 
 type ReceiveFn<T> = Box<dyn Fn(&mut Context, T)>;
-struct Handler<T>(ReceiveFn<T>);
+/// With the async context it was made in.
+struct Handler<T>(ReceiveFn<T>, Value);
 
 struct Timer {
     key: (Instant, u64),
@@ -154,6 +157,8 @@ pub struct EventLoop {
     next_id: Cell<u64>,
     depth: Cell<u32>,
     stopped: Cell<bool>,
+    /// Async context as of the last [`EventLoop::of`], for new channels to remember.
+    context: RefCell<Value>,
     on_uncaught: RefCell<Option<UncaughtHook>>,
 }
 
@@ -172,6 +177,9 @@ impl EventLoop {
     /// The context's loop, created on first use.
     pub fn of(ctx: &mut Context) -> Rc<EventLoop> {
         if let Some(l) = ctx.data::<EventLoop>() {
+            if !(ctx.async_context.is_undefined() && l.context.borrow().is_undefined()) {
+                drop(l.context.replace(ctx.async_context.clone()));
+            }
             return l;
         }
         let l = Rc::new(EventLoop {
@@ -187,6 +195,7 @@ impl EventLoop {
             depth: Cell::new(0),
             stopped: Cell::new(false),
             on_uncaught: RefCell::default(),
+            context: RefCell::new(ctx.async_context.clone()),
         });
         ctx.set_data(l.clone());
         ctx.on_rejection = Some(Rc::new(|ctx, p, v, ev| {
@@ -248,7 +257,7 @@ impl EventLoop {
     /// Does not keep the loop alive.
     pub fn channel<T: Send + 'static>(&self, f: impl Fn(&mut Context, T) + 'static) -> Sender<T> {
         let id = self.fresh_id();
-        self.handlers.borrow_mut().insert(id, Rc::new(Handler(Box::new(f))));
+        self.handlers.borrow_mut().insert(id, Rc::new(Handler(Box::new(f), self.context.borrow().clone())));
         Sender { handle: self.handle(), id, _t: std::marker::PhantomData }
     }
     /// Drops a channel's handler; later values are ignored.
