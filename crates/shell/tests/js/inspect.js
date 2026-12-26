@@ -166,6 +166,7 @@ async function page(url) {
   const { context } = await c.event('Runtime.executionContextCreated');
   assert.ok(context.id > 1);
   await c.event('Debugger.breakpointResolved');
+  await c.event('Runtime.consoleAPICalled', (e) => e.type === 'warning');
   const again = c.value('bump(1)');
   p = await c.event('Debugger.paused');
   assert.equal(place(p), 'bump:3');

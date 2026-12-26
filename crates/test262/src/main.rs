@@ -20,7 +20,7 @@ usage: nw-test262 [options] [path filters under test/]
   -j, --jobs N           worker threads (default: all cores)
   --timeout SECS         per test and mode (default 10)
   --save FILE            write the failures to FILE
-  --diff FILE            show regressions and fixes against a saved list
+  --diff FILE            show regressions and fixes against a saved list, and only fail for regressions
   --skip-features A,B    replace the default skip list (use '' to skip nothing)
   --slow N               list the N slowest tests
   --debugger             compile for a debugger, which never stops
@@ -349,6 +349,7 @@ fn report(o: &Options, tests: &[String], done: &[Option<Done>], elapsed: Duratio
         }
     }
 
+    let mut good = failures.is_empty();
     if let Some(file) = &o.diff {
         let old = std::fs::read_to_string(file)?;
         let old: HashMap<&str, &str> =
@@ -359,6 +360,7 @@ fn report(o: &Options, tests: &[String], done: &[Option<Done>], elapsed: Duratio
             .map(|(t, _)| t.as_str())
             .collect();
         let broken: Vec<&str> = new.into_iter().filter(|t| !old.contains_key(t)).collect();
+        good = broken.is_empty();
         for (title, list) in [("FIXED", &fixed), ("REGRESSED", &broken)] {
             writeln!(out, "\n{title}: {}", list.len())?;
             let max = if o.verbose { list.len() } else { 40 };
@@ -372,7 +374,7 @@ fn report(o: &Options, tests: &[String], done: &[Option<Done>], elapsed: Duratio
         }
         std::fs::write(file, s)?;
     }
-    Ok(failures.is_empty())
+    Ok(good)
 }
 
 fn main() -> ExitCode {

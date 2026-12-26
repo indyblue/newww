@@ -99,6 +99,7 @@ Node's own tests for the modules below: 1,466 of 2,483 pass (59%). 57 are skippe
 
 ```sh
 scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS, web-platform-tests, the tests of Node
+scripts/check.sh                                    # all our own tests; --engine adds all of test262
 cargo run --release -p nw-test262 -- built-ins/Promise
 cargo build --release -p nw-node --examples         # Node's tests need bwrap
 target/release/examples/node_tests -v fs http

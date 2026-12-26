@@ -5,7 +5,7 @@
 //! values, by `stress/calls.js`; and mutated sources, from `refs/test262` when it is there. The same
 //! seed gives the same scripts. For more than the short default:
 //!
-//!     STRESS_COUNT=100000 STRESS_SEED=7 cargo test --release -p nw-js --test stress -- --nocapture
+//!     STRESS_COUNT=100000 STRESS_TIME=300 STRESS_SEED=7 cargo test --release -p nw-js --test stress -- --nocapture
 //!
 //! Scripts that fail are kept in the target folder, in `tmp/stress`.
 
@@ -19,9 +19,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const STACK: usize = 64 << 20;
-/// How long a script may run before it is interrupted, and how long it may take to react.
-const TIME: Duration = Duration::from_millis(300);
+/// How long a script may take to react to being interrupted.
 const GRACE: Duration = Duration::from_secs(20);
+/// How long a script may run before it is interrupted. Half of the hostile ones never end.
+fn time() -> Duration {
+    Duration::from_millis(number("STRESS_TIME", 50) as u64)
+}
 /// Limit for the engine, and what may never be in use.
 const MEMORY: usize = 1 << 30;
 const TOO_MUCH: usize = 5 << 30;
@@ -32,11 +35,11 @@ fn hostile() {
 }
 #[test]
 fn calls() {
-    run_all("calls", number("STRESS_COUNT", 2000) / 10);
+    run_all("calls", number("STRESS_COUNT", 500) / 10);
 }
 #[test]
 fn mutated() {
-    run_all("mutated", number("STRESS_COUNT", 2000));
+    run_all("mutated", number("STRESS_COUNT", 500));
 }
 
 fn number(name: &str, default: usize) -> usize {
@@ -47,7 +50,7 @@ fn number(name: &str, default: usize) -> usize {
 
 /// Runs scripts `0..count` in child processes. Fails with those that broke one.
 fn run_all(kind: &str, count: usize) {
-    const BATCH: usize = 50;
+    const BATCH: usize = 10;
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -136,7 +139,7 @@ fn child() {
     let worker = std::thread::Builder::new().stack_size(STACK).spawn(work).unwrap();
     while !worker.is_finished() {
         std::thread::sleep(Duration::from_millis(20));
-        if started.lock().unwrap().elapsed() > TIME + GRACE {
+        if started.lock().unwrap().elapsed() > time() + GRACE {
             give_up("does not stop");
         }
         if memory() > TOO_MUCH {
@@ -156,7 +159,7 @@ fn run(source: Vec<u8>) {
     let mut ctx = Context::new();
     ctx.set_stack_size(STACK - (8 << 20));
     nw_js::heap::limit_memory(memory, MEMORY);
-    let end = Instant::now() + TIME;
+    let end = Instant::now() + time();
     ctx.interrupt = Some(Rc::new(move || Instant::now() > end));
     let global = ctx.global();
     for name in ["print", "$DONE"] {

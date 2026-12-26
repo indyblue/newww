@@ -6,7 +6,8 @@ Clean-sheet JS engine, Node-style runtime and HTML/CSS renderer in Rust, for Ele
 
 Waiting is waste. Match the size of the check to the size of the change.
 
-- Full test262, whole-workspace and clean builds run only at checkpoints, in the background.
+- Before a merge: `scripts/check.sh`, with `--engine` if `crates/js`, `regexp` or `syntax` changed. Nothing in it needs a second run by hand.
+- Clean builds, start-up counts and the long stress test only before a release, in the background.
 - Parallel workers each set `CARGO_TARGET_DIR=target-<worker>`.
 - If edit-to-result exceeds 10s twice in a row, fix the loop before continuing.
 
