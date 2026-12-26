@@ -94,6 +94,8 @@ struct SheetEntry {
     /// Source text or URL, to notice real changes.
     key: String,
     sheet: Rc<StyleSheet>,
+    /// The owner's `disabled` attribute. Scripts can change the sheet's own state apart from it.
+    disabled: bool,
     /// Changes with every edit; equal versions mean equal sheets.
     version: u64,
 }
@@ -404,7 +406,7 @@ impl StyleEngine {
         let id = SheetId(self.next_sheet);
         self.next_sheet += 1;
         self.versions += 1;
-        self.sheets.push(SheetEntry { id, owner, tree, key, sheet, version: self.versions });
+        self.sheets.push(SheetEntry { id, owner, tree, key, disabled: sheet.disabled, sheet, version: self.versions });
         id
     }
 
@@ -489,6 +491,13 @@ impl StyleEngine {
                 changed |= i != 0;
                 if entry.sheet.media.css_text() != crate::media::squeeze(media) {
                     Rc::make_mut(&mut entry.sheet).media = crate::media::MediaQueryList::parse(media);
+                    self.versions += 1;
+                    entry.version = self.versions;
+                    changed = true;
+                }
+                if entry.disabled != disabled {
+                    entry.disabled = disabled;
+                    Rc::make_mut(&mut entry.sheet).disabled = disabled;
                     self.versions += 1;
                     entry.version = self.versions;
                     changed = true;

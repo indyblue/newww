@@ -88,10 +88,14 @@ struct Flattener<'a> {
     keys: Vec<(Origin, usize, u32, u32)>,
 }
 
+/// Tables of old pages do not inherit text styles.
+const QUIRKS: &str = "table { font-weight: initial; font-style: initial; font-variant: initial; font-size: initial; line-height: initial; white-space: initial; text-align: initial }";
+
 impl RuleSet {
     pub fn build<'s>(ua: &StyleSheet, document: impl Iterator<Item = &'s StyleSheet>, context: &MediaContext, quirks: bool) -> Self {
         let mut set = RuleSet { quirks, ..Default::default() };
-        set.add_scope(std::iter::once(ua), context);
+        let old = quirks.then(|| StyleSheet::parse(QUIRKS, Origin::UserAgent));
+        set.add_scope(std::iter::once(ua).chain(&old), context);
         set.add_scope(document, context);
         set
     }
