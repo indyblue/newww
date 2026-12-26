@@ -851,7 +851,8 @@ fn implicit_submit(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
 
 /// Text from an input method or another source without key events.
 pub fn text(ctx: &mut Context, s: &Rc<Shared>, text: &str) {
-    if let Some(id) = s.doc().focused() {
+    let focused = s.doc().focused();
+    if let Some(id) = focused {
         crate::editing::insert(ctx, s, id, text, "insertText");
     }
 }
