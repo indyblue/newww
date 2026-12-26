@@ -81,6 +81,7 @@ class Installer {
     /** What goes where: path below the project, such as `node_modules/a/node_modules/b`. */
     this.tree = new Map();
     this.old = {};
+    this.temps = [];
   }
   metadata(name) {
     if (!NAME.test(name)) throw new Error(`Invalid package name: ${name}`);
@@ -186,7 +187,7 @@ class Installer {
     const bytes = await this.get(url.href);
     checkIntegrity(bytes, entry, what);
     const target = path.join(this.dir, p), temp = `${target}.tmp-${process.pid}`;
-    fs.rmSync(temp, { recursive: true, force: true });
+    this.temps.push(temp);
     const dirs = new Set();
     for (const { file, data, mode } of untar(zlib.gunzipSync(bytes))) {
       const full = path.join(temp, file), dir = path.dirname(full);
@@ -229,7 +230,12 @@ class Installer {
     await this.resolve([...added, ...root]);
 
     const todo = [...this.tree].filter(([p, e]) => !this.installed(p, e));
-    const placed = await Promise.all(todo.map(([p, e]) => this.download(p, e)));
+    const downloads = todo.map(([p, e]) => this.download(p, e));
+    const placed = await Promise.all(downloads).catch(async (e) => {
+      await Promise.allSettled(downloads);
+      for (const t of this.temps) fs.rmSync(t, { recursive: true, force: true });
+      throw e;
+    });
     // Outer packages first: they bring the directory the inner ones go into.
     todo.map(([p], i) => [p, placed[i]]).sort((a, b) => a[0].length - b[0].length).forEach(([, put]) => put());
     for (const p of Object.keys(this.old)) {

@@ -29,7 +29,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [ ] net, dns, http, https, fetch, WebSocket
 - [ ] crypto, zlib
 - [ ] Built-in JS loads from disk in dev mode, embedded in release
-- [ ] `add` command: download npm packages, never run install scripts
+- [x] `add` command: download npm packages, never run install scripts
 
 ## 3. Renderer
 - [x] HTML parsing (`html5ever`) and our DOM tree

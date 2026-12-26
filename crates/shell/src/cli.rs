@@ -236,8 +236,13 @@ fn prelude(e: &Entry, o: &Options) -> Option<String> {
 }
 
 fn add(packages: &[String]) -> i32 {
-    let _ = packages;
-    fail("npm support is not built yet")
+    let packages = packages.to_vec();
+    let work = move || nw_node::npm::add(Path::new("."), &packages);
+    match std::thread::Builder::new().stack_size(16 << 20).spawn(work).map(std::thread::JoinHandle::join) {
+        Ok(Ok(Ok(()))) => 0,
+        Ok(Ok(Err(e))) => fail(e),
+        _ => fail("the installer failed"),
+    }
 }
 
 fn write_types(dir: &str) -> i32 {
