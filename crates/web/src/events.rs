@@ -389,10 +389,10 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
 }
 fn is_interactive(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| {
-        matches!(&**e.local_name(), "button" | "select" | "textarea" | "iframe")
+        matches!(&**e.local_name(), "button" | "select" | "textarea" | "iframe" | "details" | "embed" | "label")
             || e.is("a") && e.has_attr("href")
+            || (e.is("audio") || e.is("video")) && e.has_attr("controls")
             || e.is("input") && control_type(e) != "hidden"
-            || e.has_attr("tabindex")
     })
 }
 

@@ -58,7 +58,7 @@ function extract(body) {
   if (body instanceof Blob) return [bytesOf(body), body.type || null];
   if (body instanceof FormData) return encodeForm(body);
   if (body instanceof URLSearchParams) return [toBytes(body.toString()), 'application/x-www-form-urlencoded;charset=UTF-8'];
-  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return [toBytes(body), null];
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return [new Uint8Array(toBytes(body)), null];
   if (body instanceof ReadableStream) {
     if (body.locked || body._disturbed) throw new TypeError('Response body object should not be disturbed or locked');
     return [body, null];

@@ -22,6 +22,7 @@ pub fn control_type(e: &Element) -> &'static str {
     let find = |list: &[&'static str]| list.iter().copied().find(|t| t.eq_ignore_ascii_case(ty)).unwrap_or(list[0]);
     match &**e.local_name() {
         "input" => find(INPUT),
+        "button" if e.has_attr("command") || e.has_attr("commandfor") => find(&["button", "submit", "reset"]),
         "button" => find(&["submit", "reset", "button"]),
         "textarea" => "textarea",
         "select" if e.has_attr("multiple") => "select-multiple",
@@ -488,9 +489,9 @@ pub fn request_submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter
     if submitting(true) {
         return;
     }
-    let sent = may_submit(ctx, s, form, submitter);
+    let sent = s.doc().is_connected(form) && may_submit(ctx, s, form, submitter);
     submitting(false);
-    if sent && s.doc().get(form).is_some() {
+    if sent && s.doc().get(form).is_some_and(|_| s.doc().is_connected(form)) {
         submit(ctx, s, form, submitter);
     }
 }

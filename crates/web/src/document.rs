@@ -412,6 +412,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
         Ok(s.wrap_with(id, proto, false).into())
     });
     let p = &document.1;
+    crate::script::members(ctx, p, "platform", "", "lastModified");
     parent_node_mixin(ctx, p);
     crate::node::unscopables(ctx, p, "append prepend replaceChildren");
     getters(

@@ -103,3 +103,23 @@ test('dialog and details tell when they open', async () => {
   d.show();
   eq(d.open, false);
 });
+test('buttons with a command, clicks on labels, forms outside of the page', async () => {
+  const root = mount('<form id=f><button id=a command=show-popover commandfor=x>a</button><button id=b>b</button></form><label><i tabindex=0>t</i><video controls></video><input type=checkbox></label>');
+  const log = [];
+  const form = root.querySelector('form');
+  form.addEventListener('submit', e => { e.preventDefault(); log.push(e.submitter.id) });
+  for (const b of form.elements) b.click();
+  eq([log, form.elements[0].type, form.elements[1].type], [['b'], 'button', 'submit']);
+  const box = root.querySelector('input');
+  root.querySelector('video').click();
+  eq(box.checked, false);
+  root.querySelector('i').click();
+  eq(box.checked, true);
+  form.remove();
+  form.elements[1].click();
+  eq(log, ['b']);
+  ok(/^\d\d\/\d\d\/\d{4} \d\d:\d\d:\d\d$/.test(document.lastModified));
+  performance.addEventListener('x', () => log.push('x'));
+  performance.dispatchEvent(new Event('x'));
+  eq(log, ['b', 'x']);
+});

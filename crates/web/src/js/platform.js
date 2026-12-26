@@ -104,4 +104,10 @@ const media = {
   buffered: () => new TimeRanges(), played: () => new TimeRanges(), seekable: () => new TimeRanges(),
 };
 
-return { ...media, TextTrack, TextTrackList, TimeRanges, timing, navigation: () => ({ type: 0, redirectCount: 0 }), sendBeacon, permissions: () => permissions, locks: () => locks, PermissionStatus };
+// Servers rarely say, so it is when the page came.
+const lastModified = () => {
+  const d = new Date(performance.timeOrigin), two = n => String(n).padStart(2, '0');
+  return `${[d.getMonth() + 1, d.getDate(), d.getFullYear()].map(two).join('/')} ${[d.getHours(), d.getMinutes(), d.getSeconds()].map(two).join(':')}`;
+};
+
+return { ...media, lastModified, TextTrack, TextTrackList, TimeRanges, timing, navigation: () => ({ type: 0, redirectCount: 0 }), sendBeacon, permissions: () => permissions, locks: () => locks, PermissionStatus };
