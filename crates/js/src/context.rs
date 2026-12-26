@@ -443,12 +443,20 @@ impl Context {
     pub fn data<T: Any>(&self) -> Option<Rc<T>> {
         self.realm.data::<T>()
     }
+    pub fn remove_data<T: Any>(&mut self) {
+        let old = self.realm.data.borrow_mut().remove(&TypeId::of::<T>());
+        drop(old);
+    }
 
     // ------------------------------------------------------------ names
 
     #[inline]
     pub fn atom(&self, k: K) -> &Atom {
         &self.names[k as usize]
+    }
+    /// What `Symbol.for` gives.
+    pub fn symbol_for(&self, key: JsStr) -> Atom {
+        self.symbol_registry.borrow_mut().entry(key).or_insert_with_key(Atom::new_registered_symbol).clone()
     }
     #[inline]
     pub fn sym(&self, s: Sym) -> &Atom {

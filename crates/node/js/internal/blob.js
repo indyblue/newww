@@ -39,6 +39,7 @@ class Blob {
       start(c) { for (let i = 0; i < bytes.length; i += 65536) c.enqueue(bytes.slice(i, i + 65536)); c.close(); },
     });
   }
+  [Symbol.for('newww.clone')]() { return ['blob', this.#bytes, this.#type]; }
   get [Symbol.toStringTag]() { return 'Blob'; }
   [inspect](d, opts, f) { return `${this.constructor.name} ${f({ size: this.size, type: this.type }, opts)}`; }
 }
@@ -54,6 +55,7 @@ class File extends Blob {
   get name() { return this.#name; }
   get lastModified() { return this.#lastModified; }
   get webkitRelativePath() { return ''; }
+  [Symbol.for('newww.clone')]() { return [...super[Symbol.for('newww.clone')](), this.#name, this.#lastModified]; }
   get [Symbol.toStringTag]() { return 'File'; }
 }
 
@@ -128,7 +130,7 @@ function createObjectURL(blob) {
   return id;
 }
 module.exports = {
-  Blob, File, FormData, toBytes, concat, bytesOf, encodeForm, decodeForm, createObjectURL,
+  Blob, File, FormData, revive: (bytes, type, name, lastModified) => (name === undefined ? new Blob([bytes], { type }) : new File([bytes], name, { type, lastModified })), toBytes, concat, bytesOf, encodeForm, decodeForm, createObjectURL,
   revokeObjectURL: (id) => { urls.remove(String(id)); },
   resolveObjectURL: (id) => { const b = urls.get(String(id)); return b && new Blob([b[0]], { type: b[1] }); },
   formEntries() { throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'."); },
