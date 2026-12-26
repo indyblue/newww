@@ -25,11 +25,13 @@ mod symbol;
 mod temporal;
 mod typedarray;
 mod tz;
+pub use intl::default_locale;
 pub use tz::set_time_zone;
 mod weak;
 
 pub(crate) use atomics::AsyncWait;
 pub(crate) use collections::fast_step;
+pub(crate) use string::fast_step as string_step;
 pub(crate) use disposable::new_dispose_scope;
 pub(crate) use generator::async_from_sync::wrap as async_from_sync;
 pub(crate) use iterator::array_iterator_next;

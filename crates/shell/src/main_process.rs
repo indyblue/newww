@@ -175,6 +175,7 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                     ("version", i.version.into()),
                     ("packaged", i.packaged.into()),
                     ("headless", i.headless.into()),
+                    ("locale", nw_js::default_locale().into()),
                     ("args", Data::List(std::env::args().skip(1).map(Into::into).collect())),
                 ]);
                 d.into_js(ctx)

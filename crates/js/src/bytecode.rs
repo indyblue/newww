@@ -2,12 +2,13 @@
 //! instructions; `lower` then turns the common ones into register instructions.
 
 use crate::atom::Atom;
+use crate::compiler::Draft;
 use crate::ic::Ic;
 use crate::shape::Shape;
 use crate::string::JsStr;
 use crate::value::{JsType, Value};
 use nw_syntax::ast::Span;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
 /// Stack effects are written `[before -> after]`, top of stack last. While compiling, `Bind`
@@ -751,10 +752,9 @@ pub(crate) struct Handler {
 pub struct FunctionCode {
     /// Set when compiled for a debugger
     pub(crate) debug: Option<Box<DebugInfo>>,
-    pub(crate) ops: Box<[Op]>,
-    /// For each instruction
-    pub(crate) info: Box<[OpInfo]>,
-    pub(crate) handlers: Box<[Handler]>,
+    pub(crate) body: OnceCell<Body>,
+    /// What `body` is made of when the function first runs. Most functions of a library never do.
+    pub(crate) draft: Cell<Option<Draft>>,
     pub(crate) consts: Box<[Value]>,
     pub(crate) atoms: Box<[Atom]>,
     pub(crate) ics: Box<[Ic]>,
@@ -773,8 +773,6 @@ pub struct FunctionCode {
     pub(crate) mapped: Box<[Option<u32>]>,
     /// Register of the bottom of the stack; variables come before.
     pub(crate) first_temp: u16,
-    /// Number of registers.
-    pub(crate) frame_size: u32,
     pub(crate) ncells: u32,
     pub(crate) name: JsStr,
     pub(crate) length: u32,
@@ -798,33 +796,49 @@ pub struct FunctionCode {
     pub(crate) has_prototype: bool,
     pub(crate) source: Rc<Source>,
     pub(crate) span: Span,
+}
+
+/// Register code.
+pub(crate) struct Body {
+    pub ops: Box<[Op]>,
+    /// For each instruction
+    pub info: Box<[OpInfo]>,
+    pub handlers: Box<[Handler]>,
+    /// Number of registers.
+    pub frame_size: u32,
     /// (first instruction, source position), ascending.
-    pub(crate) lines: Box<[(u32, u32)]>,
+    pub lines: Box<[(u32, u32)]>,
 }
 
 impl FunctionCode {
+    #[inline]
+    pub(crate) fn body(&self) -> &Body {
+        self.body.get_or_init(|| self.lower().expect("the compiler lowers what may not fit"))
+    }
     pub(crate) fn is_constructor(&self) -> bool {
         self.is_ctor
     }
     /// The property that the instruction reads by a simple `object.name`.
     pub(crate) fn field_name(&self, pc: usize) -> Option<&Atom> {
-        match self.ops[pc] {
+        match self.body().ops[pc] {
             Op::Field(_, _, i) => Some(&self.ics[i as usize].atom),
             _ => None,
         }
     }
     /// Whether a `catch` here takes the exceptions of an instruction.
     pub(crate) fn catches(&self, pc: usize) -> bool {
-        let mut h = self.info[pc].handler;
-        while h != 0 && !self.handlers[h as usize].catches {
-            h = self.handlers[h as usize].parent;
+        let Body { info, handlers, .. } = self.body();
+        let mut h = info[pc].handler;
+        while h != 0 && !handlers[h as usize].catches {
+            h = handlers[h as usize].parent;
         }
         h != 0
     }
     /// Source offset of an instruction.
     pub(crate) fn offset(&self, pc: usize) -> u32 {
-        let i = self.lines.partition_point(|l| l.0 as usize <= pc);
-        if i == 0 { self.span.start } else { self.lines[i - 1].1 }
+        let lines = &self.body().lines;
+        let i = lines.partition_point(|l| l.0 as usize <= pc);
+        if i == 0 { self.span.start } else { lines[i - 1].1 }
     }
     /// 1-based line and column for an instruction.
     pub(crate) fn position(&self, pc: usize) -> (u32, u32) {

@@ -68,14 +68,14 @@ impl Context {
     pub(crate) fn run_stack_op(
         &mut self,
         op: Op,
-        &Callee { func, closure, code }: &Callee,
+        &Callee { func, closure, code, body }: &Callee,
         regs: &mut [Value],
         frame: &mut State,
         mut pc: usize,
     ) -> Flow {
         let ups = &closure.cells[..];
         let cells = &mut frame.cells;
-        let len = code.first_temp as usize + code.info[pc - 1].depth as usize;
+        let len = code.first_temp as usize + body.info[pc - 1].depth as usize;
         let mut stack = Stack { regs, len };
 
         macro_rules! pop {

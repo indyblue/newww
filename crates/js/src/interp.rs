@@ -68,6 +68,7 @@ pub(crate) struct Callee<'a> {
     pub func: &'a Object,
     pub closure: &'a Closure,
     pub code: &'a FunctionCode,
+    pub body: &'a Body,
 }
 
 /// An activation that can be set aside: a generator, async function or module.
@@ -99,15 +100,16 @@ impl Context {
 
     pub(crate) fn new_frame(&mut self, code: &Rc<FunctionCode>, this: Value, args: Vec<Value>) -> Box<Frame> {
         let argc = args.len();
-        let mut regs = Vec::with_capacity(ARGS + argc.max(code.frame_size as usize));
+        let size = code.body().frame_size as usize;
+        let mut regs = Vec::with_capacity(ARGS + argc.max(size));
         regs.push(this);
         regs.push(Value::Undefined);
         regs.extend(args);
-        if regs.len() < code.frame_size as usize {
-            regs.resize(code.frame_size as usize, Value::Undefined);
+        if regs.len() < size {
+            regs.resize(size, Value::Undefined);
         }
         let state = self.begin(code, &mut regs, argc);
-        regs.truncate(code.frame_size as usize);
+        regs.truncate(size);
         Box::new(Frame { code: code.clone(), regs: regs.into(), state })
     }
     /// Prepares the registers of a new activation, which start with `this`, `new.target` and
@@ -196,8 +198,9 @@ impl Context {
     #[inline(always)]
     fn enter(&mut self, o: &Object, c: &Closure, regs: &mut [Value], argc: usize) -> End {
         let code = &*c.code;
+        let body = code.body();
         if !code.is_simple
-            || regs.len() < code.frame_size as usize
+            || regs.len() < body.frame_size as usize
             || self.interrupt_count == 0
             || self.stack_low()
             || !Rc::ptr_eq(&self.realm, &c.realm)
@@ -207,7 +210,7 @@ impl Context {
         self.interrupt_count -= 1;
         self.fill_registers(code, regs, argc);
         let mut state = State::default();
-        let r = self.run_frame(o, c, regs, &mut state);
+        let r = self.run_frame(o, c, body, regs, &mut state);
         // Nothing to drop: simple functions have no cells or saved arguments.
         std::mem::forget(state);
         r
@@ -222,7 +225,9 @@ impl Context {
             }
             return self.with_realm(&c.realm, |ctx| ctx.enter_other(o, c, regs, argc));
         }
-        let short = regs.len() < c.code.frame_size as usize;
+        let body = c.code.body();
+        let size = body.frame_size as usize;
+        let short = regs.len() < size;
         let given = &mut regs[..ARGS + argc];
         if let Err(e) = self.check_stack().and_then(|()| self.count_interrupt()) {
             given.iter_mut().for_each(Value::release);
@@ -235,7 +240,7 @@ impl Context {
             return self.result(r);
         }
         if short {
-            return self.with_registers(given.len().max(c.code.frame_size as usize), |ctx, new| {
+            return self.with_registers(given.len().max(size), |ctx, new| {
                 for (to, from) in new.iter_mut().zip(given) {
                     to.store(std::mem::take(from));
                 }
@@ -243,13 +248,13 @@ impl Context {
             });
         }
         let mut state = self.begin(&c.code, regs, argc);
-        self.run_frame(o, c, regs, &mut state)
+        self.run_frame(o, c, body, regs, &mut state)
     }
     #[inline(always)]
-    fn run_frame(&mut self, o: &Object, c: &Closure, regs: &mut [Value], state: &mut State) -> End {
+    fn run_frame(&mut self, o: &Object, c: &Closure, body: &Body, regs: &mut [Value], state: &mut State) -> End {
         let code = &*c.code;
         self.activations.push(Activation { func: o.clone(), caller_pc: self.pc });
-        let r = self.run_loop(&Callee { func: o, closure: c, code }, regs, state);
+        let r = self.run_loop(&Callee { func: o, closure: c, code, body }, regs, state);
         if let Some(a) = self.activations.pop() {
             self.pc = a.caller_pc;
         }
@@ -260,7 +265,7 @@ impl Context {
     fn enter_args(&mut self, o: &Object, c: &Closure, args: &[Value], this: &Value) -> JsResult<Value> {
         // Simple functions cannot see arguments without a parameter.
         let args = if c.code.is_simple { &args[..args.len().min(c.code.nparams as usize)] } else { args };
-        self.with_registers(ARGS + args.len().max(c.code.frame_size as usize), |ctx, regs| {
+        self.with_registers(ARGS + args.len().max(c.code.body().frame_size as usize), |ctx, regs| {
             regs[0].store(this.clone());
             regs[ARGS..].iter_mut().zip(args).for_each(|(r, a)| r.store(a.clone()));
             let r = ctx.enter(o, c, regs, args.len());
@@ -405,7 +410,7 @@ impl Context {
         self.check_stack()?;
         match f.kind() {
             Kind::Function(c) if c.code.is_ctor => {
-                self.with_registers(ARGS + args.len().max(c.code.frame_size as usize), |ctx, regs| {
+                self.with_registers(ARGS + args.len().max(c.code.body().frame_size as usize), |ctx, regs| {
                     regs[ARGS..].iter_mut().zip(args).for_each(|(r, a)| *r = a.clone());
                     let r = ctx.construct_closure(f, c, regs, args.len(), nt);
                     ctx.finish_call(r)
@@ -510,7 +515,7 @@ impl Context {
         let Frame { code, regs, state } = frame;
         if !start {
             let at = state.pc as usize - 1;
-            let op = code.ops[at];
+            let op = code.body().ops[at];
             let mut thrown = false;
             if op == Op::DelegateYield {
                 if code.is_async && mode == Resume::Return && !state.delegate_await {
@@ -530,13 +535,13 @@ impl Context {
                 state.pc = catch(code, regs, at, v)? as u32;
             } else {
                 // In place of what was yielded.
-                regs[code.first_temp as usize + code.info[at].depth as usize - 1] = v;
+                regs[code.first_temp as usize + code.body().info[at].depth as usize - 1] = v;
             }
         }
         let Kind::Function(c) = func.kind() else { return Err(Value::Undefined) };
         self.in_realm(&c.realm, |ctx| {
             ctx.activations.push(Activation { func: func.clone(), caller_pc: ctx.pc });
-            let r = ctx.run_loop(&Callee { func, closure: c, code: &c.code }, regs, state);
+            let r = ctx.run_loop(&Callee { func, closure: c, code: &c.code, body: c.code.body() }, regs, state);
             if let Some(a) = ctx.activations.pop() {
                 ctx.pc = a.caller_pc;
             }
@@ -553,7 +558,7 @@ impl Context {
 
     /// Runs until the function returns or suspends. The caller clears the variables.
     fn run_loop(&mut self, callee: &Callee, regs: &mut [Value], frame: &mut State) -> End {
-        let ops = &callee.code.ops[..];
+        let ops = &callee.body.ops[..];
         let mut pc = frame.pc as usize;
 
         macro_rules! reg {
@@ -1070,7 +1075,7 @@ impl Context {
                 }
             };
             if self.terminated {
-                regs[callee.code.first_temp as usize..callee.code.frame_size as usize].iter_mut().for_each(Value::release);
+                regs[callee.code.first_temp as usize..callee.body.frame_size as usize].iter_mut().for_each(Value::release);
                 return self.throw(err);
             }
             let err = if self.debugging.is_some() { self.debug_exception(callee, &frame.cells, pc - 1, err) } else { err };
@@ -1085,6 +1090,19 @@ impl Context {
 
     #[inline(never)]
     fn arith_registers(&mut self, op: Op, regs: &mut [Value], [d, a, b]: [u16; 3], first_temp: u16) -> JsResult<()> {
+        // The left string is not needed any more if it is a temporary, or replaced as in `s += t`.
+        if op == Op::Add
+            && (a == d || a >= first_temp)
+            && let Ok([Value::String(s), Value::String(t)]) = regs.get_disjoint_mut([a as usize, b as usize])
+            && s.len() + t.len() <= MAX_STRING
+        {
+            s.append(t);
+            release_temp(regs, b, first_temp);
+            if a != d {
+                regs[d as usize] = std::mem::take(&mut regs[a as usize]);
+            }
+            return Ok(());
+        }
         let v = match (op, &regs[a as usize], &regs[b as usize]) {
             (Op::Add, Value::String(s), Value::String(t)) if s.len() + t.len() <= MAX_STRING => Value::String(s.concat(t)),
             (Op::Add, Value::String(s), Value::Int(i)) if s.len() < 1 << 20 => Value::String(s.concat(&JsStr::from(*i as i32))),
@@ -1156,10 +1174,11 @@ fn modulo(x: i32, y: i32) -> Option<i32> {
 /// gives the exception back.
 #[inline(never)]
 fn catch(code: &FunctionCode, regs: &mut [Value], at: usize, e: Value) -> JsResult<usize> {
-    let handler = code.info[at].handler as usize;
-    let h = code.handlers[handler];
+    let body = code.body();
+    let handler = body.info[at].handler as usize;
+    let h = body.handlers[handler];
     let to = code.first_temp as usize + h.depth as usize;
-    regs[to..code.frame_size as usize].iter_mut().for_each(Value::release);
+    regs[to..body.frame_size as usize].iter_mut().for_each(Value::release);
     if handler == 0 {
         return Err(e);
     }

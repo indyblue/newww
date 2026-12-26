@@ -20,6 +20,7 @@ Waiting is waste. Match the size of the check to the size of the change.
 ## Budgets (default Linux build, recorded at checkpoints)
 
 - Clean dev build: 60s. Clean release build: 90s. Crate downloads: 25 MB.
+- Start-up in million instructions, at most 5% above what `crates/shell/tests/startup.rs` records: `cargo test --release -p newww --test startup -- --ignored --nocapture`. Record new numbers when they improve.
 
 ## Dependencies
 

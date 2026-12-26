@@ -79,7 +79,7 @@ Main process and windows run on separate threads and talk through structured clo
 - `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools show their elements and requests, but the console and debugger do not look inside.
 - IndexedDB keeps a database in memory as a whole while it is open. `OffscreenCanvas` draws in 2D only.
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
-- `Intl` knows 62 locales and the calendars that count months as the Gregorian does. Without a locale it formats like `en-US`, whatever the system's language. Words are split without a dictionary, which does not work for Thai, Chinese and Japanese, and Chinese is sorted by code point.
+- `Intl` knows 62 locales and the calendars that count months as the Gregorian does. Without a locale it follows `LC_ALL`, `LC_MESSAGES` and `LANG`, the first that is set; `app.getLocale()` and `navigator.language` say the same. Words are split without a dictionary, which does not work for Thai, Chinese and Japanese, and Chinese is sorted by code point.
 - `Temporal` has the ISO calendar only, and takes time zones from the system (`/usr/share/zoneinfo`).
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
 - Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.

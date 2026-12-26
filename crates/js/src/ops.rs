@@ -637,6 +637,9 @@ impl Context {
         if let Some(v) = crate::builtins::fast_step(self, iter, next) {
             return Ok(v);
         }
+        if let Some(v) = crate::builtins::string_step(iter, next) {
+            return Ok(v);
+        }
         let r = self.call(next, &Value::Object(iter.clone()), &[])?;
         let Value::Object(r) = r else {
             return Err(self.type_error(&format!("Iterator result {r:?} is not an object")));
@@ -725,9 +728,23 @@ impl Context {
         }
         Ok(Value::Undefined)
     }
-    pub(crate) fn put_global(&mut self, ic: &Ic, v: Value, strict: bool) -> JsResult<()> {
+    pub(crate) fn put_global(&mut self, ic: &Ic, mut v: Value, strict: bool) -> JsResult<()> {
+        let g = Value::Object(self.global());
+        let lexicals = self.realm.lexicals.borrow().cells.len() as u64;
+        if ic.shape.get() == LEXICAL {
+            let cell = self.realm.lexicals.borrow().cells.get(ic.slot.get() as usize).map(|(c, _)| c.clone());
+            if let Some(c) = cell.filter(|c| !c.get().is_uninit()) {
+                c.set(v);
+                return Ok(());
+            }
+        } else if ic.holder.get() == lexicals {
+            match Self::ic_put(&g, ic, v) {
+                Some(back) => v = back,
+                None => return Ok(()),
+            }
+        }
         let lexical = self.realm.lexicals.borrow().find(&ic.atom);
-        if let Some((_, c, is_const)) = lexical {
+        if let Some((i, c, is_const)) = lexical {
             if c.get().is_uninit() {
                 return Err(self.reference_error(&format!("Cannot access '{}' before initialization", ic.atom.as_str())));
             }
@@ -735,13 +752,16 @@ impl Context {
                 return Err(self.type_error("Assignment to constant variable."));
             }
             c.set(v);
+            ic.shape.set(LEXICAL);
+            ic.slot.set(i);
             return Ok(());
         }
-        let g = self.global();
-        if strict && !self.has_property(&g, &ic.atom)? {
+        if strict && !self.has_property(&self.global(), &ic.atom)? {
             return Err(self.reference_error(&format!("{} is not defined", ic.atom.as_str())));
         }
-        self.put_value(&g.into(), &PropKey::Atom(ic.atom.clone()), v, strict)
+        let done = self.put_field(&g, ic, v, strict);
+        ic.holder.set(lexicals);
+        done
     }
     pub(crate) fn init_global_lexical(&mut self, name: &Atom, v: Value) {
         let c = self.realm.lexicals.borrow().find(name);

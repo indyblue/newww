@@ -12,7 +12,7 @@ process._become('browser');
 
 // ---------------------------------------------------------------- app
 
-const info = ui.appInfo(); // { path, name, version, packaged, headless }
+const info = ui.appInfo(); // { path, name, version, packaged, headless, locale }
 let ready = false;
 let quitting = false;
 let exiting = false;
@@ -46,7 +46,7 @@ class App extends EventEmitter {
     return info.path;
   }
   getLocale() {
-    return (process.env.LANG || 'en-US').split('.')[0].replace('_', '-');
+    return info.locale;
   }
   getPath(name) {
     if (customPaths[name]) {

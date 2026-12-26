@@ -893,7 +893,7 @@ mod tests {
     fn number(n: f64, opts: &str) -> String {
         let mut ctx = Context::new();
         let o = if opts.is_empty() { Value::Undefined } else { crate::builtins::json::parse_plain(&mut ctx, &opts.into()).unwrap() };
-        number_to_locale_string(&mut ctx, &n.into(), &Value::Undefined, &o).unwrap().as_str().unwrap().to_string()
+        number_to_locale_string(&mut ctx, &n.into(), &"en-US".into(), &o).unwrap().as_str().unwrap().to_string()
     }
 
     #[test]
