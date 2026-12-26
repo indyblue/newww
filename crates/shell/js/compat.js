@@ -70,7 +70,7 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage }) => {
   extend(BrowserWindow.prototype, {
     ...constant('previewFile closeFilePreview moveAbove setShape addTabbedWindow mergeAllWindows selectNextTab selectPreviousTab setThumbarButtons setThumbnailClip setThumbnailToolTip setAppDetails setSheetOffset setTouchBar refreshPreview hookWindowMessage unhookWindowMessage setAccentColor', undefined),
     ...constant('isTabletMode isDocumentEdited isSimpleFullScreen isWindowMessageHooked isHiddenInMissionControl', false),
-    ...constant('isEnabled isVisibleInAllWindows', true),
+    ...constant('isVisibleInAllWindows', true),
     isNormal() {
       return !this.isMaximized() && !this.isMinimized() && !this.isFullScreen();
     },
@@ -119,6 +119,30 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage }) => {
     },
     close() {
       this.getOwnerBrowserWindow()?.close();
+    },
+    canGoBack() {
+      return this.navigationHistory.canGoBack();
+    },
+    canGoForward() {
+      return this.navigationHistory.canGoForward();
+    },
+    canGoToOffset(n) {
+      return this.navigationHistory.canGoToOffset(n);
+    },
+    goBack() {
+      this.navigationHistory.goBack();
+    },
+    goForward() {
+      this.navigationHistory.goForward();
+    },
+    goToIndex(i) {
+      this.navigationHistory.goToIndex(i);
+    },
+    goToOffset(n) {
+      this.navigationHistory.goToOffset(n);
+    },
+    clearHistory() {
+      this.navigationHistory.clear();
     },
     getType: () => 'window',
     getOSProcessId: () => process.pid,

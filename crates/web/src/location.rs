@@ -18,6 +18,15 @@ struct Entry {
     document: u32,
     scroll: (f32, f32),
 }
+/// Where a page is in its session history.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Position {
+    pub index: usize,
+    pub length: usize,
+    /// Counts loaded documents.
+    pub document: u32,
+    pub url: String,
+}
 /// The session history of a page, across the documents it shows.
 #[derive(Default)]
 pub struct Session {
@@ -42,6 +51,17 @@ impl Session {
     }
     pub fn url(&self, i: usize) -> Option<String> {
         self.entries.borrow().get(i).map(|e| e.url.href())
+    }
+    pub fn position(&self) -> Position {
+        let (index, all) = (self.index.get(), self.entries.borrow());
+        Position { index, length: all.len(), document: self.document.get(), url: all.get(index).map(|e| e.url.href()).unwrap_or_default() }
+    }
+    /// Forgets all entries but the current one.
+    pub fn forget(&self) {
+        let mut all = self.entries.borrow_mut();
+        let i = self.index.replace(0);
+        all.truncate(i + 1);
+        all.drain(..i.min(all.len()));
     }
     /// A document was loaded, for a new entry or for the one at `entry`.
     pub fn loaded(&self, url: &Url, entry: Option<usize>) {

@@ -13,6 +13,7 @@ mod drag;
 mod editing;
 mod element;
 mod events;
+mod find;
 mod forms;
 mod html;
 mod images;
@@ -39,6 +40,8 @@ mod window;
 mod worker;
 
 pub use desktop::{DragKind, FileRequest, Notification};
+pub use find::Found;
+pub use location::Position as HistoryPosition;
 pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 pub use page::{ConsoleLevel, Event, Navigation, Options, Page, SelectOption, Shell};
 

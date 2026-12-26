@@ -88,7 +88,7 @@ class App extends EventEmitter {
     if (quitting) return;
     if (!emitCancelable(app, 'before-quit')) return;
     quitting = true;
-    for (const w of [...windows.values()]) w._internal ? w.destroy() : w.close();
+    for (const w of [...windows.values()]) w.isDestroyed() || w._internal ? w.destroy() : w.close();
     // A window can veto from its `close` event.
     if (windows.size) quitting = false;
     else finishQuit();
@@ -109,9 +109,13 @@ class App extends EventEmitter {
   }
   /** False if the app runs already; that run then gets `second-instance` with our arguments. */
   requestSingleInstanceLock(data) {
-    return ui.lock(this.getPath('userData'), JSON.stringify([process.argv, process.cwd(), data ?? null]));
+    return (this._locked = ui.lock(this.getPath('userData'), JSON.stringify([process.argv, process.cwd(), data ?? null])));
+  }
+  hasSingleInstanceLock() {
+    return this._locked === true;
   }
   releaseSingleInstanceLock() {
+    this._locked = false;
     ui.unlock();
   }
   getSystemLocale() {
@@ -290,6 +294,44 @@ class WebContents extends EventEmitter {
   async removeInsertedCSS(key) {
     await this.#ask('remove-css', +key);
   }
+  #history = { index: 0, urls: [], document: 0 };
+  /** Where the page has been and can go back to. */
+  get navigationHistory() {
+    const go = (n) => this.#op('go', n);
+    const entry = (i) => {
+      const { index, urls } = this.#history;
+      return i in urls ? { url: urls[i], title: i === index ? this.#title : '' } : null;
+    };
+    const canGo = (n) => this.#history.index + n in this.#history.urls;
+    return {
+      canGoBack: () => canGo(-1),
+      canGoForward: () => canGo(1),
+      canGoToOffset: canGo,
+      goBack: () => go(-1),
+      goForward: () => go(1),
+      goToOffset: go,
+      goToIndex: (i) => go(i - this.#history.index),
+      getActiveIndex: () => this.#history.index,
+      length: () => this.#history.urls.length,
+      getEntryAtIndex: entry,
+      getAllEntries: () => this.#history.urls.map((_, i) => entry(i)),
+      clear: () => this.#op('clear-history'),
+    };
+  }
+  #finds = 0;
+  /** Marks the text in the page; searching for the same again goes on to the next place. */
+  findInPage(text, { forward = true, matchCase = false } = {}) {
+    if (!text) throw new Error('Must provide a non-empty search content');
+    const requestId = ++this.#finds;
+    this.#ask('find', String(text), !!forward, !!matchCase).then(([matches, activeMatchOrdinal, [x, y, width, height]]) => {
+      this.emit('found-in-page', {}, { requestId, matches, activeMatchOrdinal, selectionArea: { x, y, width, height }, finalUpdate: true });
+    }, () => {});
+    return requestId;
+  }
+  /** Except with `clearSelection`, the current match is left selected. */
+  stopFindInPage(action) {
+    this.#op('stop-find', action !== 'clearSelection');
+  }
   async printToPDF(options) {
     return Buffer.from(await this.#ask('pdf', printing().layout(options)));
   }
@@ -420,6 +462,21 @@ class WebContents extends EventEmitter {
       case 'print':
         this.print();
         break;
+      case 'history': {
+        const [index, urls, document] = args;
+        const inPage = this.#url && document === this.#history.document && urls[index] !== this.#url;
+        this.#history = { index, urls, document };
+        this.#url = urls[index];
+        if (inPage) this.emit('did-navigate-in-page', {}, this.#url, true);
+        break;
+      }
+      case 'context-menu': {
+        const params = { ...args[0], pageURL: this.#url, frameURL: '', titleText: '', misspelledWord: '', dictionarySuggestions: [], menuSourceType: 'mouse' };
+        // Without a menu of the app's own, there is one for editing.
+        if (this.listenerCount('context-menu')) this.emit('context-menu', { preventDefault() {} }, params);
+        else if (params.selectionText || params.isEditable) this.#op('edit-menu', params.editFlags);
+        break;
+      }
       case 'title':
         this.#title = args[0];
         if (emitCancelable(this.#win, 'page-title-updated', args[0])) this.#win.setTitle(args[0]);
@@ -467,6 +524,8 @@ for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: '
 
 class BrowserWindow extends EventEmitter {
   #parent;
+  #background;
+  #enabled = true;
   #fixed = {};
   #menuShown;
   #state;
@@ -481,6 +540,7 @@ class BrowserWindow extends EventEmitter {
     // Title bars belong to the window manager here: all or nothing.
     const frame = options.frame !== false && !String(options.titleBarStyle ?? 'default').startsWith('hidden');
     this.#parent = options.parent ?? null;
+    this.#background = String(options.backgroundColor ?? '#ffffff');
     this.#fixed = { resizable: options.resizable !== false, alwaysOnTop: !!options.alwaysOnTop, modal: !!options.modal, min: [options.minWidth ?? 0, options.minHeight ?? 0], max: [options.maxWidth ?? 0, options.maxHeight ?? 0] };
     this.#menuShown = { on: frame && !options.autoHideMenuBar, auto: frame && !!options.autoHideMenuBar };
     this.id = nextId++;
@@ -512,6 +572,7 @@ class BrowserWindow extends EventEmitter {
     });
     // Dialogs are windows too, but apps do not count them as theirs.
     this._internal = !!options._internal;
+    this.#parent?._block();
     if (applicationMenu && !options.parent && !this._internal) this.setMenu(applicationMenu);
     app.emit(this._internal ? 'dialog-created' : 'browser-window-created', {}, this);
   }
@@ -551,14 +612,18 @@ class BrowserWindow extends EventEmitter {
   /** Asks the window to close; `close` handlers can prevent it. */
   close() {
     if (this.#destroyed) return;
-    if (emitCancelable(this, 'close')) this.destroy();
+    const over = !quitting && this._modalChild();
+    if (over) over.focus();
+    else if (emitCancelable(this, 'close')) this.destroy();
   }
   destroy() {
     if (this.#destroyed) return;
+    for (const w of windows.values()) if (w.getParentWindow() === this) w.destroy();
     ui.op(this.id, 'destroy');
     this.#destroyed = true;
     windows.delete(this.id);
     if (focused === this) focused = null;
+    this.#parent?._block();
     this.webContents.emit('destroyed');
     this.emit('closed');
     if (this._internal || quitting || BrowserWindow.getAllWindows().length) return;
@@ -602,6 +667,26 @@ class BrowserWindow extends EventEmitter {
   }
   getParentWindow() {
     return this.#parent;
+  }
+  setParentWindow(parent) {
+    const old = this.#parent;
+    this.#parent = parent;
+    old?._block();
+    parent?._block();
+  }
+  _modalChild() {
+    return [...windows.values()].find((w) => w.getParentWindow() === this && w.isModal() && w.isVisible());
+  }
+  /** Takes input unless disabled or below a modal window. */
+  _block() {
+    if (!this.#destroyed) this.#op('enabled', this.#enabled && !this._modalChild());
+  }
+  setEnabled(on) {
+    this.#enabled = !!on;
+    this._block();
+  }
+  isEnabled() {
+    return this.#enabled;
   }
   getChildWindows() {
     return BrowserWindow.getAllWindows().filter((w) => w.getParentWindow() === this);
@@ -708,7 +793,11 @@ class BrowserWindow extends EventEmitter {
     this.#fixed.alwaysOnTop = !!on;
     this.#op('on-top', !!on);
   }
+  getBackgroundColor() {
+    return this.#background;
+  }
   setBackgroundColor(color) {
+    this.#background = String(color);
     this.#op('background', String(color));
   }
   setMenu(menu) {
@@ -769,6 +858,7 @@ class BrowserWindow extends EventEmitter {
         }
         flip('focused', 'focus', 'blur');
         flip('visible', 'show', 'hide');
+        if (old.visible !== now.visible) this.#parent?._block();
         flip('minimized', 'minimize', 'restore');
         flip('maximized', 'maximize', 'unmaximize');
         flip('fullscreen', 'enter-full-screen', 'leave-full-screen');
@@ -776,6 +866,9 @@ class BrowserWindow extends EventEmitter {
       }
       case 'close':
         this.close();
+        break;
+      case 'blocked':
+        this._modalChild()?.focus();
         break;
       case 'painted':
         if (!this.#wasReady) {
@@ -1089,6 +1182,10 @@ const screen = Object.assign(new EventEmitter(), {
 });
 
 const nativeTheme = Object.assign(new EventEmitter(), {
+  shouldUseHighContrastColors: false,
+  shouldUseInvertedColorScheme: false,
+  inForcedColorsMode: false,
+  prefersReducedTransparency: false,
   shouldUseDarkColors: false,
   _source: 'system',
   _system: false,
