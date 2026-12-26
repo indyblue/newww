@@ -1126,7 +1126,9 @@ impl Document {
         if let Some(form) = self.attr(id, "form") {
             return self.element_by_id_near(id, form).filter(|&f| self.element(f).unwrap().is("form"));
         }
-        self.ancestors_or_self(id).skip(1).find(|&n| self.element(n).is_some_and(|e| e.is("form")))
+        let around = self.ancestors_or_self(id).skip(1).find(|&n| self.element(n).is_some_and(|e| e.is("form")));
+        let parsed = || self.parsed_forms.get(&id).copied().filter(|&f| self.get(f).is_some() && self.root_of(f) == self.root_of(id));
+        around.or_else(parsed)
     }
 
     /// Current value of an input, textarea, select or option.

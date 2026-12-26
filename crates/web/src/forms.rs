@@ -330,6 +330,8 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
 }
 fn regexp(ctx: &mut Context, pattern: &str) -> R {
     let c = ctx.intr(nw_js::I::RegExp);
+    // It has to be valid without the group, too.
+    ctx.construct(&c, &[js_str(pattern), js_str("v")], None)?;
     ctx.construct(&c, &[js_str(&format!("^(?:{pattern})$")), js_str("v")], None)
 }
 
@@ -535,7 +537,8 @@ fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<Nod
         url = format!("{base}?{}", urlencode(&entries(s, form, submitter)));
         None
     };
-    s.navigate(&crate::Navigation { url, target: setting("target"), post });
+    let target = s.target_of([submitter.and_then(|b| s.attr(b, "formtarget")), s.attr(form, "target")]);
+    s.submit_later(ctx, crate::Navigation { url, target, post });
 }
 
 // ---------------------------------------------------------------------------------------------

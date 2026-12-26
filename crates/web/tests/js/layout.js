@@ -206,3 +206,8 @@ test('Computed grid tracks are sizes', () => {
   g.style.display = 'block';
   eq(getComputedStyle(g).gridTemplateColumns, 'repeat(2, 1fr) 50px');
 });
+test('Inert elements are not hit', () => {
+  const root = mount('<div style="position: relative"><div id=under style="height: 50px"></div><p inert style="position: absolute; inset: 0; margin: 0"><b>some</b></p></div>');
+  const r = root.querySelector('b').getBoundingClientRect();
+  eq(document.elementFromPoint(r.x + 5, r.y + 5).id, 'under');
+});

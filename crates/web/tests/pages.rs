@@ -1121,8 +1121,8 @@ fn forms_are_sent() {
     }
     // The page itself is up to the embedder.
     page.take_events();
-    page.eval("f.target = ''; f.enctype = ''; f.submit()").ok().unwrap();
-    let events = page.take_events();
+    page.eval("f.target = ''; f.enctype = ''; f.submit(); f.submit()").ok().unwrap();
+    let events = settle(&mut page);
     let sent = events.iter().find_map(|e| if let Event::Navigate(n) = e { Some(n.clone()) } else { None }).unwrap_or_else(|| panic!("{events:?}"));
     let post = sent.post.unwrap();
     assert_eq!((post.content_type.as_str(), std::str::from_utf8(&post.body).unwrap()), ("application/x-www-form-urlencoded", "a=%C3%A9+%221%22"));

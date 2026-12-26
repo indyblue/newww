@@ -180,6 +180,11 @@ test('variables of handlers in attributes', () => {
   root.querySelector('input').click();
   eq(window.ran, ['1', true, 'f', '', 'number', 'click']);
 });
+test('forms between the rows of a table', () => {
+  const root = mount('<table><form id=t><tr><td><input name=a></td></tr></form></table>');
+  const input = root.querySelector('input');
+  eq([input.form.id, input.form.elements.length, input.form.children.length], ['t', 1, 0]);
+});
 test('scripts that are filled later', async () => {
   const s = document.createElement('script');
   document.body.append(s);

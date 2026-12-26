@@ -297,6 +297,12 @@ impl TreeSink for Sink {
         self.templates.borrow_mut().push(*template);
         true
     }
+    fn associate_with_form(&self, control: &NodeId, form: &NodeId, (parent, _): (&NodeId, Option<&NodeId>)) {
+        let mut doc = self.doc.borrow_mut();
+        if !doc.ancestors_or_self(*parent).any(|n| n == *form) {
+            doc.parsed_forms.insert(*control, *form);
+        }
+    }
     fn same_node(&self, x: &NodeId, y: &NodeId) -> bool {
         x == y
     }

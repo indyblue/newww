@@ -311,6 +311,8 @@ pub struct Document {
     pub(crate) shadows: rustc_hash::FxHashSet<NodeId>,
     /// Connected elements whose direction follows their text (`dir=auto`), and whether that is right to left.
     pub(crate) auto_dirs: rustc_hash::FxHashMap<NodeId, bool>,
+    /// Forms of controls that the parser had to put elsewhere, as those between the rows of a table.
+    pub(crate) parsed_forms: rustc_hash::FxHashMap<NodeId, NodeId>,
 }
 
 impl Default for Document {
@@ -344,6 +346,7 @@ impl Document {
             focused: None,
             shadows: Default::default(),
             auto_dirs: Default::default(),
+            parsed_forms: Default::default(),
         }
     }
 

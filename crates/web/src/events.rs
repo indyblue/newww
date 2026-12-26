@@ -318,7 +318,7 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
     match (name.as_str(), ty) {
         ("a" | "area", _) => {
             let href = s.attr(id, "href").unwrap_or_default();
-            let target = s.attr(id, "target").unwrap_or_default();
+            let target = s.target_of([s.attr(id, "target"), None]);
             if let Some(filename) = s.attr(id, "download") {
                 let url = s.resolve_url(&href);
                 let content = nw_node::blob_urls::get(&url);
