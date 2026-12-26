@@ -115,6 +115,16 @@ pub struct Shared {
     pub hooks: Rc<Embedder>,
     pub resources: Rc<crate::layout::Resources>,
     pub location: crate::location::Location,
+    /// What scripts read as `origin`, and whose pages may use this one's objects.
+    pub origin: String,
+    pub site: String,
+    /// The global object, and what pages of other sites get instead.
+    pub window: RefCell<Option<Object>>,
+    pub remote: RefCell<Option<Object>>,
+    pub frames: RefCell<Vec<Rc<crate::frame::Frame>>>,
+    /// Frames that left the document, and those whose objects scripts may still use.
+    pub closing: RefCell<Vec<Rc<crate::frame::Frame>>>,
+    pub retired: RefCell<Vec<Rc<crate::frame::Frame>>>,
     pub loading: crate::loader::State,
     pub view: crate::view::State,
     pub input: crate::input::State,
@@ -141,6 +151,8 @@ pub struct Setup {
     pub hooks: Rc<Embedder>,
     pub resources: Rc<crate::layout::Resources>,
     pub url: crate::url::Url,
+    pub origin: String,
+    pub site: String,
     pub view: crate::view::State,
     pub local_storage: Arc<crate::storage::Store>,
     pub session_storage: Arc<crate::storage::Store>,
@@ -162,6 +174,13 @@ impl Shared {
             hooks: setup.hooks,
             resources: setup.resources,
             location: crate::location::Location::new(setup.url),
+            origin: setup.origin,
+            site: setup.site,
+            window: RefCell::default(),
+            remote: RefCell::default(),
+            frames: RefCell::default(),
+            closing: RefCell::default(),
+            retired: RefCell::default(),
             loading: Default::default(),
             view: setup.view,
             input: Default::default(),
@@ -272,6 +291,7 @@ impl Shared {
             }
         }
         drop(w);
+        drop((self.window.take(), self.remote.take()));
         self.html_tags.take();
         self.svg_tags.take();
         self.classes.take();
@@ -352,10 +372,20 @@ pub fn this_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHos
         _ => Err(ctx.type_error("Illegal invocation")),
     }
 }
+/// The node behind an argument, for the window of `ctx`.
+pub fn own_node(ctx: &mut Context, h: &NodeHost) -> NodeId {
+    let s = shared(ctx);
+    if Rc::ptr_eq(&h.s, &s) { h.id } else { crate::frame::import_foreign(ctx, &s, h) }
+}
+/// An element argument that has to belong to the window of `ctx`.
+pub fn own_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
+    let h = this_element(ctx, v)?;
+    if Rc::ptr_eq(&h.s, &shared(ctx)) { Ok(h) } else { Err(ctx.type_error("The element belongs to another window; use the class of that window")) }
+}
 /// A required `Node` argument.
 pub fn node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<NodeId> {
     match args.get(i).and_then(node_of) {
-        Some(h) => Ok(h.id),
+        Some(h) => Ok(own_node(ctx, h)),
         None => Err(ctx.type_error(&format!("parameter {} is not of type 'Node'", i + 1))),
     }
 }

@@ -50,10 +50,23 @@ test('cancel, reverse, keyframes', async () => {
 test('CSS transitions are listed', async () => {
   const d = box();
   css(d);
-  d.style.transition = 'opacity 40ms';
+  d.style.transition = 'opacity 200ms';
   d.style.opacity = 1;
   const [t] = d.getAnimations();
   eq([t.transitionProperty, t instanceof CSSTransition, t.playState], ['opacity', true, 'running']);
   await t.finished;
   eq(d.getAnimations().length, 0);
+});
+test('A transition on a page that was idle starts at its beginning', async () => {
+  const d = box();
+  css(d);
+  await new Promise(r => setTimeout(r, 150));
+  d.style.transition = 'opacity 100ms linear';
+  d.style.opacity = 0;
+  d.getBoundingClientRect();
+  ok(css(d, 'opacity') > 0.35, css(d, 'opacity'));
+  const [t] = d.getAnimations();
+  eq(t?.playState, 'running');
+  await t.finished;
+  eq(css(d, 'opacity'), '0');
 });

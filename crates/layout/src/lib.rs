@@ -64,6 +64,10 @@ pub trait Resources {
     fn element_image(&self, doc: &Document, node: NodeId) -> Option<Picture> {
         doc.attr(node, "src").filter(|u| !u.trim().is_empty()).and_then(|u| self.image(u))
     }
+    /// What an `<iframe>` shows, from the corner of its content box.
+    fn frame(&self, _node: NodeId) -> Option<Rc<nw_gfx::DisplayList>> {
+        None
+    }
     /// Current pixels of a `<canvas>` or `<video>`.
     fn node_image(&self, _node: NodeId) -> Option<Arc<Image>> {
         None

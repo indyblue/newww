@@ -72,6 +72,22 @@ fn selected(s: &Shared, host: NodeId) -> Option<(Point, Point)> {
     s.selected_range().filter(|(a, b)| doc.contains(host, a.0) && doc.contains(host, b.0))
 }
 
+/// Puts the caret at the start of an element that is edited, unless the selection is there already.
+pub fn focused(ctx: &mut Context, s: &Rc<Shared>, host: NodeId) {
+    if selected(s, host).is_none() {
+        let p = {
+            let doc = s.doc();
+            let mut n = host;
+            let first = |n| doc.children(n).next();
+            while let Some(c) = first(n).filter(|&c| doc.text(c).is_some() || first(c).is_some()) {
+                n = c;
+            }
+            (n, 0)
+        };
+        s.select(ctx, p, p);
+    }
+}
+
 /// Announces and makes a change. `f` gets the selected part and returns where the caret goes.
 fn change(
     ctx: &mut Context,

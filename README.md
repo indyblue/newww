@@ -65,6 +65,7 @@ Main process and windows run on separate threads and talk through structured clo
 - Linux is the only system tried so far.
 - No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows or `BrowserView`.
+- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` and the session's request rules do not apply to them. Find in page and the debugger do not look inside.
 - `Intl` formats like `en-US`.
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
 - Node modules without an implementation: `http2`, `cluster`, `inspector`. No brotli compression. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.

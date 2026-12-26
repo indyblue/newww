@@ -57,10 +57,15 @@ pub fn define(ctx: &mut Context) {
     class("PopStateEvent", "Event", &[("state", Null), ("hasUAVisualTransition", Bool(false))]);
     class("HashChangeEvent", "Event", &[("oldURL", Str("")), ("newURL", Str(""))]);
     class("PageTransitionEvent", "Event", &[("persisted", Bool(false))]);
-    class("BeforeUnloadEvent", "Event", &[]);
+    let leaving = class("BeforeUnloadEvent", "Event", &[]);
     class("ToggleEvent", "Event", &[("oldState", Str("")), ("newState", Str(""))]);
     class("MediaQueryListEvent", "Event", &[("media", Str("")), ("matches", Bool(false))]);
 
+    accessors(ctx, &leaving, &[(
+        "returnValue",
+        |_, _, _| Ok(js_str("")),
+        |ctx, this, args| if string(ctx, &args[0])?.is_empty() { Ok(U) } else { ctx.invoke(this, "preventDefault", &[]) },
+    )]);
     let alias = |ctx: &Context, proto: &Object, name: &str, get: nw_js::function::NativeFn| getters(ctx, proto, &[(name, get)]);
     alias(ctx, &mouse, "x", |ctx, this, _| ctx.get_v(this, "clientX"));
     alias(ctx, &mouse, "y", |ctx, this, _| ctx.get_v(this, "clientY"));
@@ -312,7 +317,7 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
             let modified = event.host::<Event>().is_some_and(|e| e.field("ctrlKey").is_some_and(|v| v.truthy()));
             if modified || !matches!(target.as_str(), "" | "_self" | "_top" | "_parent") {
                 let target = if target.is_empty() || modified { "_blank".to_owned() } else { target };
-                s.hooks.navigate(&crate::Navigation { url: s.resolve_url(&href), target, post_body: None });
+                s.navigate(&crate::Navigation { url: s.resolve_url(&href), target, post_body: None });
             } else if let Err(e) = s.go_to(ctx, &href, false) {
                 nw_node::event_loop::report_uncaught(ctx, &e);
             }

@@ -1,0 +1,11 @@
+<!DOCTYPE html>
+<title>Inner</title>
+<style>body { margin: 0; background: rgb(0, 0, 255) } #b { position: absolute; left: 10px; top: 20px; width: 50px; height: 20px }</style>
+<button id=b>b</button>
+<input id=i style="position: absolute; left: 10px; top: 60px">
+<div style="height: 1000px"></div>
+<script>
+var clicks = 0, name_ = 'inner';
+document.getElementById('b').onclick = e => { clicks++; parent.postMessage({ x: e.clientX, y: e.clientY }, '*'); };
+addEventListener('message', e => e.source.postMessage({ echo: e.data, origin: e.origin, same: e.source === parent }, '*'));
+</script>

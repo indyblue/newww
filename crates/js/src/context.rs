@@ -185,7 +185,10 @@ pub struct Realm {
     pub(crate) regexp_statics: RefCell<crate::builtins::RegExpStatics>,
     /// Embedder data for this realm.
     pub host: RefCell<Option<Rc<dyn Any>>>,
+    /// See [`Context::set_data`].
+    data: Data,
 }
+type Data = Rc<RefCell<HashMap<TypeId, Rc<dyn Any>>>>;
 
 impl Realm {
     /// Panics if the intrinsic has not been created; only possible during startup.
@@ -200,6 +203,10 @@ impl Realm {
     }
     pub fn set_intr(&self, i: I, o: &Object) {
         self.intrinsics.borrow_mut()[i as usize] = Some(o.clone());
+    }
+    /// What [`Context::set_data`] stored.
+    pub fn data<T: Any>(&self) -> Option<Rc<T>> {
+        self.data.borrow().get(&TypeId::of::<T>())?.clone().downcast().ok()
     }
     pub fn global(&self) -> Object {
         self.global.borrow().clone().unwrap_or_else(|| panic!("realm without global"))
@@ -237,6 +244,8 @@ type RejectionHook = Rc<dyn Fn(&mut Context, &Object, &Value, RejectionEvent)>;
 /// the same thread, but normally there is one per thread.
 pub struct Context {
     pub realm: Rc<Realm>,
+    /// The first realm, current while nothing runs.
+    home: Rc<Realm>,
     names: Rc<[Atom]>,
     pub(crate) symbols: Rc<[Atom]>,
     pub(crate) jobs: VecDeque<Job>,
@@ -248,7 +257,7 @@ pub struct Context {
     pub(crate) passed: Value,
     /// Lowest stack address JS may reach.
     stack_limit: usize,
-    pub(crate) symbol_registry: HashMap<JsStr, Atom>,
+    pub(crate) symbol_registry: Rc<RefCell<HashMap<JsStr, Atom>>>,
     /// Objects a `WeakRef` returned during this job.
     pub(crate) kept_alive: Vec<Value>,
     pub loader: Option<Rc<dyn ModuleLoader>>,
@@ -267,7 +276,6 @@ pub struct Context {
     pub(crate) terminated: bool,
     pub(crate) stack_pool: Vec<Box<[Value]>>,
     pub(crate) async_ids: Cell<u64>,
-    data: HashMap<TypeId, Rc<dyn Any>>,
     /// Every realm made here, to take apart at the end.
     realms: Vec<std::rc::Weak<Realm>>,
 }
@@ -287,12 +295,30 @@ impl Context {
     /// Context with a full realm. Assumes the current thread has at least 6 MB of stack left;
     /// see [`Context::set_stack_size`].
     pub fn new() -> Context {
-        let symbols: Rc<[Atom]> = SYMBOL_NAMES
-            .iter()
-            .map(|n| Atom::new_symbol(Some(&JsStr::from(format!("Symbol.{n}")))))
-            .collect();
-        let mut ctx = Context {
-            realm: Context::empty_realm(),
+        let symbols = SYMBOL_NAMES.iter().map(|n| Atom::new_symbol(Some(&JsStr::from(format!("Symbol.{n}"))))).collect();
+        let mut ctx = Context::bare(symbols, Rc::default());
+        ctx.set_stack_size(6 << 20);
+        ctx.init_realm();
+        ctx
+    }
+
+    /// Another context for this thread whose objects may meet those of this one, as in the
+    /// frames of a page. It shares symbols, stack and interruption, but has its own jobs and data.
+    /// A function called from the other context runs with the realm and data it was made with.
+    pub fn sibling(&self) -> Context {
+        let mut ctx = Context::bare(self.symbols.clone(), self.symbol_registry.clone());
+        ctx.stack_limit = self.stack_limit;
+        ctx.interrupt = self.interrupt.clone();
+        ctx.can_block = self.can_block;
+        ctx.init_realm();
+        ctx
+    }
+
+    fn bare(symbols: Rc<[Atom]>, symbol_registry: Rc<RefCell<HashMap<JsStr, Atom>>>) -> Context {
+        let realm = Context::empty_realm(Rc::default());
+        Context {
+            home: realm.clone(),
+            realm,
             names: common_names().into(),
             symbols,
             jobs: VecDeque::new(),
@@ -301,7 +327,7 @@ impl Context {
             pc: 0,
             passed: Value::Undefined,
             stack_limit: 0,
-            symbol_registry: HashMap::new(),
+            symbol_registry,
             kept_alive: Vec::new(),
             loader: None,
             on_rejection: None,
@@ -313,15 +339,11 @@ impl Context {
             terminated: false,
             stack_pool: Vec::new(),
             async_ids: Cell::new(1),
-            data: HashMap::new(),
             realms: Vec::new(),
-        };
-        ctx.set_stack_size(6 << 20);
-        ctx.init_realm();
-        ctx
+        }
     }
 
-    fn empty_realm() -> Rc<Realm> {
+    fn empty_realm(data: Data) -> Rc<Realm> {
         // Functions carry `length`, `name` and lazily `prototype`, so preset their layouts.
         let mut plain = Shape::root();
         Shape::add(&mut plain, &Atom::from("length"), CONFIG);
@@ -337,6 +359,7 @@ impl Context {
             fn_shapes: [plain, ctor],
             regexp_statics: RefCell::default(),
             host: RefCell::new(None),
+            data,
         })
     }
 
@@ -349,9 +372,10 @@ impl Context {
         crate::builtins::init(self);
     }
 
-    /// Creates another realm sharing this context's jobs and symbols.
+    /// Creates another realm sharing this context's jobs, symbols and data.
     pub fn new_realm(&mut self) -> Rc<Realm> {
-        let old = std::mem::replace(&mut self.realm, Context::empty_realm());
+        let new = Context::empty_realm(self.realm.data.clone());
+        let old = std::mem::replace(&mut self.realm, new);
         self.init_realm();
         std::mem::replace(&mut self.realm, old)
     }
@@ -362,6 +386,15 @@ impl Context {
         let r = f(self);
         self.realm = old;
         r
+    }
+
+    /// The realm this context was made with; [`Context::realm`] is another one during calls into it.
+    pub fn home(&self) -> &Rc<Realm> {
+        &self.home
+    }
+    /// Whether JS is running.
+    pub fn is_running(&self) -> bool {
+        !self.activations.is_empty()
     }
 
     /// Active calls, innermost first, each with the index of its current instruction.
@@ -402,11 +435,13 @@ impl Context {
 
     // ------------------------------------------------------------ embedder data
 
+    /// Stores a value by its type, for the current realm and those made from it.
     pub fn set_data<T: Any>(&mut self, v: Rc<T>) {
-        self.data.insert(TypeId::of::<T>(), v);
+        let old = self.realm.data.borrow_mut().insert(TypeId::of::<T>(), v);
+        drop(old);
     }
     pub fn data<T: Any>(&self) -> Option<Rc<T>> {
-        self.data.get(&TypeId::of::<T>())?.clone().downcast().ok()
+        self.realm.data::<T>()
     }
 
     // ------------------------------------------------------------ names
@@ -564,7 +599,11 @@ impl Context {
     // ------------------------------------------------------------ jobs
 
     pub fn enqueue_job(&mut self, job: impl FnOnce(&mut Context) -> JsResult<()> + 'static) {
-        self.jobs.push_back(Box::new(job));
+        if Rc::ptr_eq(&self.realm, &self.home) {
+            return self.jobs.push_back(Box::new(job));
+        }
+        let realm = self.realm.clone();
+        self.jobs.push_back(Box::new(move |ctx| ctx.with_realm(&realm, job)));
     }
     pub fn has_jobs(&self) -> bool {
         !self.jobs.is_empty()
@@ -726,7 +765,8 @@ impl Drop for Context {
         self.async_context = Value::Undefined;
         self.loader = None;
         self.debugging = None;
-        self.data.clear();
+        let data = self.home.data.take();
+        drop(data);
         for r in self.realms.iter().filter_map(|r| r.upgrade()) {
             drop(r.waiting.take());
             for m in r.modules.take().values() {

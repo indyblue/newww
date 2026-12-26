@@ -130,3 +130,15 @@ test('rich clipboard', async () => {
   e.onpaste = e.oncopy = null;
   await rejects(navigator.clipboard.write([new ClipboardItem({ 'image/gif': '' })]), 'NotAllowedError');
 });
+test('focus places the caret', async () => {
+  edit('<p>one</p>');
+  eq([getSelection().anchorNode === e.firstChild.firstChild, getSelection().anchorOffset], [true, 0]);
+  caret(e.firstChild.firstChild, 2);
+  e.blur();
+  e.focus();
+  eq(getSelection().anchorOffset, 2, 'or leaves it');
+  edit('');
+  await input.key('Control+b');
+  await input.type('x');
+  eq(e.innerHTML, '<b>x</b>');
+});

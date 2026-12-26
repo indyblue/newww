@@ -152,7 +152,7 @@ impl Shared {
             for &root in nodes.iter().filter(|&&n| doc.is_connected(n)) {
                 for id in std::iter::once(root).chain(doc.composed_descendants(root)) {
                     if let Some(e) = doc.element(id) {
-                        if e.is("script") || e.is("img") || e.is("link") {
+                        if e.is("script") || e.is("img") || e.is("link") || e.is("iframe") {
                             scripts.push(id);
                         } else if custom && e.local_name().contains('-') {
                             customs.push(id);
@@ -179,6 +179,7 @@ impl Shared {
     /// Runs after nodes were removed.
     pub fn removed(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
         self.forget_popovers();
+        self.frames_removed();
         if self.custom.is_empty() {
             return;
         }
@@ -210,11 +211,12 @@ impl Shared {
         if name.ns.is_empty() {
             if name.local.starts_with("on") {
                 self.handler_attribute(ctx, id, &name.local, new);
-            } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type") {
+            } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type" | "srcdoc") {
                 let tag = self.doc().element(id).map(|e| e.local_name().to_string()).unwrap_or_default();
                 match &*tag {
                     "img" => self.image_changed(ctx, id),
                     "source" => self.picture_changed(ctx, id),
+                    "iframe" if matches!(&*name.local, "src" | "srcdoc") => self.frame_changed(id),
                     _ if &*name.local == "src" && new.is_some() => self.resource_inserted(ctx, id),
                     _ => {}
                 }

@@ -1,5 +1,5 @@
 // Main process: the window, the menu, and the list on disk.
-const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, clipboard, Notification, Tray, globalShortcut } = require('newww');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, clipboard, shell, Notification, Tray, globalShortcut } = require('newww');
 const fs = require('fs');
 const path = require('path');
 const { share } = require('./share');
@@ -92,6 +92,50 @@ function showStats() {
   stats.on('closed', () => (stats = null));
 }
 
+/** Rich text that belongs to no todo. */
+let notes;
+const notesFile = () => path.join(app.getPath('userData'), 'notes.html');
+function showNotes() {
+  if (notes) return notes.focus();
+  notes = new BrowserWindow({
+    parent: win,
+    width: 620,
+    height: 560,
+    minWidth: 360,
+    minHeight: 240,
+    title: 'Notes',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#20232a' : '#ffffff',
+    webPreferences: { preload: path.join(__dirname, 'preload.js') },
+  });
+  notes.setMenu(null);
+  notes.loadFile('notes.html');
+  notes.on('closed', () => (notes = null));
+  notes.webContents.on('context-menu', (_event, { linkURL, selectionText, editFlags }) => {
+    const link = [
+      { label: 'Open Link', click: () => shell.openExternal(linkURL) },
+      { label: 'Copy Address', click: () => clipboard.writeText(linkURL) },
+      { type: 'separator' },
+    ];
+    Menu.buildFromTemplate([
+      ...(linkURL ? link : []),
+      { role: 'cut', enabled: editFlags.canCut },
+      { role: 'copy', enabled: editFlags.canCopy },
+      { role: 'paste', enabled: editFlags.canPaste },
+      { type: 'separator' },
+      { label: 'Add as Todo', enabled: !!selectionText, click: () => change({ add: selectionText.trim() }) },
+    ]).popup({ window: notes });
+  });
+}
+ipcMain.handle('load-notes', () => (fs.existsSync(notesFile()) ? fs.readFileSync(notesFile(), 'utf8') : ''));
+ipcMain.on('save-notes', (_event, html) => fs.writeFileSync(notesFile(), html));
+ipcMain.handle('find', ({ sender }, text, options) => {
+  return new Promise((resolve) => {
+    sender.once('found-in-page', (_event, result) => resolve(result));
+    sender.findInPage(text, options);
+  });
+});
+ipcMain.on('stop-find', ({ sender }) => sender.stopFindInPage('keepSelection'));
+
 /** What is open, in a small window without a frame that stays on top. */
 let mini;
 function toggleMini() {
@@ -169,6 +213,8 @@ Menu.setApplicationMenu(
         { label: 'Active', accelerator: 'CmdOrCtrl+2', click: send('active') },
         { label: 'Done', accelerator: 'CmdOrCtrl+3', click: send('done') },
         { type: 'separator' },
+        { label: 'Search', accelerator: 'CmdOrCtrl+F', click: send('search') },
+        { label: 'Notes', accelerator: 'CmdOrCtrl+E', click: showNotes },
         { label: 'Statistics', accelerator: 'CmdOrCtrl+I', click: showStats },
         { label: 'Mini Window', accelerator: 'CmdOrCtrl+M', click: toggleMini },
         { label: 'Switch Theme', accelerator: 'CmdOrCtrl+T', click: send('theme') },

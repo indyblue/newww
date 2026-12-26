@@ -4,6 +4,8 @@ use crate::location::Session;
 use crate::bind::*;
 use crate::desktop::{DragKind, FileRequest, Notification};
 use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
+use crate::frame::{Frame, Outer, Routing};
+use crate::landing::{ABORTED, Reply};
 use crate::shared::*;
 use crate::storage::Store;
 use crate::url::Url;
@@ -18,8 +20,9 @@ use nw_node::events::{EventInit, fire};
 use rustc_hash::FxHashMap;
 pub use nw_node::web_api::ConsoleLevel;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +34,10 @@ pub trait Shell {
             Some(path) => std::fs::read(path).map_err(|e| e.to_string()),
             None => Err("unsupported URL scheme".into()),
         }
+    }
+    /// Whether to leave a page whose `beforeunload` handler asked to stay.
+    fn leave_anyway(&self) -> bool {
+        false
     }
     fn alert(&self, _text: &str) {}
     fn confirm(&self, _text: &str) -> bool {
@@ -129,8 +136,18 @@ pub struct Embedder {
     frame: Cell<bool>,
     pub user_agent: String,
     pub session: Session,
-    /// `sessionStorage` by origin.
-    session_storage: RefCell<FxHashMap<String, Arc<Store>>>,
+    /// `sessionStorage` by origin, shared with frames.
+    session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
+    storage: Option<PathBuf>,
+    /// The page around, if this one is in a frame.
+    pub outer: Option<Outer>,
+    /// The document of the page.
+    pub shown: RefCell<Weak<Shared>>,
+    /// Scripts of the page around got at the window.
+    pub reached: Cell<bool>,
+    /// For the page around: a script moved the focus in here, or Tab left at the end or start.
+    pub wants_focus: Cell<bool>,
+    pub tab_out: Cell<Option<bool>>,
     /// A document that arrived from the network.
     landed: RefCell<Option<Landing>>,
 }
@@ -139,17 +156,23 @@ struct Landing {
     ticket: u32,
     url: String,
     entry: Option<usize>,
-    result: Result<(Vec<u8>, String), String>,
+    result: Result<Reply, String>,
 }
 impl Embedder {
-    fn new(options: &Options) -> Embedder {
+    fn new(options: &Options, outer: Option<(Outer, &Embedder)>) -> Embedder {
         Embedder {
             shell: options.shell.clone(),
             events: RefCell::default(),
             frame: Cell::new(true),
             user_agent: options.user_agent.clone(),
             session: Session::default(),
-            session_storage: RefCell::default(),
+            session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
+            storage: options.storage.clone(),
+            outer: outer.map(|o| o.0),
+            shown: RefCell::default(),
+            reached: Cell::default(),
+            wants_focus: Cell::default(),
+            tab_out: Cell::default(),
             landed: RefCell::default(),
         }
     }
@@ -166,6 +189,9 @@ impl Embedder {
         });
     }
 }
+
+/// Contexts to keep; see [`Page::close`].
+const MAX_RETIRED: usize = 8;
 
 type Preload = Rc<dyn Fn(&mut Context)>;
 pub struct Options {
@@ -211,11 +237,17 @@ pub struct Page {
     /// When the caret last moved; it blinks from then on.
     caret_moved: Instant,
     painted: Option<Painted>,
+    status: u16,
     ticket: u32,
+    routing: Routing,
+    /// Contexts of former documents that scripts of the page around may still use.
+    retired: VecDeque<Context>,
+    /// `unload` has run.
+    closed: bool,
 }
 /// The last paint, to find out what changed since.
 struct Painted {
-    list: DisplayList,
+    list: Rc<DisplayList>,
     /// DOM version, layout count, options and place of a dragged element it was made from.
     from: (u64, u64, Paint, Option<(f64, f64)>),
 }
@@ -230,31 +262,36 @@ struct Paint {
 const BLINK: Duration = Duration::from_millis(500);
 
 /// Creates a context whose global object is a window with an empty document.
-fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaContext) -> (Context, Rc<Shared>) {
-    let mut ctx = Context::new();
+fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaContext) -> (Context, Rc<Shared>) {
     nw_node::web_api::install(&mut ctx);
     let console = hooks.clone();
     nw_node::web_api::set_console_hook(&mut ctx, move |_, level, text| console.emit(Event::Console(level, text.to_owned())));
     let resources = Rc::new(Resources::new(hooks.clone(), options.fonts.clone(), event_loop::EventLoop::of(&mut ctx)));
     let layout: Box<dyn Layout> =
         if options.headless { Box::new(NoLayout) } else { Box::new(PageLayout::new(options.fonts.clone(), resources.clone())) };
-    let origin = url.origin();
-    // Remote pages do not see what the app stores.
-    let storage = options.storage.as_ref().map(|p| match origin.split_once("://") {
+    let (origin, site) = crate::frame::identity(&url, hooks.outer.as_ref());
+    // Remote pages do not see what the app stores, and pages without an origin store nothing.
+    let storage = options.storage.as_ref().filter(|_| !site.starts_with("opaque:")).map(|p| match origin.split_once("://") {
         Some((scheme, host)) => p.with_file_name(format!("localStorage-{scheme}-{}.json", host.replace(':', "-"))),
         None => p.clone(),
     });
-    let session_storage = hooks.session_storage.borrow_mut().entry(origin).or_default().clone();
+    let session_storage = hooks.session_storage.borrow_mut().entry(if site.starts_with("opaque:") { site.clone() } else { origin.clone() }).or_default().clone();
     let setup = Setup {
         hooks: hooks.clone(),
         resources,
         url,
-        view: crate::view::State::new(layout, media),
+        origin,
+        site,
+        view: crate::view::State::new(nw_node::events::time_origin(&mut ctx), layout, media),
         local_storage: Store::open(&mut ctx, storage),
         session_storage,
     };
     let s = Shared::new(Document::new(), setup);
     let _ = s.resources.page.set(Rc::downgrade(&s));
+    hooks.shown.replace(Rc::downgrade(&s));
+    if let Some(outer) = hooks.outer.as_ref().and_then(|o| o.s.upgrade()) {
+        s.resources.event_loop.wake_with(outer.resources.event_loop.handle());
+    }
     crate::install(&mut ctx, &s, &options.user_agent);
     if let Some(preload) = &options.preload {
         enter(&mut ctx, |ctx| {
@@ -268,12 +305,74 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
 impl Page {
     /// An empty page.
     pub fn new(options: Options) -> Page {
-        let hooks = Rc::new(Embedder::new(&options));
+        let hooks = Rc::new(Embedder::new(&options, None));
+        Page::with(Context::new(), options, hooks)
+    }
+    /// The page of a frame of `s`, empty at first.
+    pub(crate) fn embedded(ctx: &Context, s: &Rc<Shared>, outer: Outer) -> Page {
+        let media = MediaContext { width: 300.0, height: 150.0, ..s.view.media.get() };
+        let options = Options {
+            shell: s.hooks.shell.clone(),
+            fonts: s.resources.fonts.separate(),
+            background: Color::TRANSPARENT,
+            headless: s.view.layout.borrow().is_none(),
+            media,
+            storage: s.hooks.storage.clone(),
+            user_agent: s.hooks.user_agent.clone(),
+            preload: None,
+        };
+        let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
+        let mut page = Page::with(ctx.sibling(), options, hooks);
+        page.focused = false;
+        page.s.view.focused.set(false);
+        let s = page.s.clone();
+        s.load_html(&mut page.ctx, "");
+        page
+    }
+    fn with(ctx: Context, options: Options, hooks: Rc<Embedder>) -> Page {
         let blank = Url::parse("about:blank", None).expect("valid URL");
         let media = options.media;
         hooks.session.loaded(&blank, None);
-        let (ctx, s) = new_window(&options, &hooks, blank, media);
-        Page { options, hooks, ctx, s, media, focused: true, title: Default::default(), cursor: "default".into(), caret: None, caret_moved: Instant::now(), painted: None, ticket: 0 }
+        let (ctx, s) = new_window(ctx, &options, &hooks, blank, media);
+        Page {
+            options,
+            hooks,
+            ctx,
+            s,
+            media,
+            focused: true,
+            title: Default::default(),
+            cursor: "default".into(),
+            caret: None,
+            caret_moved: Instant::now(),
+            painted: None,
+            ticket: 0,
+            status: 200,
+            routing: Routing::default(),
+            retired: VecDeque::new(),
+            closed: false,
+        }
+    }
+    pub(crate) fn embedder(&self) -> Rc<Embedder> {
+        self.hooks.clone()
+    }
+    pub(crate) fn routing(&self) -> &Routing {
+        &self.routing
+    }
+    pub(crate) fn routing_mut(&mut self) -> &mut Routing {
+        &mut self.routing
+    }
+    pub(crate) fn is_focused(&self) -> bool {
+        self.focused
+    }
+    pub(crate) fn media(&self) -> MediaContext {
+        self.media
+    }
+    pub(crate) fn caret(&self) -> Option<Rect> {
+        self.caret
+    }
+    pub(crate) fn pointer(&self) -> &str {
+        &self.cursor
     }
 
     // ------------------------------------------------------------------------------ loading
@@ -300,7 +399,18 @@ impl Page {
     pub fn clear_history(&self) {
         self.hooks.session.forget();
     }
+    /// Fires `beforeunload`. Returns whether the page may go.
+    pub fn may_leave(&mut self) -> bool {
+        let free = self.task(|ctx, _| {
+            let (g, init) = (ctx.global(), EventInit { cancelable: true, ..Default::default() });
+            fire(ctx, &g, "BeforeUnloadEvent", "beforeunload", init, &[])
+        });
+        free || self.hooks.shell.leave_anyway()
+    }
     fn load_entry(&mut self, url: &str, entry: Option<usize>) {
+        if !self.may_leave() {
+            return self.hooks.emit(Event::LoadFailed { url: url.to_owned(), reason: ABORTED.into() });
+        }
         self.ticket += 1;
         let ticket = self.ticket;
         let landing = move |url: String, result| Landing { ticket, url, entry, result };
@@ -308,25 +418,37 @@ impl Page {
             let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent.clone(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
-                move || crate::loader::read_remote(&u, &agent),
+                move || Reply::remote(&u, &agent),
                 move |_, r| {
                     hooks.landed.replace(Some(landing(url, r)));
                 },
             );
             return;
         }
-        let html = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
-        self.land(landing(url.to_owned(), html.map(|h| (h, url.to_owned()))));
+        let body = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
+        self.land(landing(url.to_owned(), body.map(|b| Reply::local(url, b))));
     }
     fn land(&mut self, l: Landing) {
         match l.result {
             _ if l.ticket != self.ticket => {}
-            Ok((html, url)) => self.show(&crate::loader::decode(&html), &url, l.entry),
+            Ok(reply) => match reply.html() {
+                Some(html) => {
+                    self.show(&html, &reply.url, l.entry);
+                    self.status = reply.status;
+                }
+                None => {
+                    self.hooks.emit(Event::Download { url: reply.url, filename: String::new(), content: None });
+                    self.hooks.emit(Event::LoadFailed { url: l.url, reason: ABORTED.into() });
+                }
+            },
             Err(reason) => self.hooks.emit(Event::LoadFailed { url: l.url, reason }),
         }
     }
     /// Replaces the page with the given source.
     pub fn load_html(&mut self, html: &str, base_url: &str) {
+        if !self.may_leave() {
+            return self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: ABORTED.into() });
+        }
         self.ticket += 1;
         self.show(html, base_url, None);
     }
@@ -336,8 +458,19 @@ impl Page {
             return;
         };
         self.unload();
+        self.status = 200;
         self.hooks.session.loaded(&url, entry);
-        (self.ctx, self.s) = new_window(&self.options, &self.hooks, url, self.media);
+        // Frames share symbols and the stack with the page around.
+        let ctx = if self.hooks.outer.is_some() { self.ctx.sibling() } else { Context::new() };
+        let (ctx, s) = new_window(ctx, &self.options, &self.hooks, url, self.media);
+        let old = std::mem::replace(&mut self.ctx, ctx);
+        self.s = s;
+        if self.hooks.reached.get() {
+            self.retired.push_back(old);
+            self.retired.truncate(MAX_RETIRED);
+        }
+        self.closed = false;
+        self.routing = Routing::default();
         self.s.view.focused.set(self.focused);
         self.title = Default::default();
         self.painted = None;
@@ -352,7 +485,14 @@ impl Page {
         let url = self.url();
         self.load(&url);
     }
+    /// Lets the page go, but not what scripts may still have a hold of.
+    pub(crate) fn close(&mut self) {
+        self.unload();
+    }
     fn unload(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
         let s = self.s.clone();
         enter(&mut self.ctx, |ctx| {
             let g = ctx.global();
@@ -362,10 +502,16 @@ impl Page {
         });
         s.leave_entry(&mut self.ctx);
         s.local_storage.save(&mut self.ctx);
+        drop((s.frames.take(), s.closing.take(), s.retired.take()));
+        self.routing = Routing::default();
         s.dispose();
     }
     pub fn url(&self) -> String {
         self.s.location.href()
+    }
+    /// The answer of the server the page came from; 200 for others.
+    pub fn status(&self) -> u16 {
+        self.status
     }
     pub fn title(&self) -> &str {
         &self.title.1
@@ -375,8 +521,10 @@ impl Page {
 
     /// Runs timers and finished background work. Returns when to call again at the latest.
     pub fn turn(&mut self) -> Option<Instant> {
-        let mut next = event_loop::turn(&mut self.ctx);
+        let frames = self.turn_frames();
+        let mut next = event_loop::turn(&mut self.ctx).into_iter().chain(frames).min();
         self.after();
+        next = next.into_iter().chain(self.frames_deadline()).min();
         let landed = self.hooks.landed.take();
         if let Some(l) = landed {
             self.land(l);
@@ -408,13 +556,20 @@ impl Page {
         let flip = self.caret_moved + BLINK * (phase + 1);
         Some(next.map_or(flip, |n| n.min(flip)))
     }
+    /// When there is something to do that [`Page::turn`] may not have known about.
+    pub(crate) fn deadline(&mut self) -> Option<Instant> {
+        let own = self.s.resources.event_loop.next_deadline(&self.ctx);
+        let travels = self.hooks.landed.borrow().is_some() || self.hooks.session.travel.get().is_some();
+        let now = travels.then(Instant::now);
+        own.into_iter().chain(now).chain(self.frames_deadline()).min()
+    }
     /// Events since the last call.
     pub fn take_events(&mut self) -> Vec<Event> {
         self.hooks.events.take()
     }
     /// Whether [`Page::frame`] has anything to do.
     pub fn wants_frame(&self) -> bool {
-        self.hooks.frame.get()
+        self.hooks.frame.get() || self.frames_want_frame()
     }
     /// Runs animation frame callbacks, brings layout up to date and paints. Returns the changed
     /// parts of the canvas. With `full`, everything is painted.
@@ -430,11 +585,37 @@ impl Page {
         })
     }
     fn paint(&mut self, canvas: &mut Canvas, full: bool) -> Vec<IRect> {
+        let old = match self.record(full) {
+            Some(old) => old,
+            None => return vec![],
+        };
+        let (Some(painted), scale) = (&self.painted, self.media.scale) else { return vec![] };
+        let list = &painted.list;
+        let all = canvas.rect();
+        let damage = match &old {
+            Some(old) if !full => list.damage(&old.list, scale).into_iter().map(|r| r.intersect(&all)).filter(|r| !r.is_empty()).collect(),
+            _ => vec![all],
+        };
+        for r in &damage {
+            nw_gfx::render(list, canvas, scale, Some(*r));
+        }
+        damage
+    }
+    /// The display list if it changed, for the page around.
+    pub(crate) fn new_list(&mut self) -> Option<Rc<DisplayList>> {
+        self.guarded(|p| {
+            p.record(false)?;
+            Some(p.painted.as_ref()?.list.clone())
+        })
+    }
+    /// Makes a new display list and returns the last one, unless nothing changed.
+    fn record(&mut self, full: bool) -> Option<Option<Painted>> {
         let s = self.s.clone();
         if s.is_blocked() {
-            return vec![];
+            return None;
         }
         s.update_layout();
+        self.paint_frames();
         let doc = s.doc();
         let selection = s.selected_range();
         let caret = selection.filter(|(a, b)| a == b && doc.focused().is_some_and(|f| crate::editing::is_editable(&doc, f))).map(|p| p.0);
@@ -447,12 +628,8 @@ impl Page {
         };
         let drag = s.is_dragging().then(|| s.input.pos.get());
         let from = (doc.version(), s.view.epoch.get(), options, drag);
-        let scale = self.media.scale;
-        let old = self.painted.take();
-        if let Some(p) = old.as_ref().filter(|p| !full && p.from == from) {
-            let _ = p;
-            self.painted = old;
-            return vec![];
+        if self.painted.as_ref().is_some_and(|p| !full && p.from == from) {
+            return None;
         }
         let o = &from.2;
         let paint = PaintOptions {
@@ -468,17 +645,8 @@ impl Page {
         if let Some((x, y)) = drag {
             s.paint_drag(&mut list, (x as f32, y as f32));
         }
-        let all = canvas.rect();
-        let damage = match &old {
-            Some(old) if !full => list.damage(&old.list, scale).into_iter().map(|r| r.intersect(&all)).filter(|r| !r.is_empty()).collect(),
-            _ => vec![all],
-        };
-        for r in &damage {
-            nw_gfx::render(&list, canvas, scale, Some(*r));
-        }
         drop(doc);
-        self.painted = Some(Painted { list, from });
-        damage
+        Some(self.painted.replace(Painted { list: Rc::new(list), from }))
     }
     /// Even while the caret is shown, odd while it is not.
     fn caret_phase(&self) -> u32 {
@@ -498,10 +666,12 @@ impl Page {
             Ok(())
         });
         self.after();
+        self.run_frames();
     }
     /// Tidies up after a task and notices changes the shell should know about.
-    fn after(&mut self) {
+    pub(crate) fn after(&mut self) {
         event_loop::checkpoint(&mut self.ctx);
+        self.tend_frames();
         self.s.fetch_sheets();
         self.s.doc_mut().collect_garbage();
         if self.title.0 != self.s.version.get() {
@@ -511,13 +681,13 @@ impl Page {
             }
             self.title = (self.s.version.get(), title);
         }
-        let caret = self.s.caret();
+        let caret = self.s.caret().or_else(|| self.frame_caret());
         if caret != self.caret {
             self.caret = caret;
             self.caret_moved = Instant::now();
             self.hooks.emit(Event::Caret(caret));
         }
-        let cursor = self.s.cursor();
+        let cursor = self.frame_cursor().unwrap_or_else(|| self.s.cursor());
         if cursor != self.cursor {
             self.cursor.clone_from(&cursor);
             self.hooks.emit(Event::Cursor(cursor));
@@ -537,6 +707,32 @@ impl Page {
 
     /// Mouse input in CSS px. For moves, `button` is ignored.
     pub fn mouse(&mut self, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers) {
+        let held = self.routing.over.clone().filter(|_| self.routing.pressed);
+        let target = match held {
+            Some(f) => Some((self.seen_from(&f, x, y), f)),
+            None if kind == MouseKind::Leave => None,
+            None => self.frame_at(x, y).map(|(f, x, y)| ((x, y), f)),
+        };
+        let same = |a: &Option<Rc<Frame>>, b: &Rc<Frame>| a.as_ref().is_some_and(|a| Rc::ptr_eq(a, b));
+        if let Some(old) = self.routing.over.take_if(|o| !target.as_ref().is_some_and(|t| Rc::ptr_eq(&t.1, o))) {
+            self.in_frame(&old, |p| p.mouse(MouseKind::Leave, 0.0, 0.0, button, modifiers));
+        }
+        if let Some(((fx, fy), f)) = target {
+            if !same(&self.routing.over, &f) {
+                self.routing.over = Some(f.clone());
+                self.own_mouse(MouseKind::Move, x, y, button, modifiers);
+            }
+            self.routing.pressed = kind == MouseKind::Down || self.routing.pressed && kind != MouseKind::Up;
+            if kind == MouseKind::Down {
+                self.activate(&f);
+                let id = f.element;
+                self.task(|ctx, s| s.set_focus(ctx, Some(id), false));
+            }
+            return self.in_frame(&f, |p| p.mouse(kind, fx, fy, button, modifiers));
+        }
+        self.own_mouse(kind, x, y, button, modifiers);
+    }
+    fn own_mouse(&mut self, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers) {
         self.task(|ctx, s| {
             s.input.inside.set(kind != MouseKind::Leave);
             let hit = if kind == MouseKind::Leave { None } else { s.hit_test(x, y) };
@@ -545,6 +741,9 @@ impl Page {
     }
     /// Whether the nearest `-webkit-app-region` around a point is `drag`.
     pub fn is_drag_region(&self, x: f64, y: f64) -> bool {
+        if let Some((f, x, y)) = self.frame_at(x, y) {
+            return f.read(|p| p.is_drag_region(x, y));
+        }
         let Some(hit) = self.s.hit_test(x, y) else { return false };
         let (doc, styles) = (self.s.doc(), self.s.styles.borrow());
         let mut regions = doc.ancestors_or_self(hit.node).filter_map(|n| Some(nw_dom::get_property_value(styles.style_of(n)?, "-webkit-app-region")));
@@ -555,9 +754,13 @@ impl Page {
         self.s.input.inside.set(false);
         self.task(|ctx, s| crate::input::mouse(ctx, s, kind, 0.0, 0.0, button, modifiers, Some(crate::view::Hit { node: target, text: None, scrollbar: None })));
     }
-    /// Positive deltas scroll down and right, in CSS px.
     /// Files dragged in from other applications. Returns whether the page takes them there.
     pub fn drag_files(&mut self, kind: DragKind, x: f64, y: f64, paths: &[PathBuf]) -> bool {
+        if kind != DragKind::Leave
+            && let Some((f, x, y)) = self.frame_at(x, y)
+        {
+            return self.in_frame(&f, |p| p.drag_files(kind, x, y, paths));
+        }
         let s = self.s.clone();
         let hit = if kind == DragKind::Leave { None } else { s.hit_test(x, y).map(|h| h.node) };
         self.enter(|ctx| crate::input::drag_files(ctx, &s, kind, x, y, hit, paths))
@@ -566,22 +769,42 @@ impl Page {
     pub fn notification(&mut self, id: u32, clicked: bool) {
         self.task(|ctx, s| crate::desktop::notification_event(ctx, s, id, clicked));
     }
+    /// Positive deltas scroll down and right, in CSS px.
     pub fn wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers) {
+        self.try_wheel(x, y, dx, dy, modifiers);
+    }
+    /// Returns whether anything came of it.
+    fn try_wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers) -> bool {
+        if let Some((f, fx, fy)) = self.frame_at(x, y)
+            && self.in_frame(&f, |p| p.try_wheel(fx, fy, dx, dy, modifiers))
+        {
+            return true;
+        }
         self.task(|ctx, s| {
             let hit = s.hit_test(x, y).map(|h| h.node);
-            crate::input::wheel(ctx, s, x, y, dx, dy, modifiers, hit);
-        });
+            crate::input::wheel(ctx, s, x, y, dx, dy, modifiers, hit)
+        })
     }
     /// A key press or release. Typed characters come through here too. Returns whether the page
     /// used the key.
     pub fn key(&mut self, key: &Key, down: bool) -> bool {
+        if let Some(f) = self.focused_frame() {
+            self.activate(&f);
+            return self.in_frame(&f, |p| p.key(key, down));
+        }
         self.task(|ctx, s| crate::input::key(ctx, s, down, key))
     }
     /// Text that no key event carries.
     pub fn text(&mut self, text: &str) {
+        if let Some(f) = self.focused_frame() {
+            return self.in_frame(&f, |p| p.text(text));
+        }
         self.task(|ctx, s| crate::input::text(ctx, s, text));
     }
     pub fn composition(&mut self, kind: Composition, text: &str) {
+        if let Some(f) = self.focused_frame() {
+            return self.in_frame(&f, |p| p.composition(kind, text));
+        }
         self.task(|ctx, s| crate::input::composition(ctx, s, kind, text));
     }
     /// The window got or lost the keyboard focus.
@@ -604,6 +827,9 @@ impl Page {
     }
     /// The window was minimized, covered or shown again.
     pub fn set_visible(&mut self, on: bool) {
+        if self.s.view.visible.get() == on {
+            return;
+        }
         self.task(|ctx, s| {
             if s.view.visible.replace(on) != on {
                 let document = s.document();
@@ -629,6 +855,9 @@ impl Page {
     }
     /// Answers [`Event::Select`]; `None` keeps the selection.
     pub fn select(&mut self, select: NodeId, index: Option<usize>) {
+        if let Some(f) = self.routing.select.take() {
+            return self.in_frame(&f, |p| p.select(select, index));
+        }
         self.task(|ctx, s| {
             let option = index.filter(|_| s.doc().get(select).is_some()).and_then(|i| s.doc().options(select).get(i).copied());
             if let Some(o) = option.filter(|&o| s.doc().selected_option(select) != Some(o)) {
@@ -638,6 +867,9 @@ impl Page {
     }
     /// Runs an editing command: cut, copy, paste, undo, redo, delete or selectAll.
     pub fn edit(&mut self, command: &str) -> bool {
+        if let Some(f) = self.focused_frame() {
+            return self.in_frame(&f, |p| p.edit(command));
+        }
         self.task(|ctx, s| crate::editing::command(ctx, s, &command.to_ascii_lowercase(), ""))
     }
 

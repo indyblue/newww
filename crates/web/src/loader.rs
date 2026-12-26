@@ -21,9 +21,8 @@ use std::time::Duration;
 pub fn is_remote(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
-/// Reads over HTTP, following redirects. Returns the final URL too. Blocks, so this is for pool
-/// threads.
-pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), String> {
+/// Sends a GET request, following redirects. Blocks, so this is for pool threads.
+pub fn request(url: &str, user_agent: &str) -> Result<nw_node::http_client::Response, String> {
     use nw_node::http_client::{Cancel, Redirect, Request, send};
     let request = Request {
         method: "GET".into(),
@@ -32,7 +31,11 @@ pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), Str
         body: None,
         cookies: true,
     };
-    let mut r = send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())?;
+    send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())
+}
+/// Reads over HTTP. Returns the final URL too. Blocks as well.
+pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), String> {
+    let mut r = request(url, user_agent)?;
     if !(200..300).contains(&r.head.status) {
         return Err(format!("{} {}", r.head.status, r.head.reason));
     }
@@ -100,6 +103,22 @@ pub struct State {
     inline: RefCell<FxHashMap<NodeId, String>>,
     proceeding: Cell<bool>,
     loaded: Cell<bool>,
+    /// Text from `document.write()` for a document in a frame.
+    pub written: RefCell<Option<String>>,
+    /// When the document became interactive, `DOMContentLoaded` started and ended, the document
+    /// was complete, and `load` started and ended.
+    pub times: RefCell<Vec<f64>>,
+}
+impl State {
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.get()
+    }
+    /// The document is about to be replaced by another in the same window.
+    pub fn restart(&self) {
+        self.times.take();
+        self.loaded.set(false);
+        self.ready_state.set("loading");
+    }
 }
 impl Default for State {
     fn default() -> Self {
@@ -121,6 +140,8 @@ impl Default for State {
             inline: RefCell::default(),
             proceeding: Cell::new(false),
             loaded: Cell::new(false),
+            written: RefCell::default(),
+            times: RefCell::default(),
         }
     }
 }
@@ -176,6 +197,13 @@ impl Shared {
             Ok(())
         });
         self.set_location_base();
+        let frames: Vec<_> = {
+            let doc = self.doc();
+            doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("iframe"))).collect()
+        };
+        for id in frames {
+            self.frame_inserted(ctx, id);
+        }
         let scripts: Vec<_> = {
             let doc = self.doc();
             doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script"))).collect()
@@ -247,12 +275,17 @@ impl Shared {
             }
         }
     }
+    fn reached(&self, ctx: &mut Context) {
+        self.loading.times.borrow_mut().push(nw_node::events::now(ctx));
+    }
     fn content_loaded(self: &Rc<Self>, ctx: &mut Context) {
         let document = self.document();
+        self.reached(ctx);
         enter(ctx, |ctx| {
             fire(ctx, &document, "Event", "DOMContentLoaded", EventInit { bubbles: true, ..Default::default() }, &[]);
             Ok(())
         });
+        self.reached(ctx);
     }
     fn finish_document(self: &Rc<Self>, ctx: &mut Context) {
         let root = self.doc().root();
@@ -287,6 +320,7 @@ impl Shared {
     }
     fn set_ready_state(self: &Rc<Self>, ctx: &mut Context, state: &'static str) {
         self.loading.ready_state.set(state);
+        self.reached(ctx);
         let document = self.document();
         enter(ctx, |ctx| {
             fire(ctx, &document, "Event", "readystatechange", EventInit::default(), &[]);
@@ -296,7 +330,7 @@ impl Shared {
     /// Fires `load` once no image of the page is left to wait for.
     pub fn finish_load(self: &Rc<Self>, ctx: &mut Context) {
         let l = &self.loading;
-        if l.loaded.get() || !l.steps.borrow().is_empty() || !l.waiting.borrow().is_empty() || !l.sheets.borrow().is_empty() {
+        if l.loaded.get() || !l.steps.borrow().is_empty() || !l.waiting.borrow().is_empty() || !l.sheets.borrow().is_empty() || self.frames_loading() {
             return;
         }
         self.loading.loaded.set(true);
@@ -304,7 +338,9 @@ impl Shared {
         EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
             s.set_ready_state(ctx, "complete");
             let g = ctx.global();
+            s.reached(ctx);
             fire(ctx, &g, "Event", "load", EventInit::default(), &[]);
+            s.reached(ctx);
             fire(ctx, &g, "Event", "pageshow", EventInit::default(), &[]);
             s.hooks.emit(Event::Loaded { url: s.location.href() });
             Ok(())
@@ -465,6 +501,10 @@ impl Shared {
     }
 
     /// Runs a script unless it ran before. External scripts are loaded first.
+    /// Whether scripts are allowed; a `sandbox` may forbid them.
+    pub fn runs_scripts(&self) -> bool {
+        self.hooks.outer.as_ref().is_none_or(|o| o.allows("allow-scripts"))
+    }
     fn run_script(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
         let (kind, src, text) = {
             let doc = self.doc();
@@ -472,7 +512,7 @@ impl Shared {
             let Some(kind) = script_kind(e.attr("type")) else { return };
             (kind, e.attr("src").map(str::to_owned), doc.text_content(id))
         };
-        if src.is_none() && text.is_empty() || !self.loading.started.borrow_mut().insert(id) {
+        if !self.runs_scripts() || src.is_none() && text.is_empty() || !self.loading.started.borrow_mut().insert(id) {
             return;
         }
         let page = self.location.href();
@@ -495,14 +535,11 @@ impl Shared {
             None => (page.clone(), Some(text.into_bytes())),
         };
         let external = self.doc().attr(id, "src").is_some();
+        // Microtasks right after a script still see it as the current one.
+        let before = self.loading.current_script.replace(if kind == Kind::Classic { Some(id) } else { None });
         enter(ctx, |ctx| match (kind, code) {
             (Kind::ImportMap, Some(code)) => self.set_import_map(ctx, &decode(&code)),
-            (Kind::Classic, Some(code)) => {
-                let before = self.loading.current_script.replace(Some(id));
-                let r = ctx.eval(code.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&code), &url);
-                self.loading.current_script.set(before);
-                r.map(drop)
-            }
+            (Kind::Classic, Some(code)) => ctx.eval(code.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&code), &url).map(drop),
             (_, code) => {
                 let name = if code.is_some() { self.loading.inline.borrow_mut().remove(&id) } else { None };
                 let done = ctx.import_module(&name.unwrap_or(url), &page)?;
@@ -514,6 +551,7 @@ impl Shared {
                 Ok(())
             }
         });
+        self.loading.current_script.set(before);
         if external {
             let o = self.wrap(id);
             enter(ctx, |ctx| {
@@ -538,6 +576,7 @@ impl Shared {
         };
         match tag.as_str() {
             "img" => self.image_inserted(ctx, id),
+            "iframe" => self.frame_inserted(ctx, id),
             "script" if connected => match script {
                 // Inline classic scripts run right away, like in browsers.
                 Some(false) => self.run_script(ctx, id),
@@ -628,7 +667,8 @@ fn is_asset(path: &str) -> bool {
 impl Modules {
     fn page(&self, ctx: &mut Context) -> JsResult<Option<Rc<Shared>>> {
         match &self.page {
-            Some(s) => s.upgrade().map(Some).ok_or_else(|| ctx.type_error("The page is gone")),
+            // In a call between frames it is the one of the running function.
+            Some(s) => ctx.data::<Shared>().or_else(|| s.upgrade()).map(Some).ok_or_else(|| ctx.type_error("The page is gone")),
             None => Ok(None),
         }
     }

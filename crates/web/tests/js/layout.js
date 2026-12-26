@@ -95,7 +95,7 @@ test('transitions and animations', async () => {
   a.offsetWidth;
   a.style.width = '50px';
   ok(a.offsetWidth < 50, 'starts from the old value');
-  for (let i = 0; i < 100 && log.length < 5; i++) await frame();
+  for (const end = performance.now() + 5000; performance.now() < end && log.length < 5; ) await frame();
   eq(log.sort(), ['animationendk', 'animationstartk', 'transitionendwidth', 'transitionrunwidth', 'transitionstartwidth']);
   eq(a.offsetWidth, 50);
 });
@@ -106,6 +106,16 @@ test('content from an attribute that changes', async () => {
   ok(a.offsetWidth > 10, 'shown');
   delete a.dataset.c;
   eq(a.offsetWidth, 0);
+});
+test('a disabled link has no effect', async () => {
+  mount('<link rel=stylesheet id=l><p id=p>x');
+  l.href = 'data:text/css,p{width:77px}';
+  for (let i = 0; i < 50 && p.offsetWidth !== 77; i++) await frame();
+  eq(p.offsetWidth, 77);
+  l.disabled = true;
+  ok(p.offsetWidth !== 77, 'off');
+  l.disabled = false;
+  eq(p.offsetWidth, 77);
 });
 test('mouse position', async () => {
   mount('<div style="height:30px"></div><button id=b style="width:100px;height:40px;padding:0;border:0">x</button>');
