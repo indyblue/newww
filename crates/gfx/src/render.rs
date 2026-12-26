@@ -626,7 +626,8 @@ impl<'l, 'a> Renderer<'l, 'a> {
             self.backdrop(l, &clip, ctm);
         }
         let clip = &self.clips[self.clips.len() - 1];
-        let plain = l.opacity >= 1.0 && l.blend == BlendMode::Normal && l.filters.is_empty() && l.mask.is_empty();
+        // One without any effect is there to keep blending inside.
+        let plain = l.opacity >= 1.0 && l.blend == BlendMode::Normal && l.filters.is_empty() && l.mask.is_empty() && !l.backdrop.is_empty();
         if plain {
             self.clips.push(clip.clone());
             self.layers.push(LayerBuf { px: vec![], rect: IRect::default(), layer: l, passthrough: true });

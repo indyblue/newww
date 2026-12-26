@@ -251,6 +251,18 @@ fn items_with_content_keywords_as_limits() {
 }
 
 #[test]
+fn clipped_and_isolated() {
+    let p = Page::new(
+        "<body style='margin:0;background:#fff'><div style='position:absolute;top:0;width:20px;height:20px;background:#000;clip:rect(5px,20px,20px,0)'></div>
+        <div style='position:absolute;top:0;left:20px;width:20px;height:20px;background:#000;clip:rect(1px 1px 1px 1px)'></div><div style='width:9px;height:9px;margin:30px 0;background:#000;clip:rect(0,0,0,0)'></div>
+        <div style='position:absolute;left:40px;top:0;width:20px;height:20px;isolation:isolate'><p style='margin:0;height:20px;background:#fff;mix-blend-mode:difference'></p></div>",
+    );
+    let at = |c: &nw_gfx::Canvas, x: u32, y: u32| c.data[(y * c.w + x) as usize] & 0xffffff;
+    let c = p.draw(&Default::default());
+    assert_eq!([at(&c, 10, 2), at(&c, 10, 10), at(&c, 30, 10), at(&c, 4, 34), at(&c, 50, 10)], [0xffffff, 0, 0xffffff, 0, 0xffffff]);
+}
+
+#[test]
 fn text_positions() {
     let p = Page::new("<div id=t style='width:200px'>Hello <b>big</b> world, this wraps over lines</div>");
     let e = p.engine.borrow();
