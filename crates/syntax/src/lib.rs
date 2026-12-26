@@ -1,4 +1,14 @@
 //! JavaScript lexer, parser and early errors.
+//!
+//! Conventions of the tree beyond what `ast` says:
+//! - `if (x) function f() {}` has its function wrapped in a `Block`, which holds the scope.
+//! - A function declaration may sit inside `Labeled`; it is hoisted like an unlabelled one.
+//! - `export default` of anything but a named declaration adds `*default*` to the module scope.
+//! - Import and export declarations leave an `Empty` statement or the exported declaration.
+//!   Imported names are only in `ModuleInfo::imports`, not in `Program::scope`.
+//! - A default value `(a) = function() {}` in an assignment pattern, which must not be named
+//!   after its target, is wrapped in a one-item `Sequence`.
+//! - Operator, member and else-if chains can be up to 50,000 links deep on one side.
 
 pub mod ast;
 mod expr;
@@ -64,7 +74,9 @@ impl<'a> ParseOptions<'a> {
 }
 
 pub fn parse_program(src: &[u8], opts: &ParseOptions) -> Result<Program, ParseError> {
-    parser::Parser::new(src, opts).and_then(|p| p.program()).map_err(|e| *e)
+    parser::Parser::new(src, opts)
+        .and_then(|p| p.program())
+        .map_err(|e| *e)
 }
 
 /// `new Function(...)` and its generator and async variants. The parameters and the body must
@@ -82,7 +94,11 @@ pub fn parse_dynamic_function(
     if is_async {
         src.extend_from_slice(b"async ");
     }
-    src.extend_from_slice(if is_generator { b"function*" } else { b"function" });
+    src.extend_from_slice(if is_generator {
+        b"function*"
+    } else {
+        b"function"
+    });
     src.extend_from_slice(b" anonymous(");
     src.extend_from_slice(params);
     src.push(b'\n');

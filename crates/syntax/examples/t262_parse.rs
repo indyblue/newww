@@ -29,7 +29,9 @@ fn accept_regex(_: &[u16], _: &str) -> Result<(), String> {
 
 fn collect(path: &Path, out: &mut Vec<PathBuf>) {
     if path.is_dir() {
-        let Ok(entries) = std::fs::read_dir(path) else { return };
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
         for e in entries.flatten() {
             collect(&e.path(), out);
         }
@@ -43,13 +45,18 @@ fn collect(path: &Path, out: &mut Vec<PathBuf>) {
 /// Items of a front matter list, written `key: [a, b]` or as `- a` lines.
 fn list<'a>(meta: &'a str, key: &str) -> Vec<&'a str> {
     let mut lines = meta.lines();
-    let Some(first) = lines.find_map(|l| l.strip_prefix(key)) else { return Vec::new() };
+    let Some(first) = lines.find_map(|l| l.strip_prefix(key)) else {
+        return Vec::new();
+    };
     let inline = first.trim();
     if !inline.is_empty() {
         let items = inline.trim_matches(['[', ']']).split(',');
         return items.map(str::trim).collect();
     }
-    lines.map_while(|l| l.trim().strip_prefix("- ")).map(str::trim).collect()
+    lines
+        .map_while(|l| l.trim().strip_prefix("- "))
+        .map(str::trim)
+        .collect()
 }
 
 enum Outcome {
@@ -59,7 +66,9 @@ enum Outcome {
 }
 
 fn check(path: &Path) -> Outcome {
-    let Ok(src) = std::fs::read(path) else { return Outcome::Skip };
+    let Ok(src) = std::fs::read(path) else {
+        return Outcome::Skip;
+    };
     let text = String::from_utf8_lossy(&src);
     let meta = text
         .split_once("/*---")
@@ -68,17 +77,28 @@ fn check(path: &Path) -> Outcome {
         .replace("\r\n", "\n")
         .replace('\r', "\n");
     let flags = list(&meta, "flags:");
-    if list(&meta, "features:").iter().any(|f| SKIP_FEATURES.contains(f)) {
+    if list(&meta, "features:")
+        .iter()
+        .any(|f| SKIP_FEATURES.contains(f))
+    {
         return Outcome::Skip;
     }
     let negative = meta.contains("\nnegative:") && meta.contains("phase: parse");
     // Regex literal contents are checked by the callback, which is a stub here.
     let regex_test = ["literals/regexp", "built-ins/RegExp"];
-    if negative && regex_test.iter().any(|d| path.to_string_lossy().contains(d)) {
+    if negative
+        && regex_test
+            .iter()
+            .any(|d| path.to_string_lossy().contains(d))
+    {
         return Outcome::Skip;
     }
     let has = |flag: &str| flags.contains(&flag);
-    let kind = if has("module") { ProgramKind::Module } else { ProgramKind::Script };
+    let kind = if has("module") {
+        ProgramKind::Module
+    } else {
+        ProgramKind::Script
+    };
     let modes: &[bool] = if has("onlyStrict") {
         &[true]
     } else if has("noStrict") || has("raw") || has("module") {
@@ -116,9 +136,16 @@ fn time(path: &str) {
         let start = std::time::Instant::now();
         let result = parse_program(&src, &opts);
         let parsed = start.elapsed();
-        let error = result.as_ref().err().map(|e| (line_col(&src, e.pos), e.message.clone()));
+        let error = result
+            .as_ref()
+            .err()
+            .map(|e| (line_col(&src, e.pos), e.message.clone()));
         drop(result);
-        println!("{} bytes: parse {parsed:?}, with drop {:?} {error:?}", src.len(), start.elapsed());
+        println!(
+            "{} bytes: parse {parsed:?}, with drop {:?} {error:?}",
+            src.len(),
+            start.elapsed()
+        );
     }
 }
 
@@ -161,7 +188,9 @@ fn main() {
                     }
                 }
             };
-            let spawned = std::thread::Builder::new().stack_size(8 << 20).spawn_scoped(s, work);
+            let spawned = std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(s, work);
             spawned.expect("thread starts");
         }
     });

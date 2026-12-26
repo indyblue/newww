@@ -2,13 +2,14 @@
 
 use std::rc::Rc;
 
+use crate::ParseOptions;
 use crate::ast::*;
 use crate::lexer::{Lexer, OCTAL_STRICT, PResult, T, Token, err, sym};
 use crate::scope::{IdMap, LEX, Scopes, VAR};
-use crate::ParseOptions;
 
 /// Levels of nesting allowed, whatever the stack budget.
 const MAX_DEPTH: u32 = 6000;
+const MAX_CHAIN: usize = 50_000;
 
 pub(crate) struct Label {
     pub sym: u32,
@@ -147,9 +148,9 @@ fn has_exprs(p: &Pattern) -> bool {
         PatternKind::Array { elems, rest } => {
             elems.iter().flatten().any(elem) || rest.as_ref().is_some_and(|r| has_exprs(r))
         }
-        PatternKind::Object { props, .. } => {
-            props.iter().any(|p| matches!(p.key, PropKey::Computed(_)) || elem(&p.value))
-        }
+        PatternKind::Object { props, .. } => props
+            .iter()
+            .any(|p| matches!(p.key, PropKey::Computed(_)) || elem(&p.value)),
     }
 }
 
@@ -227,8 +228,14 @@ impl<'a> Parser<'a> {
         if self.tok.kind != T::Eof {
             return self.unexpected();
         }
-        let expr = Expr { pos: 0, kind: ExprKind::Function(func) };
-        self.finish_program(vec![Stmt { pos: 0, kind: StmtKind::Expr(expr) }])
+        let expr = Expr {
+            pos: 0,
+            kind: ExprKind::Function(func),
+        };
+        self.finish_program(vec![Stmt {
+            pos: 0,
+            kind: StmtKind::Expr(expr),
+        }])
     }
 
     fn finish_program(mut self, mut body: Vec<Stmt>) -> PResult<Program> {
@@ -363,6 +370,16 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Limits operator, member and else-if chains, which parse in a loop but still nest in the
+    /// tree, so that walking or dropping it cannot overflow the stack.
+    #[inline]
+    pub fn check_chain(&self, links: usize) -> PResult<()> {
+        if links > MAX_CHAIN {
+            return err(self.tok.start, "too much recursion");
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn leave(&mut self) {
         self.depth -= 1;
@@ -414,7 +431,10 @@ impl<'a> Parser<'a> {
 
     #[cold]
     pub fn redeclared<R>(&self, name: &str, pos: u32) -> PResult<R> {
-        err(pos, format!("Identifier '{name}' has already been declared"))
+        err(
+            pos,
+            format!("Identifier '{name}' has already been declared"),
+        )
     }
 
     pub fn declare_lexical(&mut self, sym: u32, pos: u32, kind: DeclKind) -> PResult<()> {
@@ -519,16 +539,25 @@ impl<'a> Parser<'a> {
         let tok = self.tok;
         let key = self.prop_key(false)?.key;
         if self.eat(T::Colon)? {
-            return Ok(PatternProp { key, value: self.binding_elem()? });
+            return Ok(PatternProp {
+                key,
+                value: self.binding_elem()?,
+            });
         }
         if tok.kind != T::Ident {
             let keyword = matches!(key, PropKey::Ident(_));
             return self.unexpected_token(if keyword { &tok } else { &self.tok });
         }
         self.check_binding(tok.sym, tok.start)?;
-        let target = Pattern { pos: tok.start, kind: PatternKind::Ident(self.name(tok.sym)) };
+        let target = Pattern {
+            pos: tok.start,
+            kind: PatternKind::Ident(self.name(tok.sym)),
+        };
         let default = self.initializer()?;
-        Ok(PatternProp { key, value: PatternElem { target, default } })
+        Ok(PatternProp {
+            key,
+            value: PatternElem { target, default },
+        })
     }
 
     pub fn binding_elem(&mut self) -> PResult<PatternElem> {
@@ -551,23 +580,37 @@ impl<'a> Parser<'a> {
     // ------------------------------------------------------------ expression to pattern
 
     /// Converts an expression to a destructuring element, splitting off a default value.
-    pub fn to_elem(&mut self, e: Expr) -> PResult<PatternElem> {
+    pub fn convert_elem(&mut self, e: Expr) -> PResult<PatternElem> {
         match e.kind {
-            ExprKind::Assign { op: AssignOp::Assign, target, value, infer_name } => {
+            ExprKind::Assign {
+                op: AssignOp::Assign,
+                target,
+                value,
+                infer_name,
+            } => {
                 let mut value = *value;
                 if !infer_name && is_anonymous_function(&value) {
                     // `[(a) = function(){}]` gives the function no name; a one-item sequence
                     // hides it from name inference.
-                    value = Expr { pos: value.pos, kind: ExprKind::Sequence(vec![value]) };
+                    value = Expr {
+                        pos: value.pos,
+                        kind: ExprKind::Sequence(vec![value]),
+                    };
                 }
-                Ok(PatternElem { target: *target, default: Some(value) })
+                Ok(PatternElem {
+                    target: *target,
+                    default: Some(value),
+                })
             }
-            _ => Ok(PatternElem { target: self.to_pattern(e)?, default: None }),
+            _ => Ok(PatternElem {
+                target: self.convert_pattern(e)?,
+                default: None,
+            }),
         }
     }
 
     /// Converts an expression to an assignment pattern or a simple target inside one.
-    pub fn to_pattern(&mut self, e: Expr) -> PResult<Pattern> {
+    pub fn convert_pattern(&mut self, e: Expr) -> PResult<Pattern> {
         const BAD: &str = "Invalid destructuring assignment target";
         let pos = e.pos;
         let kind = match e.kind {
@@ -578,9 +621,9 @@ impl<'a> Parser<'a> {
                 for (i, item) in items.into_iter().enumerate() {
                     match item {
                         Element::Hole => elems.push(None),
-                        Element::Expr(e) => elems.push(Some(self.to_elem(e)?)),
+                        Element::Expr(e) => elems.push(Some(self.convert_elem(e)?)),
                         Element::Spread(e) if i + 1 == count => {
-                            rest = Some(Box::new(self.to_pattern(e)?));
+                            rest = Some(Box::new(self.convert_pattern(e)?));
                         }
                         Element::Spread(e) => {
                             return err(e.pos, "Rest element must be last element");
@@ -596,10 +639,13 @@ impl<'a> Parser<'a> {
                 for (i, member) in members.into_iter().enumerate() {
                     match member {
                         ObjectMember::Prop { key, value, .. } => {
-                            props.push(PatternProp { key, value: self.to_elem(value)? });
+                            props.push(PatternProp {
+                                key,
+                                value: self.convert_elem(value)?,
+                            });
                         }
                         ObjectMember::Spread(e) if i + 1 == count => {
-                            let target = self.to_pattern(e)?;
+                            let target = self.convert_pattern(e)?;
                             if !matches!(target.kind, PatternKind::Ident(_) | PatternKind::Expr(_))
                             {
                                 return err(
@@ -645,9 +691,9 @@ impl<'a> Parser<'a> {
             | ExprKind::PrivateMember { .. }
             | ExprKind::SuperMember(_)
             | ExprKind::SuperIndex(_) => PatternKind::Expr(Box::new(inner)),
-            ExprKind::Call { optional: false, .. } if !self.strict => {
-                PatternKind::Expr(Box::new(inner))
-            }
+            ExprKind::Call {
+                optional: false, ..
+            } if !self.strict => PatternKind::Expr(Box::new(inner)),
             _ => return err(pos, message),
         };
         Ok(Pattern { pos, kind })
@@ -657,8 +703,10 @@ impl<'a> Parser<'a> {
     pub fn note_element(&mut self, start: u32, e: &Expr) {
         if self.last_paren == (start, self.prev_end) {
             self.cover.bind_err = start + 1;
-            if matches!(e.kind, ExprKind::Array(_) | ExprKind::Object(_) | ExprKind::Assign { .. })
-            {
+            if matches!(
+                e.kind,
+                ExprKind::Array(_) | ExprKind::Object(_) | ExprKind::Assign { .. }
+            ) {
                 self.cover.assign_err = start + 1;
             }
         }
@@ -731,12 +779,19 @@ impl<'a> Parser<'a> {
                 break;
             }
             let e = self.binding_elem()?;
-            params.push(Param { target: e.target, default: e.default });
+            params.push(Param {
+                target: e.target,
+                default: e.default,
+            });
             if !self.eat(T::Comma)? {
                 break;
             }
         }
-        if self.params_end.take().is_some_and(|end| end != self.tok.start) {
+        if self
+            .params_end
+            .take()
+            .is_some_and(|end| end != self.tok.start)
+        {
             return err(self.tok.start, "Unexpected end of arg string");
         }
         self.expect(T::RParen)?;
@@ -802,7 +857,10 @@ impl<'a> Parser<'a> {
         } else {
             self.no_in = saved.no_in;
             let value = self.assign()?;
-            body = vec![Stmt { pos: value.pos, kind: StmtKind::Return(Some(value)) }];
+            body = vec![Stmt {
+                pos: value.pos,
+                kind: StmtKind::Return(Some(value)),
+            }];
         }
         // Checked with the body's strictness; an arrow's names have not been checked at all.
         if self.strict || kind == FunctionKind::Arrow {
@@ -922,7 +980,10 @@ impl<'a> Parser<'a> {
         if self.opts.private_names.contains(name) {
             return Ok(());
         }
-        err(pos, format!("Private field '#{name}' must be declared in an enclosing class"))
+        err(
+            pos,
+            format!("Private field '#{name}' must be declared in an enclosing class"),
+        )
     }
 
     /// Resolves local exports once every top-level name is known.
@@ -945,7 +1006,9 @@ impl<'a> Parser<'a> {
                 });
             } else if self.scopes.flags(sym) & (LEX | VAR) != 0 {
                 let local = self.name(sym);
-                self.module.local_exports.push(LocalExport { export, local });
+                self.module
+                    .local_exports
+                    .push(LocalExport { export, local });
             } else {
                 let name = self.name(sym);
                 return err(pos, format!("Export '{name}' is not defined in module"));
@@ -960,7 +1023,10 @@ fn continues_expression(tok: &Token) -> bool {
     use T::*;
     crate::expr::precedence(tok.kind) != 0
         || crate::expr::assign_op(tok.kind).is_some()
-        || matches!(tok.kind, Dot | QDot | LParen | LBracket | Template | Question | Comma)
+        || matches!(
+            tok.kind,
+            Dot | QDot | LParen | LBracket | Template | Question | Comma
+        )
 }
 
 pub(crate) fn is_anonymous_function(e: &Expr) -> bool {
@@ -988,7 +1054,9 @@ fn clear_annex_b_stmt(mut s: &mut Stmt, dropped: &[u32]) {
                 }
                 return;
             }
-            StmtKind::If { then, otherwise, .. } => {
+            StmtKind::If {
+                then, otherwise, ..
+            } => {
                 clear_annex_b_stmt(then, dropped);
                 match otherwise {
                     Some(o) => s = o,
@@ -1003,7 +1071,11 @@ fn clear_annex_b_stmt(mut s: &mut Stmt, dropped: &[u32]) {
             | StmtKind::Labeled { body, .. }
             | StmtKind::With { body, .. } => s = body,
             StmtKind::Block(b) => return clear_annex_b(&mut b.body, dropped),
-            StmtKind::Try { block, handler, finalizer } => {
+            StmtKind::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
                 clear_annex_b(&mut block.body, dropped);
                 if let Some(h) = handler {
                     clear_annex_b(&mut h.body.body, dropped);

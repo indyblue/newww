@@ -31,7 +31,10 @@ impl Parser<'_> {
         if self.tok.kind == T::String {
             let s = self.take_string()?;
             if !is_well_formed(&s) {
-                return err(pos, "Invalid module export name: contains unpaired surrogate");
+                return err(
+                    pos,
+                    "Invalid module export name: contains unpaired surrogate",
+                );
             }
             return Ok(s);
         }
@@ -62,7 +65,10 @@ impl Parser<'_> {
                 };
                 if attributes.iter().any(|(k, _)| *k == key) {
                     let key = String::from_utf16_lossy(&key);
-                    return err(key_pos, format!("Import attributes has a duplicate key '{key}'"));
+                    return err(
+                        key_pos,
+                        format!("Import attributes has a duplicate key '{key}'"),
+                    );
                 }
                 self.expect(T::Colon)?;
                 if self.tok.kind != T::String {
@@ -81,7 +87,11 @@ impl Parser<'_> {
         if let Some(i) = requests.iter().position(same) {
             return Ok(i as u32);
         }
-        requests.push(ModuleRequest { specifier, attributes, pos });
+        requests.push(ModuleRequest {
+            specifier,
+            attributes,
+            pos,
+        });
         Ok(requests.len() as u32 - 1)
     }
 
@@ -134,7 +144,11 @@ impl Parser<'_> {
         }
         let name = self.module_export_name()?;
         if !self.is_word(sym::AS) {
-            return if tok.kind == T::String { self.unexpected() } else { self.unexpected_token(&tok) };
+            return if tok.kind == T::String {
+                self.unexpected()
+            } else {
+                self.unexpected_token(&tok)
+            };
         }
         self.next()?;
         self.import_binding(ImportName::Named(name))
@@ -147,7 +161,12 @@ impl Parser<'_> {
             return self.redeclared(&self.name(sym), pos);
         }
         let local = self.name(sym);
-        self.module.imports.push(ImportEntry { request: 0, import, local, pos });
+        self.module.imports.push(ImportEntry {
+            request: 0,
+            import,
+            local,
+            pos,
+        });
         Ok(())
     }
 
@@ -179,7 +198,12 @@ impl Parser<'_> {
                     self.expect_word(sym::FROM)?;
                     let request = self.module_request()?;
                     let import = ImportName::Namespace;
-                    let entry = IndirectExport { export, request, import, pos };
+                    let entry = IndirectExport {
+                        export,
+                        request,
+                        import,
+                        pos,
+                    };
                     self.module.indirect_exports.push(entry);
                 } else {
                     self.expect_word(sym::FROM)?;
@@ -244,7 +268,12 @@ impl Parser<'_> {
                 local.clone()
             };
             let sym = (tok.kind == T::Ident).then_some(tok.sym);
-            items.push(ExportItem { local, sym, pos: tok.start, export });
+            items.push(ExportItem {
+                local,
+                sym,
+                pos: tok.start,
+                export,
+            });
             if !self.eat(T::Comma)? {
                 break;
             }
@@ -253,17 +282,28 @@ impl Parser<'_> {
         if self.is_word(sym::FROM) {
             self.next()?;
             let request = self.module_request()?;
-            for ExportItem { local, pos, export, .. } in items {
+            for ExportItem {
+                local, pos, export, ..
+            } in items
+            {
                 self.add_export(&export, pos)?;
                 let import = ImportName::Named(local);
-                self.module.indirect_exports.push(IndirectExport { export, request, import, pos });
+                self.module.indirect_exports.push(IndirectExport {
+                    export,
+                    request,
+                    import,
+                    pos,
+                });
             }
             return Ok(());
         }
         self.semicolon()?;
         for item in items {
             let Some(sym) = item.sym else {
-                return err(item.pos, "Unexpected reserved word or string in export list");
+                return err(
+                    item.pos,
+                    "Unexpected reserved word or string in export list",
+                );
             };
             self.check_ident(sym, item.pos)?;
             self.export_local(sym, item.pos, item.export)?;

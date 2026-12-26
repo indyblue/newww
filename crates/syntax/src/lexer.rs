@@ -146,7 +146,8 @@ impl Interner {
     #[cold]
     fn insert(&mut self, bytes: &[u8], hash: u32, slot: usize) -> u32 {
         let id = self.names.len() as u32;
-        self.names.push(String::from_utf8_lossy(bytes).as_ref().into());
+        self.names
+            .push(String::from_utf8_lossy(bytes).as_ref().into());
         self.hashes.push(hash);
         self.slots[slot] = id + 1;
         if self.names.len() * 2 > self.slots.len() {
@@ -211,8 +212,21 @@ static CLASS: [u8; 256] = {
 
 /// In ID_Start/ID_Continue but not in the XID variants `unicode-ident` provides.
 fn id_extra(c: u32) -> bool {
-    matches!(c, 0x37A | 0x309B | 0x309C | 0xFC5E..=0xFC63 | 0xFDFA | 0xFDFB
-        | 0xFE70 | 0xFE72 | 0xFE74 | 0xFE76 | 0xFE78 | 0xFE7A | 0xFE7C | 0xFE7E)
+    matches!(
+        c,
+        0x37A | 0x309B | 0x309C | 0xFC5E
+            ..=0xFC63
+                | 0xFDFA
+                | 0xFDFB
+                | 0xFE70
+                | 0xFE72
+                | 0xFE74
+                | 0xFE76
+                | 0xFE78
+                | 0xFE7A
+                | 0xFE7C
+                | 0xFE7E
+    )
 }
 
 pub(crate) fn is_id_start(c: u32) -> bool {
@@ -234,15 +248,22 @@ pub(crate) fn is_id_part(c: u32) -> bool {
 }
 
 fn is_unicode_space(c: u32) -> bool {
-    matches!(c, 0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 | 0xFEFF)
+    matches!(
+        c,
+        0xA0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 | 0xFEFF
+    )
 }
 
 /// Decodes one WTF-8 character; malformed bytes give U+FFFD and length 1.
 pub(crate) fn decode(src: &[u8], pos: usize) -> (u32, usize) {
     let at = |i: usize| -> Option<u32> {
-        src.get(pos + i).filter(|b| **b & 0xC0 == 0x80).map(|b| (*b & 0x3F) as u32)
+        src.get(pos + i)
+            .filter(|b| **b & 0xC0 == 0x80)
+            .map(|b| (*b & 0x3F) as u32)
     };
-    let Some(&b0) = src.get(pos) else { return (0xFFFD, 1) };
+    let Some(&b0) = src.get(pos) else {
+        return (0xFFFD, 1);
+    };
     let b = b0 as u32;
     let r = match b0 {
         0..=0x7F => return (b, 1),
@@ -254,10 +275,8 @@ pub(crate) fn decode(src: &[u8], pos: usize) -> (u32, usize) {
             _ => None,
         },
         0xF0..=0xF4 => match (at(1), at(2), at(3)) {
-            (Some(c1), Some(c2), Some(c3)) => {
-                Some(((b & 7) << 18 | c1 << 12 | c2 << 6 | c3, 4))
-                    .filter(|r| (0x10000..0x110000).contains(&r.0))
-            }
+            (Some(c1), Some(c2), Some(c3)) => Some(((b & 7) << 18 | c1 << 12 | c2 << 6 | c3, 4))
+                .filter(|r| (0x10000..0x110000).contains(&r.0)),
             _ => None,
         },
         _ => None,
@@ -304,7 +323,13 @@ pub(crate) const OCTAL_STRICT: &str = "Octal escape sequences are not allowed in
 
 impl<'a> Lexer<'a> {
     pub fn new(src: &'a [u8], html_comments: bool) -> Self {
-        Lexer { src, pos: 0, names: Interner::new(), html_comments, buf: Vec::new() }
+        Lexer {
+            src,
+            pos: 0,
+            names: Interner::new(),
+            html_comments,
+            buf: Vec::new(),
+        }
     }
 
     #[inline(always)]
@@ -533,7 +558,9 @@ impl<'a> Lexer<'a> {
         }
         self.pos = i;
         tok.end = i as u32;
-        tok.sym = self.names.intern_hashed(&self.src[start..i], hash_finish(h));
+        tok.sym = self
+            .names
+            .intern_hashed(&self.src[start..i], hash_finish(h));
         tok.kind = match KEYWORDS.get(tok.sym as usize) {
             Some((_, kind)) => *kind,
             None => T::Ident,
@@ -562,7 +589,11 @@ impl<'a> Lexer<'a> {
                 self.pos += n;
                 c
             };
-            let ok = if text.is_empty() { is_id_start(c) } else { is_id_part(c) };
+            let ok = if text.is_empty() {
+                is_id_start(c)
+            } else {
+                is_id_part(c)
+            };
             if !ok {
                 if self.src[at] == b'\\' {
                     return err(at as u32, "Invalid Unicode escape sequence");
@@ -756,7 +787,11 @@ impl<'a> Lexer<'a> {
         let mut out = String::new();
         for (i, limb) in limbs.iter().rev().enumerate() {
             use std::fmt::Write;
-            let _ = if i == 0 { write!(out, "{limb}") } else { write!(out, "{limb:09}") };
+            let _ = if i == 0 {
+                write!(out, "{limb}")
+            } else {
+                write!(out, "{limb:09}")
+            };
         }
         out.into()
     }
@@ -775,7 +810,11 @@ impl<'a> Lexer<'a> {
             match b {
                 b'\\' => {
                     tok.escaped = true;
-                    i += if self.at(i + 1) == b'\r' && self.at(i + 2) == b'\n' { 3 } else { 2 };
+                    i += if self.at(i + 1) == b'\r' && self.at(i + 2) == b'\n' {
+                        3
+                    } else {
+                        2
+                    };
                 }
                 b'\n' | b'\r' => return err(tok.start, BAD_TOKEN),
                 _ => i += 1,
@@ -832,8 +871,12 @@ impl<'a> Lexer<'a> {
                 return Ok(false);
             }
             b'\n' => return Ok(false),
-            b'x' => self.hex_digits(2).ok_or("Invalid hexadecimal escape sequence")?,
-            b'u' => self.unicode_escape().ok_or("Invalid Unicode escape sequence")?,
+            b'x' => self
+                .hex_digits(2)
+                .ok_or("Invalid hexadecimal escape sequence")?,
+            b'u' => self
+                .unicode_escape()
+                .ok_or("Invalid Unicode escape sequence")?,
             b'0' if !self.at(self.pos).is_ascii_digit() => 0,
             b'0'..=b'9' if template => return Err(OCTAL_TEMPLATE),
             b'0'..=b'7' => {
@@ -916,7 +959,11 @@ impl<'a> Lexer<'a> {
             let mut i = start;
             while i < end {
                 let b = self.src[i];
-                i += if b == b'\r' && self.src[i + 1] == b'\n' { 2 } else { 1 };
+                i += if b == b'\r' && self.src[i + 1] == b'\n' {
+                    2
+                } else {
+                    1
+                };
                 text.push(if b == b'\r' { b'\n' } else { b });
             }
             to_utf16(&text)
@@ -928,7 +975,12 @@ impl<'a> Lexer<'a> {
             None if simple => Some(Rc::clone(&raw)),
             None => Some(self.buf.as_slice().into()),
         };
-        Ok(TemplateChunk { cooked, raw, tail, bad_escape: bad.unwrap_or((0, "")) })
+        Ok(TemplateChunk {
+            cooked,
+            raw,
+            tail,
+            bad_escape: bad.unwrap_or((0, "")),
+        })
     }
 
     /// Scans a regex literal whose `/` is at `start`; returns pattern and flags.
@@ -960,7 +1012,10 @@ impl<'a> Lexer<'a> {
             i += 1;
         }
         let flags = &self.src[flags_start..i];
-        let dup = flags.iter().enumerate().any(|(n, f)| flags[..n].contains(f));
+        let dup = flags
+            .iter()
+            .enumerate()
+            .any(|(n, f)| flags[..n].contains(f));
         let known = flags.iter().all(|f| b"dgimsuvy".contains(f));
         let next = self.at(i);
         let continues = next == b'\\' || (next >= 0x80 && is_id_part(decode(self.src, i).0));
@@ -978,7 +1033,9 @@ fn radix_value(digits: &[u8], radix: u32) -> f64 {
     let mut mantissa = 0u64;
     let mut dropped = 0i32;
     for b in digits {
-        let Some(d) = (*b as char).to_digit(radix) else { continue };
+        let Some(d) = (*b as char).to_digit(radix) else {
+            continue;
+        };
         if mantissa >> (64 - bits) == 0 {
             mantissa = mantissa << bits | d as u64;
         } else {
@@ -987,5 +1044,9 @@ fn radix_value(digits: &[u8], radix: u32) -> f64 {
             mantissa |= (d != 0) as u64;
         }
     }
-    if dropped == 0 { mantissa as f64 } else { mantissa as f64 * 2f64.powi(dropped) }
+    if dropped == 0 {
+        mantissa as f64
+    } else {
+        mantissa as f64 * 2f64.powi(dropped)
+    }
 }

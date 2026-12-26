@@ -78,7 +78,10 @@ impl Parser<'_> {
             T::While => {
                 self.next()?;
                 let test = self.condition()?;
-                Ok(StmtKind::While { test, body: self.loop_body()? })
+                Ok(StmtKind::While {
+                    test,
+                    body: self.loop_body()?,
+                })
             }
             T::Do => {
                 self.next()?;
@@ -106,7 +109,10 @@ impl Parser<'_> {
                 }
                 self.next()?;
                 let object = self.condition()?;
-                Ok(StmtKind::With { object, body: self.sub_statement()? })
+                Ok(StmtKind::With {
+                    object,
+                    body: self.sub_statement()?,
+                })
             }
             T::Debugger => {
                 self.next()?;
@@ -160,7 +166,10 @@ impl Parser<'_> {
     }
 
     fn not_single<R>(&self) -> PResult<R> {
-        err(self.tok.start, "Lexical declaration cannot appear in a single-statement context")
+        err(
+            self.tok.start,
+            "Lexical declaration cannot appear in a single-statement context",
+        )
     }
 
     pub fn is_async_function(&mut self) -> PResult<bool> {
@@ -174,8 +183,10 @@ impl Parser<'_> {
     /// Whether the word `let` at the current token starts a declaration.
     fn let_declaration(&mut self, place: Place) -> PResult<bool> {
         let next = self.peek()?;
-        let binding =
-            matches!(next.kind, T::Ident | T::EscapedKeyword | T::LBracket | T::LBrace);
+        let binding = matches!(
+            next.kind,
+            T::Ident | T::EscapedKeyword | T::LBracket | T::LBrace
+        );
         if place == Place::List {
             return Ok(binding || self.strict);
         }
@@ -189,7 +200,10 @@ impl Parser<'_> {
     /// start with an identifier.
     fn label_follows(&mut self) -> PResult<bool> {
         let rest = &self.lx.src[self.tok.end as usize..];
-        match rest.iter().find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r')) {
+        match rest
+            .iter()
+            .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        {
             Some(b':') => Ok(true),
             Some(b'/' | b'<' | b'-' | 0x0B | 0x0C | 0x80..) => Ok(self.peek()?.kind == T::Colon),
             _ => Ok(false),
@@ -201,19 +215,29 @@ impl Parser<'_> {
         self.check_ident(tok.sym, tok.start)?;
         let label = self.name(tok.sym);
         if self.f.labels.iter().any(|l| l.sym == tok.sym) {
-            return err(tok.start, format!("Label '{label}' has already been declared"));
+            return err(
+                tok.start,
+                format!("Label '{label}' has already been declared"),
+            );
         }
         self.next()?;
         self.next()?;
         // A loop's labels are all those directly around it.
         let direct = self.f.direct_labels;
-        self.f.labels.push(Label { sym: tok.sym, is_loop: false });
+        self.f.labels.push(Label {
+            sym: tok.sym,
+            is_loop: false,
+        });
         if matches!(self.tok.kind, T::For | T::While | T::Do) {
             for l in self.f.labels.iter_mut().rev().take(direct as usize + 1) {
                 l.is_loop = true;
             }
         }
-        let place = if place == Place::Single { place } else { Place::Label };
+        let place = if place == Place::Single {
+            place
+        } else {
+            Place::Label
+        };
         let another = self.tok.kind == T::Ident && self.label_follows()?;
         self.f.direct_labels = if another { direct + 1 } else { 0 };
         let body = Box::new(self.statement(place)?);
@@ -250,7 +274,10 @@ impl Parser<'_> {
         let mut body = Vec::new();
         self.block_body(&mut body)?;
         self.next()?;
-        Ok(Block { scope: self.scopes.pop_block(), body })
+        Ok(Block {
+            scope: self.scopes.pop_block(),
+            body,
+        })
     }
 
     // ------------------------------------------------------------ declarations
@@ -272,26 +299,32 @@ impl Parser<'_> {
     /// Declares a pattern and parses its initializer.
     fn declarator(&mut self, kind: VarKind, target: Pattern) -> PResult<VarDecl> {
         self.declare_pattern(&target, kind)?;
-        let init = if self.eat(T::Assign)? { Some(self.assign()?) } else { None };
+        let init = if self.eat(T::Assign)? {
+            Some(self.assign()?)
+        } else {
+            None
+        };
         if init.is_none() {
             if !matches!(target.kind, PatternKind::Ident(_)) {
-                return err(self.tok.start, "Missing initializer in destructuring declaration");
+                return err(
+                    self.tok.start,
+                    "Missing initializer in destructuring declaration",
+                );
             }
             if kind == VarKind::Const {
                 return err(self.tok.start, "Missing initializer in const declaration");
             }
         }
-        Ok(VarDecl { pos: target.pos, target, init })
+        Ok(VarDecl {
+            pos: target.pos,
+            target,
+            init,
+        })
     }
 
     /// Function declaration, from `async` or `function` on. With `default`, the name may be
     /// missing (`export default`).
-    fn function_decl(
-        &mut self,
-        is_async: bool,
-        place: Place,
-        default: bool,
-    ) -> PResult<StmtKind> {
+    fn function_decl(&mut self, is_async: bool, place: Place, default: bool) -> PResult<StmtKind> {
         let start = self.tok.start;
         if place != Place::List && (is_async || place == Place::Single || self.strict) {
             return err(
@@ -313,7 +346,10 @@ impl Parser<'_> {
         }
         let is_generator = self.eat(T::Mul)?;
         if is_generator && place != Place::List {
-            return err(start, "Generators can only be declared in a block or at top level");
+            return err(
+                start,
+                "Generators can only be declared in a block or at top level",
+            );
         }
         let (sym, pos) = if default && self.tok.kind == T::LParen {
             (sym::DEFAULT_EXPORT, start)
@@ -327,7 +363,11 @@ impl Parser<'_> {
         } else {
             annex_b = !self.strict && !is_async && !is_generator;
             let name = self.name(sym);
-            if self.scopes.declare_lexical(sym, name, DeclKind::Function, annex_b).is_err() {
+            if self
+                .scopes
+                .declare_lexical(sym, name, DeclKind::Function, annex_b)
+                .is_err()
+            {
                 return self.redeclared(&self.name(sym), pos);
             }
             if annex_b {
@@ -362,7 +402,10 @@ impl Parser<'_> {
             self.next()?;
             let class = self.class(pos, false)?;
             self.declare_lexical(sym::DEFAULT_EXPORT, pos, DeclKind::Let)?;
-            return Ok(StmtKind::ExportDefault(Expr { pos, kind: ExprKind::Class(Box::new(class)) }));
+            return Ok(StmtKind::ExportDefault(Expr {
+                pos,
+                kind: ExprKind::Class(Box::new(class)),
+            }));
         }
         let pos = self.tok.start;
         let e = self.assign()?;
@@ -395,6 +438,7 @@ impl Parser<'_> {
             let test = self.condition()?;
             let then = self.if_body()?;
             arms.push((pos, test, then));
+            self.check_chain(arms.len())?;
             if !self.eat(T::Else)? {
                 break;
             }
@@ -405,12 +449,20 @@ impl Parser<'_> {
         }
         while arms.len() > 1 {
             if let Some((pos, test, then)) = arms.pop() {
-                let kind = StmtKind::If { test, then, otherwise: last };
+                let kind = StmtKind::If {
+                    test,
+                    then,
+                    otherwise: last,
+                };
                 last = Some(Box::new(Stmt { pos, kind }));
             }
         }
         match arms.pop() {
-            Some((_, test, then)) => Ok(StmtKind::If { test, then, otherwise: last }),
+            Some((_, test, then)) => Ok(StmtKind::If {
+                test,
+                then,
+                otherwise: last,
+            }),
             None => self.unexpected(),
         }
     }
@@ -424,8 +476,14 @@ impl Parser<'_> {
         self.scopes.push(false);
         let kind = self.function_decl(false, Place::Label, false)?;
         let scope = self.scopes.pop_block();
-        let block = Block { scope, body: vec![Stmt { pos, kind }] };
-        Ok(Box::new(Stmt { pos, kind: StmtKind::Block(block) }))
+        let block = Block {
+            scope,
+            body: vec![Stmt { pos, kind }],
+        };
+        Ok(Box::new(Stmt {
+            pos,
+            kind: StmtKind::Block(block),
+        }))
     }
 
     fn jump(&mut self) -> PResult<StmtKind> {
@@ -460,7 +518,11 @@ impl Parser<'_> {
             );
         }
         self.semicolon()?;
-        Ok(if is_break { StmtKind::Break(label) } else { StmtKind::Continue(label) })
+        Ok(if is_break {
+            StmtKind::Break(label)
+        } else {
+            StmtKind::Continue(label)
+        })
     }
 
     fn try_stmt(&mut self) -> PResult<StmtKind> {
@@ -484,13 +546,25 @@ impl Parser<'_> {
                 param = Some(target);
             }
             let body = self.block(true)?;
-            handler = Some(CatchClause { param, scope: self.scopes.pop_block(), body });
+            handler = Some(CatchClause {
+                param,
+                scope: self.scopes.pop_block(),
+                body,
+            });
         }
-        let finalizer = if self.eat(T::Finally)? { Some(self.block(false)?) } else { None };
+        let finalizer = if self.eat(T::Finally)? {
+            Some(self.block(false)?)
+        } else {
+            None
+        };
         if handler.is_none() && finalizer.is_none() {
             return err(self.tok.start, "Missing catch or finally after try");
         }
-        Ok(StmtKind::Try { block, handler, finalizer })
+        Ok(StmtKind::Try {
+            block,
+            handler,
+            finalizer,
+        })
     }
 
     fn switch_stmt(&mut self) -> PResult<StmtKind> {
@@ -522,7 +596,11 @@ impl Parser<'_> {
         }
         self.next()?;
         self.f.breakable -= 1;
-        Ok(StmtKind::Switch { discriminant, scope: self.scopes.pop_block(), cases })
+        Ok(StmtKind::Switch {
+            discriminant,
+            scope: self.scopes.pop_block(),
+            cases,
+        })
     }
 
     // ------------------------------------------------------------ for loops
@@ -563,14 +641,29 @@ impl Parser<'_> {
                     return self.unexpected();
                 }
                 self.next()?;
-                let right = if is_of { self.assign()? } else { self.expression()? };
+                let right = if is_of {
+                    self.assign()?
+                } else {
+                    self.expression()?
+                };
                 self.expect(T::RParen)?;
                 let body = self.loop_body()?;
                 let scope = self.scopes.pop_block();
                 return Ok(if is_of {
-                    StmtKind::ForOf { scope, head, right, body, is_await }
+                    StmtKind::ForOf {
+                        scope,
+                        head,
+                        right,
+                        body,
+                        is_await,
+                    }
                 } else {
-                    StmtKind::ForIn { scope, head, right, body }
+                    StmtKind::ForIn {
+                        scope,
+                        head,
+                        right,
+                        body,
+                    }
                 });
             }
             ForInit::Stmt(s) => Some(Box::new(s)),
@@ -580,12 +673,26 @@ impl Parser<'_> {
             return self.unexpected();
         }
         self.expect(T::Semi)?;
-        let test = if self.tok.kind == T::Semi { None } else { Some(self.expression()?) };
+        let test = if self.tok.kind == T::Semi {
+            None
+        } else {
+            Some(self.expression()?)
+        };
         self.expect(T::Semi)?;
-        let update = if self.tok.kind == T::RParen { None } else { Some(self.expression()?) };
+        let update = if self.tok.kind == T::RParen {
+            None
+        } else {
+            Some(self.expression()?)
+        };
         self.expect(T::RParen)?;
         let body = self.loop_body()?;
-        Ok(StmtKind::For { scope: self.scopes.pop_block(), init, test, update, body })
+        Ok(StmtKind::For {
+            scope: self.scopes.pop_block(),
+            init,
+            test,
+            update,
+            body,
+        })
     }
 
     fn at_in_or_of(&self) -> bool {
@@ -598,7 +705,11 @@ impl Parser<'_> {
         let mut target = self.binding_target()?;
         if self.at_in_or_of() {
             self.declare_pattern(&target, kind)?;
-            return Ok(ForInit::Head(ForHead::Var { kind, target, init: None }));
+            return Ok(ForInit::Head(ForHead::Var {
+                kind,
+                target,
+                init: None,
+            }));
         }
         let no_in = std::mem::replace(&mut self.no_in, true);
         let mut decls = Vec::new();
@@ -620,7 +731,10 @@ impl Parser<'_> {
             target = self.binding_target()?;
         }
         self.no_in = no_in;
-        Ok(ForInit::Stmt(Stmt { pos, kind: StmtKind::Var { kind, decls } }))
+        Ok(ForInit::Stmt(Stmt {
+            pos,
+            kind: StmtKind::Var { kind, decls },
+        }))
     }
 
     fn for_expression(&mut self, is_await: bool) -> PResult<ForInit> {
@@ -647,7 +761,10 @@ impl Parser<'_> {
                     }
                     self.next()?;
                     let kind = PatternKind::Ident(self.name(sym::ASYNC));
-                    return Ok(ForInit::Head(ForHead::Pattern(Pattern { pos: first.start, kind })));
+                    return Ok(ForInit::Head(ForHead::Pattern(Pattern {
+                        pos: first.start,
+                        kind,
+                    })));
                 }
             }
         }
@@ -658,14 +775,17 @@ impl Parser<'_> {
         if self.at_in_or_of() {
             let is_of = self.tok.kind != T::In;
             if is_of && starts_let {
-                return err(start, "The left-hand side of a for-of loop may not be 'let'.");
+                return err(
+                    start,
+                    "The left-hand side of a for-of loop may not be 'let'.",
+                );
             }
             let target = match e.kind {
                 ExprKind::Array(_) | ExprKind::Object(_) => {
                     if self.last_paren == (start, self.prev_end) || self.cover.assign_err > start {
                         return err(start, BAD);
                     }
-                    self.to_pattern(e)?
+                    self.convert_pattern(e)?
                 }
                 _ => self.simple_target(e, BAD)?,
             };
@@ -681,10 +801,16 @@ impl Parser<'_> {
             while self.eat(T::Comma)? {
                 items.push(self.assign()?);
             }
-            e = Expr { pos, kind: ExprKind::Sequence(items) };
+            e = Expr {
+                pos,
+                kind: ExprKind::Sequence(items),
+            };
         }
         self.no_in = no_in;
-        Ok(ForInit::Stmt(Stmt { pos: start, kind: StmtKind::Expr(e) }))
+        Ok(ForInit::Stmt(Stmt {
+            pos: start,
+            kind: StmtKind::Expr(e),
+        }))
     }
 
     /// Whether the current token can be an exported or property name.

@@ -69,7 +69,12 @@ impl NameSet {
         self.items.push((sym, flags));
         let n = self.items.len();
         if n == LINEAR_MAX + 1 {
-            self.map = self.items.iter().enumerate().map(|(i, it)| (it.0, i as u32)).collect();
+            self.map = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, it)| (it.0, i as u32))
+                .collect();
         } else if n > LINEAR_MAX {
             self.map.insert(sym, n as u32 - 1);
         }
@@ -141,7 +146,9 @@ impl Scopes {
             }
             parent.hoisting.extend_from_slice(&s.own_functions);
         }
-        let scope = Scope { decls: std::mem::take(&mut s.decls) };
+        let scope = Scope {
+            decls: std::mem::take(&mut s.decls),
+        };
         self.recycle(s);
         scope
     }
@@ -150,7 +157,9 @@ impl Scopes {
     /// hoisted block functions that need a new `var` binding.
     pub fn pop_function(&mut self) -> (Scope, Vec<u32>) {
         let mut s = self.stack.pop().unwrap_or_default();
-        let scope = Scope { decls: std::mem::take(&mut s.decls) };
+        let scope = Scope {
+            decls: std::mem::take(&mut s.decls),
+        };
         let mut vars = Vec::new();
         for (sym, pos) in std::mem::take(&mut s.hoisting) {
             if s.names.get(sym) & (LEX | PARAM) != 0 {
@@ -177,7 +186,9 @@ impl Scopes {
                 return Err(Conflict);
             }
         }
-        let Some(s) = self.stack.last_mut() else { return Ok(()) };
+        let Some(s) = self.stack.last_mut() else {
+            return Ok(());
+        };
         let old = s.names.add(sym, if repeatable { BLOCK_FN } else { LEX });
         if old == 0 {
             s.decls.push(Decl { name, kind });
@@ -191,22 +202,38 @@ impl Scopes {
 
     /// Declares an import binding, which is not listed in the scope's `decls`.
     pub fn declare_import(&mut self, sym: u32) -> Result<(), Conflict> {
-        let Some(s) = self.stack.last_mut() else { return Ok(()) };
-        if s.names.add(sym, LEX) != 0 { Err(Conflict) } else { Ok(()) }
+        let Some(s) = self.stack.last_mut() else {
+            return Ok(());
+        };
+        if s.names.add(sym, LEX) != 0 {
+            Err(Conflict)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn declare_catch(&mut self, sym: u32, name: Name, simple: bool) -> Result<(), Conflict> {
-        let Some(s) = self.stack.last_mut() else { return Ok(()) };
-        if s.names.add(sym, if simple { CATCH_SIMPLE } else { CATCH_PATTERN }) != 0 {
+        let Some(s) = self.stack.last_mut() else {
+            return Ok(());
+        };
+        if s.names
+            .add(sym, if simple { CATCH_SIMPLE } else { CATCH_PATTERN })
+            != 0
+        {
             return Err(Conflict);
         }
-        s.decls.push(Decl { name, kind: DeclKind::CatchParam });
+        s.decls.push(Decl {
+            name,
+            kind: DeclKind::CatchParam,
+        });
         Ok(())
     }
 
     /// Returns whether the parameter name was already declared.
     pub fn declare_param(&mut self, sym: u32) -> bool {
-        self.stack.last_mut().is_some_and(|s| s.names.add(sym, PARAM) != 0)
+        self.stack
+            .last_mut()
+            .is_some_and(|s| s.names.add(sym, PARAM) != 0)
     }
 
     /// Declares a `var` up to the function scope at index `base`. Returns whether it is new

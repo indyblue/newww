@@ -67,9 +67,18 @@ pub(crate) fn assign_op(kind: T) -> Option<AssignOp> {
         T::LogAndAssign => Some(AssignOp::Logical(LogicalOp::And)),
         T::LogOrAssign => Some(AssignOp::Logical(LogicalOp::Or)),
         T::NullishAssign => Some(AssignOp::Logical(LogicalOp::Nullish)),
-        T::AddAssign | T::SubAssign | T::MulAssign | T::DivAssign | T::ModAssign
-        | T::ExpAssign | T::ShlAssign | T::ShrAssign | T::UShrAssign | T::AndAssign
-        | T::OrAssign | T::XorAssign => binary_op(kind).map(AssignOp::Binary),
+        T::AddAssign
+        | T::SubAssign
+        | T::MulAssign
+        | T::DivAssign
+        | T::ModAssign
+        | T::ExpAssign
+        | T::ShlAssign
+        | T::ShrAssign
+        | T::UShrAssign
+        | T::AndAssign
+        | T::OrAssign
+        | T::XorAssign => binary_op(kind).map(AssignOp::Binary),
         _ => None,
     }
 }
@@ -81,7 +90,10 @@ pub(crate) fn is_identifier_name(kind: T) -> bool {
 
 fn starts_prop_key(kind: T) -> bool {
     is_identifier_name(kind)
-        || matches!(kind, T::String | T::Number | T::BigInt | T::LBracket | T::PrivateName)
+        || matches!(
+            kind,
+            T::String | T::Number | T::BigInt | T::LBracket | T::PrivateName
+        )
 }
 
 /// Property names with special rules. Not set for computed keys.
@@ -149,7 +161,10 @@ impl Parser<'_> {
         while self.eat(T::Comma)? {
             items.push(self.assign()?);
         }
-        Ok(Expr { pos, kind: ExprKind::Sequence(items) })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Sequence(items),
+        })
     }
 
     /// Expression where `in` is an operator, whatever the surroundings.
@@ -232,7 +247,7 @@ impl Parser<'_> {
                     );
                 }
                 cover.bind_err = self.cover.bind_err;
-                self.to_pattern(lhs)?
+                self.convert_pattern(lhs)?
             }
             ExprKind::Call { .. } if matches!(op, AssignOp::Logical(_)) => {
                 return err(start, INVALID_ASSIGN);
@@ -280,7 +295,10 @@ impl Parser<'_> {
             self.leave();
             Some(Box::new(arg))
         };
-        Ok(Expr { pos, kind: ExprKind::Yield { arg, delegate } })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Yield { arg, delegate },
+        })
     }
 
     fn conditional(&mut self) -> PResult<Expr> {
@@ -293,7 +311,10 @@ impl Parser<'_> {
         let yes = self.assign_in()?;
         self.expect(T::Colon)?;
         let no = self.assign()?;
-        Ok(Expr { pos, kind: ExprKind::Cond(Box::new(test), Box::new(yes), Box::new(no)) })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Cond(Box::new(test), Box::new(yes), Box::new(no)),
+        })
     }
 
     fn binary(&mut self, min_prec: u8) -> PResult<Expr> {
@@ -308,11 +329,12 @@ impl Parser<'_> {
         }
         // The last operator applied here, to reject mixing `??` with `||` and `&&`.
         let mut last = T::Eof;
-        loop {
+        for links in 0.. {
+            self.check_chain(links)?;
             let op = self.tok.kind;
             let prec = precedence(op);
             if prec < min_prec || prec == 0 || (op == T::In && self.no_in) {
-                return Ok(left);
+                break;
             }
             let logical = match op {
                 T::Nullish => Some(LogicalOp::Nullish),
@@ -336,7 +358,11 @@ impl Parser<'_> {
                 self.leave();
                 right
             } else {
-                self.binary(if op == T::Nullish { PREC_BIT_OR } else { prec + 1 })?
+                self.binary(if op == T::Nullish {
+                    PREC_BIT_OR
+                } else {
+                    prec + 1
+                })?
             };
             let (l, r) = (Box::new(left), Box::new(right));
             let kind = match (logical, binary_op(op)) {
@@ -346,6 +372,7 @@ impl Parser<'_> {
             };
             left = Expr { pos, kind };
         }
+        Ok(left)
     }
 
     /// `#name in object`.
@@ -361,8 +388,14 @@ impl Parser<'_> {
         self.private_ref(tok.sym, tok.start)?;
         self.next()?;
         let object = Box::new(self.binary(PREC_RELATIONAL + 1)?);
-        let kind = ExprKind::PrivateIn { name: self.name(tok.sym), object };
-        Ok(Expr { pos: tok.start, kind })
+        let kind = ExprKind::PrivateIn {
+            name: self.name(tok.sym),
+            object,
+        };
+        Ok(Expr {
+            pos: tok.start,
+            kind,
+        })
     }
 
     fn unary(&mut self) -> PResult<Expr> {
@@ -384,7 +417,14 @@ impl Parser<'_> {
                 let target = Box::new(
                     self.simple_target(e, "Invalid left-hand side expression in prefix operation")?,
                 );
-                return Ok(Expr { pos, kind: ExprKind::Update { delta, prefix: true, target } });
+                return Ok(Expr {
+                    pos,
+                    kind: ExprKind::Update {
+                        delta,
+                        prefix: true,
+                        target,
+                    },
+                });
             }
             T::Ident if self.f.is_async && self.is_word(sym::AWAIT) => return self.await_expr(),
             _ => {
@@ -393,11 +433,20 @@ impl Parser<'_> {
                     return Ok(e);
                 }
                 let delta = if self.tok.kind == T::Inc { 1 } else { -1 };
-                let target = Box::new(
-                    self.simple_target(e, "Invalid left-hand side expression in postfix operation")?,
-                );
+                let target =
+                    Box::new(self.simple_target(
+                        e,
+                        "Invalid left-hand side expression in postfix operation",
+                    )?);
                 self.next()?;
-                return Ok(Expr { pos, kind: ExprKind::Update { delta, prefix: false, target } });
+                return Ok(Expr {
+                    pos,
+                    kind: ExprKind::Update {
+                        delta,
+                        prefix: false,
+                        target,
+                    },
+                });
             }
         };
         self.next()?;
@@ -405,7 +454,11 @@ impl Parser<'_> {
         let e = self.unary()?;
         self.leave();
         if op == UnaryOp::Delete {
-            let target = if let ExprKind::Paren(inner) = &e.kind { inner } else { &e };
+            let target = if let ExprKind::Paren(inner) = &e.kind {
+                inner
+            } else {
+                &e
+            };
             if self.strict && matches!(target.kind, ExprKind::Ident(_)) {
                 return err(pos, "Delete of an unqualified identifier in strict mode.");
             }
@@ -414,7 +467,10 @@ impl Parser<'_> {
             }
         }
         self.no_exponent()?;
-        Ok(Expr { pos, kind: ExprKind::Unary(op, Box::new(e)) })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Unary(op, Box::new(e)),
+        })
     }
 
     fn no_exponent(&self) -> PResult<()> {
@@ -431,7 +487,10 @@ impl Parser<'_> {
     fn await_expr(&mut self) -> PResult<Expr> {
         let pos = self.tok.start;
         if self.f.in_params {
-            return err(pos, "Illegal await-expression in formal parameters of async function");
+            return err(
+                pos,
+                "Illegal await-expression in formal parameters of async function",
+            );
         }
         self.param_err = pos + 1;
         self.has_tla |= self.f.is_module_top;
@@ -440,7 +499,10 @@ impl Parser<'_> {
         let e = self.unary()?;
         self.leave();
         self.no_exponent()?;
-        Ok(Expr { pos, kind: ExprKind::Await(Box::new(e)) })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Await(Box::new(e)),
+        })
     }
 
     // ------------------------------------------------------------ calls and members
@@ -465,7 +527,8 @@ impl Parser<'_> {
     fn postfix(&mut self, mut e: Expr, calls: bool) -> PResult<Expr> {
         let start = e.pos;
         let mut chain = false;
-        loop {
+        for links in 0.. {
+            self.check_chain(links)?;
             let tok = self.tok;
             let mut optional = false;
             match tok.kind {
@@ -486,8 +549,15 @@ impl Parser<'_> {
                     let index_pos = self.tok.start;
                     let index = Box::new(self.expression_in()?);
                     self.expect(T::RBracket)?;
-                    let kind = ExprKind::Index { object: Box::new(e), index, optional };
-                    e = Expr { pos: index_pos, kind };
+                    let kind = ExprKind::Index {
+                        object: Box::new(e),
+                        index,
+                        optional,
+                    };
+                    e = Expr {
+                        pos: index_pos,
+                        kind,
+                    };
                 }
                 T::LParen if tok.kind != T::Dot => {
                     if !calls {
@@ -506,32 +576,62 @@ impl Parser<'_> {
                         _ => pos,
                     };
                     let (args, _) = self.arguments(false)?;
-                    e = Expr { pos, kind: ExprKind::Call { callee: Box::new(e), args, optional } };
+                    e = Expr {
+                        pos,
+                        kind: ExprKind::Call {
+                            callee: Box::new(e),
+                            args,
+                            optional,
+                        },
+                    };
                 }
                 T::Template if !member => {
                     if chain {
                         return err(pos, "Invalid tagged template on optional chain");
                     }
                     let quasi = Box::new(self.template(true)?);
-                    e = Expr { pos, kind: ExprKind::TaggedTemplate { tag: Box::new(e), quasi } };
+                    e = Expr {
+                        pos,
+                        kind: ExprKind::TaggedTemplate {
+                            tag: Box::new(e),
+                            quasi,
+                        },
+                    };
                 }
                 T::PrivateName if member => {
                     let sym = self.tok.sym;
                     self.private_ref(sym, pos)?;
                     self.next()?;
                     let (object, name) = (Box::new(e), self.name(sym));
-                    e = Expr { pos, kind: ExprKind::PrivateMember { object, name, optional } };
+                    e = Expr {
+                        pos,
+                        kind: ExprKind::PrivateMember {
+                            object,
+                            name,
+                            optional,
+                        },
+                    };
                 }
                 kind if member && is_identifier_name(kind) => {
                     let name = self.name(self.tok.sym);
                     self.next()?;
-                    e = Expr { pos, kind: ExprKind::Member { object: Box::new(e), name, optional } };
+                    e = Expr {
+                        pos,
+                        kind: ExprKind::Member {
+                            object: Box::new(e),
+                            name,
+                            optional,
+                        },
+                    };
                 }
                 _ => return self.unexpected(),
             }
         }
         if chain {
-            e = Expr { pos: start, kind: ExprKind::OptionalChain(Box::new(e)) };
+            e = Expr {
+                pos: start,
+                kind: ExprKind::OptionalChain(Box::new(e)),
+            };
         }
         Ok(e)
     }
@@ -553,7 +653,11 @@ impl Parser<'_> {
             } else {
                 self.assign()?
             };
-            args.push(if spread { Element::Spread(e) } else { Element::Expr(e) });
+            args.push(if spread {
+                Element::Spread(e)
+            } else {
+                Element::Expr(e)
+            });
             if self.tok.kind == T::RParen {
                 break;
             }
@@ -579,7 +683,10 @@ impl Parser<'_> {
                 return err(pos, "new.target expression is not allowed here");
             }
             self.next()?;
-            return Ok(Expr { pos, kind: ExprKind::NewTarget });
+            return Ok(Expr {
+                pos,
+                kind: ExprKind::NewTarget,
+            });
         }
         self.enter()?;
         let callee = match self.tok.kind {
@@ -593,8 +700,18 @@ impl Parser<'_> {
         if self.tok.kind == T::QDot {
             return err(self.tok.start, "Invalid optional chain from new expression");
         }
-        let args = if self.tok.kind == T::LParen { self.arguments(false)?.0 } else { Vec::new() };
-        Ok(Expr { pos, kind: ExprKind::New { callee: Box::new(callee), args } })
+        let args = if self.tok.kind == T::LParen {
+            self.arguments(false)?.0
+        } else {
+            Vec::new()
+        };
+        Ok(Expr {
+            pos,
+            kind: ExprKind::New {
+                callee: Box::new(callee),
+                args,
+            },
+        })
     }
 
     fn super_expr(&mut self, in_new: bool) -> PResult<Expr> {
@@ -604,7 +721,10 @@ impl Parser<'_> {
         match self.tok.kind {
             T::LParen if self.f.super_call && !in_new => {
                 let (args, _) = self.arguments(false)?;
-                Ok(Expr { pos, kind: ExprKind::SuperCall(args) })
+                Ok(Expr {
+                    pos,
+                    kind: ExprKind::SuperCall(args),
+                })
             }
             T::Dot if self.f.super_prop => {
                 self.next()?;
@@ -613,14 +733,20 @@ impl Parser<'_> {
                     return self.unexpected();
                 }
                 self.next()?;
-                Ok(Expr { pos: tok.start, kind: ExprKind::SuperMember(self.name(tok.sym)) })
+                Ok(Expr {
+                    pos: tok.start,
+                    kind: ExprKind::SuperMember(self.name(tok.sym)),
+                })
             }
             T::LBracket if self.f.super_prop => {
                 self.next()?;
                 let pos = self.tok.start;
                 let index = Box::new(self.expression_in()?);
                 self.expect(T::RBracket)?;
-                Ok(Expr { pos, kind: ExprKind::SuperIndex(index) })
+                Ok(Expr {
+                    pos,
+                    kind: ExprKind::SuperIndex(index),
+                })
             }
             _ => err(pos, BAD),
         }
@@ -637,7 +763,10 @@ impl Parser<'_> {
                 return err(pos, "Cannot use 'import.meta' outside a module");
             }
             self.next()?;
-            return Ok(Expr { pos, kind: ExprKind::ImportMeta });
+            return Ok(Expr {
+                pos,
+                kind: ExprKind::ImportMeta,
+            });
         }
         if in_new {
             return err(pos, "Cannot use new with import");
@@ -650,7 +779,10 @@ impl Parser<'_> {
             self.eat(T::Comma)?;
         }
         self.expect(T::RParen)?;
-        Ok(Expr { pos, kind: ExprKind::ImportCall { specifier, options } })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::ImportCall { specifier, options },
+        })
     }
 
     /// Parses a template literal, starting at its "`" token.
@@ -663,7 +795,10 @@ impl Parser<'_> {
             if chunk.cooked.is_none() && !tagged {
                 return err(chunk.bad_escape.0, chunk.bad_escape.1);
             }
-            parts.push(TemplatePart { cooked: chunk.cooked, raw: chunk.raw });
+            parts.push(TemplatePart {
+                cooked: chunk.cooked,
+                raw: chunk.raw,
+            });
             self.tok.end = self.lx.pos as u32;
             self.next()?;
             if chunk.tail {
@@ -753,7 +888,11 @@ impl Parser<'_> {
         let mut name = None;
         if self.tok.kind == T::Ident {
             // The name is checked with the function's own `yield` and `await` rules.
-            let ctx = FnCtx { is_async, is_generator, ..FnCtx::default() };
+            let ctx = FnCtx {
+                is_async,
+                is_generator,
+                ..FnCtx::default()
+            };
             let outer = std::mem::replace(&mut self.f, ctx);
             let await_ident = self.await_ident;
             name = Some(self.binding_ident()?);
@@ -773,7 +912,10 @@ impl Parser<'_> {
                 T::Function if !next.nl => {
                     self.next()?;
                     let func = self.function_expr(pos, true)?;
-                    return Ok(Expr { pos, kind: ExprKind::Function(func) });
+                    return Ok(Expr {
+                        pos,
+                        kind: ExprKind::Function(func),
+                    });
                 }
                 T::LParen if !next.nl && can_arrow => return self.async_call_or_arrow(),
                 T::Ident if !next.nl && can_arrow => {
@@ -784,7 +926,14 @@ impl Parser<'_> {
                         return self.unexpected_token(&param);
                     }
                     let kind = PatternKind::Ident(self.name(param.sym));
-                    return self.simple_arrow(pos, true, Pattern { pos: param.start, kind });
+                    return self.simple_arrow(
+                        pos,
+                        true,
+                        Pattern {
+                            pos: param.start,
+                            kind,
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -793,13 +942,26 @@ impl Parser<'_> {
         self.next()?;
         let name = self.name(tok.sym);
         if self.tok.kind == T::Arrow && can_arrow && !self.tok.nl {
-            return self.simple_arrow(pos, false, Pattern { pos, kind: PatternKind::Ident(name) });
+            return self.simple_arrow(
+                pos,
+                false,
+                Pattern {
+                    pos,
+                    kind: PatternKind::Ident(name),
+                },
+            );
         }
-        Ok(Expr { pos, kind: ExprKind::Ident(name) })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Ident(name),
+        })
     }
 
     fn simple_arrow(&mut self, start: u32, is_async: bool, target: Pattern) -> PResult<Expr> {
-        let params = vec![Param { target, default: None }];
+        let params = vec![Param {
+            target,
+            default: None,
+        }];
         self.arrow(start, is_async, ParsedParams { params, rest: None }, false)
     }
 
@@ -835,7 +997,10 @@ impl Parser<'_> {
         self.next()?;
         let func = self.function_body(start, FunctionKind::Arrow, None, params, saved)?;
         self.just_arrow = true;
-        Ok(Expr { pos: start, kind: ExprKind::Function(func) })
+        Ok(Expr {
+            pos: start,
+            kind: ExprKind::Function(func),
+        })
     }
 
     /// Converts the items of a parenthesized list since `start` to arrow parameters.
@@ -852,9 +1017,12 @@ impl Parser<'_> {
         }
         let mut params = Vec::new();
         for e in items {
-            let elem = self.to_elem(e)?;
+            let elem = self.convert_elem(e)?;
             for_each_name(&elem.target, &mut |_, _| Ok(()))?;
-            params.push(Param { target: elem.target, default: elem.default });
+            params.push(Param {
+                target: elem.target,
+                default: elem.default,
+            });
         }
         Ok(ParsedParams { params, rest })
     }
@@ -876,11 +1044,11 @@ impl Parser<'_> {
             if matches!(args.last(), Some(Element::Spread(_)))
                 && let Some(Element::Spread(e)) = args.pop()
             {
-                let target = self.to_pattern(e)?;
+                let target = self.convert_pattern(e)?;
                 for_each_name(&target, &mut |_, _| Ok(()))?;
                 rest = Some(target);
             }
-            // Any spread left is not last, which `to_elem` cannot see.
+            // Any spread left is not last, which `convert_elem` cannot see.
             if let Some(Element::Spread(e)) = args.iter().find(|a| matches!(a, Element::Spread(_)))
             {
                 return err(e.pos, "Rest parameter must be last formal parameter");
@@ -897,8 +1065,18 @@ impl Parser<'_> {
         self.check_cover(start)?;
         self.cover = saved;
         self.f.has_direct_eval |= eval;
-        let callee = Box::new(Expr { pos: start, kind: ExprKind::Ident(name) });
-        Ok(Expr { pos, kind: ExprKind::Call { callee, args, optional: false } })
+        let callee = Box::new(Expr {
+            pos: start,
+            kind: ExprKind::Ident(name),
+        });
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Call {
+                callee,
+                args,
+                optional: false,
+            },
+        })
     }
 
     /// Parenthesized expression or arrow function.
@@ -951,15 +1129,19 @@ impl Parser<'_> {
         if !more.is_empty() {
             let pos = first.pos;
             more.insert(0, first);
-            return Ok(Expr { pos, kind: ExprKind::Sequence(more) });
+            return Ok(Expr {
+                pos,
+                kind: ExprKind::Sequence(more),
+            });
         }
         Ok(match first.kind {
             ExprKind::Ident(_)
             | ExprKind::Member { .. }
             | ExprKind::Index { .. }
-            | ExprKind::OptionalChain(_) => {
-                Expr { pos: start, kind: ExprKind::Paren(Box::new(first)) }
-            }
+            | ExprKind::OptionalChain(_) => Expr {
+                pos: start,
+                kind: ExprKind::Paren(Box::new(first)),
+            },
             _ => first,
         })
     }
@@ -983,7 +1165,11 @@ impl Parser<'_> {
             let start = self.tok.start;
             let e = self.assign_cover()?;
             self.note_element(start, &e);
-            items.push(if spread { Element::Spread(e) } else { Element::Expr(e) });
+            items.push(if spread {
+                Element::Spread(e)
+            } else {
+                Element::Expr(e)
+            });
             if self.tok.kind == T::RBracket {
                 break;
             }
@@ -994,7 +1180,10 @@ impl Parser<'_> {
         }
         self.no_in = no_in;
         self.next()?;
-        Ok(Expr { pos, kind: ExprKind::Array(items) })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Array(items),
+        })
     }
 
     // ------------------------------------------------------------ object literals
@@ -1100,7 +1289,10 @@ impl Parser<'_> {
         }
         self.no_in = no_in;
         self.next()?;
-        Ok(Expr { pos, kind: ExprKind::Object(members) })
+        Ok(Expr {
+            pos,
+            kind: ExprKind::Object(members),
+        })
     }
 
     fn object_member(&mut self, has_proto: &mut bool) -> PResult<ObjectMember> {
@@ -1109,8 +1301,7 @@ impl Parser<'_> {
         let tok = self.tok;
         let Key { key, name } = self.prop_key(false)?;
         if m.any() || self.tok.kind == T::LParen {
-            let func =
-                self.function(start, m.method_kind(), m.is_async, m.is_generator, None)?;
+            let func = self.function(start, m.method_kind(), m.is_async, m.is_generator, None)?;
             return Ok(if m.getter {
                 ObjectMember::Getter { key, func }
             } else if m.setter {
@@ -1127,7 +1318,11 @@ impl Parser<'_> {
             if is_proto && std::mem::replace(has_proto, true) {
                 self.cover.expr_err = self.cover.expr_err.max(start + 1);
             }
-            return Ok(ObjectMember::Prop { key, value, is_proto });
+            return Ok(ObjectMember::Prop {
+                key,
+                value,
+                is_proto,
+            });
         }
         if tok.kind != T::Ident {
             let keyword = matches!(key, PropKey::Ident(_));
@@ -1135,7 +1330,10 @@ impl Parser<'_> {
         }
         self.ident_ref(tok.sym, start)?;
         let ident = self.name(tok.sym);
-        let mut value = Expr { pos: start, kind: ExprKind::Ident(ident) };
+        let mut value = Expr {
+            pos: start,
+            kind: ExprKind::Ident(ident),
+        };
         if self.tok.kind == T::Assign {
             let assign_pos = self.tok.start;
             let target = Box::new(self.simple_target(value, INVALID_ASSIGN)?);
@@ -1143,10 +1341,19 @@ impl Parser<'_> {
             let default = Box::new(self.assign()?);
             self.cover.expr_err = assign_pos + 1;
             let op = AssignOp::Assign;
-            let kind = ExprKind::Assign { op, target, value: default, infer_name: true };
+            let kind = ExprKind::Assign {
+                op,
+                target,
+                value: default,
+                infer_name: true,
+            };
             value = Expr { pos: start, kind };
         }
-        Ok(ObjectMember::Prop { key, value, is_proto: false })
+        Ok(ObjectMember::Prop {
+            key,
+            value,
+            is_proto: false,
+        })
     }
 
     // ------------------------------------------------------------ classes
@@ -1160,8 +1367,11 @@ impl Parser<'_> {
         if need_name || self.tok.kind == T::Ident {
             name = Some(self.binding_ident()?.0);
         }
-        let superclass =
-            if self.eat(T::Extends)? { Some(self.left_hand_side()?) } else { None };
+        let superclass = if self.eat(T::Extends)? {
+            Some(self.left_hand_side()?)
+        } else {
+            None
+        };
         self.expect(T::LBrace)?;
         self.classes.push(ClassCtx::default());
         let mut constructor = None;
@@ -1186,11 +1396,19 @@ impl Parser<'_> {
         self.leave();
         let span = Span { start, end };
         let name = name.map(|sym| self.name(sym));
-        Ok(Class { span, name, superclass, constructor, members })
+        Ok(Class {
+            span,
+            name,
+            superclass,
+            constructor,
+            members,
+        })
     }
 
     fn declare_private(&mut self, sym: u32, pos: u32, how: u8) -> PResult<()> {
-        let Some(class) = self.classes.last_mut() else { return Ok(()) };
+        let Some(class) = self.classes.last_mut() else {
+            return Ok(());
+        };
         let entry = class.declared.entry(sym).or_insert(0);
         let accessors = PRIVATE_GETTER | PRIVATE_SETTER;
         let pair = *entry & accessors != 0
@@ -1227,11 +1445,17 @@ impl Parser<'_> {
         let Key { key, name } = self.prop_key(true)?;
         let is_method = m.any() || self.tok.kind == T::LParen;
         if is_static && name == KeyName::Prototype {
-            return err(tok.start, "Classes may not have a static property named 'prototype'");
+            return err(
+                tok.start,
+                "Classes may not have a static property named 'prototype'",
+            );
         }
         if tok.kind == T::PrivateName {
             if tok.sym == sym::CONSTRUCTOR {
-                return err(tok.start, "Classes may not have a private field named '#constructor'");
+                return err(
+                    tok.start,
+                    "Classes may not have a private field named '#constructor'",
+                );
             }
             let how = match m.method_kind() {
                 FunctionKind::Getter => PRIVATE_GETTER,
@@ -1243,7 +1467,10 @@ impl Parser<'_> {
         }
         if !is_method {
             if name == KeyName::Constructor {
-                return err(tok.start, "Classes may not have a field named 'constructor'");
+                return err(
+                    tok.start,
+                    "Classes may not have a field named 'constructor'",
+                );
             }
             let mut value = None;
             let mut has_direct_eval = false;
@@ -1258,8 +1485,15 @@ impl Parser<'_> {
                 has_direct_eval = self.leave_function(saved, &mut []).1.has_direct_eval;
             }
             self.semicolon()?;
-            let kind = ClassMemberKind::Field { value, has_direct_eval };
-            return Ok(Some(ClassMember { is_static, key, kind }));
+            let kind = ClassMemberKind::Field {
+                value,
+                has_direct_eval,
+            };
+            return Ok(Some(ClassMember {
+                is_static,
+                key,
+                kind,
+            }));
         }
         if name == KeyName::Constructor && !is_static {
             if m.any() {
@@ -1285,7 +1519,11 @@ impl Parser<'_> {
             FunctionKind::Setter => ClassMemberKind::Setter(func),
             _ => ClassMemberKind::Method(func),
         };
-        Ok(Some(ClassMember { is_static, key, kind }))
+        Ok(Some(ClassMember {
+            is_static,
+            key,
+            kind,
+        }))
     }
 
     fn static_block(&mut self) -> PResult<ClassMember> {
