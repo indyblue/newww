@@ -734,6 +734,23 @@ fn positioned_in_wrapped_inline_boxes() {
 }
 
 #[test]
+fn pictures_with_a_ratio_in_flex_boxes() {
+    let p = Page::new(
+        "<style>div{display:flex;width:100px} .c{flex-direction:column;width:auto;float:left;height:1px} canvas{flex:0 0 10px}</style>
+        <div><canvas id=a width=100 height=100 style='width:100%'></canvas></div><div><canvas id=b width=100 height=100 style='width:50%'></canvas></div>
+        <div class=c><canvas id=c width=100 height=100 style='width:60px;max-width:30px;height:100px'></canvas></div>
+        <div class=c style='align-items:start'><canvas id=d width=20 height=50 style='flex:0 0 0%;height:500px;width:40px'></canvas></div>",
+    );
+    assert_eq!(["a", "b", "c", "d"].map(|i| (p.rect(i).2, p.rect(i).3)), [(100.0, 100.0), (50.0, 50.0), (30.0, 30.0), (40.0, 100.0)]);
+}
+
+#[test]
+fn letters_join_across_fonts() {
+    let p = Page::new("<span id=a>\u{640}\u{628}</span> <span id=b>\u{640}<b style='font-weight:normal'>\u{628}</b></span>");
+    assert_eq!(p.rect("a").2, p.rect("b").2);
+}
+
+#[test]
 fn clips_end_inside_faded_inline_boxes() {
     let p = Page::new(
         "<p style='margin:0'><span style='opacity:.5'>x<b style='display:inline-block;overflow:hidden;width:10px;height:10px;text-indent:99px'>word</b></span><i id=t style='display:inline-block;width:20px;height:20px;background:red'></i></p>",

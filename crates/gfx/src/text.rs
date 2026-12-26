@@ -177,10 +177,15 @@ type Known = HashMap<Box<str>, Vec<ShapedRun>>;
 const CACHED_LEN: usize = 48;
 const CACHED: usize = 4096;
 
+/// Whether the shape of letters next to it can depend on it, as in Arabic.
+fn joins(c: char) -> bool {
+    matches!(c, '\u{600}'..='\u{8ff}' | '\u{200c}' | '\u{200d}')
+}
+
 /// Shapes `text[range]` in one direction. Runs come back in logical order.
 pub fn shape(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, rtl: bool, ligatures: bool) -> Vec<ShapedRun> {
     let part = &text[range.clone()];
-    if part.len() > CACHED_LEN {
+    if part.len() > CACHED_LEN || text[..range.start].ends_with(joins) || text[range.end..].starts_with(joins) {
         return shape_new(ctx, set, text, range, rtl, ligatures);
     }
     let key = (set.id, rtl, ligatures);
@@ -223,6 +228,8 @@ fn shape_new(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, 
             for (i, c) in text[it.range.clone()].char_indices() {
                 buf.push(c as u32, (it.range.start + i) as u32);
             }
+            buf.set_pre_context(&text[..it.range.start]);
+            buf.set_post_context(&text[it.range.end..]);
             buf.set_direction(direction);
             buf.set_script(script);
             buf.set_language(lang.clone());

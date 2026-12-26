@@ -537,6 +537,10 @@ impl Layouter<'_> {
                             if i + 1 < n && run.glyphs[i + 1].cluster == g.cluster {
                                 continue;
                             }
+                            let c = text[g.cluster as usize..].chars().next();
+                            if matches!(c, Some('\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')) {
+                                continue;
+                            }
                             let sp = matches!(text.as_bytes()[g.cluster as usize], b' ') || text[g.cluster as usize..].starts_with('\u{a0}');
                             run.glyphs[i].advance += ls + if sp { ws } else { 0.0 };
                         }

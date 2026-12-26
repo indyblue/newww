@@ -23,7 +23,7 @@ git -C $node config remote.origin.promisor true
 git -C $node config remote.origin.partialclonefilter blob:none
 fetch node origin a10efa1a5ece922aa7b7601fb61c56805098adf7
 
-# Only the folders that crates/wpt runs, about 65 MB of download.
+# Only the folders that crates/wpt runs, about 85 MB of download.
 wpt=refs/wpt
 [ -d $wpt/.git ] || git init -q $wpt
 git -C $wpt config remote.origin.url https://github.com/web-platform-tests/wpt.git
@@ -59,6 +59,16 @@ git -C $wpt sparse-checkout set --no-cone --stdin <<'E'
 /css/css-cascade/
 /css/css-variables/
 /css/css-values/
+/css/css-backgrounds/
+/css/css-transforms/
+/css/css-transitions/
+/css/css-animations/
+/css/css-color/
+/css/css-ui/
+!/css/css-ui/compute-kind-widget-generated/
+!/css/css-ui/tools/
+/css/css-images/
+!/css/css-images/tools/
 !/css/css-values/urls/
 /fonts/ahem.css
 /fonts/Ahem.ttf
@@ -66,6 +76,7 @@ git -C $wpt sparse-checkout set --no-cone --stdin <<'E'
 /fonts/noto/NotoNaskhArabic-regular.woff2
 /fonts/mplus-1p-regular.woff
 /fonts/GentiumPlus-R.woff
+/fonts/Scheherazade-Regular.woff
 /common/blank.html
 /common/reftest-wait.js
 /common/rendering-utils.js

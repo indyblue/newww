@@ -348,7 +348,7 @@ impl Painter<'_> {
         let user = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
         let (vy, vx) = (user(oy) && b.d.scroll_h > pad.h + 0.5, user(ox) && b.d.scroll_w > pad.w + 0.5);
         for v in [true, false] {
-            let s = size(v);
+            let s = size(v).min(if v { pad.w } else { pad.h });
             if !(if v { vy } else { vx }) || s <= 0.0 {
                 continue;
             }

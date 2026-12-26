@@ -231,7 +231,7 @@ impl Layouter<'_> {
             }
             Kind::Table => self.table_min_max(id),
             Kind::Replaced(_) => {
-                let w = self.replaced_size(id, None, h, None).0;
+                let w = self.replaced_size(id, None, h, None, None).0;
                 (w, w)
             }
             Kind::Control(c) => {
@@ -303,7 +303,7 @@ impl Layouter<'_> {
         let (mut min, mut max) = if let Some(w) = resolve(self, &l.width) {
             w
         } else if let Kind::Replaced(_) = self.t[id].kind {
-            let w = self.replaced_size(id, None, cb_h, None).0;
+            let w = self.replaced_size(id, None, cb_h, None, None).0;
             (w, w)
         } else if l.width == Size::Auto {
             content(self)
@@ -333,7 +333,7 @@ impl Layouter<'_> {
         let (border, padding) = self.frame(id, cb_w);
         let pb = border.w() + padding.w();
         if let Kind::Replaced(_) = self.t[id].kind {
-            return self.replaced_size(id, Some(cb_w), cb_h, Some(avail)).0;
+            return self.replaced_size(id, Some(cb_w), cb_h, Some(avail), None).0;
         }
         let outer = |v: f32| if l.box_sizing == BoxSizing::ContentBox { v + pb } else { v };
         let inner = self.inner_height(id, cb_h);
@@ -392,7 +392,8 @@ impl Layouter<'_> {
     }
 
     /// Border-box size of an image or similar.
-    pub(crate) fn replaced_size(&mut self, id: BoxId, cb_w: Option<f32>, cb_h: Option<f32>, avail: Option<f32>) -> (f32, f32) {
+    /// Border box of a picture and the like. Without `width` or `height` on the axis `open`.
+    pub(crate) fn replaced_size(&mut self, id: BoxId, cb_w: Option<f32>, cb_h: Option<f32>, avail: Option<f32>, open: Option<RequestedAxis>) -> (f32, f32) {
         let b = &self.t[id];
         let s = b.style.clone();
         let l = &s.layout;
@@ -410,9 +411,13 @@ impl Layouter<'_> {
             Size::Stretch => cb.map(|c| c - p),
             _ => None,
         };
-        let (w, h) = (len(&l.width, cb_w, pw), len(&l.height, cb_h, ph));
-        // What the content asks for on one axis if only the other one is given.
-        let (natural_w, natural_h) = (h.zip(ratio).map(|(h, r)| h * r).or(n.w), w.zip(ratio).map(|(w, r)| w / r).or(n.h));
+        let w = len(&l.width, cb_w, pw).filter(|_| open != Some(RequestedAxis::Horizontal));
+        let h = len(&l.height, cb_h, ph).filter(|_| open != Some(RequestedAxis::Vertical));
+        // What the content asks for on one axis if only the other one is given, or limited.
+        let within = |v: Option<f32>, min: Option<f32>, max: Option<f32>| v.map(|v| clamp(v, min.unwrap_or(0.0), max.unwrap_or(f32::INFINITY)));
+        let (across, along) = (|h: Option<f32>| h.zip(ratio).map(|(h, r)| h * r), |w: Option<f32>| w.zip(ratio).map(|(w, r)| w / r));
+        let natural_w = within(across(h).or(n.w), across(len(&l.min_height, cb_h, ph)), across(len(&l.max_height, cb_h, ph)));
+        let natural_h = within(along(w).or(n.h), along(len(&l.min_width, cb_w, pw)), along(len(&l.max_width, cb_w, pw)));
         let limit = |v: &Size, cb, p, natural: Option<f32>| if v.is_intrinsic() { natural } else { len(v, cb, p) };
         let (min_w, max_w) = (limit(&l.min_width, cb_w, pw, natural_w).unwrap_or(0.0), limit(&l.max_width, cb_w, pw, natural_w).unwrap_or(f32::INFINITY));
         let (min_h, max_h) = (limit(&l.min_height, cb_h, ph, natural_h).unwrap_or(0.0), limit(&l.max_height, cb_h, ph, natural_h).unwrap_or(f32::INFINITY));
@@ -543,8 +548,31 @@ impl Layouter<'_> {
         self.style(n);
         let swap = |me: &mut Self, v| std::mem::replace(&mut me.t[id].taffy.get_mut().unwrap().max_size.width, v);
         let limit = swap(self, auto);
+        let row = matches!(self.style(n).flex_direction, taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse);
+        // Columns that wrap are as narrow as their widest item, not as all columns together.
+        let wrap = self.style(n).flex_wrap;
+        if !row {
+            self.t[id].taffy.get_mut().unwrap().flex_wrap = taffy::FlexWrap::NoWrap;
+        }
+        // Pictures that shrink with their container do not hold it open.
+        let mut kids = Vec::new();
+        if row {
+            for k in 0..self.t[id].children.len() {
+                let c = self.t[id].children[k];
+                if matches!(self.t[c].kind, Kind::Replaced(_)) && shrinks_away(&self.t[c].style.layout) {
+                    let old = self.style(taffy::NodeId::from(c.ix())).clone();
+                    let s = self.t[c].taffy.get_mut().unwrap();
+                    (s.flex_basis, s.min_size.width) = (taffy::style_helpers::zero(), taffy::style_helpers::zero());
+                    kids.push((c, old));
+                }
+            }
+        }
         let mut out = taffy::compute_flexbox_layout(self, n, i);
+        for (c, old) in kids {
+            self.t[c].taffy = Box::new(old).into();
+        }
         swap(self, limit);
+        self.t[id].taffy.get_mut().unwrap().flex_wrap = wrap;
         if let (SizingMode::InherentSize, Some(max)) = (i.sizing_mode, taffy::MaybeResolve::maybe_resolve(limit, None, |_, _| 0.0)) {
             out.size.width = out.size.width.min(max);
         }
@@ -625,23 +653,25 @@ impl Layouter<'_> {
         let kind = self.t[id].kind.clone();
 
         if let Kind::Replaced(_) = kind {
+            // Flex boxes ask for the size of the content along their main axis.
+            let main = (!inherent && self.t[self.t[id].parent].kind == Kind::Flex).then_some(i.axis);
             // Grids do not know yet what widths in percent refer to.
-            let open = cb_w.is_none() || self.t[self.t[id].parent].kind == Kind::Grid;
+            let open = (cb_w.is_none() || self.t[self.t[id].parent].kind == Kind::Grid) && main != Some(RequestedAxis::Horizontal);
             if shrinks_away(l) && open && !perform && i.known_dimensions.width.is_none() && i.available_space.width == AvailableSpace::MinContent {
                 return LayoutOutput::from_outer_size(taffy::Size { width: pbw, height: i.known_dimensions.height.unwrap_or(0.0) });
             }
-            let (mut w, mut h) = self.replaced_size(id, cb_w, cb_h, definite(i.available_space.width));
+            let (mut w, mut h) = self.replaced_size(id, cb_w, cb_h, definite(i.available_space.width), main);
             let r = convert::ratio(&self.t[id]);
             match (i.known_dimensions.width, i.known_dimensions.height) {
                 (Some(kw), Some(kh)) => (w, h) = (kw, kh),
                 (Some(kw), None) => {
-                    if kw != w && !matches!(l.height, Size::Length(_)) {
+                    if kw != w && (main == Some(RequestedAxis::Vertical) || !matches!(l.height, Size::Length(_))) {
                         h = r.map_or(h, |r| (kw - pbw) / r + pbh);
                     }
                     w = kw;
                 }
                 (None, Some(kh)) => {
-                    if kh != h && !matches!(l.width, Size::Length(_)) {
+                    if kh != h && (main == Some(RequestedAxis::Horizontal) || !matches!(l.width, Size::Length(_))) {
                         w = r.map_or(w, |r| (kh - pbh) * r + pbw);
                     }
                     h = kh;
@@ -692,8 +722,10 @@ impl Layouter<'_> {
             }
         }
         let mut ratio_h = None;
+        // Where a column asks how high an item would like to be, its ratio counts, too.
+        let asked = i.axis == RequestedAxis::Vertical && i.available_space.height == AvailableSpace::MaxContent && self.t[self.t[id].parent].kind == Kind::Flex;
         if style_h.is_none()
-            && inherent
+            && (inherent || asked)
             && let Some(r) = convert::ratio(&self.t[id])
         {
             ratio_h = Some(if convert::ratio_of_border_box(&self.t[id]) { w / r } else { (w - pbw) / r + pbh });
@@ -1156,7 +1188,7 @@ impl Layouter<'_> {
             (Some(l), None) => cw - l,
             (None, Some(r)) => cw - r,
             (None, None) => match st_x.align {
-                StaticAlign::Start => cw - (sx + st_x.start - ox).max(0.0),
+                StaticAlign::Start => cw - (sx + st_x.start - ox),
                 StaticAlign::End => sx + st_x.end - ox,
                 StaticAlign::Center => cw,
             },
