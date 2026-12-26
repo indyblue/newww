@@ -128,8 +128,10 @@ test('sandbox and other sites', async () => {
 test('frames of other sites come and go', async () => {
   const src = `data:text/html,<script>
     addEventListener('message', e => parent.postMessage([e.data, parent.postMessage instanceof Function], '*'))</` + 'script>';
-  const [a, b] = [await open({ src }), await open({ src })];
-  for (const f of [a, b]) {
+  const root = mount(), frames = [1, 2].map(() => document.createElement('iframe'));
+  frames.forEach(f => (f.src = src, root.append(f)));
+  await Promise.all(frames.map(loaded));
+  for (const f of frames) {
     const m = message();
     f.contentWindow.postMessage(1, '*');
     // The functions they get are not those of someone else.
