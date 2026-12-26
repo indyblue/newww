@@ -472,7 +472,14 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
         return;
     }
     if !text && button == MouseButton::Left {
-        select_text(ctx, s, id, x, y, count, m);
+        // Text of buttons cannot be selected, and pressing one keeps the selection.
+        let in_control = {
+            let doc = s.doc();
+            doc.ancestors_or_self(id).any(|n| doc.element(n).is_some_and(|e| e.is("button") || e.is("input")))
+        };
+        if !in_control {
+            select_text(ctx, s, id, x, y, count, m);
+        }
         return;
     }
     let Some(control) = focus.filter(|&f| text && button == MouseButton::Left && s.doc().focused() == Some(f)) else { return };

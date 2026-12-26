@@ -3,6 +3,7 @@
 //! JS calls recurse on the Rust stack; `Context::check_stack` turns exhaustion into a RangeError.
 //! A frame is a plain struct, so generators and async functions are frames set aside.
 
+use crate::builtins::new_dispose_scope;
 use crate::bytecode::*;
 use crate::context::*;
 use crate::function::*;
@@ -1627,6 +1628,24 @@ impl Context {
                             if !v.is_object() && !v.is_uninit() {
                                 throw!(type_error, "Iterator return method returned a non-object");
                             }
+                        }
+
+                        // ---------------------------------------- resource management
+                        Op::NewDisposeScope => stack.push(new_dispose_scope().into()),
+                        Op::AddResource(is_async) => {
+                            let scope = pop!();
+                            ok!(self.add_resource(&scope, top!(), is_async));
+                        }
+                        Op::DisposeNext(l) => {
+                            let scope = pop!();
+                            match ok!(self.dispose_next(&scope)) {
+                                Some(v) => stack.push(v),
+                                None => pc = l as usize,
+                            }
+                        }
+                        Op::DisposeError => {
+                            let (scope, e) = (pop!(), pop!());
+                            self.dispose_error(&scope, e);
                         }
 
                         // ---------------------------------------- suspension

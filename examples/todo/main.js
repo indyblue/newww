@@ -1,5 +1,5 @@
 // Main process: the window, the menu, and the list on disk.
-const { app, BrowserWindow, Menu, dialog, ipcMain } = require('newww');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme } = require('newww');
 const fs = require('fs');
 const path = require('path');
 
@@ -29,7 +29,7 @@ function createWindow() {
     minWidth: 380,
     minHeight: 420,
     title: 'Todo',
-    backgroundColor: '#f4f5f7',
+    backgroundColor: load().theme === 'dark' ? '#16181d' : '#f4f5f7',
     webPreferences: { preload: path.join(__dirname, 'preload.js') },
   });
   win.loadFile('index.html');
@@ -93,8 +93,17 @@ Menu.setApplicationMenu(
   ]),
 );
 
-ipcMain.handle('load', () => load());
-ipcMain.handle('save', (_event, state) => save(state));
+// Menus and dialogs follow the theme of the page.
+const followTheme = ({ theme }) => (nativeTheme.themeSource = theme ?? 'system');
+ipcMain.handle('load', () => {
+  const state = load();
+  followTheme(state);
+  return state;
+});
+ipcMain.handle('save', (_event, state) => {
+  followTheme(state);
+  save(state);
+});
 
 app.whenReady().then(createWindow);
 app.on('window-all-closed', () => app.quit());

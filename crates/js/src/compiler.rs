@@ -105,6 +105,8 @@ enum Block {
     InFinally,
     /// Array destructuring. Stack: [iter next], with a handler.
     Destructure,
+    /// Scope with `using` declarations: a binding with its resources, and a handler.
+    Using { scope: u32, is_async: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -824,7 +826,7 @@ impl Compiler<'_> {
         if is_module {
             self.emit(Op::ModuleBody);
         }
-        self.statements(&p.body)?;
+        self.statements_with_resources(&p.body)?;
         match self.f().completion {
             Some(c) => {
                 self.emit(Op::GetBind(c));
@@ -1067,7 +1069,7 @@ impl Compiler<'_> {
             self.emit(Op::InitialYield);
         }
         self.hoist_functions(&func.body, true)?;
-        self.statements(&func.body)?;
+        self.statements_with_resources(&func.body)?;
         if self.f().is_derived {
             self.emit(Op::Undef);
             self.special(Special::This, true);
@@ -1244,6 +1246,7 @@ impl Compiler<'_> {
                 | Op::Yield(l)
                 | Op::DelegateCall { jump: l, .. }
                 | Op::DelegateCheck(l)
+                | Op::DisposeNext(l)
                 | Op::WithGet { jump: l, .. }
                 | Op::VarGet { jump: l, .. }
                 | Op::WithCall { jump: l, .. }

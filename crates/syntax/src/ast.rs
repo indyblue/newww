@@ -211,6 +211,9 @@ pub enum VarKind {
     Var,
     Let,
     Const,
+    /// `using x = ...`: only plain names, always initialized.
+    Using,
+    AwaitUsing,
 }
 
 #[derive(Debug)]
