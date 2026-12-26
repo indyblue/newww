@@ -343,6 +343,17 @@ pub(crate) enum Op {
     /// [awaited -> ] checks that the result is an object unless Uninit was given
     AsyncIterCloseCheck,
 
+    // Resource management
+    /// [-> scope] for the `using` declarations of a block
+    NewDisposeScope,
+    /// [v scope -> v] flag: `await using`
+    AddResource(bool),
+    /// [scope -> v] disposes until `v` must be awaited; [scope ->] and jump when done. Throws
+    /// the collected error at the end.
+    DisposeNext(u32),
+    /// [error scope ->] the error to throw once everything is disposed
+    DisposeError,
+
     // Suspension
     /// Generators and modules stop here after binding parameters
     InitialYield,

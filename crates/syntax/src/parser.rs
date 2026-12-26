@@ -464,7 +464,7 @@ impl<'a> Parser<'a> {
             let decl = match kind {
                 VarKind::Var => return self.declare_var(sym, pos),
                 VarKind::Let => DeclKind::Let,
-                VarKind::Const => DeclKind::Const,
+                VarKind::Const | VarKind::Using | VarKind::AwaitUsing => DeclKind::Const,
             };
             if sym == sym::LET {
                 return err(pos, "let is disallowed as a lexically bound name");

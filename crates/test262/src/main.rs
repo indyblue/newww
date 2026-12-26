@@ -29,7 +29,7 @@ Root: $TEST262, or refs/test262 in this folder or a parent.";
 const DEFAULT_SKIP: &[&str] = &[
     "canonical-tz", "decorators", "import-defer", "legacy-regexp", "ShadowRealm",
     "source-phase-imports", "source-phase-imports-module-source", "tail-call-optimization",
-    "export-defer", "explicit-resource-management", "Temporal",
+    "export-defer", "Temporal",
 ];
 
 pub struct Options {

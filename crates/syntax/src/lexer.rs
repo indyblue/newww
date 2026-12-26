@@ -79,7 +79,7 @@ tokens! {
     YIELD "yield", AWAIT "await", LET "let", STATIC "static", IMPLEMENTS "implements",
     INTERFACE "interface", PACKAGE "package", PRIVATE "private", PROTECTED "protected",
     PUBLIC "public", EVAL "eval", ARGUMENTS "arguments",
-    ASYNC "async", OF "of", GET "get", SET "set", AS "as", FROM "from", TARGET "target",
+    ASYNC "async", USING "using", OF "of", GET "get", SET "set", AS "as", FROM "from", TARGET "target",
     META "meta", CONSTRUCTOR "constructor", PROTOTYPE "prototype", PROTO "__proto__",
     DEFAULT_EXPORT "*default*", ANONYMOUS "anonymous",
 }
