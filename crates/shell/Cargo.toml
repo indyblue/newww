@@ -22,3 +22,5 @@ nw-transpile = { workspace = true, optional = true }
 [features]
 # Loads .ts, .tsx and .jsx files directly.
 typescript = ["dep:nw-transpile"]
+# Adds node:sqlite. Needs a C compiler.
+sqlite = ["nw-node/sqlite"]

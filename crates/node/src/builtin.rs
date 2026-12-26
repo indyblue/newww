@@ -48,6 +48,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/glob",
     "internal/inspect",
     "internal/ipc",
+    "internal/keys",
     "internal/mime",
     "internal/npm",
     "internal/performance",
@@ -71,6 +72,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "querystring",
     "readline",
     "readline/promises",
+    "sqlite",
     "stream",
     "stream/consumers",
     "stream/promises",
@@ -123,8 +125,16 @@ pub fn register_native(ctx: &mut Context, name: &'static str, init: NativeInit) 
     builtins(ctx).native_inits.borrow_mut().insert(name, init);
 }
 
-/// Whether `name` (without `node:`) is a module users may load.
+/// Loads only as `node:sqlite`, and only in builds with the feature.
+const SQLITE: &str = "sqlite";
+
+/// Whether `name` is a module users may load, with or without `node:`.
 pub fn is_builtin(ctx: &mut Context, name: &str) -> bool {
+    let plain = name.strip_prefix("node:");
+    let name = match plain.unwrap_or(name) {
+        SQLITE if plain.is_none() || !cfg!(feature = "sqlite") => return false,
+        name => name,
+    };
     !name.starts_with("internal/")
         && (SOURCES.iter().any(|s| s.0 == name) || builtins(ctx).sources.borrow().contains_key(name))
 }
@@ -139,6 +149,11 @@ fn source(b: &Builtins, name: &str) -> Option<Vec<u8>> {
     own.or_else(|| SOURCES.iter().find(|s| s.0 == name).map(|s| s.1)).map(|s| s.as_bytes().to_vec())
 }
 
+pub fn unknown(ctx: &mut Context, name: &str) -> Value {
+    let hint = if name == SQLITE { " (built without the cargo feature `sqlite`)" } else { "" };
+    crate::util::coded_error(ctx, "ERR_UNKNOWN_BUILTIN_MODULE", &format!("No such built-in module: node:{name}{hint}"))
+}
+
 /// `module.exports` of a built-in, running it on first use.
 pub fn require(ctx: &mut Context, name: &str) -> JsResult<Value> {
     let b = builtins(ctx);
@@ -147,7 +162,7 @@ pub fn require(ctx: &mut Context, name: &str) -> JsResult<Value> {
         return ctx.get(&m, "exports");
     }
     let Some(src) = source(&b, name) else {
-        return Err(crate::util::coded_error(ctx, "ERR_UNKNOWN_BUILTIN_MODULE", &format!("No such built-in module: {name}")));
+        return Err(unknown(ctx, name));
     };
     let f = ctx.compile_function(&["exports", "require", "module", "native"], &src, &format!("node:{name}"))?;
     let module = ctx.new_object();
@@ -218,8 +233,10 @@ pub fn lazy_property(ctx: &mut Context, o: &Object, name: &str, module: &str, wh
 
 /// Names of all public modules.
 pub fn names(ctx: &mut Context) -> Vec<&'static str> {
+    let sqlite = cfg!(feature = "sqlite").then_some("node:sqlite");
     let own: Vec<_> = builtins(ctx).sources.borrow().keys().copied().collect();
-    let mut all: Vec<_> = SOURCES.iter().map(|s| s.0).chain(own).filter(|n| !n.starts_with("internal/")).collect();
+    let all = SOURCES.iter().map(|s| s.0).chain(own).filter(|n| !n.starts_with("internal/") && *n != SQLITE);
+    let mut all: Vec<_> = all.chain(sqlite).collect();
     all.sort_unstable();
     all
 }

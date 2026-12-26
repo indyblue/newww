@@ -30,6 +30,7 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `i
 - `newww package <app>` makes a folder that runs on machines without newww.
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
+- `node:sqlite` is there in builds with `--features sqlite`, which need a C compiler.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
 
 ## Parts
@@ -55,7 +56,7 @@ Main process and windows run on separate threads and talk through structured clo
 - No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree, devtools or native addons. No global shortcuts, translucent windows or `BrowserView`.
 - `Intl` formats like `en-US`.
-- Node modules without an implementation: `http2`, `dgram`, `cluster`, `inspector`. No WebAssembly, public-key crypto or brotli compression.
+- Node modules without an implementation: `http2`, `dgram`, `cluster`, `inspector`. No WebAssembly or brotli compression. Public-key crypto signs and verifies, but does not encrypt or agree on keys.
 
 ## Conformance
 
@@ -72,7 +73,7 @@ None in this repository; `unsafe_code` is denied for the whole workspace. Depend
 
 ## Dependencies
 
-Crates do what is not the point of this project: `html5ever`, `cssparser` and `selectors` for parsing, `taffy` for flexbox and grid, `tiny-skia` for rasterizing, `skrifa` and friends for fonts, `rustls` for TLS, `winit` and `softbuffer` for windows. The only C code is in `ring`. See `AGENTS.md` for the rules.
+Crates do what is not the point of this project: `html5ever`, `cssparser` and `selectors` for parsing, `taffy` for flexbox and grid, `tiny-skia` for rasterizing, `skrifa` and friends for fonts, `rustls` for TLS, `winit` and `softbuffer` for windows. The only C code is in `ring`, and SQLite with the `sqlite` feature. See `AGENTS.md` for the rules.
 
 ## License
 
