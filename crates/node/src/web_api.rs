@@ -333,7 +333,7 @@ const LAZY: &[(&str, &[&str])] = &[
     ("internal/webcrypto", &["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]),
     ("internal/websocket", &["WebSocket"]),
     ("internal/web_streams", &[
-        "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController",
+        "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableStreamDefaultController",
         "ReadableByteStreamController", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController",
         "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy",
         "TextEncoderStream", "TextDecoderStream",

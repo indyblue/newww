@@ -4,6 +4,7 @@
 use crate::clone::{self, Message};
 use crate::event_loop::{EventLoop, Sender};
 use crate::events::{self, EventInit};
+use crate::util::coded_type_error;
 use nw_js::{Args, CONFIG, Context, HIDDEN, Host, JsResult, Object, Sym, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -43,6 +44,10 @@ impl PortCore {
             }
         }
     }
+    pub fn is_peer(&self, other: &PortCore) -> bool {
+        Arc::ptr_eq(&self.mine, &other.peer)
+    }
+
     pub fn close(&self) {
         for side in [&self.mine, &self.peer] {
             let mut q = lock(side);
@@ -69,6 +74,8 @@ struct Port {
     /// Whether to hand out messages, or only to watch for the end.
     delivers: Cell<bool>,
     refed: Cell<bool>,
+    /// By this side.
+    closed: Cell<bool>,
     /// Set for a `BroadcastChannel`.
     group: Option<String>,
 }
@@ -81,7 +88,12 @@ impl Host for Port {
 struct PortProto(Object);
 
 pub fn is_port(o: &Object) -> bool {
-    o.host::<Port>().is_some_and(|p| p.group.is_none() && p.core.borrow().is_some())
+    o.host::<Port>().is_some_and(|p| p.group.is_none() && !p.closed.get() && p.core.borrow().is_some())
+}
+/// Whether a port is open, and whether it keeps the event loop alive.
+pub(crate) fn state(v: &Value) -> Option<[bool; 2]> {
+    let o = v.as_object()?;
+    Some([is_port(o), o.host::<Port>()?.refed.get()])
 }
 /// Takes the core out for a transfer.
 pub(crate) fn take(o: &Object) -> Option<PortCore> {
@@ -98,7 +110,7 @@ pub(crate) fn poll(v: &Value) -> Option<Message> {
 /// JS object for a port.
 pub fn wrap(ctx: &mut Context, core: PortCore) -> Object {
     let proto = proto(ctx);
-    ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), delivers: Cell::new(false), refed: Cell::new(false), group: None }, proto)
+    ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), delivers: Cell::new(false), refed: Cell::new(false), closed: Cell::new(false), group: None }, proto)
 }
 
 fn set_ref(ctx: &mut Context, p: &Port, on: bool) {
@@ -110,7 +122,7 @@ fn set_ref(ctx: &mut Context, p: &Port, on: bool) {
 fn this_port<'a>(ctx: &mut Context, this: &'a Value) -> JsResult<(&'a Object, &'a Port)> {
     match this.as_object().and_then(|o| Some((o, o.host::<Port>()?))) {
         Some(p) => Ok(p),
-        None => Err(ctx.type_error("Illegal invocation: not a MessagePort")),
+        None => Err(coded_type_error(ctx, "ERR_INVALID_THIS", "Value of \"this\" must be of type MessagePort")),
     }
 }
 fn start(ctx: &mut Context, o: &Object, p: &Port) {
@@ -182,11 +194,25 @@ fn receive(ctx: &mut Context, o: &Object) {
 
 /// The transfer list of `postMessage(v, [..])` or `postMessage(v, { transfer: [..] })`.
 pub fn transfer_arg(ctx: &mut Context, v: &Value) -> JsResult<Vec<Value>> {
+    let invalid = |ctx: &mut Context, what: &str| Err(coded_type_error(ctx, "ERR_INVALID_ARG_TYPE", &format!("Optional {what} argument must be an iterable")));
     let list = match v {
-        Value::Object(o) if !o.is_array() => ctx.get(o, "transfer")?,
-        v => v.clone(),
+        Value::Undefined | Value::Null => return Ok(Vec::new()),
+        Value::Object(o) => {
+            let f = ctx.get(o, Sym::Iterator)?;
+            if f.is_callable() {
+                return ctx.iterate_to_vec(v);
+            }
+            ctx.get(o, "transfer")?
+        }
+        _ => return invalid(ctx, "transferList"),
     };
-    if list.is_nullish() { Ok(Vec::new()) } else { ctx.iterate_to_vec(&list) }
+    if list.is_undefined() {
+        return Ok(Vec::new());
+    }
+    match &list {
+        Value::Object(_) => ctx.iterate_to_vec(&list).or_else(|_| invalid(ctx, "options.transfer")),
+        _ => invalid(ctx, "options.transfer"),
+    }
 }
 
 fn proto(ctx: &mut Context) -> Object {
@@ -196,7 +222,7 @@ fn proto(ctx: &mut Context) -> Object {
     let parent = events::event_target_proto(ctx);
     let proto = ctx.new_object_with_proto(Some(parent));
     ctx.set_data(std::rc::Rc::new(PortProto(proto.clone())));
-    let ctor = ctx.new_ctor("MessagePort", 0, |ctx, _, _| Err(ctx.type_error("Illegal constructor")));
+    let ctor = ctx.new_ctor("MessagePort", 0, |ctx, _, _| Err(coded_type_error(ctx, "ERR_CONSTRUCT_CALL_INVALID", "Illegal constructor")));
     ctx.link_class(&ctor, &proto);
     ctx.def(&proto, Sym::ToStringTag, "MessagePort", CONFIG);
     ctx.def(&ctx.global(), "MessagePort", &ctor, HIDDEN);
@@ -208,7 +234,12 @@ fn proto(ctx: &mut Context) -> Object {
                 return Err(crate::util::dom_exception(ctx, "DataCloneError", "Transfer list contains source port"));
             }
             let m = clone::serialize(ctx, args.at(0), &transfer)?;
-            if let Some(c) = &*p.core.borrow() {
+            let lost = p.core.borrow().as_ref().is_some_and(|c| m.carries_target(c));
+            if lost {
+                drop(m);
+                let process = crate::builtin::require(ctx, "process")?;
+                ctx.invoke(&process, "emitWarning", &["The target port was posted to itself, and the communication channel was lost".into()])?;
+            } else if let Some(c) = &*p.core.borrow() {
                 c.post(m);
             }
             Ok(Value::Undefined)
@@ -220,6 +251,7 @@ fn proto(ctx: &mut Context) -> Object {
         }),
         ("close", 0, |ctx, this, _| {
             let (_, p) = this_port(ctx, this)?;
+            p.closed.set(true);
             if let Some(c) = &*p.core.borrow() {
                 c.close();
             }
@@ -249,7 +281,7 @@ fn proto(ctx: &mut Context) -> Object {
         Some(|ctx, this, args| {
             let (o, p) = this_port(ctx, this)?;
             events::set_handler(ctx, o, "message", args.at(0));
-            start(ctx, o, p);
+            if args.at(0).is_callable() { start(ctx, o, p) } else { set_ref(ctx, p, false) }
             Ok(Value::Undefined)
         }),
         CONFIG | nw_js::ENUMERABLE);
@@ -259,6 +291,9 @@ fn proto(ctx: &mut Context) -> Object {
 pub(crate) fn install(ctx: &mut Context) {
     proto(ctx);
     let (_, p) = ctx.new_class("MessageChannel", 0, |ctx, _, nt| {
+        if nt.is_none() {
+            return Err(coded_type_error(ctx, "ERR_CONSTRUCT_CALL_REQUIRED", "Class constructor MessageChannel cannot be invoked without `new`"));
+        }
         let proto = ctx.proto_from_ctor(nt, nw_js::I::ObjectP)?;
         let o = ctx.new_object_with_proto(Some(proto));
         let (a, b) = pair();
@@ -280,14 +315,14 @@ fn install_broadcast(ctx: &mut Context) {
         let (_, p) = this_port(ctx, this)?;
         match &p.group {
             Some(g) => Ok((p, g)),
-            None => Err(ctx.type_error("Illegal invocation: not a BroadcastChannel")),
+            None => Err(coded_type_error(ctx, "ERR_INVALID_THIS", "Value of \"this\" must be of type BroadcastChannel")),
         }
     }
     let parent = events::event_target_proto(ctx);
     let proto = ctx.new_object_with_proto(Some(parent));
     let ctor = ctx.new_ctor("BroadcastChannel", 1, |ctx, args, nt| {
         if args.is_empty() {
-            return Err(ctx.type_error("BroadcastChannel requires a name"));
+            return Err(coded_type_error(ctx, "ERR_MISSING_ARGS", "The \"name\" argument must be specified"));
         }
         let name = ctx.to_string(&args[0])?;
         let proto = ctx.proto_from_ctor(nt, nw_js::I::ObjectP)?;
@@ -300,7 +335,7 @@ fn install_broadcast(ctx: &mut Context) {
         all.retain(|(_, side)| side.strong_count() > 0);
         all.push((group.clone(), Arc::downgrade(&core.mine)));
         drop(all);
-        let o = ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), delivers: Cell::new(false), refed: Cell::new(false), group: Some(group) }, proto);
+        let o = ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), delivers: Cell::new(false), refed: Cell::new(false), closed: Cell::new(false), group: Some(group) }, proto);
         if let Some(p) = o.host::<Port>() {
             start(ctx, &o, p);
         }
@@ -312,8 +347,11 @@ fn install_broadcast(ctx: &mut Context) {
     ctx.methods(&proto, &[
         ("postMessage", 1, |ctx, this, args| {
             let (p, group) = this_channel(ctx, this)?;
+            if args.is_empty() {
+                return Err(coded_type_error(ctx, "ERR_MISSING_ARGS", "The \"message\" argument must be specified"));
+            }
             let Some(mine) = p.core.borrow().as_ref().map(|c| c.mine.clone()).filter(|m| !lock(m).closed) else {
-                return Err(crate::util::dom_exception(ctx, "InvalidStateError", "The channel is closed"));
+                return Err(crate::util::dom_exception(ctx, "InvalidStateError", "BroadcastChannel is closed"));
             };
             let mut others: Vec<Side> = {
                 let all = CHANNELS.lock().unwrap_or_else(PoisonError::into_inner);

@@ -6,7 +6,7 @@
 //! and the current one can be written, and there is no network but the loopback device.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -188,10 +188,13 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let exe = std::env::current_exe().unwrap_or_default();
-    let scratch = exe.with_file_name("node-tests");
-    if std::env::var_os("NODE_TESTS_SANDBOX").is_none() {
-        return sandbox(&exe, &scratch, &here, &root);
-    }
+    // Set in the sandbox.
+    let Some(scratch) = std::env::var_os("NODE_TESTS_SCRATCH").map(PathBuf::from) else {
+        let scratch = exe.with_file_name(format!("node-tests-{}", std::process::id()));
+        let code = sandbox(&exe, &scratch, &here, &root);
+        let _ = std::fs::remove_dir_all(&scratch);
+        return code;
+    };
 
     let begin = Instant::now();
     let tests = find(&root, &o);
@@ -212,8 +215,7 @@ fn main() -> ExitCode {
 }
 
 fn sandbox(exe: &Path, scratch: &Path, here: &Path, root: &Path) -> ExitCode {
-    let _ = std::fs::remove_dir_all(scratch);
-    if let Err(e) = std::fs::create_dir_all(scratch) {
+    if let Err(e) = std::fs::create_dir(scratch) {
         eprintln!("{}: {e}", scratch.display());
         return ExitCode::from(2);
     }
@@ -229,7 +231,7 @@ fn sandbox(exe: &Path, scratch: &Path, here: &Path, root: &Path) -> ExitCode {
     }
     // The folder that `--save` writes to, and the one for the tests.
     c.arg("--bind").args([here, here]).arg("--bind").args([scratch, scratch]);
-    c.args(["--setenv", "NODE_TESTS_SANDBOX", "1"]).arg(exe).args(std::env::args_os().skip(1));
+    c.args(["--setenv", "NODE_TESTS_SCRATCH"]).args([scratch, exe]).args(std::env::args_os().skip(1));
     match c.status() {
         Ok(s) => ExitCode::from(s.code().map_or(1, |c| c as u8)),
         Err(e) => {

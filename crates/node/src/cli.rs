@@ -8,7 +8,7 @@ use nw_js::{Context, Value};
 const WITH_VALUE: &[&str] = &["--conditions", "-C", "--env-file", "--import", "--input-type", "--require", "-r", "--stack-trace-limit", "--title", "--unhandled-rejections"];
 
 #[derive(Default)]
-struct Options {
+pub(crate) struct Options {
     /// `process.execArgv`
     all: Vec<String>,
     preload: Vec<String>,
@@ -18,7 +18,7 @@ struct Options {
 }
 
 /// Takes the options off `args`. Those that mean nothing here are only kept for `process.execArgv`.
-fn options(args: &mut Vec<String>) -> Result<Options, String> {
+pub(crate) fn options(args: &mut Vec<String>) -> Result<Options, String> {
     let mut o = Options::default();
     let mut args_left = args.drain(..).peekable();
     while let Some(a) = args_left.next_if(|a| a.starts_with('-') && a != "-") {
@@ -54,6 +54,29 @@ fn options(args: &mut Vec<String>) -> Result<Options, String> {
     Ok(o)
 }
 
+impl Options {
+    /// To come before any module is loaded.
+    pub fn apply(&self, ctx: &mut Context) {
+        *process::process(ctx).exec_argv.borrow_mut() = self.all.clone();
+        if self.gc {
+            let g = ctx.global();
+            ctx.method(&g, "gc", 0, |_, _, _| {
+                nw_js::heap::collect();
+                Ok(Value::Undefined)
+            });
+        }
+    }
+    /// Loads the modules of `--require` and `--import`.
+    pub fn preload(&self, ctx: &mut Context) {
+        for file in &self.preload {
+            event_loop::enter(ctx, |ctx| {
+                let require = require_here(ctx)?;
+                ctx.call(&require, &Value::Undefined, &[file.as_str().into()])
+            });
+        }
+    }
+}
+
 /// Runs `node args`: `[options] [script | -] [arguments]`, with `-e code` or `-p code` in place of
 /// a script. `setup` can add to the context first. Returns the exit code.
 pub fn node(args: Vec<String>, setup: impl FnOnce(&mut Context) + Send + 'static) -> i32 {
@@ -82,21 +105,9 @@ fn run_node(mut args: Vec<String>, setup: impl FnOnce(&mut Context)) -> i32 {
 
     ctx.set_stack_size(56 << 20);
     install(&mut ctx, args);
-    *process::process(&mut ctx).exec_argv.borrow_mut() = o.all;
-    if o.gc {
-        let g = ctx.global();
-        ctx.method(&g, "gc", 0, |_, _, _| {
-            nw_js::heap::collect();
-            Ok(Value::Undefined)
-        });
-    }
+    o.apply(&mut ctx);
     setup(&mut ctx);
-    for file in &o.preload {
-        event_loop::enter(&mut ctx, |ctx| {
-            let require = require_here(ctx)?;
-            ctx.call(&require, &Value::Undefined, &[file.as_str().into()])
-        });
-    }
+    o.preload(&mut ctx);
     if let Some(code) = o.eval {
         eval(&mut ctx, &if o.print { format!("console.log((0, eval)({code:?}))") } else { code });
     } else if let Some(script) = script {

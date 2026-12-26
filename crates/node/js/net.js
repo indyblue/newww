@@ -1,13 +1,15 @@
 'use strict';
 const { Buffer } = require('buffer');
 const n = native('net');
+const process = require('process');
 const EE = require('events');
 const { Duplex } = require('stream');
 const {
   codedError, invalidArgType, invalidArgValue, checkBoolean, checkFunction, checkInteger, checkNumber, checkSignal, checkString,
 } = require('internal/errors');
 const { nextTick } = native('timers');
-const isIP = (s) => (typeof s === 'string' ? n.isIP(s) : 0);
+const { BlockList, SocketAddress } = require('internal/blocklist');
+const isIP = (s) => n.isIP(`${s}`);
 function inherit(C, Base) {
   Object.setPrototypeOf(C.prototype, Base.prototype);
   Object.setPrototypeOf(C, Base);
@@ -32,7 +34,11 @@ function describe(e, address, port, detail) {
 const blocked = (address) => codedError(Error, 'ERR_IP_BLOCKED', `IP(${address}) is blocked by net.BlockList`);
 const isBlocked = (list, ip) => !!list && list.check(ip, isIP(ip) === 6 ? 'ipv6' : 'ipv4');
 /** Several addresses of a host are tried in turn, each with this time in ms. */
-const auto = { on: true, timeout: 1000 };
+const auto = { on: true, timeout: 500 };
+for (const flag of process.execArgv) {
+  const [, no, value] = /^--(no-)?(?:network-family-autoselection|enable-network-family-autoselection)(?:-attempt-timeout=(\d+))?$/.exec(flag) ?? [];
+  if (value) auto.timeout = Math.max(+value, 10); else if (no) auto.on = false;
+}
 
 // ---------------------------------------------------------------- Socket
 
@@ -148,6 +154,7 @@ Object.assign(Socket.prototype, {
     checkBoolean(autoSelectFamily, 'options.autoSelectFamily');
     checkInteger(autoSelectFamilyAttemptTimeout, 'options.autoSelectFamilyAttemptTimeout', 1);
     if (options.host != null) checkString(options.host, 'options.host');
+    if (options.host?.includes('\0')) throw invalidArgValue('options.host', options.host, 'must be a string without null bytes.');
     if (options.lookup !== undefined) checkFunction(options.lookup, 'options.lookup');
     const p = port(options.port), host = options.host || 'localhost', family = isIP(host);
     this._host = host;
@@ -177,7 +184,7 @@ Object.assign(Socket.prototype, {
     if (this.destroyed) return;
     const [ip, ...rest] = list, family = isIP(ip);
     let timer, over = false;
-    (this.autoSelectFamilyAttemptedAddresses ??= []).push(`${ip}:${port}`);
+    if (rest.length || errors.length) (this.autoSelectFamilyAttemptedAddresses ??= []).push(`${ip}:${port}`);
     this.emit('connectionAttempt', ip, port, family);
     const next = (e) => {
       if (over) return;
@@ -292,7 +299,7 @@ for (const [k, get] of Object.entries({
   remoteFamily() { return this._ends?.[4]; },
   pending() { return !this._handle || this.connecting; },
   _connecting() { return this.connecting; },
-  bytesWritten() { return this._writableState && this._written + this._writableState.buffered.reduce((a, b) => a + b.chunk.length, 0); },
+  bytesWritten() { return this?._writableState && this._written + this._writableState.buffered.reduce((a, b) => a + b.chunk.length, 0); },
   bufferSize() { return this.writableLength; },
   readyState() { return this.connecting ? 'opening' : this.readable && this.writable ? 'open' : this.readable ? 'readOnly' : this.writable ? 'writeOnly' : 'closed'; },
 })) Object.defineProperty(Socket.prototype, k, { configurable: true, get });
@@ -361,14 +368,16 @@ Object.assign(Server.prototype, {
           const more = (options.readableAll ? 0o444 : 0) | (options.writableAll ? 0o222 : 0);
           if (more) { const fs = require('fs'); fs.chmodSync(path, (fs.statSync(path).mode & 0o777) | more); }
         } else {
-          try { opened = n.listen(address ?? '::', p, onEvent); } catch (e) {
+          const { reusePort, ipv6Only } = options;
+          try { opened = n.listen(address ?? '::', p, onEvent, reusePort, ipv6Only); } catch (e) {
             // No IPv6 here.
             if (address || (e.code !== 'EADDRNOTAVAIL' && e.code !== 'EAFNOSUPPORT' && e.code !== 'UNKNOWN')) throw e;
-            opened = n.listen('0.0.0.0', p, onEvent);
+            opened = n.listen('0.0.0.0', p, onEvent, reusePort);
           }
           let ip, port, family;
           [this._handle, ip, port, family] = opened;
           this._address = { address: ip, family, port };
+          this._connectionKey = `${family.slice(-1)}:${address ?? ip}:${p}`;
         }
       } catch (e) {
         nextTick(() => this.emit('error', path ? describe(e, path, undefined, true) : describe(e, address ?? '::', p, true)));
@@ -433,27 +442,6 @@ Object.assign(Server.prototype, {
 });
 Object.defineProperty(Server.prototype, 'listening', { configurable: true, get() { return !!this._handle; } });
 
-class BlockList {
-  #rules = [];
-  #bits(a, family) { return [family.toLowerCase(), family.toLowerCase() === 'ipv6' ? v6(a) : a.split('.').reduce((x, y) => (x << 8n) | BigInt(y), 0n)]; }
-  addAddress(a, family = 'ipv4') { this.addRange(a, a, family); }
-  addRange(a, b, family = 'ipv4') { const [f, lo] = this.#bits(a, family); this.#rules.push([f, lo, this.#bits(b, family)[1]]); }
-  addCIDR(cidr) {
-    checkString(cidr, 'cidr');
-    const [net, prefix] = cidr.split('/'), v = isIP(net);
-    if (!v || !/^\d+$/.test(prefix) || +prefix > (v === 6 ? 128 : 32)) throw invalidArgValue('cidr', cidr);
-    this.addSubnet(net, +prefix, `ipv${v}`);
-  }
-  addSubnet(net, prefix, family = 'ipv4') {
-    const [f, x] = this.#bits(net, family), host = BigInt((f === 'ipv6' ? 128 : 32) - prefix);
-    this.#rules.push([f, (x >> host) << host, ((x >> host) << host) | ((1n << host) - 1n)]);
-  }
-  check(a, family = 'ipv4') { const [f, x] = this.#bits(a, family); return this.#rules.some(([g, lo, hi]) => f === g && x >= lo && x <= hi); }
-}
-function v6(a) {
-  const [head, tail] = a.split('::').map((p) => (p ? p.split(':') : [])), all = tail ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
-  return all.reduce((x, y) => (x << 16n) | BigInt(`0x${y}`), 0n);
-}
 
 /** Two sockets connected with each other. */
 function pair(options) {
@@ -463,9 +451,10 @@ function pair(options) {
   return both;
 }
 module.exports = {
-  Socket, Stream: Socket, Server, BlockList, connect, createConnection: connect, createServer: (options, listener) => new Server(options, listener),
+  Socket, Stream: Socket, Server, BlockList, SocketAddress, connect, createConnection: connect, createServer: (options, listener) => new Server(options, listener),
   isIP, isIPv4: (s) => isIP(s) === 4, isIPv6: (s) => isIP(s) === 6,
   getDefaultAutoSelectFamily: () => auto.on, setDefaultAutoSelectFamily(on) { checkBoolean(on, 'value'); auto.on = on; },
   getDefaultAutoSelectFamilyAttemptTimeout: () => auto.timeout, setDefaultAutoSelectFamilyAttemptTimeout(ms) { checkInteger(ms, 'value', 1); auto.timeout = Math.max(ms, 10); },
   _normalizeArgs: normalize, _pair: pair,
 };
+require('internal/lazy')(module.exports, 'promises', () => require('net/promises'));

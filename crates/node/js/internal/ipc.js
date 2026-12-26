@@ -74,7 +74,8 @@ function setup(target, advanced, write, close, setRef) {
   };
   let over = false;
   return {
-    data(b) { for (const m of format.decode(b)) target.emit('message', m, undefined); },
+    // Each on its own, as a listener may throw.
+    data(b) { for (const m of format.decode(b)) nextTick(() => target.emit(typeof m?.cmd === 'string' && m.cmd.startsWith('NODE_') ? 'internalMessage' : 'message', m, undefined)); },
     end() {
       if (over) return;
       over = true;

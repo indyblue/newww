@@ -223,7 +223,7 @@ module.exports = EventEmitter;
 Object.assign(EventEmitter, {
   EventEmitter, once, on, errorMonitor, captureRejectionSymbol: rejection, EventEmitterAsyncResource,
   usingDomains: false,
-  listenerCount: (e, type) => e.listenerCount(type),
+  listenerCount: (e, type) => (e.listenerCount ? e.listenerCount(type) : EventEmitter.getEventListeners(e, type).length),
   getEventListeners(e, type) {
     if (typeof e?.listeners === 'function') return e.listeners(type);
     if (e instanceof EventTarget) return targetListeners(e, type);

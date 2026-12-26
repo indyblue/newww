@@ -1,7 +1,7 @@
 'use strict';
 const p = native('process');
 const EventEmitter = require('events');
-const { checkBoolean, checkFunction, checkNumber, checkObject, checkString, codedError, invalidArgType, invalidArgValue, outOfRange } = require('internal/errors');
+const { checkBoolean, checkFunction, checkInteger, checkNumber, checkObject, checkString, codedError, invalidArgType, invalidArgValue, outOfRange } = require('internal/errors');
 const { platform, arch } = native('os');
 
 // `Object.prototype.toString.call(process)` is how libraries detect Node.
@@ -24,6 +24,7 @@ Object.defineProperty(self, '_become', {
 });
 
 const env = p.env();
+const option = (name) => p.execArgv().filter((a) => a.startsWith(`${name}=`)).map((a) => a.slice(name.length + 1));
 /** The usage of time since `prev`, which came from an earlier call. */
 function since(now, prev) {
   if (prev === undefined) return now;
@@ -37,7 +38,7 @@ function since(now, prev) {
 const versions = { node: '22.12.0', newww: '0.1.0', v8: '12.4.254.21-node.33', uv: '1.49.2', modules: '127', openssl: '3.0.15' };
 let exitCode;
 Object.assign(self, {
-  title: 'newww',
+  title: option('--title').at(-1) ?? 'newww',
   version: `v${versions.node}`,
   versions: Object.freeze(versions),
   release: { name: 'node', lts: 'Jod' },
@@ -47,8 +48,8 @@ Object.assign(self, {
   execPath: p.execPath(),
   pid: p.pid(),
   ppid: p.ppid(),
-  features: { inspector: false, ipv6: true, tls: true, typescript: false, require_module: true },
-  config: { target_defaults: {}, variables: {} },
+  features: { inspector: false, debug: false, uv: true, ipv6: true, openssl_is_boringssl: false, dtls: false, quic: false, tls_alpn: true, tls_sni: true, tls_ocsp: false, tls: true, cached_builtins: true, require_module: true, typescript: false },
+  config: Object.freeze({ target_defaults: Object.freeze({}), variables: Object.freeze({}) }),
   // Values are strings, whatever is assigned, as in a real environment.
   env: new Proxy(env, {
     set(t, k, v) {
@@ -73,6 +74,7 @@ Object.assign(self, {
     const path = p.cwd();
     try { p.chdir(dir); } catch (e) { throw Object.assign(e, { message: `${e.message.split(',')[0]}, chdir '${path}' -> '${dir}'`, path, dest: dir }); }
   },
+  openStdin() { return self.stdin.resume(); },
   umask(mask) {
     if (typeof mask === 'string') {
       if (!/^[0-7]+$/.test(mask)) throw invalidArgValue('mask', mask, 'must be a 32-bit unsigned integer or an octal string');
@@ -96,6 +98,7 @@ Object.assign(self, {
     const [userCPUTime, systemCPUTime, maxRSS] = p.usage();
     return { userCPUTime, systemCPUTime, maxRSS, sharedMemorySize: 0, unsharedDataSize: 0, unsharedStackSize: 0, minorPageFault: 0, majorPageFault: 0, swappedOut: 0, fsRead: 0, fsWrite: 0, ipcSent: 0, ipcReceived: 0, signalsCount: 0, voluntaryContextSwitches: 0, involuntaryContextSwitches: 0 };
   },
+  threadCpuUsage(prev) { const [user, system] = p.usage(true); return since({ user, system }, prev); },
   cpuUsage(prev) { const [user, system] = p.usage(); return since({ user, system }, prev); },
   exit(code) {
     if (code !== undefined) self.exitCode = code;
@@ -142,7 +145,8 @@ Object.assign(self, {
       self.emit('warning', warning);
       if (self.noWarnings || env.NODE_NO_WARNINGS === '1' || disabled(warning)) return;
       const trace = self.traceProcessWarnings || (warning.name === 'DeprecationWarning' && self.traceDeprecation);
-      console.error(`(node:${self.pid}) ${warning.code ? `[${warning.code}] ` : ''}${(trace && warning.stack) || `${warning.name}: ${warning.message}`}${warning.detail ? `\n${warning.detail}` : ''}`);
+      const show = redirected ? (s) => require('fs').appendFileSync(redirected, `${s}\n`) : console.error;
+      show(`(node:${self.pid}) ${warning.code ? `[${warning.code}] ` : ''}${(trace && warning.stack) || `${warning.name}: ${warning.message}`}${warning.detail ? `\n${warning.detail}` : ''}`);
     });
   },
   getBuiltinModule(id) {
@@ -168,9 +172,42 @@ self.argv0 = p.argv0();
 self.hrtime.bigint = () => { const [s, n] = p.hrtime(); return BigInt(s) * 1000000000n + BigInt(n); };
 self.memoryUsage.rss = () => p.rss();
 if (platform !== 'win32') {
-  const ids = p.ids();
-  ['getuid', 'geteuid', 'getgid', 'getegid'].forEach((k, i) => { self[k] = () => ids[i]; });
-  self.getgroups = () => [ids[2]];
+  ['getuid', 'geteuid', 'getgid', 'getegid'].forEach((k, i) => { self[k] = () => p.ids()[i]; });
+  self.getgroups = () => [...new Set([...p.groups(), self.getegid()])];
+  const toId = (v, name, group) => {
+    if (typeof v !== 'number' && typeof v !== 'string') throw invalidArgType(name, ['number', 'string'], v);
+    if (typeof v === 'number') { checkInteger(v, name, 0, 2 ** 32 - 1); return v; }
+    const id = p.namedId(v, group);
+    if (id === undefined) throw codedError(Error, 'ERR_UNKNOWN_CREDENTIAL', `${group ? 'Group' : 'User'} identifier does not exist: ${v}`);
+    return id;
+  };
+  const set = (name, ids, user = '') => {
+    const err = p.setIds(name, ids, user);
+    if (err) throw require('util')._errnoException(err, name);
+  };
+  for (const name of ['setuid', 'seteuid', 'setgid', 'setegid']) self[name] = (id) => set(name, [toId(id, 'id', name.endsWith('gid'))]);
+  self.setgroups = (groups) => {
+    if (!Array.isArray(groups)) throw invalidArgType('groups', 'Array', groups);
+    set('setgroups', groups.map((g, i) => toId(g, `groups[${i}]`, true)));
+  };
+  self.initgroups = (user, extraGroup) => {
+    if (typeof user !== 'number' && typeof user !== 'string') throw invalidArgType('user', ['number', 'string'], user);
+    const gid = toId(extraGroup, 'extraGroup', true), name = typeof user === 'string' ? user : require('os').userInfo({ uid: user }).username;
+    toId(name, 'user', false);
+    set('initgroups', [gid], name);
+  };
+  self.execve = (execPath, args = [], given = env) => {
+    checkString(execPath, 'execPath');
+    if (!Array.isArray(args)) throw invalidArgType('args', 'Array', args);
+    args.forEach((a, i) => { if (typeof a !== 'string' || a.includes('\0')) throw invalidArgValue(`args[${i}]`, a, 'must be a string without null bytes'); });
+    checkObject(given, 'env');
+    const list = Object.entries(given).map(([k, v]) => {
+      if (typeof v !== 'string' || `${k}${v}`.includes('\0')) throw invalidArgValue('env', given, 'must be an object with string keys and values without null bytes');
+      return `${k}=${v}`;
+    });
+    const err = p.execve(execPath, args, list);
+    throw require('util')._errnoException(err, 'execve', execPath);
+  };
 }
 Object.defineProperty(self, 'exitCode', {
   enumerable: true, configurable: true,
@@ -257,7 +294,7 @@ p.setHooks((error, isRejection, promise) => {
   else if (!self._exiting) { self._exiting = true; self.emit('exit', self.exitCode || 0); }
 });
 if (p.kind()) self._become(p.kind());
-const option = (name) => self.execArgv.filter((a) => a.startsWith(`${name}=`)).map((a) => a.slice(name.length + 1));
+const redirected = option('--redirect-warnings').at(-1) ?? env.NODE_REDIRECT_WARNINGS;
 const rejections = option('--unhandled-rejections').at(-1) ?? 'throw';
 const quiet = option('--disable-warning');
 const disabled = (w) => quiet.includes(w.name) || quiet.includes(w.code);
