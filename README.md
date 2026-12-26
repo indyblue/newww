@@ -31,6 +31,7 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `i
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
 - `node:sqlite` is there in builds with `--features sqlite`, which need a C compiler.
+- `webContents.printToPDF` writes vector PDFs with selectable text and working links; `print()` and `window.print()` ask for a printer (through CUPS) or a file.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
 
 ## Parts

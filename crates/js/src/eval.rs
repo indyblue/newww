@@ -18,7 +18,7 @@ fn check_regex(pattern: &[u16], flags: &str) -> Result<(), String> {
 impl Context {
     fn parse_error(&mut self, e: ParseError, src: &[u8], name: &str) -> Value {
         let (line, col) = nw_syntax::line_col(src, e.pos);
-        self.syntax_error(&format!("{} ({name}:{line}:{col})", e.message))
+        self.syntax_error_at(&e.message, &format!("{name}:{line}:{col}"))
     }
     /// Parser stack use that leaves enough of the thread's stack for everything else.
     fn parse_budget(&self) -> usize {
@@ -82,7 +82,7 @@ impl Context {
         self.eval_in(s, &scope, Box::new([]), &name)
     }
     fn caller_name(&self) -> String {
-        self.activations.last().map_or_else(|| "<eval>".to_string(), |a| a.code.source.name.clone())
+        self.activations.last().map_or_else(|| "<eval>".to_string(), |a| a.code().source.name.clone())
     }
     pub(crate) fn is_eval(&self, f: &Value) -> bool {
         matches!(f, Value::Object(f) if self.realm.try_intr(I::Eval).is_some_and(|e| e == *f))

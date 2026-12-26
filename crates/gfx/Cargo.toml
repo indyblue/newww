@@ -22,4 +22,5 @@ gif = { version = "0.14", default-features = false, features = ["std"] }
 image-webp = "0.2"
 wuff = "0.2"
 bytemuck = "1"
+miniz_oxide = "0.8"
 roxmltree = "0.21"

@@ -110,6 +110,14 @@ impl LayoutEngine {
         Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, self.viewport, self.scale, opts, &self.ink).paint()
     }
 
+    /// Paint all of the document, scrolled to the top, on a canvas of its size. For paper.
+    pub fn paint_whole(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> (DisplayList, (f32, f32)) {
+        let d = &self.tree[BoxId::ROOT].d;
+        let size = (self.viewport.0.max(d.scroll_w), self.viewport.1.max(d.scroll_h));
+        let s = Scene::build(&self.tree, doc, size);
+        (Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, size, self.scale, opts, &self.ink).paint(), (size.0, d.scroll_h))
+    }
+
     /// The topmost element at a viewport point, as mouse events see it.
     pub fn hit_test(&self, doc: &Document, styles: &StyleEngine, x: f32, y: f32) -> Option<Hit> {
         if x < 0.0 || y < 0.0 || x >= self.viewport.0 || y >= self.viewport.1 {

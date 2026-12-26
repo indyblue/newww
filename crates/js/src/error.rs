@@ -100,6 +100,15 @@ impl Context {
         }
     }
 
+    /// A syntax error whose stack starts at `place`, in the source that does not parse.
+    pub(crate) fn syntax_error_at(&mut self, msg: &str, place: &str) -> Value {
+        let e = self.new_error(I::SyntaxErrorP, msg);
+        let mut s = format!("SyntaxError: {msg}\n    at {place}");
+        self.write_stack(&mut s, 0);
+        e.raw_put(&stack_key(), Slot::Value(JsStr::from(s).into()), 0);
+        e.into()
+    }
+
     #[cold]
     pub fn type_error(&mut self, msg: &str) -> Value {
         self.new_error(I::TypeErrorP, msg).into()

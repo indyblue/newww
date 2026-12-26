@@ -98,8 +98,10 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
                 "file" => Kind::Control(Control::File),
                 "submit" | "reset" | "button" => Kind::Block,
                 "image" => Kind::Replaced(Replaced::Image(el.attr("src").unwrap_or("").into())),
-                "date" | "month" | "week" | "datetime-local" => Kind::Control(Control::Text { cols: 14, icon: Some(Icon::Calendar) }),
-                "time" => Kind::Control(Control::Text { cols: 10, icon: Some(Icon::Clock) }),
+                t @ ("date" | "month" | "week" | "datetime-local" | "time") => {
+                    let icon = if t == "time" { Icon::Clock } else { Icon::Calendar };
+                    Kind::Control(Control::Text { cols: date_text(t, "").0.len() as u32, icon: Some(icon) })
+                }
                 _ => Kind::Control(Control::Text { cols, icon: None }),
             }
         }
@@ -196,7 +198,8 @@ impl Builder<'_> {
                     }
                     let l = Rc::make_mut(&mut s.layout);
                     l.display = Display::Block;
-                    let pad = Sides { left: LengthPercentage::Px(4.0), right: LengthPercentage::Px(4.0), ..Default::default() };
+                    let px = LengthPercentage::Px;
+                    let pad = Sides { left: px(2.0), right: px(2.0), bottom: px(1.0), top: px(0.0) };
                     l.padding = pad;
                     Rc::make_mut(&mut s.text).wrap_mode = TextWrapMode::NoWrap;
                     if self.doc.element(o).is_some_and(|e| e.state().contains(nw_dom::ElementState::CHECKED)) {
@@ -303,19 +306,15 @@ impl Builder<'_> {
     }
 }
 
-/// Space that drop-downs keep around their label whatever the author's padding. The user agent
-/// stylesheet includes it in its own padding.
+/// Space that drop-downs keep around their label on top of the author's padding.
 fn select_pad(style: &ComputedStyle) -> (f32, f32) {
-    let p = &style.layout.padding;
-    let px = |v: &LengthPercentage, w: f32| *v == LengthPercentage::Px(w);
-    let own = px(&p.top, 1.0) && px(&p.bottom, 1.0) && px(&p.left, 2.0) && px(&p.right, 2.0);
-    if own || style.misc.appearance == Appearance::None { (0.0, 0.0) } else { (4.0, 1.0) }
+    if style.misc.appearance == Appearance::None { (0.0, 0.0) } else { (4.0, 1.0) }
 }
 
 /// Room for the arrow of a drop-down or the icon of a date field.
 pub(crate) fn trailing_room(c: &Control, style: &ComputedStyle) -> f32 {
     match c {
-        Control::Select(_) if style.misc.appearance != Appearance::None => 18.0,
+        Control::Select(_) if style.misc.appearance != Appearance::None => 12.0,
         Control::Text { icon: Some(_), .. } => 22.0,
         _ => 0.0,
     }
@@ -329,14 +328,19 @@ impl Layouter<'_> {
         let by_content = style.misc.field_sizing == FieldSizing::Content;
         match c {
             Control::Text { .. } | Control::TextArea { .. } if by_content => self.contribution(self.t[id].children[0]).1 + trailing_room(c, &style) + 1.0,
-            Control::Text { cols, .. } => (*cols as f32 * self.average_char(&style)).ceil(),
+            // The characters shown, spacing between the fields and the icon.
+            Control::Text { cols, icon: Some(i) } => *cols as f32 * self.average_char(&style) + if *i == Icon::Clock { 27.0 } else { 36.0 },
+            Control::Text { cols, .. } => {
+                let (a, max) = (self.average_char(&style), self.font(&style).metrics.max_width.round());
+                (*cols as f32 * a + if max > 0.0 { max - a } else { 0.0 }).ceil()
+            }
             Control::TextArea { cols, .. } => (*cols as f32 * self.average_char(&style)).ceil() + 15.0,
             Control::Select(labels) => {
                 let font = self.font(&style);
                 let w = labels.iter().map(|l| nw_gfx::shape_line(self.fonts, &font, l, None).1).fold(0.0, f32::max);
                 w.ceil() + trailing_room(c, &style) + 2.0 * select_pad(&style).0
             }
-            Control::List { .. } => self.t[id].children.clone().into_iter().map(|k| self.contribution(k).1).fold(20.0, f32::max) + 12.0,
+            Control::List { .. } => self.t[id].children.clone().into_iter().map(|k| self.contribution(k).1).fold(20.0, f32::max) + 11.0,
             Control::Checkbox | Control::Radio => 13.0,
             Control::Range => 129.0,
             Control::Progress => size * 10.0,
@@ -347,9 +351,9 @@ impl Layouter<'_> {
     }
 
     fn average_char(&mut self, style: &ComputedStyle) -> f32 {
-        // Close to the average advance that browsers read from the font tables.
-        let m = self.font(style).metrics;
-        if m.zero_width > 0.0 { m.zero_width * 0.99 } else { style.font.size * 0.5 }
+        // Chrome only rounds up.
+        let a = self.font(style).metrics.average_width;
+        a.max(a.round())
     }
 
     pub(crate) fn control_layout(&mut self, id: BoxId, c: &Control, w: f32, h: Option<f32>, perform: bool) -> Flow {
@@ -375,7 +379,8 @@ impl Layouter<'_> {
                     Control::TextArea { rows, .. } if style.misc.field_sizing != FieldSizing::Content => *rows as f32 * self.line_height(&style),
                     _ => out.size.height + 2.0 * py,
                 };
-                let base = |b: Option<f32>| b.map(|b| b + py);
+                // A text area scrolls, so it stands on its bottom edge.
+                let base = |b: Option<f32>| b.filter(|_| !matches!(c, Control::TextArea { .. })).map(|b| b + py);
                 Flow { h: height, first: base(out.baselines.first), last: base(out.baselines.last), trailing: CollapsibleMarginSet::ZERO }
             }
             Control::List { rows } => {
@@ -393,10 +398,13 @@ impl Layouter<'_> {
                 plain(row * *rows as f32)
             }
             Control::Checkbox | Control::Radio => plain(13.0),
-            Control::Range if style.misc.appearance == Appearance::None => plain(self.t[id].natural.h.unwrap_or(16.0)),
-            Control::Range => plain(16.0),
+            Control::Range => {
+                let h = self.t[id].natural.h.filter(|_| style.misc.appearance == Appearance::None).unwrap_or(16.0);
+                Flow { first: Some(h), last: Some(h), ..plain(h) }
+            }
             Control::Progress | Control::Meter => plain(style.font.size),
-            Control::Color => plain(21.0),
+            // The baseline is the bottom of the color swatch.
+            Control::Color => Flow { first: Some(19.0), last: Some(19.0), ..plain(21.0) },
         }
     }
 }

@@ -572,7 +572,6 @@ fn loose(p: &mut Scanner) -> Option<f64> {
                 "cst" | "mdt" => offset = hours(-6.0),
                 "mst" | "pdt" => offset = hours(-7.0),
                 "pst" => offset = hours(-8.0),
-                "t" if !numbers.is_empty() && time.is_none() => {}
                 _ => match named(&MONTHS) {
                     Some(m) => month = Some(m as f64 + 1.0),
                     None if named(&DAYS).is_some() || numbers.is_empty() => {}
@@ -606,7 +605,7 @@ fn loose(p: &mut Scanner) -> Option<f64> {
             } else {
                 numbers.push(n);
             }
-        } else if matches!(c, b' ' | b',' | b'/' | b'-' | b'.') {
+        } else if matches!(c, b' ' | b',' | b'/' | b'-' | b'.') || (c == b'+' && p.i == 0) {
             p.i += 1;
         } else {
             return None;

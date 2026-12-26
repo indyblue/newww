@@ -167,7 +167,7 @@ function fileDialog(parent, o, save) {
         let cur = { dir: data.start, parent: data.start, items: [] };
         let picked = new Set();
         const ul = $('ul');
-        const join = (n) => (cur.dir.endsWith(data.sep) ? cur.dir + n : cur.dir + data.sep + n);
+        const join = (n) => (n.startsWith(data.sep) ? n : cur.dir.endsWith(data.sep) ? cur.dir + n : cur.dir + data.sep + n);
         const size = (n) => {
           for (const u of ['B', 'KB', 'MB', 'GB']) {
             if (n < 1000 || u === 'GB') return `${n < 10 && u !== 'B' ? n.toFixed(1) : Math.round(n)} ${u}`;

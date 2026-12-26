@@ -176,6 +176,27 @@ declare module 'newww' {
     alt: boolean;
     meta: boolean;
   }
+  export interface PrintToPDFOptions {
+    landscape?: boolean;
+    /** Off by default, as in Electron. */
+    printBackground?: boolean;
+    /** 0.1 to 2 */
+    scale?: number;
+    /** Letter by default; a size is in inches. */
+    pageSize?: 'A0' | 'A1' | 'A2' | 'A3' | 'A4' | 'A5' | 'A6' | 'Legal' | 'Letter' | 'Tabloid' | 'Ledger' | { width: number; height: number };
+    /** In inches; 0.4 by default. */
+    margins?: { top?: number; right?: number; bottom?: number; left?: number };
+    /** Such as `1-3, 5`. */
+    pageRanges?: string;
+  }
+  export interface PrintOptions extends PrintToPDFOptions {
+    silent?: boolean;
+    deviceName?: string;
+    copies?: number;
+    collate?: boolean;
+    color?: boolean;
+    duplexMode?: 'simplex' | 'shortEdge' | 'longEdge';
+  }
   export interface WebContents extends EventEmitter {
     readonly id: number;
     /** IPC from this window only. */
@@ -187,7 +208,14 @@ declare module 'newww' {
     send(channel: string, ...args: any[]): void;
     /** The result must be cloneable; promises are awaited. */
     executeJavaScript(code: string): Promise<any>;
-    insertCSS(css: string): Promise<void>;
+    /** Resolves with a key for `removeInsertedCSS`. */
+    insertCSS(css: string): Promise<string>;
+    removeInsertedCSS(key: string): Promise<void>;
+    /** Text stays selectable and links work. Lines and small boxes are not cut by page breaks. */
+    printToPDF(options?: PrintToPDFOptions): Promise<Buffer>;
+    /** Without `silent`, asks whether to print or to save a PDF. Printing uses CUPS. */
+    print(options?: PrintOptions, callback?: (success: boolean, failureReason: string) => void): void;
+    getPrintersAsync(): Promise<{ name: string; displayName: string; description: string; isDefault: boolean }[]>;
     insertText(text: string): Promise<void>;
     sendInputEvent(event: InputEvent): void;
     /** Resolves once loading, pending work and painting are done. For tests. */

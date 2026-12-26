@@ -39,7 +39,7 @@ pub(crate) fn init(ctx: &mut Context) {
             && !c.code.strict
             && c.code.is_constructor()
         {
-            return Ok(Value::Null);
+            return Ok(caller(ctx, f).map_or(Value::Null, Value::Object));
         }
         Err(ctx.type_error(
             "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
@@ -52,6 +52,19 @@ pub(crate) fn init(ctx: &mut Context) {
     for k in [K::caller, K::arguments] {
         def_accessor(ctx, &proto, k, Some(thrower.clone()), Some(thrower.clone()), CONFIG);
     }
+}
+
+/// `f.caller`. Its getter is that of `arguments` too, as specified, so look at the access.
+fn caller(ctx: &Context, f: &Object) -> Option<Object> {
+    let (code, pc) = ctx.active_calls().next()?;
+    if code.field_name(pc)? != ctx.atom(K::caller) {
+        return None;
+    }
+    let mut calls = ctx.activations.iter().rev().map(|a| (&a.func, a.code()));
+    calls.find(|(g, _)| *g == f)?;
+    let (g, code) = calls.find(|(_, code)| !code.is_program)?;
+    let hidden = code.strict || code.is_generator || code.is_async;
+    (!hidden).then(|| g.clone())
 }
 
 fn this_function(ctx: &mut Context, this: &Value, method: &str) -> JsResult<Object> {

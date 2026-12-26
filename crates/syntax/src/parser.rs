@@ -588,6 +588,7 @@ impl<'a> Parser<'a> {
                 value,
                 infer_name,
             } => {
+                self.pattern_target(&target)?;
                 let mut value = *value;
                 if !infer_name && is_anonymous_function(&value) {
                     // `[(a) = function(){}]` gives the function no name; a one-item sequence
@@ -667,9 +668,23 @@ impl<'a> Parser<'a> {
                 PatternKind::Object { props, rest }
             }
             ExprKind::Call { .. } => return err(pos, BAD),
-            _ => return self.simple_target(e, BAD),
+            _ => {
+                let target = self.simple_target(e, BAD)?;
+                self.pattern_target(&target)?;
+                return Ok(target);
+            }
         };
         Ok(Pattern { pos, kind })
+    }
+
+    /// `f() = 1` is only an error once it runs, but not so in a pattern.
+    fn pattern_target(&self, target: &Pattern) -> PResult<()> {
+        match &target.kind {
+            PatternKind::Expr(e) if matches!(e.kind, ExprKind::Call { .. }) => {
+                err(target.pos, "Invalid destructuring assignment target")
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Converts an expression to a non-pattern assignment target.

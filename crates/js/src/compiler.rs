@@ -21,6 +21,7 @@ type Res<T = ()> = Result<T, String>;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BindKind {
     Var,
+    CatchParam,
     Param(u32),
     Let,
     Const,
@@ -358,6 +359,7 @@ impl Compiler<'_> {
             BindKind::FnName => EvalNameKind::Const { silent: !strict, check: false },
             BindKind::Special => EvalNameKind::Special,
             BindKind::Let => EvalNameKind::Var { check: b.tdz, lexical: true },
+            BindKind::CatchParam => EvalNameKind::CatchParam,
             _ => EvalNameKind::Var { check: b.tdz, lexical: false },
         }
     }
@@ -563,7 +565,7 @@ impl Compiler<'_> {
                     let v = self.import_outer(i as u32, kind);
                     dynamic.push((v, kind == EvalNameKind::With));
                 }
-                EvalNameKind::Var { .. } | EvalNameKind::Const { .. } if *n.name == *name => {
+                EvalNameKind::Var { .. } | EvalNameKind::CatchParam | EvalNameKind::Const { .. } if *n.name == *name => {
                     let v = self.import_outer(i as u32, kind);
                     return Resolved { dynamic, target: Target::Var(v, kind) };
                 }
@@ -709,7 +711,7 @@ impl Compiler<'_> {
                 DeclKind::Const => (BindKind::Const, true),
                 DeclKind::Let | DeclKind::Class => (BindKind::Let, true),
                 DeclKind::Function => (BindKind::Let, false),
-                DeclKind::CatchParam => (BindKind::Var, false),
+                DeclKind::CatchParam => (BindKind::CatchParam, false),
             };
             let b = self.declare(&d.name, kind, tdz);
             self.f().bindings[b as usize].in_switch = in_switch;
@@ -1245,6 +1247,7 @@ impl Compiler<'_> {
             coerces_this,
             is_simple: !uses_args && ncells == 0 && !f.is_async && !f.is_generator,
             uses_new_target,
+            is_program: f.is_program,
             ops: lowered.ops.into(),
             info: lowered.info.into(),
             handlers: lowered.handlers.into(),
