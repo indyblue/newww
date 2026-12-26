@@ -283,7 +283,7 @@ fn snapshot(p: &Page) -> (Vec<String>, Vec<u32>) {
 #[test]
 fn incremental_updates_match_a_fresh_layout() {
     let mut html = String::from("<style>.f{float:left;width:30px;height:25px;background:red}.x{display:flex;gap:4px}.x>*{flex:1}.g{display:grid;grid-template-columns:1fr 2fr}.t{display:table}.t>*{display:table-cell}.a{position:absolute;right:0;top:2px}.r{position:relative}.b{font-weight:bold;padding:3px}.i{display:inline-block;margin:4px}.n{display:none}.w{width:120px}.o{overflow:auto;height:30px}
-        .c{counter-increment:k}.q::before{content:counter(k) open-quote}.z{border-collapse:collapse;border:3px solid}.h{color:red}:checked{color:blue}</style><div id=root>");
+        .c{counter-increment:k}.q::before{content:counter(k) open-quote}.z{border-collapse:collapse;border:3px solid}.h{color:red}.e{border:inherit;width:inherit;--v:3px}.e>*{margin:var(--v)}:checked{color:blue}</style><div id=root>");
     for i in 0..12 {
         html += &format!("<div class='{}'><p>para {i} with <b>some</b> text</p><span>one <i>two</i></span><div>nested<div>deeper</div></div></div>", ["", "x", "g", "t"][i % 4]);
     }
@@ -291,7 +291,7 @@ fn incremental_updates_match_a_fresh_layout() {
         <input type=checkbox><input type=radio name=r><input type=radio name=r><input value=text><table class=z><tr><td>a<td>b<tr><td>c<td>d</table>";
     let mut p = Page::new(&(html + "</div>"));
     let mut rnd = seeded(7);
-    let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", "", "c", "q", "z", "h"];
+    let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", "", "c", "q", "z", "h", "e"];
     for step in 0..150 {
         let root = p.id("root");
         let all: Vec<NodeId> = p.doc.descendants(root).collect();
@@ -340,12 +340,14 @@ fn incremental_updates_match_a_fresh_layout() {
         };
         p.update();
         let got = snapshot(&p);
-        let version = std::mem::replace(&mut p.engine, RefCell::new(LayoutEngine::new(FONTS.with(|f| f.clone()))));
+        let engine = std::mem::replace(&mut p.engine, RefCell::new(LayoutEngine::new(FONTS.with(|f| f.clone()))));
+        let styles = std::mem::replace(&mut p.styles, StyleEngine::new());
+        p.styles.set_font_metrics(p.engine.borrow().metrics());
         p.update();
         let want = snapshot(&p);
         assert_eq!(got.0, want.0, "step {step}: {what}");
         assert!(got.1 == want.1, "step {step}: {what}: pixels");
-        p.engine = version;
+        (p.engine, p.styles) = (engine, styles);
         p.update();
     }
 }

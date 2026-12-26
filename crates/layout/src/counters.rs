@@ -48,6 +48,9 @@ impl Counters {
     /// Apply an element's counter properties. Pair with [`Counters::leave`].
     pub fn enter(&mut self, el: &Element, style: &ComputedStyle) {
         self.depth += 1;
+        if !Self::changed_by(el, style) {
+            return;
+        }
         let li: Str = "list-item".into();
         if el.is("ol") || el.is("ul") || el.is("menu") {
             let start = el.attr("start").and_then(|s| s.trim().parse::<i32>().ok());
