@@ -50,6 +50,11 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] requestAnimationFrame, localStorage, observers, history
 - [x] Preact works
 - [x] React works
+- [x] Shadow DOM, custom elements in forms, web animations
+- [x] Workers, BroadcastChannel, dragging, lazy images and `srcset`
+- [x] Rich text commands (`document.execCommand`)
+- [x] `<iframe>` with `src`, `srcdoc`, `sandbox` and messages
+- [x] 22 groups of npm packages checked in throwaway apps: Vue, Svelte, SolidJS, Lit, Alpine, htmx, Radix UI, Headless UI, CodeMirror, ProseMirror, TipTap, Monaco, Chart.js, D3 and more
 
 ## 5. App shell
 - [x] Windows, input, resize, HiDPI
