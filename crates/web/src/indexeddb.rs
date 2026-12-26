@@ -833,7 +833,8 @@ pub const NATIVE: Methods = &[
         }
         Ok(ctx.new_array(out).into())
     }),
-    // (name, stores | undefined for all, write). Says "start" when it can begin.
+    // (name, stores | undefined for all, write). Says "idle" once the current task is over, and
+    // "start" when it can begin.
     ("begin", 3, |ctx, _, args| {
         let (name, c, id) = (str_arg(ctx, args, 0)?, client(ctx)?, new_id());
         let stores = if args.at(1).is_undefined() {
@@ -846,6 +847,7 @@ pub const NATIVE: Methods = &[
         let db = Database::find(&mut all, &c.place, &name);
         let tx = Tx { id, party: c.party.clone(), stores, write: args.at(2).truthy(), started: false, done: vec![], undo: vec![], before: None };
         db.transactions.push(tx);
+        c.party.tell("idle", id, [0.0; 2]);
         db.schedule();
         number(id)
     }),
