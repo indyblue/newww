@@ -85,6 +85,8 @@ pub(crate) enum FragKind {
     Text { start: u32, end: u32, run: Option<Arc<GlyphRun>>, rtl: bool, extra: f32 },
     /// Decorations of an inline box on this line; `first`/`last` own the start and end edges.
     Box { first: bool, last: bool },
+    /// An inline box around a block-level child: counts for geometry, paints nothing.
+    Around,
     Atomic,
 }
 
@@ -129,7 +131,7 @@ pub(crate) struct InlineResult {
     pub last_base: Option<f32>,
 }
 
-const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 const EPS: f32 = 0.02;
 
 fn preserves(s: &ComputedStyle) -> bool {
@@ -808,6 +810,8 @@ struct LineCtx<'c> {
     boxes: &'c [BoxId],
     atoms: Vec<Option<Atom>>,
     width: f32,
+    /// Bottom margin of the block that makes up the line above, if it is one.
+    above: Option<f32>,
 }
 
 impl Layouter<'_> {
@@ -857,7 +861,9 @@ impl Layouter<'_> {
         let margin = self.margins(&style, l.width);
         let avail = l.width - margin.w();
         let w = self.used_width(id, l.width, h, avail, block);
-        let out = self.sized(id, w, None, (l.width, h), perform);
+        // Measuring alone gives no baseline for flex and grid containers, not even nested ones.
+        let full = perform || !matches!(self.t[id].kind, Kind::Replaced(_) | Kind::Control(_));
+        let out = self.sized(id, w, None, (l.width, h), full);
         let clipped = !matches!(style.layout.overflow_x, Overflow::Visible | Overflow::Clip) && matches!(self.t[id].kind, Kind::Block);
         let base = match self.t[id].kind {
             _ if clipped => None,
@@ -873,6 +879,11 @@ impl Layouter<'_> {
         }
         l.atoms[bx as usize] = Some(a);
         a
+    }
+
+    /// Does the start or end edge of an inline box take part in making a line?
+    fn edge_shows(&self, id: BoxId, start: bool, w: f32) -> bool {
+        self.edge_width(id, start, Some(w)) != 0.0 || start && convert::border_edges(&self.t[id].style).w() > 0.0
     }
 
     /// Consume pieces from `from` until the line of width `avail` is full.
@@ -916,7 +927,12 @@ impl Layouter<'_> {
                     (a.w + a.margin.w(), a.w + a.margin.w() + t)
                 }
                 ItemKind::Block => {
-                    if i > from.p && c.pieces[from.p..i].iter().any(|p| !matches!(p.kind, ItemKind::Open | ItemKind::Close | ItemKind::Float | ItemKind::Abs | ItemKind::Control)) {
+                    let shows = |p: &Piece| match p.kind {
+                        ItemKind::Open | ItemKind::Close => self.edge_shows(l.boxes[p.bx as usize], p.kind == ItemKind::Open, l.width),
+                        ItemKind::Float | ItemKind::Abs | ItemKind::Control => false,
+                        _ => true,
+                    };
+                    if c.pieces[from.p..i].iter().any(shows) {
                         return Fill::Done { end: Cur { p: i, off: 0 }, w };
                     }
                     (0.0, 0.0)
@@ -949,8 +965,15 @@ impl Layouter<'_> {
             i += 1;
             if p.brk != Brk::No {
                 let must = p.brk == Brk::Must;
-                // Trailing closing edges stay on this line.
-                while i < n && matches!(c.pieces[i].kind, ItemKind::Close) {
+                // Trailing closing edges stay on this line, and what is positioned right after a word.
+                while i < n && (c.pieces[i].kind == ItemKind::Close || c.pieces[i].kind == ItemKind::Abs && p.kind == ItemKind::Text) {
+                    if c.pieces[i].kind == ItemKind::Abs {
+                        i += 1;
+                        continue;
+                    }
+                    if p.kind == ItemKind::Block && self.edge_shows(l.boxes[c.pieces[i].bx as usize], false, l.width) {
+                        break;
+                    }
                     w += self.edge_width(l.boxes[c.pieces[i].bx as usize], false, Some(l.width));
                     i += 1;
                 }
@@ -971,7 +994,7 @@ impl Layouter<'_> {
         let c = self.inline_content(id);
         let boxes = std::mem::take(&mut self.t[id].inline_boxes);
         let style = self.t[id].style.clone();
-        let mut l = LineCtx { c: &c, boxes: &boxes, atoms: vec![None; boxes.len()], width };
+        let mut l = LineCtx { c: &c, boxes: &boxes, atoms: vec![None; boxes.len()], width, above: None };
         let has_floats = !bfc.is_empty() || c.pieces.iter().any(|p| p.kind == ItemKind::Float);
         let mut limit = width;
         if style.text.wrap_style == TextWrapStyle::Balance && !has_floats && !no_wrap(&style) {
@@ -1055,6 +1078,9 @@ impl Layouter<'_> {
             }
             cur = end;
             if clamped {
+                if perform {
+                    self.hide_rest(&mut l, end, &placed, y, height);
+                }
                 break;
             }
         }
@@ -1066,7 +1092,7 @@ impl Layouter<'_> {
             for (i, &b) in boxes.iter().enumerate() {
                 if self.t[b].kind == Kind::Inline && self.t[b].in_flow() {
                     let mut r: Option<nw_gfx::Rect> = None;
-                    for f in lines.frags.iter().filter(|f| f.bx == i as u32 && matches!(f.kind, FragKind::Box { .. })) {
+                    for f in lines.frags.iter().filter(|f| f.bx == i as u32 && matches!(f.kind, FragKind::Box { .. } | FragKind::Around)) {
                         let fr = nw_gfx::Rect { x: f.x, y: f.y, w: f.w, h: f.h };
                         r = Some(r.map_or(fr, |r| r.union(&fr)));
                     }
@@ -1084,6 +1110,23 @@ impl Layouter<'_> {
         }
         self.t[id].inline_boxes = boxes;
         InlineResult { h: y, first_base, last_base }
+    }
+
+    /// Content after the last line of a clamped block is laid out, but out of sight.
+    fn hide_rest(&mut self, l: &mut LineCtx, from: Cur, placed: &[bool], y: f32, h: Option<f32>) {
+        for (i, p) in l.c.pieces.iter().enumerate().skip(from.p) {
+            let Some(&b) = l.boxes.get(p.bx as usize) else { continue };
+            match p.kind {
+                ItemKind::Abs => self.static_position(b, 0.0, y, y),
+                ItemKind::Atomic | ItemKind::Block | ItemKind::Float if !placed[i] => {
+                    self.atom(l, p.bx, h, true);
+                    let y = self.content_offset.1 + y;
+                    let d = &mut self.t[b].d;
+                    (d.x, d.y, d.rel) = (-1e6, y, (0.0, 0.0));
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Did the line already end at an ordinary opportunity inside the content?
@@ -1179,15 +1222,14 @@ impl Layouter<'_> {
                 ItemKind::Open => {
                     open.push(p.bx);
                     let w = self.edge_width(boxes[p.bx as usize], true, Some(l.width));
-                    let s = &self.t[boxes[p.bx as usize]].style;
-                    visible |= w != 0.0 || s.border.width.left + s.border.width.right > 0.0;
+                    visible |= self.edge_shows(boxes[p.bx as usize], true, l.width);
                     cells.push(cell(ItemKind::Open, p.bx, start, start, w, true));
                     x += w;
                 }
                 ItemKind::Close => {
                     open.retain(|&b| b != p.bx);
                     let w = self.edge_width(boxes[p.bx as usize], false, Some(l.width));
-                    visible |= w != 0.0;
+                    visible |= self.edge_shows(boxes[p.bx as usize], false, l.width);
                     cells.push(cell(ItemKind::Close, p.bx, start, start, w, true));
                     x += w;
                 }
@@ -1208,7 +1250,7 @@ impl Layouter<'_> {
             }
         }
         if block && !visible {
-            return Some(self.block_line(id, l, &cells, lb, perform, out));
+            return Some(self.block_line(l, &cells, lb, perform, out));
         }
         if !visible {
             // Nothing to show, but positioned boxes still need their static position.
@@ -1219,6 +1261,7 @@ impl Layouter<'_> {
             }
             return None;
         }
+        l.above = None;
 
         // Spaces at the end of the line hang.
         let mut hang = 0.0;
@@ -1499,7 +1542,9 @@ impl Layouter<'_> {
                 ItemKind::Atomic => {
                     // Hidden by the ellipsis.
                     let b = boxes[q.bx as usize];
-                    self.t[b].d.x = -1e6;
+                    let y = self.content_offset.1 + lb.y;
+                    let d = &mut self.t[b].d;
+                    (d.x, d.y, d.rel) = (-1e6, y, (0.0, 0.0));
                 }
                 ItemKind::Abs => self.static_position(boxes[q.bx as usize], q.x, lb.y, lb.y + height),
                 _ => {}
@@ -1532,11 +1577,16 @@ impl Layouter<'_> {
     }
 
     /// A line holding a block-level box.
-    fn block_line(&mut self, id: BoxId, l: &mut LineCtx, cells: &[Cell], lb: LineBox, perform: bool, out: &mut Lines) -> (f32, f32) {
+    fn block_line(&mut self, l: &mut LineCtx, cells: &[Cell], lb: LineBox, perform: bool, out: &mut Lines) -> (f32, f32) {
         let q = cells.iter().find(|q| q.kind == ItemKind::Block).unwrap();
         let a = l.atoms[q.bx as usize].unwrap();
-        let height = a.h + a.margin.h();
-        let base = a.margin.top + a.base;
+        // Vertical margins of neighbouring blocks collapse.
+        let mut top = a.margin.top;
+        if let Some(m) = l.above.replace(a.margin.bottom) {
+            top = m.max(top).max(0.0) + m.min(top).min(0.0) - m;
+        }
+        let height = top + a.h + a.margin.bottom;
+        let base = top + a.base;
         if perform {
             let b = l.boxes[q.bx as usize];
             let style = self.t[b].style.clone();
@@ -1548,19 +1598,21 @@ impl Layouter<'_> {
                 _ => 0.0,
             }
             .max(0.0);
-            let (x, y) = (a.margin.left + dx, lb.y + a.margin.top);
+            let (x, y) = (a.margin.left + dx, lb.y + top);
             let off = self.content_offset;
             let rel = self.relative_offset(b, l.width, None);
             let d = &mut self.t[b].d;
             (d.x, d.y, d.rel) = (off.0 + x, off.1 + y, rel);
+            for o in cells.iter().filter(|q| q.kind == ItemKind::Abs) {
+                self.static_position(l.boxes[o.bx as usize], lb.left, lb.y, lb.y);
+            }
             let ff = out.frags.len() as u32;
             for o in cells.iter().filter(|q| q.kind == ItemKind::Open) {
-                out.frags.push(Frag { kind: FragKind::Box { first: false, last: false }, bx: o.bx, x, y, w: a.w, h: a.h, base: lb.y + base });
+                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x, y, w: a.w, h: a.h, base: lb.y + base });
             }
             out.frags.push(Frag { kind: FragKind::Atomic, bx: q.bx, x, y, w: a.w, h: a.h, base: lb.y + base });
             out.lines.push(Line { y: lb.y, h: height, x0: x, x1: x + a.w, frags: ff..out.frags.len() as u32 });
         }
-        let _ = id;
         (height, base)
     }
 

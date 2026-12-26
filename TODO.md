@@ -25,9 +25,9 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Event loop, timers, microtasks
 - [x] ES modules, CommonJS, `node_modules` resolution
 - [x] fs, path, os, process, child_process
-- [ ] events, stream, buffer, util, url, assert
+- [x] events, stream, buffer, util, url, assert
 - [ ] net, dns, http, https, fetch, WebSocket
-- [ ] crypto, zlib
+- [x] crypto, zlib
 - [ ] Built-in JS loads from disk in dev mode, embedded in release
 - [x] `add` command: download npm packages, never run install scripts
 
@@ -39,7 +39,8 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Painting (`tiny-skia`): backgrounds, borders, radius, shadows, gradients, images, transforms, opacity
 - [x] Headless render to PNG
 - [x] CSS transitions and animations
-- [ ] SVG basics, canvas 2D
+- [x] SVG basics, multi-column text
+- [ ] Canvas 2D: drawing is done (`Canvas2d` in `crates/gfx`), `getContext` still has to use it
 
 ## 4. DOM bindings
 - [x] Node, Element, Document, classList, style, attributes

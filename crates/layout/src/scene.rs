@@ -5,7 +5,7 @@ use crate::boxes::*;
 use crate::geometry;
 use nw_dom::Document;
 use nw_dom::values::*;
-use nw_gfx::{Affine, ClipShape, Path, RRect, Rect, pt};
+use nw_gfx::{Affine, ClipShape, RRect, Rect};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -284,68 +284,10 @@ impl Scene {
             PropKind::Clip(c) => match c {
                 ClipShape::Rect(r) => r.contains(x, y),
                 ClipShape::RRect(r) => r.contains(x, y),
-                ClipShape::Path(p, rule) => path_contains(p, *rule, x, y),
+                ClipShape::Path(p, rule) => nw_gfx::path_contains(p, *rule, x, y),
             }
             .then_some((x, y)),
         }
-    }
-}
-
-/// Point-in-path test by casting a ray to the left.
-pub(crate) fn path_contains(p: &Path, rule: nw_gfx::FillRule, x: f32, y: f32) -> bool {
-    use nw_gfx::PathSegment as S;
-    let mut wind = 0i32;
-    let mut edge = |a: nw_gfx::Point, b: nw_gfx::Point| {
-        if (a.y <= y) != (b.y <= y) {
-            let t = (y - a.y) / (b.y - a.y);
-            if a.x + t * (b.x - a.x) < x {
-                wind += if b.y > a.y { 1 } else { -1 };
-            }
-        }
-    };
-    let (mut start, mut cur) = (pt(0.0, 0.0), pt(0.0, 0.0));
-    for s in p.segments() {
-        match s {
-            S::MoveTo(q) => {
-                edge(cur, start);
-                start = pt(q.x, q.y);
-                cur = start;
-            }
-            S::LineTo(q) => {
-                edge(cur, pt(q.x, q.y));
-                cur = pt(q.x, q.y);
-            }
-            S::QuadTo(c, q) => {
-                let a = cur;
-                for i in 1..=12 {
-                    let t = i as f32 / 12.0;
-                    let u = 1.0 - t;
-                    let n = pt(u * u * a.x + 2.0 * u * t * c.x + t * t * q.x, u * u * a.y + 2.0 * u * t * c.y + t * t * q.y);
-                    edge(cur, n);
-                    cur = n;
-                }
-            }
-            S::CubicTo(c, d, q) => {
-                let a = cur;
-                for i in 1..=16 {
-                    let t = i as f32 / 16.0;
-                    let u = 1.0 - t;
-                    let f = |a: f32, c: f32, d: f32, q: f32| u * u * u * a + 3.0 * u * u * t * c + 3.0 * u * t * t * d + t * t * t * q;
-                    let n = pt(f(a.x, c.x, d.x, q.x), f(a.y, c.y, d.y, q.y));
-                    edge(cur, n);
-                    cur = n;
-                }
-            }
-            S::Close => {
-                edge(cur, start);
-                cur = start;
-            }
-        }
-    }
-    edge(cur, start);
-    match rule {
-        nw_gfx::FillRule::EvenOdd => wind % 2 != 0,
-        _ => wind != 0,
     }
 }
 

@@ -4,6 +4,7 @@ mod background;
 mod boxes;
 mod cache;
 mod controls;
+mod columns;
 mod convert;
 mod counters;
 mod flow;
@@ -220,6 +221,7 @@ impl LayoutEngine {
             calcs: Default::default(),
             viewport,
             content_offset: (0.0, 0.0),
+            touched: false,
         }
         .run();
     }
