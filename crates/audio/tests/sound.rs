@@ -155,7 +155,7 @@ fn params_follow_their_plan() {
     for (i, want) in [(0, 0.0), (5, 0.5), (10, 1.0), (19, 1.0), (20, 4.0), (25, 2.0), (30, 1.0), (39, 1.0), (45, e.sqrt()), (50, 2.0), (127, 2.0)] {
         close(v[i] as f64, want, if i == 45 { 0.7 } else { 0.01 });
     }
-    assert_eq!(g.value(gain, 0), 2.0);
+    assert_eq!(g.value(gain, 0, None), 2.0);
     // A node leads into the param and is added to it.
     g.connect(one, gain, Some(0));
     assert_eq!(render(&mut g, 1), [3.0]);
@@ -192,11 +192,11 @@ fn the_mixer_adds_up_and_rests() {
     let sink = heard.clone();
     let opened = Arc::new(AtomicU32::new(0));
     let count = opened.clone();
-    let mixer = Mixer::new(move || {
+    let open = move || {
         count.fetch_add(1, Ordering::SeqCst);
         sink.sink()
-    })
-    .unwrap();
+    };
+    let mixer = Mixer::new(Box::new(open)).unwrap();
     let wait = |what: &dyn Fn() -> bool| {
         let since = Instant::now();
         while !what() {

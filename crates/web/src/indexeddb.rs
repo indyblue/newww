@@ -717,11 +717,7 @@ pub const NATIVE: Methods = &[
         ctx.set_data(Rc::new(Client { party, place, listener: args.at(0).clone() }));
         Ok(true.into())
     }),
-    ("handlers", 2, |ctx, _, args| {
-        let (Some(o), types) = (args.at(0).as_object().cloned(), str_arg(ctx, args, 1)?) else { return Ok(U) };
-        nw_node::events::define_handlers(ctx, &o, &types.split(' ').collect::<Vec<_>>());
-        Ok(U)
-    }),
+
     ("parent", 2, |_, _, args| {
         if let (Some(o), Some(p)) = (args.at(0).as_object(), args.at(1).as_object()) {
             nw_node::events::set_parent(o, p.clone());

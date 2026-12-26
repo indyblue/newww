@@ -154,7 +154,7 @@ impl Shared {
             for &root in nodes.iter().filter(|&&n| doc.is_connected(n)) {
                 for id in std::iter::once(root).chain(doc.composed_descendants(root)) {
                     if let Some(e) = doc.element(id) {
-                        if e.is("script") || e.is("img") || e.is("link") || e.is("style") || e.is("iframe") {
+                        if ["script", "img", "link", "style", "iframe", "audio", "video", "source"].iter().any(|t| e.is(t)) {
                             scripts.push(id);
                         } else if custom && e.local_name().contains('-') {
                             customs.push(id);
@@ -213,11 +213,14 @@ impl Shared {
         if name.ns.is_empty() {
             if name.local.starts_with("on") {
                 self.handler_attribute(ctx, id, &name.local, new);
-            } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type" | "srcdoc") {
+            } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type" | "srcdoc" | "controls" | "loop") {
                 let tag = self.doc().element(id).map(|e| e.local_name().to_string()).unwrap_or_default();
                 match &*tag {
                     "img" => self.image_changed(ctx, id),
                     "source" => self.picture_changed(ctx, id),
+                    "audio" | "video" if matches!(&*name.local, "src" | "controls" | "loop") => {
+                        self.player_changed(ctx, id, Some(&name.local));
+                    }
                     "iframe" if matches!(&*name.local, "src" | "srcdoc") => self.frame_changed(id),
                     _ if &*name.local == "src" && new.is_some() => self.resource_inserted(ctx, id),
                     _ => {}

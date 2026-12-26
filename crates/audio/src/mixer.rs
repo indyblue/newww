@@ -34,11 +34,14 @@ impl Shared {
     }
 }
 
+/// Finds out where sound goes. It is asked on the thread, whenever there is something to play after
+/// a time of silence.
+pub type Open = Box<dyn Fn() -> Box<dyn Sink> + Send>;
+
 pub struct Mixer(Arc<Shared>);
 
 impl Mixer {
-    /// `open` is called on the thread, whenever there is something to play after a time of silence.
-    pub fn new(open: impl Fn() -> Box<dyn Sink> + Send + 'static) -> std::io::Result<Mixer> {
+    pub fn new(open: Open) -> std::io::Result<Mixer> {
         let shared = Arc::new(Shared::default());
         let own = shared.clone();
         std::thread::Builder::new().name("audio".into()).spawn(move || run(&own, &open))?;
@@ -51,11 +54,15 @@ impl Mixer {
         self.0.lock().voices.push(Arc::downgrade(&any));
         Handle { voice, shared: self.0.clone() }
     }
+    /// Falls silent for good.
+    pub fn close(&self) {
+        self.0.lock().closed = true;
+        self.0.changed.notify_one();
+    }
 }
 impl Drop for Mixer {
     fn drop(&mut self) {
-        self.0.lock().closed = true;
-        self.0.changed.notify_one();
+        self.close();
     }
 }
 
@@ -65,6 +72,10 @@ pub struct Handle<V> {
     shared: Arc<Shared>,
 }
 impl<V: Voice> Handle<V> {
+    /// The voice for something else that plays it.
+    pub fn voice(&self) -> Arc<Mutex<V>> {
+        self.voice.clone()
+    }
     /// Looks at the voice or changes it, between two blocks of sound.
     pub fn with<R>(&self, f: impl FnOnce(&mut V) -> R) -> R {
         let r = f(&mut lock(&self.voice));
@@ -78,7 +89,7 @@ fn lock<V: ?Sized>(v: &Mutex<V>) -> MutexGuard<'_, V> {
     v.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn run(shared: &Shared, open: &dyn Fn() -> Box<dyn Sink>) {
+fn run(shared: &Shared, open: &Open) {
     let mut sink: Option<Box<dyn Sink>> = None;
     let mut out = [[0.0; 2]; BLOCK];
     loop {

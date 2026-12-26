@@ -19,6 +19,8 @@ pub struct Param {
     base: f32,
     since: f64,
     changes: VecDeque<(f64, Change)>,
+    /// Whether nothing was ever planned.
+    fresh: bool,
     /// Nodes whose output is added.
     pub inputs: Vec<NodeId>,
     /// The values of this block.
@@ -27,10 +29,15 @@ pub struct Param {
 
 impl Param {
     pub fn new(value: f32) -> Param {
-        Param { base: value, since: 0.0, changes: VecDeque::new(), inputs: Vec::new(), now: [value; BLOCK] }
+        Param { base: value, since: 0.0, changes: VecDeque::new(), fresh: true, inputs: Vec::new(), now: [value; BLOCK] }
     }
-    /// Plans a change at a time in seconds.
-    pub fn plan(&mut self, at: f64, change: Change) {
+    /// Plans a change at a time in seconds, but not before `now`.
+    pub fn plan(&mut self, now: f64, at: f64, change: Change) {
+        if std::mem::take(&mut self.fresh) {
+            // What comes evenly begins now.
+            self.since = now;
+        }
+        let at = at.max(now);
         let i = self.changes.partition_point(|c| c.0 <= at);
         self.changes.insert(i, (at, change));
     }

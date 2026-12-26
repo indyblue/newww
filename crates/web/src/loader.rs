@@ -339,7 +339,7 @@ impl Shared {
         enter(ctx, |ctx| {
             let resources: Vec<_> = {
                 let doc = self.doc();
-                doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("img") || e.is("link") || e.is("style"))).collect()
+                doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| ["img", "link", "style", "audio", "video"].iter().any(|t| e.is(t)))).collect()
             };
             for id in resources {
                 self.resource_inserted(ctx, id);
@@ -647,6 +647,7 @@ impl Shared {
         match tag.as_str() {
             "img" => self.image_inserted(ctx, id),
             "iframe" => self.frame_inserted(ctx, id),
+            "audio" | "video" | "source" => self.player_changed(ctx, id, None),
             "script" if connected => match script {
                 // Inline classic scripts run right away, like in browsers.
                 Some(false) => self.run_script(ctx, id),
@@ -686,6 +687,15 @@ impl Shared {
             }
             _ => {}
         }
+    }
+
+    /// An element with sound or its source is new or got another attribute.
+    pub fn player_changed(self: &Rc<Self>, ctx: &mut Context, id: NodeId, attribute: Option<&str>) {
+        let el = self.wrap(id).into();
+        enter(ctx, |ctx| {
+            let part = crate::script::part(ctx, "media")?;
+            ctx.invoke(&part.into(), "changed", &[el, attribute.map_or(U, js_str)])
+        });
     }
 
     // ------------------------------------------------------------------------------- modules

@@ -67,6 +67,8 @@ iframe { border: 2px inset; }
 iframe:is([frameborder="0"], [frameborder="no" i]) { border-width: 0; }
 img, video, canvas, iframe, object, embed { overflow: clip; }
 video { object-fit: contain; }
+audio { display: inline-block; width: 300px; height: 54px; }
+audio:not([controls]) { display: none; }
 svg:not(:root), symbol, marker, pattern { overflow: hidden; }
 
 [dir="rtl" i] { direction: rtl; unicode-bidi: isolate; }

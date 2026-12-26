@@ -1686,6 +1686,7 @@ dependencies = [
 name = "nw-web"
 version = "0.1.0"
 dependencies = [
+ "nw-audio",
  "nw-dom",
  "nw-gfx",
  "nw-inspect",

@@ -313,7 +313,7 @@ impl Graph {
     pub fn change(&mut self, id: NodeId, param: usize, at: Option<f64>, change: Change) {
         let now = self.time();
         if let Some(p) = self.param(id, param) {
-            p.plan(at.unwrap_or(now).max(now), change);
+            p.plan(now, at.unwrap_or(now), change);
         }
     }
     pub fn cancel(&mut self, id: NodeId, param: usize, from: f64) {
@@ -321,9 +321,10 @@ impl Graph {
             p.cancel(from);
         }
     }
-    pub fn value(&mut self, id: NodeId, param: usize) -> f32 {
-        let now = self.time();
-        self.param(id, param).map_or(0.0, |p| p.at(now))
+    /// The value of a param now or at another time.
+    pub fn value(&mut self, id: NodeId, param: usize, at: Option<f64>) -> f32 {
+        let at = at.unwrap_or(self.time());
+        self.param(id, param).map_or(0.0, |p| p.at(at))
     }
     /// The latest sound that went through an analyser.
     pub fn history(&mut self, id: NodeId, length: usize) -> Vec<f32> {

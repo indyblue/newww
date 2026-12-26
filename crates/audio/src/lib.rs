@@ -14,7 +14,7 @@ mod stretch;
 
 pub use decode::{Samples, Stream, decode};
 pub use graph::{Graph, Kind, NodeId, Playing, Wave};
-pub use mixer::{Handle, Mixer, Voice};
+pub use mixer::{Handle, Mixer, Open, Voice};
 pub use param::Change;
 pub use player::Player;
 pub use pulse::Pulse;
