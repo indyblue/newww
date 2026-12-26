@@ -6,7 +6,7 @@ const execFile = promisify(require('node:child_process').execFile);
 const test = require('./fixtures/harness');
 const installer = path.join(path.dirname(process.execPath), 'npm_add');
 
-function tar(files) {
+function tar(files, plain) {
   const parts = [];
   for (const [name, body] of Object.entries(files)) {
     const h = Buffer.alloc(512), data = Buffer.from(body);
@@ -14,10 +14,14 @@ function tar(files) {
     h.write('0000644\0', 100);
     h.write(`${data.length.toString(8).padStart(11, '0')}\0`, 124);
     h.write('0', 156);
-    h.write('ustar\0', 257);
+    // Archives without compression are so old that they lack this too.
+    if (!plain) h.write('ustar\0', 257);
+    h.fill(' ', 148, 156);
+    h.write(`${h.reduce((a, b) => a + b).toString(8).padStart(6, '0')}\0 `, 148);
     parts.push(h, data, Buffer.alloc((512 - (data.length % 512)) % 512));
   }
-  return zlib.gzipSync(Buffer.concat([...parts, Buffer.alloc(1024)]));
+  const all = Buffer.concat([...parts, Buffer.alloc(1024)]);
+  return plain ? all : zlib.gzipSync(all);
 }
 /** `{ name: { version: package.json fields } }`, served like the npm registry does. */
 async function registry(packages, fn) {
@@ -33,9 +37,9 @@ async function registry(packages, fn) {
   const base = `http://127.0.0.1:${server.address().port}/`;
   for (const [name, versions] of Object.entries(packages)) {
     const doc = { name, 'dist-tags': {}, versions: {} };
-    for (const [version, { files: extra, broken, ...fields }] of Object.entries(versions)) {
+    for (const [version, { files: extra, broken, plain, junk, ...fields }] of Object.entries(versions)) {
       const file = `/${name}/-/${version}.tgz`;
-      const bytes = tar({ 'package/package.json': JSON.stringify({ name, version, ...fields }), 'package/index.js': `module.exports = '${name}@${version}';`, ...extra });
+      const bytes = junk ? Buffer.from('no archive') : tar({ 'package/package.json': JSON.stringify({ name, version, ...fields }), 'package/index.js': `module.exports = '${name}@${version}';`, ...extra }, plain);
       files.set(file, bytes);
       const integrity = `sha512-${crypto.createHash('sha512').update(broken ? 'other' : bytes).digest('base64')}`;
       doc.versions[version] = { name, version, ...fields, dist: { tarball: base + file.slice(1), integrity } };
@@ -79,10 +83,25 @@ test('hoists, nests, links and locks', () => registry({
   assert.match((await add()).stdout, /already up to date/);
   assert.ok(!log.some((u) => u.endsWith('.tgz')));
 }));
+test('old archives, electron, development packages', () => registry({
+  old: { '1.0.0': { plain: true, dependencies: { electron: '^7' } } }, tool: { '1.0.0': {} },
+}, async ({ dir, add, read, log }) => {
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ dependencies: { old: '1' }, devDependencies: { tool: '1', electron: '7' } }));
+  const has = (name) => fs.existsSync(path.join(dir, 'node_modules', name, 'index.js'));
+  await add();
+  assert.deepEqual(['old', 'tool', 'electron'].map(has), [true, true, false]);
+  await add('--prod');
+  assert.deepEqual(['old', 'tool'].map(has), [true, false]);
+  assert.match(read('newww-lock.json'), /node_modules\/tool/);
+  assert.match((await add('electron')).stdout, /electron is built in/);
+  assert.ok(has('tool'));
+  assert.ok(!log.some((u) => u.includes('electron')));
+  assert.equal(JSON.parse(read('package.json')).dependencies.electron, undefined);
+}));
 test('refuses bad packages and leaves nothing behind', () => registry({
-  good: { '1.0.0': {} }, tampered: { '1.0.0': { broken: true } }, escaping: { '1.0.0': { files: { 'package/../../evil': 'x' } } },
+  good: { '1.0.0': {} }, junk: { '1.0.0': { junk: true } }, tampered: { '1.0.0': { broken: true } }, escaping: { '1.0.0': { files: { 'package/../../evil': 'x' } } },
 }, async ({ dir, add }) => {
-  for (const [name, message] of [['tampered', /Integrity check failed for tampered@1\.0\.0/], ['escaping', /Unsafe path/], ['nothing', /Package not found: nothing/], ['good@9', /No version of good matches 9/], ['../x', /Invalid package/]]) {
+  for (const [name, message] of [['tampered', /Integrity check failed for tampered@1\.0\.0/], ['escaping', /escaping@1\.0\.0: Unsafe path/], ['junk', /junk@1\.0\.0: Not a gzip or tar/], ['nothing', /Package not found: nothing/], ['good@9', /No version of good matches 9/], ['../x', /Invalid package/]]) {
     await assert.rejects(add('good', name), (e) => message.test(e.stderr));
     assert.deepEqual(fs.readdirSync(dir, { recursive: true }).filter((f) => f !== 'node_modules'), []);
   }

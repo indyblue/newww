@@ -8,8 +8,9 @@ use std::path::Path;
 
 /// Adds packages (`name` or `name@range`) to the project in `dir`: updates its `package.json`,
 /// downloads what is missing and writes `newww-lock.json`. Without packages, installs what
-/// `package.json` lists. Install scripts are never run. Prints a summary to stdout.
-pub fn add(dir: &Path, packages: &[String]) -> Result<(), String> {
+/// `package.json` lists; `prod` leaves out its `devDependencies`. Never installs `electron`,
+/// and never runs install scripts. Prints a summary to stdout.
+pub fn add(dir: &Path, packages: &[String], prod: bool) -> Result<(), String> {
     let mut ctx = Context::new();
     let ctx = &mut ctx;
     crate::install(ctx, vec!["npm".into()]);
@@ -21,6 +22,7 @@ pub fn add(dir: &Path, packages: &[String]) -> Result<(), String> {
             println!("{}", ctx.to_string(args.at(0))?);
             Ok(Value::Undefined)
         });
+        ctx.def(&options, "prod", prod, nw_js::ALL);
         let args = [dir.to_string_lossy().into_owned().into(), ctx.new_array(list).into(), options.into()];
         let p = ctx.call(&add, &Value::Undefined, &args)?;
         // The outcome is read below, so a rejection counts as handled.

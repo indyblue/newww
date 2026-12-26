@@ -1,6 +1,8 @@
 'use strict';
 const n = native('crypto');
-const { Transform } = require('stream');
+const { Transform, Writable } = require('stream');
+const keys = require('internal/keys');
+const { KeyObject } = keys;
 const { codedError, invalidArgType, invalidArgValue, outOfRange, checkFunction, checkInteger, checkString } = require('internal/errors');
 const { Buffer } = require('buffer');
 const adopt = (u8) => Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
@@ -177,15 +179,90 @@ const Cipheriv = cipherClass('Cipheriv', true), Decipheriv = cipherClass('Deciph
 const createCipheriv = (alg, key, iv, options) => new Cipheriv(alg, key, iv, options);
 const createDecipheriv = (alg, key, iv, options) => new Decipheriv(alg, key, iv, options);
 
-class KeyObject {
-  #bytes;
-  constructor(type, bytes) { if (type !== 'secret') throw invalidArgValue('type', type); this.type = type; this.#bytes = bytes; }
-  get symmetricKeySize() { return this.#bytes.length; }
-  export(o) { return o?.format === 'jwk' ? { kty: 'oct', k: this.#bytes.toString('base64url') } : Buffer.from(this.#bytes); }
-  equals(o) { return o instanceof KeyObject && this.#bytes.equals(o.export()); }
-}
-const createSecretKey = (key, enc) => new KeyObject('secret', Buffer.from(adoptAny(toBytes(key, 'key', enc))));
+// ---------------------------------------------------------------- keys and signatures
+
 const adoptAny = (v) => (v instanceof ArrayBuffer ? Buffer.from(v) : Buffer.from(v.buffer, v.byteOffset, v.byteLength));
+const createSecretKey = (key, enc) => keys.createSecretKey(adoptAny(toBytes(key, 'key', enc)));
+/** `sha256` from names such as `RSA-SHA256` or `sha256WithRSAEncryption`. */
+function digestName(name) {
+  const m = /sha-?(1|224|256|384|512)(?!\d)/i.exec(name);
+  if (!m) throw codedError(Error, 'ERR_CRYPTO_INVALID_DIGEST', `Invalid digest: ${name}`);
+  return `sha${m[1]}`;
+}
+function signOptions(key) {
+  const { padding, saltLength, dsaEncoding = 'der' } = key ?? {};
+  if (dsaEncoding !== 'der' && dsaEncoding !== 'ieee-p1363') throw invalidArgValue('options.dsaEncoding', dsaEncoding);
+  return { padding, saltLength, plain: dsaEncoding === 'ieee-p1363' };
+}
+function sign(alg, data, key, cb) {
+  if (cb !== undefined) checkFunction(cb);
+  const digest = alg === null || alg === undefined ? undefined : digestName(alg);
+  const out = keys.sign(keys.privateMaterial(key), digest, toBytes(data), signOptions(key));
+  if (!cb) return out;
+  process.nextTick(cb, null, out);
+  return undefined;
+}
+function verify(alg, data, key, signature, cb) {
+  if (cb !== undefined) checkFunction(cb);
+  const digest = alg === null || alg === undefined ? undefined : digestName(alg);
+  const ok = keys.verify(keys.parse(key, false), digest, toBytes(data), toBytes(signature, 'signature'), signOptions(key));
+  if (!cb) return ok;
+  process.nextTick(cb, null, ok);
+  return undefined;
+}
+/** Collects the message, as the methods below want it whole. */
+class Message extends Writable {
+  _parts = [];
+  constructor(alg, options) {
+    checkString(alg, 'algorithm');
+    super(options);
+    this._alg = digestName(alg);
+  }
+  update(data, enc) { this._parts.push(Buffer.from(adoptAny(toBytes(data, 'data', enc)))); return this; }
+  _write(chunk, enc, cb) { this.update(chunk, enc); cb(); }
+}
+class Sign extends Message {
+  sign(key, enc) { return encode(sign(this._alg, Buffer.concat(this._parts), key), enc); }
+}
+class Verify extends Message {
+  verify(key, signature, enc) { return verify(this._alg, Buffer.concat(this._parts), key, toBytes(signature, 'signature', enc)); }
+}
+
+function pairOptions(type, o = {}) {
+  if (type === 'rsa') {
+    checkInteger(o.modulusLength, 'options.modulusLength', 0);
+    return { bits: o.modulusLength, exponent: o.publicExponent };
+  }
+  if (type === 'ec') { checkString(o.namedCurve, 'options.namedCurve'); return { curve: keys.curveOf(o.namedCurve) }; }
+  if (type !== 'ed25519') unsupported(`A key pair of type '${type}'`);
+  return {};
+}
+function encodePair(k, { publicKeyEncoding: pub, privateKeyEncoding: priv } = {}) {
+  const pair = keys.keyPair(k);
+  return { publicKey: pub ? keys.encode(pair.publicKey, pub) : pair.publicKey, privateKey: priv ? keys.encode(pair.privateKey, priv) : pair.privateKey };
+}
+const generateKeyPairSync = (type, options) => encodePair(keys.generate(type, pairOptions(type, options)), options);
+function generateKeyPair(type, options, cb) {
+  if (typeof options === 'function') { cb = options; options = undefined; }
+  checkFunction(cb);
+  keys.generate(type, pairOptions(type, options), (k) => {
+    let pair;
+    try { pair = encodePair(k, options); } catch (e) { cb(e); return; }
+    cb(null, pair.publicKey, pair.privateKey);
+  });
+}
+Object.defineProperty(generateKeyPair, require('util').promisify.args, { value: ['publicKey', 'privateKey'] });
+function generateKeySync(type, { length } = {}) {
+  if (type !== 'hmac' && type !== 'aes') throw invalidArgValue('type', type);
+  checkInteger(length, 'options.length', 8, 2 ** 31 - 1);
+  if (type === 'aes' && ![128, 192, 256].includes(length)) throw invalidArgValue('options.length', length);
+  return keys.createSecretKey(randomBytes(length >> 3));
+}
+function generateKey(type, options, cb) {
+  checkFunction(cb);
+  const k = generateKeySync(type, options);
+  process.nextTick(cb, null, k);
+}
 
 const web = globalThis.crypto;
 module.exports = {
@@ -193,8 +270,12 @@ module.exports = {
   randomBytes, pseudoRandomBytes: randomBytes, randomFill, randomFillSync, randomInt, randomUUID: () => n.randomUUID(), timingSafeEqual,
   pbkdf2, pbkdf2Sync, hkdf, hkdfSync, scrypt, scryptSync, createCipheriv, createDecipheriv, createSecretKey,
   getCipherInfo: (name) => { const m = /^aes-(128|256)-(cbc|ctr|ecb|gcm)$/i.exec(name); return m ? { mode: m[2].toLowerCase(), name: name.toLowerCase(), keyLength: m[1] / 8, ivLength: m[2] === 'gcm' ? 12 : 16, blockSize: 16 } : undefined; },
-  webcrypto: web, subtle: web.subtle, getRandomValues: (a) => web.getRandomValues(a), constants: {}, getFips: () => 0,
+  webcrypto: web, subtle: web.subtle, getRandomValues: (a) => web.getRandomValues(a), getFips: () => 0,
+  Sign, Verify, createSign: (alg, options) => new Sign(alg, options), createVerify: (alg, options) => new Verify(alg, options), sign, verify,
+  createPrivateKey: keys.createPrivateKey, createPublicKey: keys.createPublicKey, generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
+  getCurves: () => ['prime256v1', 'secp384r1'],
+  constants: { RSA_PKCS1_PADDING: 1, RSA_PKCS1_PSS_PADDING: 6, RSA_PSS_SALTLEN_DIGEST: -1, RSA_PSS_SALTLEN_MAX_SIGN: -2, RSA_PSS_SALTLEN_AUTO: -2 },
 };
-for (const name of ['createSign', 'createVerify', 'sign', 'verify', 'generateKeyPair', 'generateKeyPairSync', 'createPrivateKey', 'createPublicKey', 'publicEncrypt', 'privateDecrypt', 'createDiffieHellman', 'createECDH', 'diffieHellman']) {
+for (const name of ['publicEncrypt', 'privateDecrypt', 'createDiffieHellman', 'createECDH', 'diffieHellman']) {
   module.exports[name] = () => unsupported(`crypto.${name}()`);
 }

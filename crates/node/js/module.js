@@ -50,7 +50,7 @@ Module._resolveFilename = function (request, parent, isMain, options) {
   return strip(m.resolve(request, parent?.filename ?? path.join(m.cwd(), 'noop.js'), false));
 };
 // `node:` stays only where it was asked for or is required.
-const strip = (name) => (name.startsWith('node:') ? name.slice(5) : name);
+const strip = (name) => { const plain = name.replace(/^node:/, ''); return Module.isBuiltin(plain) ? plain : name; };
 
 Module._load = function (request, parent, isMain) {
   if (request.startsWith('node:')) return m.requireBuiltin(m.resolve(request, '', false));

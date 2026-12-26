@@ -132,6 +132,7 @@ test('zlib', async () => {
   assert.strictEqual(zlib.gunzipSync(Buffer.from('H4sIAAAAAAAAA0tMSgYAwkEkNQMAAAA=', 'base64')).toString(), 'abc');
   assert.strictEqual(zlib.brotliDecompressSync(Buffer.from('CwKAaGVsbG8D', 'base64')).toString(), 'hello');
   assert.strictEqual(zlib.gunzipSync(Buffer.concat([zlib.gzipSync('a'), zlib.gzipSync('b')])).toString(), 'ab');
+  assert.strictEqual(zlib.gunzipSync(Buffer.concat([zlib.gzipSync('a'), Buffer.alloc(600)])).toString(), 'a');
   assert.throws(() => zlib.gunzipSync('not gzip at all'), { code: 'Z_DATA_ERROR', message: 'incorrect header check' });
   assert.throws(() => zlib.gunzipSync(zlib.gzipSync(data).subarray(0, 50)), { code: 'Z_BUF_ERROR', message: 'unexpected end of file' });
   assert.strictEqual(zlib.crc32('hello'), 0x3610a686);

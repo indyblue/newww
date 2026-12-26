@@ -3,7 +3,7 @@
 use crate::event_loop::{EventLoop, enter};
 use crate::util::{functions, string_arg, uint8_array, with_bytes};
 use flate2::Compression;
-use flate2::write::{DeflateDecoder, DeflateEncoder, GzEncoder, MultiGzDecoder, ZlibDecoder, ZlibEncoder};
+use flate2::write::{DeflateDecoder, DeflateEncoder, GzDecoder, GzEncoder, ZlibDecoder, ZlibEncoder};
 use nw_js::{Args, Context, Host, I, JsResult, Object, Value};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,7 +15,7 @@ enum Coder {
     Gzip(GzEncoder<Vec<u8>>),
     Inflate(ZlibDecoder<Vec<u8>>),
     InflateRaw(DeflateDecoder<Vec<u8>>),
-    Gunzip(MultiGzDecoder<Vec<u8>>),
+    Gunzip(GzDecoder<Vec<u8>>),
     Brotli(Box<brotli_decompressor::DecompressorWriter<Vec<u8>>>),
     /// `unzip`: the first bytes tell gzip from zlib.
     Detect(Vec<u8>),
@@ -61,7 +61,7 @@ impl State {
             "gzip" => Coder::Gzip(GzEncoder::new(out, level)),
             "inflate" => Coder::Inflate(ZlibDecoder::new(out)),
             "inflateRaw" => Coder::InflateRaw(DeflateDecoder::new(out)),
-            "gunzip" => Coder::Gunzip(MultiGzDecoder::new(out)),
+            "gunzip" => Coder::Gunzip(GzDecoder::new(out)),
             "brotliDecompress" => Coder::Brotli(Box::new(brotli_decompressor::DecompressorWriter::new(out, 4096))),
             "unzip" => Coder::Detect(Vec::new()),
             _ => return None,
@@ -77,7 +77,7 @@ impl State {
             }
             let head = std::mem::take(head);
             self.coder = if head.starts_with(&[0x1F, 0x8B]) {
-                Coder::Gunzip(MultiGzDecoder::new(Vec::new()))
+                Coder::Gunzip(GzDecoder::new(Vec::new()))
             } else {
                 Coder::Inflate(ZlibDecoder::new(Vec::new()))
             };
@@ -88,10 +88,17 @@ impl State {
         while !rest.is_empty() {
             // Decoders take nothing more once their stream has ended; what follows is ignored.
             let n = each!(&mut self.coder, c => c.write(rest)?, _ => 0);
-            if n == 0 {
-                break;
-            }
             rest = &rest[n..];
+            if n == 0 {
+                match &mut self.coder {
+                    // Another member follows, unless this is padding.
+                    Coder::Gunzip(c) if rest[0] != 0 => {
+                        c.try_finish()?;
+                        *c = GzDecoder::new(std::mem::take(c.get_mut()));
+                    }
+                    _ => break,
+                }
+            }
         }
         match mode {
             Mode::More => {}

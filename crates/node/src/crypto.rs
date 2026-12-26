@@ -481,7 +481,7 @@ fn salsa20_8(b: &mut [u32; 16]) {
 }
 
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
-    Ok(functions(ctx, &[
+    let o = functions(ctx, &[
         // (algorithm, key | undefined); null for unknown algorithms
         ("hash", 2, |ctx, _, args| {
             let alg = string_arg(ctx, args.at(0))?;
@@ -611,7 +611,9 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let on = args.at(1).truthy();
             with_cipher(ctx, args.at(0), |c| c.as_mut().map(|c| c.padding = on)).map(Into::into)
         }),
-    ]))
+    ]);
+    ctx.methods(&o, crate::keys::FUNCTIONS);
+    Ok(o)
 }
 
 #[cfg(test)]

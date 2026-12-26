@@ -12,7 +12,8 @@ newww - desktop apps from HTML, CSS and JavaScript
 
   newww [options] <app>       run an app folder (package.json with \"main\"), a script or a page
   newww -e <code>             run a line of JavaScript; -p also prints its value
-  newww add [packages]        install npm packages into ./node_modules (no scripts are run)
+  newww add [packages]        install npm packages into ./node_modules (no scripts are run);
+                              --prod leaves out devDependencies
   newww package <app> [dir]   make a folder that runs without newww installed
   newww types [dir]           write the type definitions for the newww module
 
@@ -260,8 +261,8 @@ fn prelude(e: &Entry, dir: &Path, o: &Options) -> Option<String> {
 }
 
 fn add(packages: &[String]) -> i32 {
-    let packages = packages.to_vec();
-    let work = move || nw_node::npm::add(Path::new("."), &packages);
+    let (flags, packages): (Vec<String>, Vec<String>) = packages.iter().cloned().partition(|p| p == "--prod");
+    let work = move || nw_node::npm::add(Path::new("."), &packages, !flags.is_empty());
     match std::thread::Builder::new().stack_size(16 << 20).spawn(work).map(std::thread::JoinHandle::join) {
         Ok(Ok(Ok(()))) => 0,
         Ok(Ok(Err(e))) => fail(e),

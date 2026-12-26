@@ -11,6 +11,7 @@ pub mod events;
 mod fetch;
 mod fs;
 mod http;
+mod keys;
 pub mod http_client;
 pub mod modules;
 mod net;
@@ -21,6 +22,8 @@ pub mod pool;
 pub mod ports;
 pub mod process;
 mod runtime;
+#[cfg(feature = "sqlite")]
+mod sqlite;
 pub mod tls;
 pub mod blob_urls;
 pub mod url;
@@ -50,6 +53,8 @@ fn native_init(name: &str) -> Option<builtin::NativeInit> {
         "os" => os::native,
         "pipe" => pipe::native,
         "process" => process::native,
+        #[cfg(feature = "sqlite")]
+        "sqlite" => sqlite::native,
         "stdio" => process::stdio_native,
         "timers" => web_api::timers_native,
         "url" => url::native,

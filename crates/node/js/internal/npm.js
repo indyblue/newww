@@ -56,11 +56,25 @@ function checkIntegrity(bytes, dist, what) {
     : dist.shasum && crypto.createHash('sha1').update(bytes).digest('hex') === dist.shasum;
   if (!ok) throw new Error(`Integrity check failed for ${what}`);
 }
+/** Adds to an error which package it is about. */
+const about = (what, work) => work.catch((e) => { throw e.message.includes(what) ? e : new Error(`${what}: ${e.message}`, { cause: e }); });
+/** Archives are gzipped, apart from a few old ones that are plain tar. */
+function unpack(b) {
+  if (b[0] === 0x1F && b[1] === 0x8B) return untar(zlib.gunzipSync(b));
+  // A tar header has the sum of its bytes, with the sum itself counted as spaces.
+  let sum = 8 * 32;
+  for (let i = 0; i < 512; i++) if (i < 148 || i >= 156) sum += b[i];
+  if (sum !== parseInt(b.toString('latin1', 148, 156).trim(), 8)) throw new Error('Not a gzip or tar archive');
+  return untar(b);
+}
+/** We are Electron, so nobody needs a copy of it. */
+const PROVIDED = new Set(['electron']);
 const matchesPlatform = (list, own) => !list?.length || (!list.includes(`!${own}`) && (list.every((x) => x.startsWith('!')) || list.includes(own)));
 
 class Installer {
-  constructor(dir, { registry = process.env.NPM_CONFIG_REGISTRY || process.env.npm_config_registry || 'https://registry.npmjs.org/', log = () => {} } = {}) {
+  constructor(dir, { registry = process.env.NPM_CONFIG_REGISTRY || process.env.npm_config_registry || 'https://registry.npmjs.org/', log = () => {}, prod = false } = {}) {
     this.dir = path.resolve(dir);
+    this.prod = prod;
     this.registry = registry.endsWith('/') ? registry : `${registry}/`;
     this.log = log;
     this.meta = new Map();
@@ -87,8 +101,8 @@ class Installer {
     if (!NAME.test(name)) throw new Error(`Invalid package name: ${name}`);
     let m = this.meta.get(name);
     if (!m) {
-      m = this.get(this.registry + name.replace('/', '%2f'), { accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8' })
-        .then((b) => JSON.parse(b), (e) => { throw e.status === 404 ? new Error(`Package not found: ${name}`) : e; });
+      m = about(name, this.get(this.registry + name.replace('/', '%2f'), { accept: 'application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8' })
+        .then((b) => JSON.parse(b), (e) => { throw e.status === 404 ? new Error(`Package not found: ${name}`) : e; }));
       this.meta.set(name, m);
     }
     return m;
@@ -166,7 +180,7 @@ class Installer {
       ...own,
       ...Object.entries(optional).map(([name, range]) => ({ name, range, optional: true })),
       ...Object.entries(p.peerDependencies ?? {}).filter(([k]) => !meta[k]?.optional).map(([name, range]) => ({ name, range, peer: true })),
-    ].sort((a, b) => (a.name < b.name ? -1 : 1));
+    ].filter((d) => !PROVIDED.has(d.name)).sort((a, b) => (a.name < b.name ? -1 : 1));
   }
   /** Entry of the lock file that would be used here, if it still fits. */
   locked({ name, range, at, fresh }) {
@@ -181,15 +195,20 @@ class Installer {
     const old = this.old[p];
     return old?.version === entry.version && old.integrity === entry.integrity && fs.existsSync(path.join(this.dir, p, 'package.json'));
   }
-  async download(p, entry) {
-    const what = `${entry.name}@${entry.version}`, url = new URL(entry.resolved);
+  download(p, entry) {
+    const what = `${entry.name}@${entry.version}`;
+    return about(what, this.fetchTo(path.join(this.dir, p), entry, what));
+  }
+  /** Unpacks next to `target`. The function returned puts it in place. */
+  async fetchTo(target, entry, what) {
+    const url = new URL(entry.resolved);
     if (url.protocol !== 'https:' && url.origin !== new URL(this.registry).origin) throw new Error(`Refusing insecure download of ${what}: ${url}`);
     const bytes = await this.get(url.href);
     checkIntegrity(bytes, entry, what);
-    const target = path.join(this.dir, p), temp = `${target}.tmp-${process.pid}`;
+    const temp = `${target}.tmp-${process.pid}`;
     this.temps.push(temp);
     const dirs = new Set();
-    for (const { file, data, mode } of untar(zlib.gunzipSync(bytes))) {
+    for (const { file, data, mode } of unpack(bytes)) {
       const full = path.join(temp, file), dir = path.dirname(full);
       if (!dirs.has(dir)) { fs.mkdirSync(dir, { recursive: true }); dirs.add(dir); }
       fs.writeFileSync(full, data, { mode });
@@ -224,9 +243,12 @@ class Installer {
       const m = /^(@?[^@]+)(?:@(.*))?$/.exec(s);
       if (!m || !NAME.test(m[1])) throw new Error(`Invalid package: ${s}`);
       return { name: m[1], range: m[2] || 'latest', fresh: true };
+    }).filter(({ name }) => {
+      if (PROVIDED.has(name)) this.log(`note: ${name} is built in, so it was not added`);
+      return !PROVIDED.has(name);
     });
     const names = new Set(added.map((a) => a.name));
-    const root = this.needs({ ...pkg, dependencies: { ...pkg.devDependencies, ...pkg.dependencies } }).filter((d) => !names.has(d.name));
+    const root = this.needs({ ...pkg, dependencies: { ...(this.prod ? {} : pkg.devDependencies), ...pkg.dependencies } }).filter((d) => !names.has(d.name));
     await this.resolve([...added, ...root]);
 
     const todo = [...this.tree].filter(([p, e]) => !this.installed(p, e));
@@ -253,7 +275,9 @@ class Installer {
       pkg.dependencies = Object.fromEntries(Object.entries(deps).sort(([a], [b]) => (a < b ? -1 : 1)));
       fs.writeFileSync(file, `${JSON.stringify(pkg, null, /^[ \t]+/m.exec(text)?.[0] ?? 2)}\n`);
     }
-    const packages = Object.fromEntries([...this.tree].sort(([a], [b]) => (a < b ? -1 : 1)));
+    // Without the development packages, what is known about them stays for the next full install.
+    const known = new Map([...(this.prod ? Object.entries(this.old) : []), ...this.tree]);
+    const packages = Object.fromEntries([...known].sort(([a], [b]) => (a < b ? -1 : 1)));
     fs.writeFileSync(path.join(this.dir, LOCK), `${JSON.stringify({ lockfileVersion: 1, packages }, null, 2)}\n`);
     const scripts = todo.filter(([, e]) => e.hasInstallScript).map(([, e]) => e.name);
     if (scripts.length) this.log(`note: install scripts were not run for ${scripts.join(', ')}`);
