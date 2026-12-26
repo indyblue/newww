@@ -6,6 +6,7 @@ mod headless;
 mod keys;
 mod menu;
 mod page;
+mod views;
 mod window;
 
 pub use keys::{Accelerator, parse_accelerator};

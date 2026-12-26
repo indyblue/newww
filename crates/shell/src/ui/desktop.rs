@@ -295,14 +295,45 @@ impl ApplicationHandler<Event> for App {
             }
             _ => {}
         }
-        self.ui.with(id, |w| handle(w, at, e));
+        if let WindowEvent::CursorMoved { position, .. } = e {
+            let scale = self.ui.all.get(&id).map_or(1.0, Window::scale);
+            *at = (position.x as f32 / scale, position.y as f32 / scale);
+        }
+        // Views in a window have their own pointer and keyboard events.
+        let mut at = *at;
+        let to = match &e {
+            WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => self.ui.with_keyboard(id),
+            WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::HoveredFile(_)
+            | WindowEvent::HoveredFileCancelled => {
+                let button = if let WindowEvent::MouseInput { state, .. } = &e { Some(*state == ElementState::Pressed) } else { None };
+                let (to, left, top) = self.ui.under_pointer(id, at.0, at.1, button);
+                at = (at.0 - left, at.1 - top);
+                to
+            }
+            _ => id,
+        };
+        let modifiers = self.ui.all.get(&id).map(|w| w.modifiers).unwrap_or_default();
+        let unused = self.ui.with(to, |w| {
+            w.modifiers = modifiers;
+            handle(w, at, e)
+        });
+        if let Some(Some(k)) = unused
+            && to != id
+        {
+            self.ui.with(id, |w| w.accelerator(&k));
+        }
     }
     fn about_to_wait(&mut self, target: &ActiveEventLoop) {
         self.turn(target);
     }
 }
 
-fn handle(w: &mut Window, at: &mut (f32, f32), e: WindowEvent) {
+/// Returns a pressed key that nothing came of.
+fn handle(w: &mut Window, at: (f32, f32), e: WindowEvent) -> Option<Key> {
     match e {
         WindowEvent::CloseRequested => w.close_requested(),
         WindowEvent::RedrawRequested => w.exposed(),
@@ -325,11 +356,7 @@ fn handle(w: &mut Window, at: &mut (f32, f32), e: WindowEvent) {
             let m = m.state();
             w.modifiers = Modifiers { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() };
         }
-        WindowEvent::CursorMoved { position, .. } => {
-            let s = w.scale() as f64;
-            *at = ((position.x / s) as f32, (position.y / s) as f32);
-            w.mouse(MouseKind::Move, at.0, at.1, MouseButton::Left);
-        }
+        WindowEvent::CursorMoved { .. } => w.mouse(MouseKind::Move, at.0, at.1, MouseButton::Left),
         WindowEvent::CursorLeft { .. } => w.mouse(MouseKind::Leave, at.0, at.1, MouseButton::Left),
         WindowEvent::MouseInput { state, button, .. } => {
             let button = match button {
@@ -338,7 +365,7 @@ fn handle(w: &mut Window, at: &mut (f32, f32), e: WindowEvent) {
                 winit::event::MouseButton::Right => MouseButton::Right,
                 winit::event::MouseButton::Back => MouseButton::Back,
                 winit::event::MouseButton::Forward => MouseButton::Forward,
-                winit::event::MouseButton::Other(_) => return,
+                winit::event::MouseButton::Other(_) => return None,
             };
             let kind = if state == ElementState::Pressed { MouseKind::Down } else { MouseKind::Up };
             w.mouse(kind, at.0, at.1, button);
@@ -358,13 +385,15 @@ fn handle(w: &mut Window, at: &mut (f32, f32), e: WindowEvent) {
         // Synthetic: keys that were down already when the window got the focus.
         WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
             let k = Key { key: dom_key(&event.logical_key), code: dom_code(&event.physical_key), repeat: event.repeat, modifiers: w.modifiers };
-            w.key(event.state == ElementState::Pressed, k);
+            let down = event.state == ElementState::Pressed;
+            return (!w.key(down, &k) && down).then_some(k);
         }
         WindowEvent::HoveredFile(f) => w.drag_files(DragKind::Over, at.0, at.1, &[f]),
         WindowEvent::HoveredFileCancelled => w.drag_files(DragKind::Leave, at.0, at.1, &[]),
         WindowEvent::Ime(ime) => composition(w, ime),
         _ => {}
     }
+    None
 }
 
 fn composition(w: &mut Window, ime: Ime) {

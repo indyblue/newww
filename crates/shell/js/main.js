@@ -389,7 +389,14 @@ class WebContents extends EventEmitter {
   isFocused() {
     return this.#win.isFocused();
   }
+  /** Null for a view that is in no window. */
   getOwnerBrowserWindow() {
+    let view = this.#win._view;
+    if (!view) return this.#win;
+    while (view._parent) view = view._parent;
+    return view._window;
+  }
+  _host() {
     return this.#win;
   }
   static getAllWebContents() {
@@ -539,6 +546,7 @@ class BrowserWindow extends EventEmitter {
   #parent;
   #background;
   #enabled = true;
+  #content;
   #fixed = {};
   #menuShown;
   #state;
@@ -587,7 +595,21 @@ class BrowserWindow extends EventEmitter {
     this._internal = !!options._internal;
     this.#parent?._block();
     if (applicationMenu && !options.parent && !this._internal) this.setMenu(applicationMenu);
-    app.emit(this._internal ? 'dialog-created' : 'browser-window-created', {}, this);
+    if (!options.view) app.emit(this._internal ? 'dialog-created' : 'browser-window-created', {}, this);
+    if (options.view || !this._internal) app.emit('web-contents-created', {}, this.webContents);
+  }
+  /** Holds the views shown on top of the page. */
+  get contentView() {
+    return (this.#content ??= new (require('newww/views').ContentView)(this));
+  }
+  #arranging = false;
+  _arrange() {
+    if (this.#arranging) return;
+    this.#arranging = true;
+    queueMicrotask(() => {
+      this.#arranging = false;
+      if (!this.#destroyed) this.#op('views', this.contentView._flat());
+    });
   }
   static getAllWindows() {
     return [...windows.values()].filter((w) => !w._internal);
@@ -599,7 +621,7 @@ class BrowserWindow extends EventEmitter {
     return windows.get(id) ?? null;
   }
   static fromWebContents(contents) {
-    return windows.get(contents.id) ?? null;
+    return contents.getOwnerBrowserWindow();
   }
   #op(name, ...args) {
     if (this.#destroyed) throw new TypeError('Object has been destroyed');
@@ -1337,6 +1359,7 @@ require('newww/compat')({ app, BrowserWindow, WebContents, Menu, NativeImage, na
 module.exports = {
   app,
   BrowserWindow,
+  BaseWindow: class BaseWindow extends BrowserWindow {},
   webContents: WebContents,
   protocol,
   net,
@@ -1362,6 +1385,7 @@ for (const [file, names] of Object.entries({
   ports: ['MessageChannelMain', 'MessagePortMain'],
   utility: ['utilityProcess'],
   session: ['session'],
+  views: ['View', 'WebContentsView', 'BrowserView'],
   stubs: ['crashReporter', 'autoUpdater', 'systemPreferences', 'desktopCapturer', 'netLog', 'contentTracing'],
 })) for (const name of names) Object.defineProperty(module.exports, name, { get: () => require('newww/' + file)[name], enumerable: true });
 require('newww/remote').serve(ipcMain, module.exports);

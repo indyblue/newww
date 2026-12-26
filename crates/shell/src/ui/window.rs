@@ -3,6 +3,7 @@
 use super::keys::{code_for, key_named};
 use super::menu::{self, BAR_HEIGHT, Bar, Item, Look, Outcome, Popup};
 use super::page::{Page, PageEvent, PageOptions};
+use super::views::{SharedLayer, Slot};
 use super::{Answer, Event, Op, UiHandle};
 use crate::data::{Data, map};
 use crate::main_process::MainHandle;
@@ -91,7 +92,7 @@ enum Purpose {
 }
 
 pub struct Window {
-    id: u32,
+    pub(super) id: u32,
     main: MainHandle,
     host: Box<dyn Host>,
     page: Page,
@@ -131,13 +132,20 @@ pub struct Window {
     pub composing: bool,
     /// Who waits for the page to have nothing left to do, and since when.
     settling: Vec<(Instant, Answer)>,
+    /// Other pages shown in this window, the topmost last, and what they changed since the last frame.
+    pub(super) views: Vec<Slot>,
+    view_damage: Vec<IRect>,
+    /// Which view, or this window's own page, has the keyboard, the pointer and a pressed button.
+    pub(super) keyboard: u32,
+    pub(super) pointer_in: u32,
+    pub(super) pressed_in: Option<u32>,
 }
 
 impl Window {
     fn look(&self) -> Look {
         Look { scale: self.scale, dark: self.dark }
     }
-    fn bar_height(&self) -> f32 {
+    pub(super) fn bar_height(&self) -> f32 {
         if self.bar.is_some() && self.bar_shown { BAR_HEIGHT } else { 0.0 }
     }
     fn emit(&self, name: &'static str, args: Vec<Data>) {
@@ -169,12 +177,29 @@ impl Window {
             self.page.set_visible(shown(&self.state));
         }
         if self.state.focused != old.focused {
-            self.page.focus(self.state.focused);
+            self.focus_page();
             if !self.state.focused {
                 self.close_menu();
             }
         }
         self.emit("state", vec![self.state.data()]);
+    }
+    /// Tells the page whether it has the keyboard.
+    pub(super) fn focus_page(&mut self) {
+        self.page.focus(self.state.focused && self.keyboard == self.id);
+    }
+    /// Whether the pointer at this height is for the window itself rather than for a view.
+    pub(super) fn takes_pointer(&self, y: f32) -> bool {
+        !self.enabled || self.menu.is_some() || y < self.bar_height()
+    }
+    pub(super) fn show_cursor(&self, name: &str) {
+        self.host.cursor(name);
+    }
+    pub(super) fn show_ime(&self, r: nw_gfx::Rect) {
+        self.host.ime_area(r.translate(0.0, self.bar_height()));
+    }
+    pub(super) fn damage_views(&mut self, damage: Vec<IRect>) {
+        self.view_damage.extend(damage);
     }
     pub fn scale(&self) -> f32 {
         self.scale
@@ -386,8 +411,8 @@ impl Window {
             "mouseLeave" => self.mouse(MouseKind::Leave, x, y, button),
             // Electron's deltas are positive when scrolling up.
             "mouseWheel" => self.wheel(x, y, -num("deltaX"), -num("deltaY")),
-            "keyDown" | "rawKeyDown" => self.key(true, key),
-            "keyUp" => self.key(false, key),
+            "keyDown" | "rawKeyDown" => drop(self.key(true, &key)),
+            "keyUp" => drop(self.key(false, &key)),
             "char" => self.page.text(code),
             // Ours: files dropped from outside.
             "dropFiles" => {
@@ -497,16 +522,18 @@ impl Window {
         self.page.wheel(x / self.zoom, (y - self.bar_height()) / self.zoom, dx, dy, self.modifiers);
         self.after_page();
     }
-    pub fn key(&mut self, down: bool, k: Key) {
+    /// Returns whether something came of it.
+    pub fn key(&mut self, down: bool, k: &Key) -> bool {
         if !self.enabled {
-            return;
+            return true;
         }
         let alone = std::mem::replace(&mut self.alt_alone, down && k.key == "Alt");
         if alone && !down && k.key == "Alt" && self.bar_auto_hide {
             self.op("menu-shown", Data::List(vec![(!self.bar_shown).into(), true.into()]), None);
         }
         if down && let Some(name) = crate::global::find(k.modifiers, &k.key) {
-            return self.main.emit(0, "shortcut", vec![name.into()]);
+            self.main.emit(0, "shortcut", vec![name.into()]);
+            return true;
         }
         if self.before_input {
             let m = k.modifiers;
@@ -521,36 +548,41 @@ impl Window {
                 ("meta", m.meta.into()),
             ]);
             if let Some(Data::Bool(true)) = self.main.ask(self.id, "before-input", vec![input]) {
-                return;
+                return true;
             }
         }
         if let Some((menu, purpose)) = &mut self.menu {
             if !down {
-                return;
+                return true;
             }
             if let (Purpose::Bar(i), "ArrowLeft" | "ArrowRight") = (&*purpose, k.key.as_str()) {
                 let (i, n) = (*i, self.bar.as_ref().map_or(1, |b| b.items.len()));
                 let r = menu.key(&k.key);
                 if let Outcome::Handled(false) = r {
                     self.open_bar_menu(if k.key == "ArrowLeft" { (i + n - 1) % n } else { (i + 1) % n }, true);
-                    return;
+                } else {
+                    self.menu_outcome(r);
                 }
-                return self.menu_outcome(r);
+                return true;
             }
             let r = menu.key(&k.key);
-            return self.menu_outcome(r);
+            self.menu_outcome(r);
+            return true;
         }
         // Menu shortcuts come first, as in native menus, except for editing keys: the page
         // implements those, and a plain key without modifiers belongs to the page too.
-        let used = self.page.key(down, &k);
-        if down
-            && !used
-            && let Some(bar) = &self.bar
-            && let Some(id) = menu::find_accelerator(&bar.items, k.modifiers, &k.key)
-        {
+        let used = self.page.key(down, k) || down && self.accelerator(k);
+        self.after_page();
+        used
+    }
+    /// Runs the menu item with this shortcut.
+    pub fn accelerator(&mut self, k: &Key) -> bool {
+        let id = self.bar.as_ref().and_then(|bar| menu::find_accelerator(&bar.items, k.modifiers, &k.key));
+        let found = id.is_some();
+        if let Some(id) = id {
             self.emit("menu", vec![id.into()]);
         }
-        self.after_page();
+        found
     }
     pub fn text(&mut self, s: &str) {
         if !self.enabled {
@@ -709,13 +741,13 @@ impl Window {
         self.after_page();
         let visible = self.state.visible && !self.state.minimized;
         let shown = visible || self.page.headless;
-        if shown && (self.redraw || self.page.wants_frame()) && self.last_frame.elapsed() >= FRAME {
+        if shown && self.wants_frame() && self.last_frame.elapsed() >= FRAME {
             self.frame(false);
             self.after_page();
             deadline = self.page.turn();
             self.after_page();
         }
-        if shown && (self.redraw || self.page.wants_frame()) {
+        if shown && self.wants_frame() {
             let due = self.last_frame + FRAME;
             deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
@@ -727,6 +759,9 @@ impl Window {
         }
         deadline
     }
+    fn wants_frame(&self) -> bool {
+        self.redraw || !self.view_damage.is_empty() || self.page.wants_frame()
+    }
     /// One frame: animation callbacks, style, layout, painting, and showing the result.
     fn frame(&mut self, all: bool) {
         self.last_frame = Instant::now();
@@ -736,6 +771,7 @@ impl Window {
         for r in &mut damage {
             (r.y0, r.y1) = (r.y0 + bar, r.y1 + bar);
         }
+        damage.append(&mut self.view_damage);
         if all || (self.menu.is_some() && !damage.is_empty()) {
             damage = vec![IRect::new(0, 0, w as i32, h as i32)];
         }
@@ -766,6 +802,9 @@ impl Window {
             blend(out, w, c, 0, 0);
         }
         self.canvas.copy_to_0rgb(&mut out[split..], self.canvas.rect());
+        for v in &self.views {
+            v.draw(out, w, self.scale, self.bar_height());
+        }
         if let Some((menu, _)) = &self.menu {
             for (c, x, y) in menu.layers() {
                 blend(out, w, c, x, y);
@@ -812,7 +851,7 @@ fn blend(out: &mut [u32], width: usize, c: &Canvas, x: i32, y: i32) {
     }
 }
 
-fn color(s: &str) -> Color {
+pub(super) fn color(s: &str) -> Color {
     let hex = s.trim_start_matches('#');
     let v = u32::from_str_radix(hex, 16).unwrap_or(0xffffff);
     match hex.len() {
@@ -842,6 +881,8 @@ pub struct Windows {
     dark: bool,
     headless: bool,
     inspector: Option<Inspector>,
+    /// Where the views among the windows draw.
+    pub(super) layers: BTreeMap<u32, SharedLayer>,
 }
 
 impl Windows {
@@ -856,6 +897,7 @@ impl Windows {
             production,
             inspector,
             headless: true,
+            layers: BTreeMap::new(),
         }
     }
     /// The backend is up, with these screens; the main one comes first.
@@ -886,14 +928,29 @@ impl Windows {
                 }
             }
             ("create", _) => self.create(id, args.at(0), make),
-            ("destroy", _) => drop(self.all.remove(&id)),
+            ("destroy", _) => {
+                self.layers.remove(&id);
+                self.all.remove(&id);
+            }
+            ("views", _) => self.set_views(id, args.at(0)),
             _ => {
+                if name == "focus" {
+                    self.focus_requested(id);
+                }
                 self.with(id, |w| w.op(&name, args, answer));
             }
         }
     }
     fn create(&mut self, id: u32, o: &Data, make: MakeHost) {
-        let Some(host) = make(id, o) else {
+        let view = o.get("view").bool() == Some(true);
+        let host = if view {
+            let layer = SharedLayer::default();
+            self.layers.insert(id, layer.clone());
+            Some(Box::new(layer) as Box<dyn Host>)
+        } else {
+            make(id, o)
+        };
+        let Some(host) = host else {
             self.main.emit(id, "close", Vec::new());
             return;
         };
@@ -920,7 +977,7 @@ impl Windows {
             width: num("width", 800.0),
             height: num("height", 600.0),
             visible: o.get("show").bool() != Some(false),
-            focused: self.headless,
+            focused: self.headless && !view,
             fullscreen: o.get("fullscreen").bool() == Some(true),
             ..Default::default()
         };
@@ -956,16 +1013,25 @@ impl Windows {
             modifiers: Modifiers::default(),
             composing: false,
             settling: Vec::new(),
+            views: Vec::new(),
+            view_damage: Vec::new(),
+            keyboard: id,
+            pointer_in: id,
+            pressed_in: None,
         };
         w.fit();
-        w.page.focus(self.headless);
+        w.focus_page();
         w.emit("state", vec![w.state.data()]);
         self.all.insert(id, w);
     }
     /// Runs everything due in all windows. Returns when to call again at the latest.
     pub fn turn(&mut self) -> Option<Instant> {
-        let ids: Vec<_> = self.all.keys().copied().collect();
-        let next = ids.into_iter().filter_map(|id| self.with(id, Window::turn)?).min();
+        // Views come first, because windows show what they drew.
+        let (views, windows): (Vec<_>, Vec<_>) = self.all.keys().copied().partition(|id| self.layers.contains_key(id));
+        let first = views.into_iter().filter_map(|id| self.with(id, Window::turn)?).min();
+        self.turn_views();
+        let then = windows.into_iter().filter_map(|id| self.with(id, Window::turn)?).min();
+        let next = first.into_iter().chain(then).min();
         if !self.all.values().any(|w| w.page.wants_frame()) {
             nw_js::heap::collect_idle(next);
         }
@@ -976,6 +1042,7 @@ impl Windows {
         let w = self.all.get_mut(&id)?;
         let r = catch_unwind(AssertUnwindSafe(|| f(w)));
         if r.is_err() {
+            self.layers.remove(&id);
             let w = self.all.remove(&id);
             let _ = catch_unwind(AssertUnwindSafe(|| drop(w)));
             self.main.emit(id, "crashed", Vec::new());

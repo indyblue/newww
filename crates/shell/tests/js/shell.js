@@ -464,6 +464,57 @@ const tests = {
     await win.js(`a.href = 'data:text/plain,hi'; a.click()`);
     assert.strictEqual((await done).state, 'cancelled');
   },
+  async 'views'() {
+    const { WebContentsView, View, BrowserView } = require('electron');
+    const made = [];
+    app.on('web-contents-created', (_e, contents) => made.push(contents));
+    const win = await open('<style>body{margin:0;background:#0000ff}</style>');
+    assert.strictEqual(made.length, 1);
+    const pixel = async (x, y) => {
+      const image = (await win.capturePage({ x, y, width: 1, height: 1 })).toPNG();
+      const probe = await win.js(`(async () => {
+        const i = new Image(); i.src = 'data:image/png;base64,${image.toString('base64')}'; await i.decode();
+        const c = document.createElement('canvas').getContext('2d'); c.drawImage(i, 0, 0); return [...c.getImageData(0, 0, 1, 1).data].slice(0, 3).join();
+      })()`);
+      return probe;
+    };
+    const view = new WebContentsView();
+    assert.strictEqual(view.webContents.getOwnerBrowserWindow(), null);
+    win.contentView.addChildView(view);
+    view.setBounds({ x: 100, y: 50, width: 200, height: 100 });
+    await view.webContents.loadHTML('<title>v</title><style>body{margin:0;background:#ff0000}</style>');
+    assert.strictEqual(await view.webContents.executeJavaScript('innerWidth + "x" + innerHeight'), '200x100');
+    assert.strictEqual(BrowserWindow.fromWebContents(view.webContents), win);
+    assert.strictEqual(BrowserWindow.getAllWindows().length, 1);
+    await view.webContents.settle();
+    await sleep(40);
+    assert.deepStrictEqual([await pixel(10, 10), await pixel(110, 60), await pixel(299, 149), await pixel(301, 149)], ['0,0,255', '255,0,0', '255,0,0', '0,0,255']);
+    const cover = new View();
+    cover.setBackgroundColor('#00ff00');
+    cover.setBounds({ x: 0, y: 0, width: 150, height: 300 });
+    win.contentView.addChildView(cover);
+    await sleep(40);
+    assert.deepStrictEqual([await pixel(110, 60), await pixel(160, 60)], ['0,255,0', '255,0,0']);
+    win.contentView.removeChildView(cover);
+    view.setVisible(false);
+    await sleep(40);
+    assert.strictEqual(await pixel(160, 60), '0,0,255');
+    assert.strictEqual(await view.webContents.executeJavaScript('document.visibilityState'), 'hidden');
+    win.contentView.removeChildView(view);
+    view.webContents.close();
+
+    const old = new BrowserView();
+    win.setBrowserView(old);
+    old.setBounds({ x: 0, y: 100, width: 400, height: 200 });
+    old.setAutoResize({ width: true });
+    win.setSize(500, 300);
+    await sleep(40);
+    assert.strictEqual(old.getBounds().width, 500);
+    assert.strictEqual(BrowserWindow.fromBrowserView(old), win);
+    win.setBrowserView(null);
+    assert.deepStrictEqual(win.getBrowserViews(), []);
+    old.webContents.close();
+  },
   async 'history'() {
     const win = await open('one');
     const page = win.webContents;
