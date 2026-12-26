@@ -312,7 +312,7 @@ impl LayoutEngine {
             return;
         }
         (self.viewport, self.scale, self.lang, self.scrolls) = (viewport, scale, lang, scrolls);
-        boxes::Builder::update(&mut self.tree, doc, styles, res);
+        boxes::Builder::update(&mut self.tree, doc, styles, res, scale);
         if !scrolls {
             self.tree.viewport_overflow = (Overflow::Hidden, Overflow::Hidden);
         }

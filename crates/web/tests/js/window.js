@@ -206,3 +206,23 @@ test('Worker', async () => {
   eq(await new Promise(r => (c.port1.onmessage = e => r(e.data))), [5, 'hi', 'x']);
   eq(await failure, ['Uncaught Error: later', 1]);
 });
+test('rules stay the same objects and can be edited', () => {
+  const root = mount('<style>.r { width: 1px } @keyframes k { from { left: 1px } 50% { left: 2px } } @media all { .r { height: 1px } }</style><div class=r></div>');
+  const sheet = root.firstChild.sheet, rules = sheet.cssRules, [first, k] = rules, c = getComputedStyle(root.lastChild);
+  sheet.insertRule('b { color: red }', 0);
+  eq([rules.length, rules === sheet.cssRules, rules[1] === first, first.style === rules[1].style], [4, true, true, true]);
+  first.style.width = '7px';
+  rules[3].insertRule('.r { height: 9px }', 1);
+  eq([c.width, c.height, rules[3].cssRules.length], ['7px', '9px', 2]);
+  sheet.deleteRule(1);
+  eq([c.width === '7px', first.parentStyleSheet, rules.length], [false, null, 3]);
+  k.appendRule('to { left: 3px }');
+  k.findRule('50%').style.left = '5px';
+  k.cssRules[0].keyText = '10%, 20%';
+  k.deleteRule('to');
+  k.appendRule('nonsense');
+  eq([k.name, k.length, k.cssRules[0].cssText, k.cssRules[1].cssText], ['k', 2, '10%, 20% { left: 1px; }', '50% { left: 5px; }']);
+  root.firstChild.remove();
+  sheet.insertRule('i { color: red }', 0);
+  eq([sheet.ownerNode, sheet.cssRules.length, rules.length], [null, 4, 4]);
+});

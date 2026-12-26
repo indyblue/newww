@@ -152,14 +152,17 @@ impl Grammar for Transform {
         }
         join(out, v, " ", write_transform);
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
+        if t == Mix::Add {
+            return Some(a.iter().chain(&**b).cloned().collect());
+        }
         // Match functions pairwise as far as they agree, padding the shorter list.
         let n = a.len().max(b.len());
         let pairs: Option<Vec<_>> = (0..n)
             .map(|i| match (a.get(i), b.get(i)) {
-                (Some(x), Some(y)) => lerp_op(x, y, t),
-                (Some(x), None) => lerp_op(x, &x.neutral(), t),
-                (None, Some(y)) => lerp_op(&y.neutral(), y, t),
+                (Some(x), Some(y)) => combine_op(x, y, t),
+                (Some(x), None) => combine_op(x, &x.neutral(), t),
+                (None, Some(y)) => combine_op(&y.neutral(), y, t),
                 (None, None) => None,
             })
             .collect();
@@ -169,14 +172,14 @@ impl Grammar for Transform {
         if a.iter().chain(b.iter()).any(TransformOp::has_percent) {
             return None;
         }
-        let m = lerp_matrix(&transform_list_matrix(a, 0.0, 0.0), &transform_list_matrix(b, 0.0, 0.0), t);
+        let m = combine_matrix(&transform_list_matrix(a, 0.0, 0.0), &transform_list_matrix(b, 0.0, 0.0), t)?;
         Some(Rc::new([TransformOp::Matrix3d(Box::new(m))]))
     }
 }
 
-fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
+fn combine_op(a: &TransformOp, b: &TransformOp, t: Mix) -> Option<TransformOp> {
     use TransformOp::*;
-    let lp = LengthPercentage::lerp;
+    let lp = LengthPercentage::combine;
     let three = |op: &TransformOp| match op {
         Translate(x, y) => Translate3d(x.clone(), y.clone(), 0.0),
         Scale(x, y) => Scale3d(*x, *y, 1.0),
@@ -185,32 +188,73 @@ fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
     };
     Some(match (a, b) {
         (Translate(a, b), Translate(c, d)) => Translate(lp(a, c, t)?, lp(b, d, t)?),
-        (Translate3d(a, b, z), Translate3d(c, d, w)) => Translate3d(lp(a, c, t)?, lp(b, d, t)?, lerp(*z, *w, t)),
-        (Scale(a, b), Scale(c, d)) => Scale(lerp(*a, *c, t), lerp(*b, *d, t)),
-        (Scale3d(a, b, c), Scale3d(d, e, f)) => Scale3d(lerp(*a, *d, t), lerp(*b, *e, t), lerp(*c, *f, t)),
-        (Rotate(a), Rotate(b)) => Rotate(lerp(*a, *b, t)),
-        (Rotate3d(x, y, z, a), Rotate3d(u, v, w, b)) if (x, y, z) == (u, v, w) => Rotate3d(*x, *y, *z, lerp(*a, *b, t)),
-        (Skew(a, b), Skew(c, d)) => Skew(lerp(*a, *c, t), lerp(*b, *d, t)),
+        (Translate3d(a, b, z), Translate3d(c, d, w)) => Translate3d(lp(a, c, t)?, lp(b, d, t)?, combine(*z, *w, t)),
+        (Scale(a, b), Scale(c, d)) => Scale(combine_factors(*a, *c, t), combine_factors(*b, *d, t)),
+        (Scale3d(a, b, c), Scale3d(d, e, f)) => Scale3d(combine_factors(*a, *d, t), combine_factors(*b, *e, t), combine_factors(*c, *f, t)),
+        (Rotate(a), Rotate(b)) => Rotate(combine(*a, *b, t)),
+        (Rotate3d(x, y, z, a), Rotate3d(u, v, w, b)) => {
+            let ((x, y, z), a) = combine_rotations(((*x, *y, *z), *a), ((*u, *v, *w), *b), t);
+            Rotate3d(x, y, z, a)
+        }
+        (Skew(a, b), Skew(c, d)) => Skew(combine(*a, *c, t), combine(*b, *d, t)),
         (Perspective(a), Perspective(b)) => {
             let inv = |d: &Option<f32>| d.map_or(0.0, |d| 1.0 / d.max(1.0));
-            let v = lerp(inv(a), inv(b), t);
+            let v = combine(inv(a), inv(b), t);
             Perspective((v > 0.0).then_some(1.0 / v))
         }
         (Matrix(_), Matrix(_)) => {
-            let m = lerp_matrix(&a.to_matrix(0.0, 0.0), &b.to_matrix(0.0, 0.0), t);
+            let m = combine_matrix(&a.to_matrix(0.0, 0.0), &b.to_matrix(0.0, 0.0), t)?;
             Matrix([m[0], m[1], m[4], m[5], m[12], m[13]])
         }
-        (Matrix3d(a), Matrix3d(b)) => Matrix3d(Box::new(lerp_matrix(a, b, t))),
+        (Matrix3d(a), Matrix3d(b)) => Matrix3d(Box::new(combine_matrix(a, b, t)?)),
         (Translate(..), Translate3d(..))
         | (Translate3d(..), Translate(..))
         | (Scale(..), Scale3d(..))
         | (Scale3d(..), Scale(..))
         | (Rotate(_), Rotate3d(..))
         | (Rotate3d(..), Rotate(_)) => {
-            return lerp_op(&three(a), &three(b), t);
+            return combine_op(&three(a), &three(b), t);
         }
         _ => return None,
     })
+}
+
+type Rotation = ((f32, f32, f32), f32);
+
+/// Around the same axis only the angle changes. Otherwise the shortest way goes over quaternions.
+fn combine_rotations(a: Rotation, b: Rotation, how: Mix) -> Rotation {
+    let unit = |(x, y, z): (f32, f32, f32)| {
+        let l = (x * x + y * y + z * z).sqrt();
+        if l > 0.0 { (x / l, y / l, z / l) } else { (0.0, 0.0, 1.0) }
+    };
+    let (u, v) = (unit(a.0), unit(b.0));
+    if u == v || b.1 == 0.0 {
+        return (a.0, combine(a.1, b.1, how));
+    } else if a.1 == 0.0 {
+        return (b.0, combine(a.1, b.1, how));
+    }
+    let quaternion = |(x, y, z): (f32, f32, f32), angle: f32| {
+        let (s, c) = (angle.to_radians() / 2.0).sin_cos();
+        [x * s, y * s, z * s, c]
+    };
+    let (p, q) = (quaternion(u, a.1), quaternion(v, b.1));
+    let r = match how {
+        Mix::At(t) => {
+            let dot = p.iter().zip(q).map(|(a, b)| a * b).sum::<f32>().clamp(-1.0, 1.0);
+            let angle = dot.acos();
+            if angle.sin().abs() < 1e-6 {
+                p
+            } else {
+                let (k, l) = (((1.0 - t) * angle).sin() / angle.sin(), (t * angle).sin() / angle.sin());
+                std::array::from_fn(|i| p[i] * k + q[i] * l)
+            }
+        }
+        _ => {
+            let ([a, b, c, d], [e, f, g, h]) = (p, q);
+            [d * e + a * h + b * g - c * f, d * f - a * g + b * h + c * e, d * g + a * f - b * e + c * h, d * h - a * e - b * f - c * g]
+        }
+    };
+    (unit((r[0], r[1], r[2])), 2.0 * r[3].clamp(-1.0, 1.0).acos().to_degrees())
 }
 
 fn is_2d(m: &Matrix) -> bool {
@@ -218,9 +262,9 @@ fn is_2d(m: &Matrix) -> bool {
 }
 
 /// 2D matrices are decomposed as CSS Transforms describes; 3D ones are mixed entry by entry.
-fn lerp_matrix(a: &Matrix, b: &Matrix, t: f32) -> Matrix {
+fn combine_matrix(a: &Matrix, b: &Matrix, t: Mix) -> Option<Matrix> {
     if !is_2d(a) || !is_2d(b) {
-        return std::array::from_fn(|i| lerp(a[i], b[i], t));
+        return matches!(t, Mix::At(_)).then(|| std::array::from_fn(|i| combine(a[i], b[i], t)));
     }
     struct Parts {
         translate: (f32, f32),
@@ -243,9 +287,10 @@ fn lerp_matrix(a: &Matrix, b: &Matrix, t: f32) -> Matrix {
     } else if dq < -180.0 {
         dq += 360.0;
     }
-    let (s, c) = (p.angle + dq * t).to_radians().sin_cos();
-    let (sx, sy, sh) = (lerp(p.scale.0, q.scale.0, t), lerp(p.scale.1, q.scale.1, t), lerp(p.shear, q.shear, t));
-    affine(c * sx, s * sx, c * sh - s * sy, s * sh + c * sy, lerp(p.translate.0, q.translate.0, t), lerp(p.translate.1, q.translate.1, t))
+    let angle = if let Mix::At(_) = t { p.angle + dq } else { q.angle };
+    let (s, c) = combine(p.angle, angle, t).to_radians().sin_cos();
+    let (sx, sy, sh) = (combine_factors(p.scale.0, q.scale.0, t), combine_factors(p.scale.1, q.scale.1, t), combine(p.shear, q.shear, t));
+    Some(affine(c * sx, s * sx, c * sh - s * sy, s * sh + c * sy, combine(p.translate.0, q.translate.0, t), combine(p.translate.1, q.translate.1, t)))
 }
 
 fn transform_function(name: &str, p: &mut Parser, cx: &Cx) -> Res<TransformOp> {
@@ -376,8 +421,8 @@ impl Css for Translate {
             write_px(out, self.z);
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        Some(Self { x: LengthPercentage::lerp(&a.x, &b.x, t)?, y: LengthPercentage::lerp(&a.y, &b.y, t)?, z: lerp(a.z, b.z, t) })
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        Some(Self { x: LengthPercentage::combine(&a.x, &b.x, t)?, y: LengthPercentage::combine(&a.y, &b.y, t)?, z: combine(a.z, b.z, t) })
     }
 }
 
@@ -411,13 +456,14 @@ impl Css for Rotate {
         }
         write_unit(out, self.angle, "deg");
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        (a.axis == b.axis).then(|| Self { axis: a.axis, angle: lerp(a.angle, b.angle, t) })
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        let (axis, angle) = combine_rotations((a.axis, a.angle), (b.axis, b.angle), t);
+        Some(Self { axis, angle })
     }
 }
 
 /// Individual transform properties interpolate against their neutral value when one side is `none`.
-macro_rules! neutral_lerp {
+macro_rules! neutral_combine {
     ($name:ident, $inner:ty, $t:ty, $neutral:expr) => {
         pub struct $name;
         impl Grammar for $name {
@@ -428,7 +474,7 @@ macro_rules! neutral_lerp {
             fn write(v: &Self::T, out: &mut String) {
                 NoneOr::<$inner>::write(v, out);
             }
-            fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
+            fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
                 let neutral: fn(&$t) -> $t = $neutral;
                 let (a, b) = match (a, b) {
                     (Some(a), Some(b)) => (a.clone(), b.clone()),
@@ -436,15 +482,15 @@ macro_rules! neutral_lerp {
                     (None, Some(b)) => (neutral(b), b.clone()),
                     (None, None) => return Some(None),
                 };
-                <$inner>::lerp(&a, &b, t).map(Some)
+                <$inner>::combine(&a, &b, t).map(Some)
             }
         }
     };
 }
 
-neutral_lerp!(TranslateProp, K<Translate>, Translate, |_| Translate { x: LengthPercentage::ZERO, y: LengthPercentage::ZERO, z: 0.0 });
-neutral_lerp!(RotateProp, K<Rotate>, Rotate, |r| Rotate { angle: 0.0, ..*r });
-neutral_lerp!(ScaleProp, ScaleValue, (f32, f32, f32), |_| (1.0, 1.0, 1.0));
+neutral_combine!(TranslateProp, K<Translate>, Translate, |_| Translate { x: LengthPercentage::ZERO, y: LengthPercentage::ZERO, z: 0.0 });
+neutral_combine!(RotateProp, K<Rotate>, Rotate, |r| Rotate { angle: 0.0, ..*r });
+neutral_combine!(ScaleProp, ScaleValue, (f32, f32, f32), |_| (1.0, 1.0, 1.0));
 
 pub struct ScaleValue;
 impl Grammar for ScaleValue {
@@ -466,8 +512,9 @@ impl Grammar for ScaleValue {
             write_num(out, z);
         }
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
-        Some((lerp(a.0, b.0, t), lerp(a.1, b.1, t), lerp(a.2, b.2, t)))
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
+        let f = |a: f32, b: f32| if t == Mix::Add { a * b } else { combine_factors(a, b, t) };
+        Some((f(a.0, b.0), f(a.1, b.1), f(a.2, b.2)))
     }
 }
 
@@ -499,12 +546,15 @@ impl Grammar for Filter {
         }
         join(out, v, " ", write_filter);
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
+        if t == Mix::Add {
+            return Some(a.iter().chain(&**b).cloned().collect());
+        }
         (0..a.len().max(b.len()))
             .map(|i| match (a.get(i), b.get(i)) {
-                (Some(x), Some(y)) => lerp_filter(x, y, t),
-                (Some(x), None) => lerp_filter(x, &neutral_filter(x)?, t),
-                (None, Some(y)) => lerp_filter(&neutral_filter(y)?, y, t),
+                (Some(x), Some(y)) => combine_filter(x, y, t),
+                (Some(x), None) => combine_filter(x, &neutral_filter(x)?, t),
+                (None, Some(y)) => combine_filter(&neutral_filter(y)?, y, t),
                 (None, None) => None,
             })
             .collect()
@@ -576,21 +626,22 @@ fn neutral_filter(op: &FilterOp) -> Option<FilterOp> {
     })
 }
 
-fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
+fn combine_filter(a: &FilterOp, b: &FilterOp, t: Mix) -> Option<FilterOp> {
     use FilterOp::*;
-    let pos = |a: &f32, b: &f32| lerp(*a, *b, t).max(0.0);
-    let unit = |a: &f32, b: &f32| lerp(*a, *b, t).clamp(0.0, 1.0);
+    let pos = |a: &f32, b: &f32| combine(*a, *b, t).max(0.0);
+    let factor = |a: &f32, b: &f32| combine_factors(*a, *b, t).max(0.0);
+    let unit = |a: &f32, b: &f32| combine(*a, *b, t).clamp(0.0, 1.0);
     Some(match (a, b) {
         (Blur(a), Blur(b)) => Blur(pos(a, b)),
-        (Brightness(a), Brightness(b)) => Brightness(pos(a, b)),
-        (Contrast(a), Contrast(b)) => Contrast(pos(a, b)),
-        (Saturate(a), Saturate(b)) => Saturate(pos(a, b)),
+        (Brightness(a), Brightness(b)) => Brightness(factor(a, b)),
+        (Contrast(a), Contrast(b)) => Contrast(factor(a, b)),
+        (Saturate(a), Saturate(b)) => Saturate(factor(a, b)),
         (Grayscale(a), Grayscale(b)) => Grayscale(unit(a, b)),
         (Invert(a), Invert(b)) => Invert(unit(a, b)),
-        (Opacity(a), Opacity(b)) => Opacity(unit(a, b)),
+        (Opacity(a), Opacity(b)) => Opacity(factor(a, b).min(1.0)),
         (Sepia(a), Sepia(b)) => Sepia(unit(a, b)),
-        (HueRotate(a), HueRotate(b)) => HueRotate(lerp(*a, *b, t)),
-        (DropShadow(a), DropShadow(b)) => DropShadow(lerp_shadow(a, b, t)?),
+        (HueRotate(a), HueRotate(b)) => HueRotate(combine(*a, *b, t)),
+        (DropShadow(a), DropShadow(b)) => DropShadow(combine_shadow(a, b, t)?),
         _ => return None,
     })
 }
@@ -615,9 +666,9 @@ impl Css for ShapeRadius {
             Self::Length(l) => l.write(out),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Length(a), Self::Length(b)) => LengthPercentage::lerp(a, b, t).map(Self::Length),
+            (Self::Length(a), Self::Length(b)) => LengthPercentage::combine(a, b, t).map(Self::Length),
             _ => (a == b).then(|| a.clone()),
         }
     }
@@ -669,11 +720,7 @@ fn basic_shape(name: &str, p: &mut Parser, cx: &Cx) -> Res<BasicShape> {
             let sides = if name == "rect" {
                 Sides { top: v[0].clone(), right: v[1].measured_from_end(), bottom: v[2].measured_from_end(), left: v[3].clone() }
             } else {
-                let far = |a: &LengthPercentage, b: &LengthPercentage| {
-                    // a + b is twice their midpoint.
-                    let mid = LengthPercentage::lerp(a, b, 0.5).unwrap_or_default();
-                    LengthPercentage::lerp(&LengthPercentage::ZERO, &mid, 2.0).unwrap_or_default().measured_from_end()
-                };
+                let far = |a: &LengthPercentage, b: &LengthPercentage| LengthPercentage::combine(a, b, Mix::Add).unwrap_or_default().measured_from_end();
                 Sides { top: v[1].clone(), right: far(&v[0], &v[2]), bottom: far(&v[1], &v[3]), left: v[0].clone() }
             };
             BasicShape::Inset { sides, radius: round(p)? }
@@ -738,27 +785,27 @@ fn write_shape(s: &BasicShape, out: &mut String) {
     out.push(')');
 }
 
-fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
+fn combine_shape(a: &BasicShape, b: &BasicShape, t: Mix) -> Option<BasicShape> {
     use BasicShape::*;
     Some(match (a, b) {
         (Inset { sides: a, radius: r }, Inset { sides: b, radius: s }) => {
-            let c = |a: &Radius, b: &Radius| Radius::lerp(a, b, t);
+            let c = |a: &Radius, b: &Radius| Radius::combine(a, b, t);
             let radius = Corners {
                 top_left: c(&r.top_left, &s.top_left)?,
                 top_right: c(&r.top_right, &s.top_right)?,
                 bottom_right: c(&r.bottom_right, &s.bottom_right)?,
                 bottom_left: c(&r.bottom_left, &s.bottom_left)?,
             };
-            Inset { sides: Sides::lerp(a, b, t)?, radius }
+            Inset { sides: Sides::combine(a, b, t)?, radius }
         }
         (Circle { radius: a, position: p }, Circle { radius: b, position: q }) => {
-            Circle { radius: ShapeRadius::lerp(a, b, t)?, position: Position::lerp(p, q, t)? }
+            Circle { radius: ShapeRadius::combine(a, b, t)?, position: Position::combine(p, q, t)? }
         }
         (Ellipse { x, y, position: p }, Ellipse { x: u, y: v, position: q }) => {
-            Ellipse { x: ShapeRadius::lerp(x, u, t)?, y: ShapeRadius::lerp(y, v, t)?, position: Position::lerp(p, q, t)? }
+            Ellipse { x: ShapeRadius::combine(x, u, t)?, y: ShapeRadius::combine(y, v, t)?, position: Position::combine(p, q, t)? }
         }
         (Polygon { even_odd, points: a }, Polygon { even_odd: e, points: b }) if even_odd == e && a.len() == b.len() => {
-            Polygon { even_odd: *even_odd, points: a.iter().zip(b).map(|(a, b)| Position::lerp(a, b, t)).collect::<Option<_>>()? }
+            Polygon { even_odd: *even_odd, points: a.iter().zip(b).map(|(a, b)| Position::combine(a, b, t)).collect::<Option<_>>()? }
         }
         _ => return None,
     })
@@ -797,9 +844,9 @@ impl Css for ClipPath {
             Self::Box(b) => b.write(out),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Shape(a, x), Self::Shape(b, y)) if x == y => Some(Self::Shape(Rc::new(lerp_shape(a, b, t)?), *x)),
+            (Self::Shape(a, x), Self::Shape(b, y)) if x == y => Some(Self::Shape(Rc::new(combine_shape(a, b, t)?), *x)),
             _ => None,
         }
     }
@@ -894,7 +941,7 @@ fn linear_points(mut stops: Vec<(f32, Option<f32>)>) -> Option<Rc<[(f32, f32)]>>
         let next = (i + 1..=last).find(|&j| stops[j].1.is_some())?;
         let (from, to) = (stops[i].1?, stops[next].1?);
         for (j, stop) in stops.iter_mut().enumerate().take(next).skip(i + 1) {
-            stop.1 = Some(lerp(from, to, (j - i) as f32 / (next - i) as f32));
+            stop.1 = Some(combine(from, to, Mix::At((j - i) as f32 / (next - i) as f32)));
         }
         i = next;
     }
@@ -932,7 +979,7 @@ impl TimingFunction {
             Self::Linear(points) => {
                 let i = points.iter().rposition(|p| p.0 <= x).unwrap_or(0).min(points.len() - 2);
                 let ((x0, y0), (x1, y1)) = (points[i], points[i + 1]);
-                if x1 == x0 { y1 } else { lerp(y0, y1, (x - x0) / (x1 - x0)) }
+                if x1 == x0 { y1 } else { combine(y0, y1, Mix::At((x - x0) / (x1 - x0))) }
             }
         }
     }
@@ -1011,9 +1058,9 @@ mod tests {
         assert_eq!(s, "translate(10px, 50%) rotate(90deg) scale(2)");
         let m = transform_list_matrix(&t("translate(10px, 50%) scale(2, 3)"), 100.0, 40.0);
         assert_eq!(m, [2., 0., 0., 0., 0., 3., 0., 0., 0., 0., 1., 0., 10., 20., 0., 1.]);
-        let half = Transform::lerp(&t("translateX(10px)"), &t("translateX(20px) scale(3)"), 0.5).unwrap();
+        let half = Transform::combine(&t("translateX(10px)"), &t("translateX(20px) scale(3)"), Mix::At(0.5)).unwrap();
         assert_eq!(half, t("translateX(15px) scale(2)"));
-        let half = Transform::lerp(&t("rotate(0deg)"), &t("matrix(0, 1, -1, 0, 10, 0)"), 0.5).unwrap();
+        let half = Transform::combine(&t("rotate(0deg)"), &t("matrix(0, 1, -1, 0, 10, 0)"), Mix::At(0.5)).unwrap();
         let m = transform_list_matrix(&half, 0.0, 0.0);
         assert!((m[0] - 0.70710677).abs() < 1e-5 && (m[12] - 5.0).abs() < 1e-5, "{m:?}");
     }

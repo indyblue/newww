@@ -4,39 +4,81 @@ use crate::bind::*;
 use crate::shared::*;
 use nw_dom::{NodeId, SheetId};
 use nw_dom::media::MediaQueryList;
-use nw_dom::stylesheet::{Origin, Rule, RuleError, StyleSheet};
+use nw_dom::stylesheet::{Keyframe, Origin, Rule, RuleError, StyleSheet};
 use nw_js::{Args, Context, Host, JsResult, Object, Value};
-use std::cell::Cell;
+
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// A `CSSStyleSheet`.
 struct Sheet {
     s: Rc<Shared>,
-    id: Cell<SheetId>,
+    id: SheetId,
     owner: Option<Object>,
     constructed: bool,
+    rules: RuleList,
+    _hold: Option<Rc<()>>,
 }
 impl Host for Sheet {
     fn trace(&self, t: &mut nw_js::heap::Tracer) {
-        self.owner.iter().for_each(|o| t.object(o));
+        self.owner.iter().chain(&*self.rules.borrow()).for_each(|o| t.object(o));
+    }
+    fn clear(&self) {
+        self.rules.take();
     }
 }
 impl Sheet {
     fn read<T>(&self, f: impl FnOnce(&StyleSheet) -> T) -> Option<T> {
-        self.s.styles.borrow().sheet(self.id.get()).map(f)
+        self.s.styles.borrow().sheet(self.id).map(f)
     }
 }
 
-/// A rule, addressed by its indices. Like browsers' rule objects as long as earlier rules stay.
+/// `cssRules` of a sheet or rule once it was asked for. It follows all changes.
+type RuleList = RefCell<Option<Object>>;
+
 struct RuleRef {
     s: Rc<Shared>,
-    sheet: SheetId,
-    path: Vec<usize>,
+    sheet: Object,
+    /// The rule around it.
+    parent: Option<Object>,
+    /// Among the rules of its parent. `GONE` after its removal.
+    index: Cell<usize>,
+    rules: RuleList,
+    style: RefCell<Option<Object>>,
 }
-impl Host for RuleRef {}
+const GONE: usize = usize::MAX;
+impl Host for RuleRef {
+    fn trace(&self, t: &mut nw_js::heap::Tracer) {
+        t.object(&self.sheet);
+        self.parent.iter().chain(&*self.rules.borrow()).chain(&*self.style.borrow()).for_each(|o| t.object(o));
+    }
+    fn clear(&self) {
+        self.rules.take();
+        self.style.take();
+    }
+}
 impl RuleRef {
+    fn place(&self) -> Option<Place> {
+        let mut p = place(self.parent.as_ref().unwrap_or(&self.sheet))?;
+        p.path.push(Some(self.index.get()).filter(|i| *i != GONE)?);
+        Some(p)
+    }
     fn read<T>(&self, f: impl FnOnce(&Rule) -> T) -> Option<T> {
-        self.s.styles.borrow().sheet(self.sheet)?.rule(&self.path).map(f)
+        let p = self.place()?;
+        self.s.styles.borrow().sheet(p.sheet)?.rule(&p.path).map(f)
+    }
+}
+
+/// Where a sheet or rule is.
+pub struct Place {
+    pub sheet: SheetId,
+    pub path: Vec<usize>,
+}
+/// `None` for rules that were removed.
+pub fn place(o: &Object) -> Option<Place> {
+    match o.host::<Sheet>() {
+        Some(s) => Some(Place { sheet: s.id, path: vec![] }),
+        None => o.host::<RuleRef>()?.place(),
     }
 }
 
@@ -50,12 +92,12 @@ pub fn sheet(ctx: &mut Context, el: &Value, _: &[Value]) -> R {
     h.s.styles.borrow_mut().sync_sheets(&mut h.s.doc_mut());
     let Some(id) = h.s.styles.borrow().sheet_of(h.id) else { return Ok(Value::Null) };
     if let Some(o) = &h.extra().sheet
-        && let Some(sheet) = o.host::<Sheet>()
+        && o.host::<Sheet>().is_some_and(|sheet| sheet.id == id)
     {
-        sheet.id.set(id);
         return Ok(o.into());
     }
-    let new = Sheet { s: h.s.clone(), id: Cell::new(id), owner: el.as_object().cloned(), constructed: false };
+    let hold = h.s.styles.borrow_mut().hold_sheet(id);
+    let new = Sheet { s: h.s.clone(), id, owner: el.as_object().cloned(), constructed: false, rules: RuleList::default(), _hold: hold };
     let o = ctx.new_host(new, h.s.proto("CSSStyleSheet"));
     h.extra().sheet = Some(o.clone());
     Ok(o.into())
@@ -101,6 +143,7 @@ fn rule_class(r: &Rule) -> &'static str {
         Rule::Import(_) => "CSSImportRule",
         Rule::FontFace(_) => "CSSFontFaceRule",
         Rule::Keyframes(_) => "CSSKeyframesRule",
+        Rule::Keyframe(_) => "CSSKeyframeRule",
         Rule::Property(_) => "CSSPropertyRule",
         Rule::Page(_) => "CSSPageRule",
         Rule::Other(_) => "CSSRule",
@@ -114,6 +157,7 @@ const RULES: &[(&str, u32)] = &[
     ("CSSFontFaceRule", 5),
     ("CSSPageRule", 6),
     ("CSSKeyframesRule", 7),
+    ("CSSKeyframeRule", 8),
     ("CSSSupportsRule", 12),
     ("CSSContainerRule", 0),
     ("CSSStartingStyleRule", 0),
@@ -122,45 +166,113 @@ const RULES: &[(&str, u32)] = &[
     ("CSSPropertyRule", 0),
 ];
 
-fn rule_list(ctx: &mut Context, s: &Rc<Shared>, sheet: SheetId, path: &[usize]) -> R {
+/// `cssRules` of a sheet or rule, always the same object.
+fn rule_list(ctx: &mut Context, v: &Value) -> R {
+    let (s, sheet, parent, list) = match this::<RuleRef>(ctx, v) {
+        Ok(r) => (&r.s, &r.sheet, v.as_object(), &r.rules),
+        Err(_) => {
+            let sheet = this::<Sheet>(ctx, v)?;
+            (&sheet.s, v.as_object().expect("a host"), None, &sheet.rules)
+        }
+    };
     let classes: Vec<_> = {
         let styles = s.styles.borrow();
-        let rules = match path {
-            [] => styles.sheet(sheet).map(|s| s.rules.as_slice()),
-            p => styles.sheet(sheet).and_then(|s| s.rule(p)).and_then(|r| r.rules()),
-        };
+        let p = place(parent.unwrap_or(sheet));
+        let rules = p.and_then(|p| if p.path.is_empty() { styles.sheet(p.sheet).map(|s| &*s.rules) } else { styles.sheet(p.sheet)?.rule(&p.path)?.rules() });
         rules.unwrap_or(&[]).iter().map(rule_class).collect()
     };
-    let list = classes
-        .into_iter()
-        .enumerate()
-        .map(|(i, class)| {
-            let path = path.iter().copied().chain([i]).collect();
-            ctx.new_host(RuleRef { s: s.clone(), sheet, path }, s.proto(class)).into()
-        })
-        .collect();
-    list_object(ctx, s, "CSSRuleList", list)
+    let known = list.borrow().clone();
+    let list = match known {
+        Some(l) => l,
+        None => {
+            let l = ctx.new_array(vec![]);
+            ctx.set_proto(&l, Some(s.proto("CSSRuleList")))?;
+            list.borrow_mut().insert(l).clone()
+        }
+    };
+    // Changes by scripts are already in it.
+    if list.array_len() != Some(classes.len() as u32) {
+        for (i, class) in classes.iter().enumerate() {
+            let rule = new_rule(ctx, s, sheet, parent, i, class);
+            ctx.put(&list, i as u32, rule)?;
+        }
+        ctx.put(&list, "length", classes.len())?;
+    }
+    Ok(list.into())
+}
+fn new_rule(ctx: &mut Context, s: &Rc<Shared>, sheet: &Object, parent: Option<&Object>, index: usize, class: &'static str) -> Object {
+    let rule = RuleRef { s: s.clone(), sheet: sheet.clone(), parent: parent.cloned(), index: Cell::new(index), rules: RuleList::default(), style: RefCell::default() };
+    ctx.new_host(rule, s.proto(class))
+}
+/// Moves the rules in a list from `from` on by `by`.
+fn shift(ctx: &mut Context, list: &Object, from: usize, by: isize) -> JsResult<()> {
+    let len = list.array_len().unwrap_or(0) as usize;
+    let mut each: Vec<usize> = (from..len).collect();
+    if by > 0 {
+        each.reverse();
+    }
+    for i in each {
+        let v = ctx.get_v(&list.clone().into(), i as u32)?;
+        let to = i.wrapping_add_signed(by);
+        if let Some(r) = v.as_object().and_then(|o| o.host::<RuleRef>()) {
+            r.index.set(to);
+        }
+        ctx.put(list, to as u32, v)?;
+    }
+    Ok(())
 }
 
-fn insert(ctx: &mut Context, s: &Shared, sheet: SheetId, path: &[usize], args: &[Value]) -> R {
+fn index_error(ctx: &mut Context, index: usize) -> Value {
+    exception(ctx, "IndexSizeError", &format!("The index provided ({index}) is larger than the maximum index."))
+}
+/// `insertRule` of a sheet or rule.
+fn insert(ctx: &mut Context, v: &Value, args: &[Value]) -> R {
     let css = str_arg(ctx, args, 0)?;
     let index = u32_arg(ctx, args, 1)? as usize;
-    let r = s.styles.borrow_mut().sheet_mut(sheet).map(|s| s.insert_rule(path, index, &css));
+    // Rules get objects before the change so that these can follow it.
+    let Value::Object(list) = rule_list(ctx, v)? else { return Ok(U) };
+    let o = v.as_object().expect("a host");
+    let s = shared(ctx);
+    let Some(p) = place(o) else { return Err(index_error(ctx, index)) };
+    let r = s.styles.borrow_mut().sheet_mut(p.sheet).map(|s| s.insert_rule(&p.path, index, &css));
     s.restyle_soon();
     match r {
-        Some(Ok(i)) => Ok(i.into()),
+        Some(Ok(i)) => {
+            shift(ctx, &list, i, 1)?;
+            let rules = o.host::<RuleRef>();
+            let path = [&p.path[..], &[i]].concat();
+            let class = s.styles.borrow().sheet(p.sheet).and_then(|s| s.rule(&path)).map_or("CSSRule", rule_class);
+            let rule = new_rule(ctx, &s, rules.map_or(o, |r| &r.sheet), rules.map(|_| o), i, class);
+            ctx.put(&list, i as u32, rule)?;
+            Ok(i.into())
+        }
         Some(Err(RuleError::Syntax)) => Err(exception(ctx, "SyntaxError", &format!("Failed to parse the rule '{css}'."))),
-        _ => Err(exception(ctx, "IndexSizeError", &format!("The index provided ({index}) is larger than the maximum index."))),
+        _ => Err(index_error(ctx, index)),
     }
 }
-fn delete(ctx: &mut Context, s: &Shared, sheet: SheetId, path: &[usize], args: &[Value]) -> R {
+/// `deleteRule` of a sheet or rule.
+fn delete(ctx: &mut Context, v: &Value, args: &[Value]) -> R {
     let index = u32_arg(ctx, args, 0)? as usize;
-    let r = s.styles.borrow_mut().sheet_mut(sheet).map(|s| s.delete_rule(path, index));
+    let Value::Object(list) = rule_list(ctx, v)? else { return Ok(U) };
+    let s = shared(ctx);
+    let p = place(v.as_object().expect("a host"));
+    let r = p.and_then(|p| Some(s.styles.borrow_mut().sheet_mut(p.sheet)?.delete_rule(&p.path, index)));
     s.restyle_soon();
-    match r {
-        Some(Ok(())) => Ok(U),
-        _ => Err(exception(ctx, "IndexSizeError", &format!("The index provided ({index}) is larger than the maximum index."))),
+    if !matches!(r, Some(Ok(()))) {
+        return Err(index_error(ctx, index));
     }
+    forget(ctx, &list, index)?;
+    shift(ctx, &list, index + 1, -1)?;
+    ctx.put(&list, "length", list.array_len().unwrap_or(1) - 1)?;
+    Ok(U)
+}
+/// The rule at `index` is not part of its sheet any more.
+fn forget(ctx: &mut Context, list: &Object, index: usize) -> JsResult<()> {
+    let v = ctx.get_v(&list.clone().into(), index as u32)?;
+    if let Some(r) = v.as_object().and_then(|o| o.host::<RuleRef>()) {
+        r.index.set(GONE);
+    }
+    Ok(())
 }
 fn replace(ctx: &mut Context, v: &Value, args: &[Value]) -> R {
     let sheet = this::<Sheet>(ctx, v)?;
@@ -168,8 +280,13 @@ fn replace(ctx: &mut Context, v: &Value, args: &[Value]) -> R {
     if !sheet.constructed {
         return Err(exception(ctx, "NotAllowedError", "Can't call replaceSync on non-constructed CSSStyleSheets."));
     }
+    let list = sheet.rules.borrow().clone();
+    if let Some(list) = list {
+        (0..list.array_len().unwrap_or(0) as usize).try_for_each(|i| forget(ctx, &list, i))?;
+        ctx.put(&list, "length", 0)?;
+    }
     let new = StyleSheet::parse(&css, Origin::Author);
-    if let Some(old) = sheet.s.styles.borrow_mut().sheet_mut(sheet.id.get()) {
+    if let Some(old) = sheet.s.styles.borrow_mut().sheet_mut(sheet.id) {
         old.rules = new.rules;
     }
     sheet.s.restyle_soon();
@@ -184,7 +301,8 @@ fn new_sheet(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> R {
         sheet.media = MediaQueryList::parse(&m.to_string());
     }
     let id = s.styles.borrow_mut().create_sheet(sheet);
-    Ok(ctx.new_host(Sheet { s, id: Cell::new(id), owner: None, constructed: true }, proto).into())
+    let hold = s.styles.borrow_mut().hold_sheet(id);
+    Ok(ctx.new_host(Sheet { s, id, owner: None, constructed: true, rules: RuleList::default(), _hold: hold }, proto).into())
 }
 
 /// Makes `adoptedStyleSheets` of a document or shadow root take effect.
@@ -195,7 +313,7 @@ pub fn adopt(ctx: &mut Context, s: &Rc<Shared>, root: NodeId, list: &[Value]) ->
         if !sheet.constructed {
             return Err(exception(ctx, "NotAllowedError", "Can't adopt non-constructed stylesheets."));
         }
-        ids.push(sheet.id.get());
+        ids.push(sheet.id);
     }
     s.styles.borrow_mut().adopt_sheets(&s.doc(), root, ids);
     s.restyle_soon();
@@ -251,22 +369,49 @@ fn list_class(ctx: &mut Context, s: &Shared, name: &'static str) {
     s.classes.borrow_mut().insert(name, c.1);
 }
 
+/// `style` of style rules and keyframes.
+const STYLE: (&str, nw_js::function::NativeFn, nw_js::function::NativeFn) = (
+    "style",
+    |ctx, v, _| {
+        let r = this::<RuleRef>(ctx, v)?;
+        let known = r.style.borrow().clone();
+        let style = known.unwrap_or_else(|| crate::style::of_rule(&r.s, v.as_object().expect("a host").clone()));
+        *r.style.borrow_mut() = Some(style.clone());
+        Ok(style.into())
+    },
+    |ctx, v, args| {
+        let style = ctx.get_v(v, "style")?;
+        let css = string(ctx, args.at(0))?;
+        if let Value::Object(o) = style {
+            ctx.put(&o, "cssText", css)?;
+        }
+        Ok(U)
+    },
+);
+/// The last keyframe with this key.
+fn frame_index(r: &RuleRef, key: &str) -> Option<usize> {
+    let key = Keyframe::parse_key(key)?;
+    r.read(|r| r.rules()?.iter().rposition(|r| matches!(r, Rule::Keyframe(f) if f.offsets == key)))?
+}
+
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     list_class(ctx, s, "StyleSheetList");
     list_class(ctx, s, "CSSRuleList");
     let base = class(ctx, "StyleSheet", None, 0, illegal);
     let c = class(ctx, "CSSStyleSheet", Some((&base.0, &base.1)), 0, new_sheet);
     let p = &c.1;
-    let rules: nw_js::function::NativeFn = |ctx, v, _| {
-        let sheet = this::<Sheet>(ctx, v)?;
-        rule_list(ctx, &sheet.s, sheet.id.get(), &[])
-    };
+    let rules: nw_js::function::NativeFn = |ctx, v, _| rule_list(ctx, v);
     getters(
         ctx,
         p,
         &[
             ("type", |_, _, _| Ok(js_str("text/css"))),
-            ("ownerNode", |ctx, v, _| Ok(this::<Sheet>(ctx, v)?.owner.clone().map_or(Value::Null, Value::Object))),
+            ("ownerNode", |ctx, v, _| {
+                let sheet = this::<Sheet>(ctx, v)?;
+                sheet.s.styles.borrow_mut().sync_sheets(&mut sheet.s.doc_mut());
+                let owned = sheet.s.styles.borrow().sheet_owner(sheet.id).is_some();
+                Ok(sheet.owner.clone().filter(|_| owned).map_or(Value::Null, Value::Object))
+            }),
             ("ownerRule", |_, _, _| Ok(Value::Null)),
             ("parentStyleSheet", |_, _, _| Ok(Value::Null)),
             ("title", |_, _, _| Ok(Value::Null)),
@@ -289,7 +434,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             |ctx, v, _| Ok(this::<Sheet>(ctx, v)?.read(|s| s.disabled).unwrap_or(false).into()),
             |ctx, v, args| {
                 let sheet = this::<Sheet>(ctx, v)?;
-                if let Some(x) = sheet.s.styles.borrow_mut().sheet_mut(sheet.id.get()) {
+                if let Some(x) = sheet.s.styles.borrow_mut().sheet_mut(sheet.id) {
                     x.disabled = args.at(0).truthy();
                 }
                 sheet.s.restyle_soon();
@@ -301,19 +446,13 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         ctx,
         p,
         &[
-            ("insertRule", 1, |ctx, v, args| {
-                let sheet = this::<Sheet>(ctx, v)?;
-                insert(ctx, &sheet.s, sheet.id.get(), &[], args)
-            }),
-            ("deleteRule", 1, |ctx, v, args| {
-                let sheet = this::<Sheet>(ctx, v)?;
-                delete(ctx, &sheet.s, sheet.id.get(), &[], args)
-            }),
+            ("insertRule", 1, insert),
+            ("deleteRule", 1, delete),
             ("addRule", 1, |ctx, v, args| {
                 let css = format!("{} {{ {} }}", str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?);
                 let sheet = this::<Sheet>(ctx, v)?;
                 let n = sheet.read(|s| s.rules.len()).unwrap_or(0);
-                insert(ctx, &sheet.s, sheet.id.get(), &[], &[js_str(&css), n.into()])?;
+                insert(ctx, v, &[js_str(&css), n.into()])?;
                 Ok((-1).into())
             }),
             ("replaceSync", 1, replace),
@@ -337,25 +476,18 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("cssText", |ctx, v, _| Ok(js_str(&this::<RuleRef>(ctx, v)?.read(|r| r.css_text()).unwrap_or_default()))),
             ("parentStyleSheet", |ctx, v, _| {
                 let r = this::<RuleRef>(ctx, v)?;
-                let owner = r.s.styles.borrow().sheets().find(|x| x.0 == r.sheet).and_then(|x| x.1);
-                match owner {
-                    Some(o) => sheet(ctx, &r.s.wrap(o).into(), &[]),
-                    None => Ok(Value::Null),
-                }
+                Ok(r.place().map_or(Value::Null, |_| r.sheet.clone().into()))
             }),
             ("parentRule", |ctx, v, _| {
                 let r = this::<RuleRef>(ctx, v)?;
-                let Some((_, path)) = r.path.split_last().filter(|p| !p.1.is_empty()) else { return Ok(Value::Null) };
-                let class = r.s.styles.borrow().sheet(r.sheet).and_then(|s| s.rule(path)).map(rule_class);
-                let parent = RuleRef { s: r.s.clone(), sheet: r.sheet, path: path.to_vec() };
-                Ok(class.map_or(Value::Null, |c| ctx.new_host(parent, r.s.proto(c)).into()))
+                Ok(r.parent.clone().filter(|_| r.index.get() != GONE).map_or(Value::Null, Value::Object))
             }),
             ("cssRules", |ctx, v, _| {
                 let r = this::<RuleRef>(ctx, v)?;
                 if r.read(|r| r.rules().is_some()) != Some(true) {
                     return Ok(U);
                 }
-                rule_list(ctx, &r.s, r.sheet, &r.path)
+                rule_list(ctx, v)
             }),
             ("conditionText", |ctx, v, _| {
                 let text = this::<RuleRef>(ctx, v)?.read(|r| match r {
@@ -381,14 +513,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         ctx,
         &base.1,
         &[
-            ("insertRule", 1, |ctx, v, args| {
-                let r = this::<RuleRef>(ctx, v)?;
-                insert(ctx, &r.s, r.sheet, &r.path, args)
-            }),
-            ("deleteRule", 1, |ctx, v, args| {
-                let r = this::<RuleRef>(ctx, v)?;
-                delete(ctx, &r.s, r.sheet, &r.path, args)
-            }),
+            ("insertRule", 1, insert),
+            ("deleteRule", 1, delete),
         ],
     );
     for (name, ty) in RULES {
@@ -411,28 +537,67 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 |ctx, v, args| {
                     let css = string(ctx, args.at(0))?;
                     let r = this::<RuleRef>(ctx, v)?;
-                    if let Some(Rule::Style(x)) = r.s.styles.borrow_mut().sheet_mut(r.sheet).and_then(|s| s.rule_mut(&r.path)) {
+                    if let Some(p) = r.place()
+                        && let Some(Rule::Style(x)) = r.s.styles.borrow_mut().sheet_mut(p.sheet).and_then(|s| s.rule_mut(&p.path))
+                    {
                         x.set_selector_text(&css);
                     }
                     r.s.restyle_soon();
                     Ok(U)
                 },
             ),
-            (
-                "style",
-                |ctx, v, _| {
-                    let r = this::<RuleRef>(ctx, v)?;
-                    Ok(crate::style::of_rule(&r.s, r.sheet, r.path.clone()).into())
-                },
-                |ctx, v, args| {
-                    let style = ctx.get_v(v, "style")?;
-                    let css = string(ctx, args.at(0))?;
-                    if let Value::Object(o) = style {
-                        ctx.put(&o, "cssText", css)?;
-                    }
-                    Ok(U)
-                },
-            ),
+            STYLE,
+        ],
+    );
+    let frame = s.proto("CSSKeyframeRule");
+    let key_text: (&str, nw_js::function::NativeFn, nw_js::function::NativeFn) = (
+        "keyText",
+        |ctx, v, _| {
+            let text = this::<RuleRef>(ctx, v)?.read(|r| if let Rule::Keyframe(f) = r { f.key_text() } else { String::new() });
+            Ok(js_str(&text.unwrap_or_default()))
+        },
+        |ctx, v, args| {
+            let css = string(ctx, args.at(0))?;
+            let r = this::<RuleRef>(ctx, v)?;
+            let Some(offsets) = Keyframe::parse_key(&css) else {
+                return Err(exception(ctx, "SyntaxError", &format!("The key '{css}' is invalid and cannot be parsed")));
+            };
+            if let Some(p) = r.place()
+                && let Some(Rule::Keyframe(f)) = r.s.styles.borrow_mut().sheet_mut(p.sheet).and_then(|s| s.rule_mut(&p.path))
+            {
+                f.offsets = offsets;
+            }
+            r.s.restyle_soon();
+            Ok(U)
+        },
+    );
+    accessors(ctx, &frame, &[key_text, STYLE]);
+    let frames = s.proto("CSSKeyframesRule");
+    getters(ctx, &frames, &[("length", |ctx, v, _| Ok(this::<RuleRef>(ctx, v)?.read(|r| r.rules().map_or(0, |l| l.len())).unwrap_or(0).into()))]);
+    methods(
+        ctx,
+        &frames,
+        &[
+            ("appendRule", 1, |ctx, v, args| {
+                let css = str_arg(ctx, args, 0)?;
+                let n = ctx.get_v(v, "length")?;
+                // Unlike `insertRule`, this ignores invalid ones.
+                let _ = insert(ctx, v, &[js_str(&css), n]);
+                Ok(U)
+            }),
+            ("findRule", 1, |ctx, v, args| {
+                let css = str_arg(ctx, args, 0)?;
+                let Some(i) = frame_index(this::<RuleRef>(ctx, v)?, &css) else { return Ok(Value::Null) };
+                let list = rule_list(ctx, v)?;
+                ctx.get_v(&list, i as u32)
+            }),
+            ("deleteRule", 1, |ctx, v, args| {
+                let css = str_arg(ctx, args, 0)?;
+                match frame_index(this::<RuleRef>(ctx, v)?, &css) {
+                    Some(i) => delete(ctx, v, &[i.into()]),
+                    None => Ok(U),
+                }
+            }),
         ],
     );
     s.classes.borrow_mut().insert("CSSRule", base.1);

@@ -358,7 +358,7 @@ impl Flattener<'_> {
                 Rule::FontFace(f) => self.font_faces.push((layer, f.clone())),
                 Rule::Keyframes(k) => self.keyframes.push((layer, k.clone())),
                 Rule::Property(p) => self.properties.push((layer, p.clone())),
-                Rule::Page(_) | Rule::Other(_) => {}
+                Rule::Page(_) | Rule::Keyframe(_) | Rule::Other(_) => {}
             }
         }
     }

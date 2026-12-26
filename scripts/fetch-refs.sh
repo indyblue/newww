@@ -70,6 +70,8 @@ git -C $wpt sparse-checkout set --no-cone --stdin <<'E'
 /css/css-images/
 !/css/css-images/tools/
 !/css/css-values/urls/
+/images/*.png
+/images/a.jpg
 /fonts/ahem.css
 /fonts/Ahem.ttf
 /fonts/noto/noto-sans-v8-latin-regular.woff

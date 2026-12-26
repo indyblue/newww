@@ -14,17 +14,22 @@ use std::sync::Arc;
 
 /// The nested boxes that `background-origin` and `background-clip` choose from.
 #[derive(Clone, Copy)]
+#[derive(Default)]
 pub(crate) struct Frame {
     pub rect: Rect,
     pub border: Edges,
     pub padding: Edges,
     /// The left edge and width of all parts of an inline box next to each other, which share pictures.
     pub joined: Option<(f32, f32)>,
+    /// All of the padding box's content, scrolled: where `background-attachment: local` puts pictures.
+    pub content: Option<Rect>,
+    /// Something around it is transformed, so that `fixed` does not refer to the window.
+    pub unfixed: bool,
 }
 
 impl Frame {
     pub fn of(b: &boxes::LBox, rect: Rect) -> Self {
-        Self { rect, border: b.d.border, padding: b.d.padding, joined: None }
+        Self { rect, border: b.d.border, padding: b.d.padding, ..Self::default() }
     }
     pub fn area(&self, g: GeometryBox) -> Rect {
         match g {
@@ -295,11 +300,12 @@ impl Placed {
 
 impl Painter<'_> {
     fn source(&self, image: &Image, style: &ComputedStyle, area: Rect, size: &BackgroundSize) -> Option<(Source, f32, f32, bool)> {
+        let (image, density) = image.for_screen(self.scale);
         // Natural width, height and ratio.
         let pic = match image {
-            Image::Url(u) => Some(self.res.image(u)?),
+            Image::Url(u) => Some(self.res.image(u)?.with_density(density)),
             Image::Gradient(_) => None,
-            Image::None => return None,
+            _ => return None,
         };
         let n = pic.as_ref().map(|p| p.natural()).unwrap_or_default();
         let mut auto = false;
@@ -340,13 +346,12 @@ impl Painter<'_> {
     }
 
     pub(crate) fn place(&self, l: &Layer, style: &ComputedStyle, f: &Frame) -> Option<Placed> {
-        let area = if l.attachment == Attachment::Fixed {
-            Rect { x: 0.0, y: 0.0, w: self.viewport.0, h: self.viewport.1 }
-        } else {
-            match f.joined {
-                Some((x, w)) => Rect { x, w, ..f.area(l.origin) },
-                None => f.area(l.origin),
-            }
+        let area = match (l.attachment, f.content, f.joined) {
+            (Attachment::Fixed, ..) if !f.unfixed => Rect { x: 0.0, y: 0.0, w: self.viewport.0, h: self.viewport.1 },
+            (Attachment::Local, Some(r), _) if l.origin == GeometryBox::ContentBox => inset(r, &f.padding),
+            (Attachment::Local, Some(r), _) => r,
+            (_, _, Some((x, w))) => Rect { x, w, ..f.area(l.origin) },
+            _ => f.area(l.origin),
         };
         let (mut source, mut w, mut h, auto) = self.source(l.image, style, area, l.size)?;
         let round = |v: f32, a: f32| a / (a / v).round().max(1.0);
@@ -364,7 +369,7 @@ impl Painter<'_> {
             }
         }
         if (w, h) != (ow, oh)
-            && let Image::Gradient(g) = l.image
+            && let Image::Gradient(g) = l.image.for_screen(self.scale).0
         {
             source = Source::Gradient(Arc::new(gradient(g, style, w, h)));
         }
@@ -480,7 +485,9 @@ impl Painter<'_> {
                 if blend != gfx::BlendMode::Normal {
                     self.list.push(Cmd::PushLayer(Box::new(gfx::Layer { blend, ..Default::default() })));
                 }
-                self.draw_placed(&p, f.shape(style, l.clip));
+                // The border does not scroll.
+                let clip = if l.attachment == Attachment::Local && l.clip == GeometryBox::BorderBox { GeometryBox::PaddingBox } else { l.clip };
+                self.draw_placed(&p, f.shape(style, clip));
                 if blend != gfx::BlendMode::Normal {
                     self.list.push(Cmd::PopLayer);
                 }

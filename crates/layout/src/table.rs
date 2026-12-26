@@ -526,10 +526,12 @@ impl Layouter<'_> {
                 let rel = self.relative_offset(grp, gw, None);
                 let d = &mut self.t[grp].d;
                 (d.x, d.y, d.w, d.h, d.rel) = (gx, a, gw, b - a, rel);
+                d.settled = false;
                 for r in mine {
                     let row = g.rows[r].0;
                     let rel = self.relative_offset(row, gw, None);
                     let d = &mut self.t[row].d;
+                    d.settled &= (d.w, d.h) == (gw, ys[r].1);
                     (d.x, d.y, d.w, d.h, d.rel) = (0.0, ys[r].0 - a, gw, ys[r].1, rel);
                 }
             }
@@ -548,8 +550,12 @@ impl Layouter<'_> {
                 let x = if rtl { xs[(c.col + c.cols).min(n) - 1].0 } else { xs[c.col].0 };
                 let rel = self.relative_offset(c.bx, gw, None);
                 let d = &mut self.t[c.bx].d;
+                let same = (d.x, d.rel) == (x - gx, rel);
                 (d.x, d.y, d.rel) = (x - gx, 0.0, rel);
                 self.shift_content(c.bx, dy.max(0.0));
+                if !same || !self.t[c.bx].d.settled {
+                    self.t[g.rows[c.row].0].d.settled = false;
+                }
             }
             self.t[id].d.table = Some(std::rc::Rc::new(TableInfo { y: top, h: grid_h, cols: xs, rows: ys }));
         }

@@ -101,7 +101,16 @@ fn is_hue(space: ColorSpace, i: usize) -> bool {
 
 /// `None` is the `none` keyword.
 fn component(p: &mut Parser, cx: &Cx, hue: bool, (number, full): (f32, f32)) -> Res<Option<f32>> {
-    if ident(p, "none") {
+    let missing = |name: &str| {
+        let Some(c) = cx.channels.get() else { return false };
+        let at = if name.eq_ignore_ascii_case("alpha") { Some(3) } else { c.names.iter().position(|n| name.eq_ignore_ascii_case(n)) };
+        at.is_some_and(|i| c.missing & (1 << i) != 0)
+    };
+    let none = p.try_parse(|p| match p.expect_ident()? {
+        name if name.eq_ignore_ascii_case("none") || missing(name) => Ok(()),
+        _ => bad::<()>(),
+    });
+    if none.is_ok() {
         return Ok(None);
     }
     let n = num(p, cx)?;
@@ -160,19 +169,22 @@ fn function(name: &str, p: &mut Parser, cx: &Cx) -> Res<Color> {
                 values[i] /= units[i].0;
             }
         }
-        cx.channels.set(Some(Channels { names: channel_names(space), values }));
+        cx.channels.set(Some(Channels { names: channel_names(space), values, missing: o.missing }));
     }
     let parsed = (|| {
         let first = component(p, cx, is_hue(space, 0), units[0])?;
-        let commas = origin.is_none() && matches!(space, Legacy | Hsl) && comma(p);
+        let commas = origin.is_none() && matches!(space, Legacy | Hsl) && first.is_some() && comma(p);
         let second = component(p, cx, is_hue(space, 1), units[1])?;
         if commas {
             p.expect_comma()?;
         }
         let third = component(p, cx, is_hue(space, 2), units[2])?;
-        let mut alpha = Some(origin.map_or(1.0, |o| o.alpha));
+        let mut alpha = origin.map_or(Some(1.0), |o| (o.missing & 8 == 0).then_some(o.alpha));
         if if commas { comma(p) } else { slash(p) } {
             alpha = component(p, cx, false, (1.0, 1.0))?;
+        }
+        if commas && [second, third, alpha].contains(&None) {
+            return bad();
         }
         Res::Ok(([first, second, third], alpha))
     })();
@@ -180,7 +192,7 @@ fn function(name: &str, p: &mut Parser, cx: &Cx) -> Res<Color> {
     let (c, alpha) = parsed?;
     p.expect_exhausted()?;
 
-    let mut missing = 0;
+    let mut missing = 0u8;
     for (i, c) in c.iter().enumerate() {
         missing |= (c.is_none() as u8) << i;
     }
@@ -189,14 +201,15 @@ fn function(name: &str, p: &mut Parser, cx: &Cx) -> Res<Color> {
     match space {
         Legacy if origin.is_some() => out.space = Srgb,
         Legacy => out.components = out.components.map(|v| v.clamp(0.0, 1.0)),
-        // The sRGB-family notations are only sugar for sRGB.
+        // The sRGB-family notations are only sugar for sRGB, unless something is `none`.
         Hsl | Hwb => {
             out.components[1] = out.components[1].max(0.0);
-            out = out.to_space(if origin.is_some() { Srgb } else { Legacy });
-            if origin.is_none() {
-                out.components = out.components.map(|v| v.clamp(0.0, 1.0));
+            if missing == 0 {
+                out = out.to_space(if origin.is_some() { Srgb } else { Legacy });
+                if origin.is_none() {
+                    out.components = out.components.map(|v| v.clamp(0.0, 1.0));
+                }
             }
-            missing &= 8;
         }
         Lab | Lch => out.components[0] = out.components[0].clamp(0.0, 100.0),
         Oklab | Oklch => out.components[0] = out.components[0].clamp(0.0, 1.0),
@@ -217,7 +230,7 @@ pub(crate) fn interpolation(p: &mut Parser, cx: &Cx) -> Res<Interpolation> {
     let hue = p.try_parse(|p| {
         let h = HueMethod::parse(p, cx)?;
         p.expect_ident_matching("hue")?;
-        Res::Ok(h)
+        if (0..3).any(|i| is_hue(space, i)) { Ok(h) } else { bad() }
     });
     Ok(Interpolation { space, hue: hue.unwrap_or_default() })
 }
@@ -240,28 +253,25 @@ fn color_mix(p: &mut Parser, cx: &Cx) -> Res<Color> {
         }
         Err(_) => Interpolation { space: ColorSpace::Oklab, hue: HueMethod::Shorter },
     };
-    let side = |p: &mut Parser| -> Res<(AbsoluteColor, Option<f32>)> {
+    let parts = p.parse_comma_separated(|p| -> Res<(AbsoluteColor, Option<f32>)> {
         let before = p.try_parse(|p| percent(p, cx)).ok();
         let c = absolute(p, cx)?;
         let weight = before.or_else(|| p.try_parse(|p| percent(p, cx)).ok());
         if weight.is_some_and(|w| !(0.0..=1.0).contains(&w)) { bad() } else { Ok((c, weight)) }
-    };
-    let (a, wa) = side(p)?;
-    p.expect_comma()?;
-    let (b, wb) = side(p)?;
-    let (wa, wb) = match (wa, wb) {
-        (None, None) => (0.5, 0.5),
-        (Some(a), None) => (a, 1.0 - a),
-        (None, Some(b)) => (1.0 - b, b),
-        (Some(a), Some(b)) => (a, b),
-    };
-    let total = wa + wb;
-    if total <= 0.0 {
-        return bad();
+    })?;
+    // Parts without a percentage share what the others leave.
+    let given: f32 = parts.iter().filter_map(|p| p.1).sum();
+    let open = parts.iter().filter(|p| p.1.is_none()).count() as f32;
+    let weight = |w: Option<f32>| w.unwrap_or((1.0 - given).max(0.0) / open);
+    let mut c = parts[0].0.to_space(how.space);
+    let mut total = weight(parts[0].1);
+    for (part, w) in &parts[1..] {
+        let w = weight(*w);
+        total += w;
+        c = AbsoluteColor::mix(c, *part, if total > 0.0 { w / total } else { 0.5 }, how);
     }
-    let mut c = AbsoluteColor::mix(a, b, wb / total, how);
     c.alpha *= total.min(1.0);
-    if matches!(c.space, ColorSpace::Hsl | ColorSpace::Hwb) {
+    if matches!(c.space, ColorSpace::Hsl | ColorSpace::Hwb) && c.missing == 0 {
         c = c.to_space(ColorSpace::Srgb);
     }
     Ok(c.into())
@@ -281,11 +291,14 @@ pub(crate) fn write_absolute(c: &AbsoluteColor, out: &mut String) {
             if i > 0 {
                 out.push(' ');
             }
+            // Conversion noise would otherwise show up as 1e-6 style digits.
+            let round = |v: f32| (v * 1e5).round() / 1e5;
             if c.missing & (1 << i) != 0 {
                 out.push_str("none");
+            } else if i > 0 && matches!(c.space, Hsl | Hwb) {
+                write_unit(out, round(c.components[i] * 100.0), "%");
             } else {
-                // Conversion noise would otherwise show up as 1e-6 style digits.
-                write_num(out, (c.components[i] * 1e5).round() / 1e5);
+                write_num(out, round(c.components[i]));
             }
         }
         if c.missing & 8 != 0 {
@@ -297,6 +310,15 @@ pub(crate) fn write_absolute(c: &AbsoluteColor, out: &mut String) {
         out.push(')');
     };
     match c.space {
+        Legacy if c.missing != 0 => {
+            out.push_str("color(srgb ");
+            comps(out);
+        }
+        Hsl | Hwb if c.missing != 0 => {
+            out.push_str(c.space.name());
+            out.push('(');
+            comps(out);
+        }
         Legacy | Hsl | Hwb => {
             let [r, g, b, _] = c.to_rgba8();
             out.push_str(if c.alpha < 1.0 { "rgba(" } else { "rgb(" });

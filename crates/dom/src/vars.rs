@@ -1,7 +1,7 @@
 //! `var()` and `env()` substitution, and typed values of registered custom properties.
 
 use crate::color::Color;
-use crate::css::{Css, Cx, Res, angle, bad, custom_ident, integer, length, number, parse_all, percent, time, to_css};
+use crate::css::{Mix, combine, Css, Cx, Res, angle, bad, custom_ident, integer, length, number, parse_all, percent, time, to_css};
 use crate::effects::Transform;
 use crate::grammar::Grammar;
 use crate::shorthand::split_top;
@@ -163,16 +163,16 @@ impl Typed {
         }
     }
 
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        let mix = |a: f32, b: f32| a + (b - a) * t;
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        let mix = |a: f32, b: f32| combine(a, b, t);
         Some(match (a, b) {
-            (Self::Length(a), Self::Length(b)) => Self::Length(LengthPercentage::lerp(a, b, t)?),
+            (Self::Length(a), Self::Length(b)) => Self::Length(LengthPercentage::combine(a, b, t)?),
             (Self::Number(a), Self::Number(b)) => Self::Number(mix(*a, *b)),
             (Self::Integer(a), Self::Integer(b)) => Self::Integer(mix(*a as f32, *b as f32).round() as i32),
             (Self::Angle(a), Self::Angle(b)) => Self::Angle(mix(*a, *b)),
             (Self::Time(a), Self::Time(b)) => Self::Time(mix(*a, *b)),
-            (Self::Color(a), Self::Color(b)) => Self::Color(Color::lerp(a, b, t)?),
-            (Self::Transform(a), Self::Transform(b)) => Self::Transform(Transform::lerp(a, b, t)?),
+            (Self::Color(a), Self::Color(b)) => Self::Color(Color::combine(a, b, t)?),
+            (Self::Transform(a), Self::Transform(b)) => Self::Transform(Transform::combine(a, b, t)?),
             _ => return None,
         })
     }
@@ -218,8 +218,8 @@ pub(crate) fn compute(syntax: &str, css: &str, cx: &Cx) -> Option<Str> {
     if syntax.trim() == "*" { Some(css.into()) } else { parse(syntax, css, cx).map(write) }
 }
 
-/// Interpolate two computed values of a registered custom property.
-pub(crate) fn interpolate(syntax: &str, a: &str, b: &str, t: f32) -> Option<Str> {
+/// Combine two computed values of a registered custom property.
+pub(crate) fn combine_values(syntax: &str, a: &str, b: &str, t: Mix) -> Option<Str> {
     if syntax.trim() == "*" {
         return None;
     }
@@ -228,7 +228,7 @@ pub(crate) fn interpolate(syntax: &str, a: &str, b: &str, t: f32) -> Option<Str>
     if a.len() != b.len() {
         return None;
     }
-    let parts: Option<Vec<Typed>> = a.iter().zip(&b).map(|(a, b)| Typed::lerp(a, b, t)).collect();
+    let parts: Option<Vec<Typed>> = a.iter().zip(&b).map(|(a, b)| Typed::combine(a, b, t)).collect();
     parts.map(|p| write((sep, p)))
 }
 
@@ -265,7 +265,7 @@ mod tests {
         assert_eq!(compute("<length>", "red", &cx), None);
         assert_eq!(compute("<color> | none", "none", &cx).as_deref(), Some("none"));
         assert_eq!(compute("<number>#", "1, 2", &cx).as_deref(), Some("1, 2"));
-        assert_eq!(interpolate("<angle>", "0deg", "360deg", 0.25).as_deref(), Some("90deg"));
-        assert_eq!(interpolate("<color>", "rgb(0, 0, 0)", "rgb(255, 255, 255)", 0.0).as_deref(), Some("rgb(0, 0, 0)"));
+        assert_eq!(combine_values("<angle>", "0deg", "360deg", Mix::At(0.25)).as_deref(), Some("90deg"));
+        assert_eq!(combine_values("<color>", "rgb(0, 0, 0)", "rgb(255, 255, 255)", Mix::At(0.0)).as_deref(), Some("rgb(0, 0, 0)"));
     }
 }

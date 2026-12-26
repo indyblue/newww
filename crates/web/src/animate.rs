@@ -2,7 +2,7 @@
 
 use crate::bind::*;
 use crate::shared::*;
-use nw_dom::{AnimationTarget, PseudoElement};
+use nw_dom::{AnimationTarget, Clock, PseudoElement};
 use nw_js::{Args, Context, JsResult, Value};
 use std::rc::Rc;
 
@@ -11,14 +11,21 @@ fn effect(ctx: &mut Context, args: &[Value]) -> JsResult<(Rc<Shared>, AnimationT
     let h = this_element(ctx, args.at(0))?;
     let pseudo = match args.at(1) {
         Value::Null => None,
-        v => match string(ctx, v)?.as_str() {
-            "::before" | ":before" => Some(PseudoElement::Before),
-            "::after" | ":after" => Some(PseudoElement::After),
-            _ => return Err(exception(ctx, "SyntaxError", "The pseudo-element cannot be animated")),
+        v => match PseudoElement::from_name(&string(ctx, v)?) {
+            None => return Err(exception(ctx, "SyntaxError", "The pseudo-element cannot be animated")),
+            pseudo => pseudo,
         },
     };
     let id = u32_arg(ctx, args, 2)?;
     Ok((h.s.clone(), AnimationTarget { node: h.id, pseudo }, id))
+}
+
+/// Seconds as milliseconds; null for `None`.
+fn ms(t: Option<f64>) -> Value {
+    t.map_or(Value::Null, |t| (t * 1000.0).into())
+}
+fn clock(ctx: &mut Context, c: Option<Clock>) -> Value {
+    c.map_or(Value::Null, |c| ctx.new_array(vec![ms(c.start), ms(c.hold)]).into())
 }
 
 pub const NATIVE: Methods = &[
@@ -48,14 +55,59 @@ pub const NATIVE: Methods = &[
         s.hooks.request_frame();
         Ok(U)
     }),
-    // [[is transition, name, seconds left], …]
-    ("running", 1, |ctx, _, args| {
-        let h = this_element(ctx, args.at(0))?;
+    // (node, with everything in it): the CSS transitions and animations, as
+    // [[element, pseudo, id, is transition, name, rate, timing], …]
+    ("running", 2, |ctx, _, args| {
+        let h = this_node(ctx, args.at(0))?;
         h.s.update_layout();
-        let now = nw_node::events::now(ctx) / 1000.0;
-        let list = h.s.styles.borrow().animations().running_on(h.id, now);
-        let list = list.into_iter().map(|(transition, name, left)| ctx.new_array(vec![transition.into(), js_str(&name), left.into()]).into()).collect();
-        Ok(ctx.new_array(list).into())
+        let all = args.at(1).truthy();
+        let mut list = h.s.styles.borrow().animations().list(|t| {
+            t.node == h.id && t.pseudo.is_none() || all && h.s.doc().get(t.node).is_some() && h.s.doc().contains(h.id, t.node)
+        });
+        list.sort_by_key(|r| (!r.is_transition, r.id));
+        let mut out = Vec::new();
+        for r in list {
+            let timing = ctx.new_object();
+            ctx.def(&timing, "delay", r.delay * 1000.0, nw_js::ALL);
+            ctx.def(&timing, "duration", r.duration * 1000.0, nw_js::ALL);
+            ctx.def(&timing, "iterations", r.iterations as f64, nw_js::ALL);
+            ctx.def(&timing, "direction", js_str(r.direction.name()), nw_js::ALL);
+            ctx.def(&timing, "fill", js_str(r.fill.name()), nw_js::ALL);
+            let pseudo = r.target.pseudo.map_or(Value::Null, |p| js_str(&p.name()));
+            let element = h.s.wrap(r.target.node).into();
+            out.push(ctx.new_array(vec![element, pseudo, r.id.into(), r.is_transition.into(), js_str(&r.name), r.clock.rate.into(), timing.into()]).into());
+        }
+        Ok(ctx.new_array(out).into())
+    }),
+    // (element, pseudo, id): [start, hold], or null if it is over
+    ("clock", 3, |ctx, _, args| {
+        let (s, target, id) = effect(ctx, args)?;
+        s.update_styles();
+        let c = s.styles.borrow().animations().clock(target, id);
+        Ok(clock(ctx, c))
+    }),
+    // (element, pseudo, id, now, start, hold, rate) moves it, or cancels it without a rate.
+    // Returns what `clock` does.
+    ("control", 7, |ctx, _, args| {
+        let (s, target, id) = effect(ctx, args)?;
+        let seconds = |i: usize| args.at(i).as_f64().map(|t| t / 1000.0);
+        let to = args.at(6).as_f64().map(|rate| Clock { start: seconds(4), hold: seconds(5), rate });
+        s.styles.borrow_mut().control_animation(&mut s.doc_mut(), target, id, seconds(3).unwrap_or(0.0), to);
+        s.hooks.request_frame();
+        let c = s.styles.borrow().animations().clock(target, id);
+        Ok(clock(ctx, c))
+    }),
+    // (element, pseudo, id): [[offset, easing, composite, name, value, …], …]
+    ("keyframes", 3, |ctx, _, args| {
+        let (s, target, id) = effect(ctx, args)?;
+        let frames = s.styles.borrow().animations().keyframes(target, id);
+        let mut out = Vec::new();
+        for (offset, easing, composite, values) in frames {
+            let mut f = vec![(offset as f64).into(), js_str(&easing), js_str(&composite)];
+            f.extend(values.iter().flat_map(|(n, v)| [js_str(n), js_str(v)]));
+            out.push(ctx.new_array(f).into());
+        }
+        Ok(ctx.new_array(out).into())
     }),
     // The element behind one of `::view-transition…`
     ("transitionPart", 1, |ctx, _, args| {

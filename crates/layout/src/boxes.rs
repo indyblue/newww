@@ -51,8 +51,9 @@ pub(crate) enum Bullet {
 
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum Replaced {
-    /// `<img>`, or generated content. The url as written.
-    Image(Rc<str>),
+    /// `<img>`, or generated content. The url as written, and pixels per CSS pixel if CSS
+    /// tells them.
+    Image(Rc<str>, f32),
     /// Pixels supplied per node: `<canvas>`, `<video>`.
     Node,
     /// Inline `<svg>`.
@@ -524,6 +525,8 @@ pub(crate) struct Builder<'a> {
     pub doc: &'a Document,
     pub styles: &'a StyleEngine,
     pub res: &'a dyn crate::Resources,
+    /// Device pixels per CSS pixel.
+    scale: f32,
     pub tree: Tree,
     counters: Counters,
     /// For the element being built and its content.
@@ -540,11 +543,12 @@ pub(crate) struct Builder<'a> {
 
 impl<'a> Builder<'a> {
     /// Brings `tree` up to date with the document.
-    pub fn update(tree: &mut Tree, doc: &'a Document, styles: &'a StyleEngine, res: &'a dyn crate::Resources) {
+    pub fn update(tree: &mut Tree, doc: &'a Document, styles: &'a StyleEngine, res: &'a dyn crate::Resources, scale: f32) {
         let mut b = Builder {
             doc,
             styles,
             res,
+            scale,
             tree: std::mem::take(tree),
             counters: Counters::default(),
             marks: Marks::empty(),
@@ -966,7 +970,7 @@ impl<'a> Builder<'a> {
         let fixed = |w: f32, h: f32| Natural { w: Some(w), h: Some(h), ratio: (w > 0.0 && h > 0.0).then_some(w / h) };
         let attr = |a: &str| self.doc.attr(id, a).and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok());
         match r {
-            Replaced::Image(u) => match if self.tree[b].part == Part::Main { self.res.element_image(self.doc, id) } else { self.res.image(u) } {
+            Replaced::Image(u, density) => match if self.tree[b].part == Part::Main { self.res.element_image(self.doc, id) } else { self.res.image(u).map(|p| p.with_density(*density)) } {
                 Some(p) => p.natural(),
                 None => {
                     self.marks |= Marks::VOLATILE;
@@ -1034,10 +1038,12 @@ impl<'a> Builder<'a> {
         let mut kids = Vec::new();
         for it in items {
             self.marks |= marks_of(it);
-            if let ContentItem::Image(Image::Url(u)) = it {
+            if let ContentItem::Image(i) = it
+                && let (Image::Url(u), density) = i.for_screen(self.scale)
+            {
                 let mut s = style.inherit();
                 Rc::make_mut(&mut s.layout).display = Display::InlineBlock;
-                let b = self.push(id, part, Kind::Replaced(Replaced::Image(u.clone())), Rc::new(s));
+                let b = self.push(id, part, Kind::Replaced(Replaced::Image(u.clone(), density)), Rc::new(s));
                 self.tree[b].inline_level = true;
                 self.tree[b].natural = self.natural(b, id);
                 kids.push(b);
@@ -1071,8 +1077,8 @@ impl<'a> Builder<'a> {
             items.iter().for_each(|i| self.marks |= marks_of(i));
             let t: String = items.iter().map(|i| self.counters.content_text(i, &mstyle, style)).collect();
             Kind::Text(t.into())
-        } else if let Image::Url(u) = &style.inherited.list_style_image {
-            Kind::Replaced(Replaced::Image(u.clone()))
+        } else if let (Image::Url(u), density) = style.inherited.list_style_image.for_screen(self.scale) {
+            Kind::Replaced(Replaced::Image(u.clone(), density))
         } else {
             match crate::counters::marker(&style.inherited.list_style_type, self.counters.list_item()) {
                 Some(k) => {

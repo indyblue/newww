@@ -75,14 +75,20 @@ fn choose(doc: &Document, id: NodeId, media: &MediaContext) -> Option<Source> {
         }
     }
     let (mut list, widths) = attr(id, "srcset").map(|set| candidates(set, attr(id, "sizes").unwrap_or(""), media)).unwrap_or_default();
-    if let Some(src) = attr(id, "src").filter(|_| !widths && list.iter().all(|s| s.density != 1.0)) {
+    let address = match doc.element(id).map(|e| &**e.local_name()) {
+        Some("video") => "poster",
+        Some("object") => "data",
+        _ => "src",
+    };
+    if let Some(src) = attr(id, address).filter(|_| !widths && list.iter().all(|s| s.density != 1.0)) {
         list.push(Source { url: src.to_owned(), density: 1.0 });
     }
     pick(list, media.scale)
 }
 
 impl Shared {
-    /// What an `<img>` shows, or `None` while it waits to come near the window.
+    /// What an `<img>`, `<object>`, `<embed>` or the poster of a `<video>` shows, or `None`
+    /// while it waits to come near the window.
     pub fn image_source(&self, doc: &Document, id: NodeId) -> Option<Source> {
         if self.is_deferred(doc, id) { None } else { choose(doc, id, &self.view.media.get()) }
     }

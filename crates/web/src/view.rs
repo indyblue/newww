@@ -216,7 +216,7 @@ impl Shared {
         self.view.layout.borrow_mut().fonts_changed();
         self.restyle_soon();
     }
-    fn update_styles(&self) {
+    pub fn update_styles(&self) {
         let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
         if self.view.stale.get() || styles.needs_update(&doc) {
@@ -295,7 +295,7 @@ pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>,
         return String::new();
     }
     let style = s.styles.borrow_mut().computed_style(&doc, id, pseudo);
-    let value = nw_dom::get_resolved_value(&style, name, used.as_ref().map_or((0.0, 0.0), |u| (u.width, u.height)));
+    let value = nw_dom::get_resolved_value(&style, name, used.as_ref().map(|u| (u.width, u.height)));
     let Some(u) = used else { return value };
     let px = |v: f32| format!("{}px", nw_js::convert::number_to_string((v as f64 * 1000.0).round() / 1000.0));
     if let Some(i) = edge {
@@ -504,12 +504,8 @@ impl Shared {
             }
             let ty = e.kind.name();
             let (class, field) = if ty.starts_with("transition") { ("TransitionEvent", "propertyName") } else { ("AnimationEvent", "animationName") };
-            let pseudo = match e.target.pseudo {
-                Some(PseudoElement::Before) => "::before",
-                Some(PseudoElement::After) => "::after",
-                _ => "",
-            };
-            let fields = [(field, js_str(&e.name)), ("elapsedTime", (e.elapsed as f64).into()), ("pseudoElement", js_str(pseudo))];
+            let pseudo = e.target.pseudo.map_or(String::new(), |p| p.name());
+            let fields = [(field, js_str(&e.name)), ("elapsedTime", (e.elapsed as f64).into()), ("pseudoElement", js_str(&pseudo))];
             let init = EventInit { bubbles: true, cancelable: false, composed: false };
             fire(ctx, &self.wrap(e.target.node), class, ty, init, &fields);
         }

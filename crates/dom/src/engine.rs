@@ -1,7 +1,7 @@
 //! The style engine: cascades stylesheets over a document into `ComputedStyle`s.
 
-use crate::animate::{AnimationEngine, AnimationEvent, AnimationTarget, Update};
-use crate::cascade::{Cascader, Inputs, MetricsFn, Output, keyframe_values};
+use crate::animate::{AnimationEngine, AnimationEvent, AnimationTarget, Clock, Update};
+use crate::cascade::{Animated, Cascader, Inputs, MetricsFn, Output, keyframe_values};
 use crate::css::{Deps, Env};
 use crate::dom::STYLE_FLAGS;
 use crate::rules::{RuleSet, ancestor_hashes};
@@ -15,7 +15,7 @@ use crate::values::{ContainerType, Content, Display, Overflow, Str};
 use rustc_hash::{FxHashMap, FxHashSet};
 use selectors::bloom::BloomFilter;
 use selectors::context::{MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::{Mutex, PoisonError};
 
 /// How much work a style change causes, in increasing order.
@@ -128,6 +128,16 @@ struct SheetEntry {
     version: u64,
     /// A script changed it.
     edited: bool,
+    /// Ends with the script's last reference, if one has a say in how long the sheet is needed.
+    held: Option<Weak<()>>,
+}
+
+impl SheetEntry {
+    /// The element is gone. Only scripts may still know the sheet.
+    fn detach(&mut self) {
+        (self.owner, self.tree) = (None, None);
+        self.held.get_or_insert_default();
+    }
 }
 
 /// Fetches a stylesheet by absolute URL.
@@ -387,6 +397,11 @@ impl StyleEngine {
         self.adopted.get(&root).map_or(&[], |v| v)
     }
 
+    /// The `<style>` or `<link>` element of a sheet, while that is in the document.
+    pub fn sheet_owner(&self, id: SheetId) -> Option<NodeId> {
+        self.sheets.iter().find(|s| s.id == id)?.owner
+    }
+
     pub fn remove_sheet(&mut self, id: SheetId) {
         self.sheets.retain(|s| s.id != id);
         self.added.retain(|s| *s != id);
@@ -433,7 +448,7 @@ impl StyleEngine {
     /// What the `@page` rules say about paper, in the given medium.
     pub fn page_rule(&self, context: &MediaContext) -> PageRule {
         let mut page = PageRule::default();
-        for s in &self.sheets {
+        for s in self.sheets.iter().filter(|s| s.tree.is_some() || self.added.contains(&s.id)) {
             crate::rules::pages(&s.sheet, context, &mut page);
         }
         page
@@ -443,8 +458,15 @@ impl StyleEngine {
         let id = SheetId(self.next_sheet);
         self.next_sheet += 1;
         self.versions += 1;
-        self.sheets.push(SheetEntry { id, owner, tree, key, disabled: sheet.disabled, sheet, version: self.versions, edited: false });
+        self.sheets.push(SheetEntry { id, owner, tree, key, disabled: sheet.disabled, sheet, version: self.versions, edited: false, held: None });
         id
+    }
+
+    /// Keeps a sheet that is no longer in use for as long as the result exists.
+    pub fn hold_sheet(&mut self, id: SheetId) -> Option<Rc<()>> {
+        let hold = Rc::new(());
+        self.sheets.iter_mut().find(|s| s.id == id)?.held = Some(Rc::downgrade(&hold));
+        Some(hold)
     }
 
     fn load(&mut self, url: &str) -> Option<String> {
@@ -515,10 +537,12 @@ impl StyleEngine {
             if doc.get(root).is_some() && doc.is_connected(root) {
                 self.sync_tree(doc, root);
             } else {
-                self.sheets.retain(|s| s.tree != Some(root));
+                self.sheets.iter_mut().filter(|s| s.tree == Some(root)).for_each(SheetEntry::detach);
             }
             self.stale.insert(root);
         }
+        let used = |id| self.added.contains(&id) || self.adopted.values().any(|l| l.contains(&id));
+        self.sheets.retain(|s| s.tree.is_some() || s.held.as_ref().is_none_or(|h| h.strong_count() > 0) || used(s.id));
     }
 
     fn sync_tree(&mut self, doc: &Document, root: NodeId) {
@@ -598,6 +622,8 @@ impl StyleEngine {
             changed = true;
         }
         changed |= !old.is_empty();
+        old.iter_mut().for_each(SheetEntry::detach);
+        self.sheets.append(&mut old);
         if main {
             self.document_base = base.clone();
         }
@@ -682,8 +708,8 @@ impl StyleEngine {
     /// Lets keyframes with offsets in `0..=1` act on an element, as `Element.animate` does.
     /// Later ids win. They do nothing until [`Self::set_effect_progress`].
     pub fn set_effect(&mut self, doc: &mut Document, target: AnimationTarget, id: u32, frames: Vec<(f32, String)>, easing: &str) {
-        let frame = |(offset, css): (f32, String)| Keyframe { offsets: vec![offset], style: Rc::new(DeclarationBlock::parse(&css)) };
-        let keyframes = Keyframes { name: "".into(), frames: frames.into_iter().map(frame).collect() };
+        let frame = |(offset, css): (f32, String)| Rule::Keyframe(Keyframe { offsets: vec![offset], style: Rc::new(DeclarationBlock::parse(&css)) });
+        let keyframes = Keyframes { name: "".into(), rules: frames.into_iter().map(frame).collect() };
         if doc.get(target.node).is_some() {
             self.animations.set_effect(target, id, keyframes, easing);
             doc.mark_animated(target.node);
@@ -697,6 +723,14 @@ impl StyleEngine {
     }
     pub fn remove_effect(&mut self, doc: &mut Document, target: AnimationTarget, id: u32) {
         self.animations.remove_effect(target, id);
+        if doc.get(target.node).is_some() {
+            doc.mark_animated(target.node);
+        }
+    }
+
+    /// A script moves a CSS transition or animation; without a clock it is cancelled.
+    pub fn control_animation(&mut self, doc: &mut Document, target: AnimationTarget, id: u32, now: f64, clock: Option<Clock>) {
+        self.animations.control(target, id, now, clock);
         if doc.get(target.node).is_some() {
             doc.mark_animated(target.node);
         }
@@ -1045,7 +1079,7 @@ impl StyleEngine {
 
     /// Cascade without animations. `vars` overrides custom properties, `starting` lets
     /// `@starting-style` count.
-    fn base(&mut self, s: &Subject, matched: &Rc<[u32]>, vars: Option<&[(Str, Str)]>, starting: bool) -> Rc<Base> {
+    fn base(&mut self, s: &Subject, matched: &Rc<[u32]>, animated: Option<&Animated>, starting: bool) -> Rc<Base> {
         let rules = self.rules.clone();
         let rule = |r: u32| &rules.rules[r as usize];
         // Drop rules whose container query does not hold.
@@ -1063,7 +1097,7 @@ impl StyleEngine {
         };
         let env = self.env(s);
         let attrs = s.pseudo.is_some() && matched.iter().any(|&r| rules.rules[r as usize].has_content);
-        let shareable = !s.root && inline.is_none() && hints.is_none() && vars.is_none() && !attrs;
+        let shareable = !s.root && inline.is_none() && hints.is_none() && animated.is_none() && !attrs;
         let p = s.parent;
         let at = |p: *const ()| p as usize;
         let groups = [
@@ -1097,7 +1131,7 @@ impl StyleEngine {
             env,
             dark: self.media.is_some_and(|m| m.dark),
             scale: self.media.map_or(1.0, |m| m.scale),
-            vars: vars.unwrap_or_default(),
+            animated: animated.unwrap_or(&Animated::default()),
         });
         let Output { style, important, inherits, deps } = output;
         self.deps |= deps;
@@ -1188,31 +1222,42 @@ impl StyleEngine {
         }
         if active {
             let vars = self.animations.custom_values(target, &base.style, &rules.properties);
-            let recomputed = if vars.is_empty() { base.clone() } else { self.base(s, matched, Some(&vars), false) };
-            let env = self.env(s);
-            let Self { animations, cascader, media, .. } = self;
-            style = animations.apply(target, &recomputed.style, &base.important, &mut |block| {
-                let inputs = Inputs {
-                    rules: &rules,
-                    matched: &[],
-                    inline: None,
-                    hints: None,
-                    parent: s.parent,
-                    root: false,
-                    element: s.doc.element(s.id),
-                    pseudo: s.pseudo,
-                    env,
-                    dark: media.is_some_and(|m| m.dark),
-                    scale: media.map_or(1.0, |m| m.scale),
-                    vars: &[],
-                };
-                keyframe_values(cascader, &inputs, block, &recomputed.style)
-            });
+            let mut animated = Animated { vars, font_size: None };
+            let mut under = if animated.vars.is_empty() { base.clone() } else { self.base(s, matched, Some(&animated), false) };
+            style = self.run_animations(s, target, &under);
+            if style.font.size != under.style.font.size {
+                animated.font_size = Some(style.font.size);
+                under = self.base(s, matched, Some(&animated), false);
+                style = self.run_animations(s, target, &under);
+            }
         }
         match old {
             Some((_, old)) if same_style(old, &style) => old.clone(),
             _ => style,
         }
+    }
+
+    /// `under` with what transitions and animations make of it.
+    fn run_animations(&mut self, s: &Subject, target: AnimationTarget, under: &Base) -> Rc<ComputedStyle> {
+        let (env, rules) = (self.env(s), self.rules.clone());
+        let Self { animations, cascader, media, .. } = self;
+        animations.apply(target, &under.style, &under.important, &mut |block| {
+            let inputs = Inputs {
+                rules: &rules,
+                matched: &[],
+                inline: None,
+                hints: None,
+                parent: s.parent,
+                root: false,
+                element: s.doc.element(s.id),
+                pseudo: s.pseudo,
+                env,
+                dark: media.is_some_and(|m| m.dark),
+                scale: media.map_or(1.0, |m| m.scale),
+                animated: &Animated::default(),
+            };
+            keyframe_values(cascader, &inputs, block, &under.style)
+        })
     }
 }
 

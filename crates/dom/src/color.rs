@@ -25,7 +25,7 @@ keywords! {
     ColorSpace {
         /// Legacy syntax (`#rgb`, `rgb()`, `hsl()`, `hwb()`, names).
         Legacy = "rgb",
-        Srgb = "srgb", SrgbLinear = "srgb-linear", DisplayP3 = "display-p3", A98Rgb = "a98-rgb", ProphotoRgb = "prophoto-rgb",
+        Srgb = "srgb", SrgbLinear = "srgb-linear", DisplayP3 = "display-p3", DisplayP3Linear = "display-p3-linear", A98Rgb = "a98-rgb", ProphotoRgb = "prophoto-rgb",
         Rec2020 = "rec2020", XyzD50 = "xyz-d50", XyzD65 = "xyz-d65" | "xyz", Lab = "lab", Lch = "lch", Oklab = "oklab", Oklch = "oklch",
         Hsl = "hsl", Hwb = "hwb",
     }
@@ -130,7 +130,8 @@ fn rgb_to_hsl([r, g, b]: V3) -> V3 {
     } else {
         (r - g) / d + 4.0
     };
-    [h * 60.0, s, l]
+    // Outside of sRGB it may come out negative, which is the opposite hue.
+    if s < 0.0 { [(h * 60.0 + 180.0) % 360.0, -s, l] } else { [h * 60.0, s, l] }
 }
 
 pub(crate) fn hwb_to_rgb([h, w, b]: V3) -> V3 {
@@ -157,6 +158,7 @@ fn to_xyz65(space: ColorSpace, c: V3) -> V3 {
         Hsl => to_xyz65(Srgb, hsl_to_rgb(c)),
         Hwb => to_xyz65(Srgb, hwb_to_rgb(c)),
         DisplayP3 => mul(&P3_TO_XYZ, c.map(srgb_decode)),
+        DisplayP3Linear => mul(&P3_TO_XYZ, c),
         A98Rgb => mul(&A98_TO_XYZ, c.map(|v| signed(v, |v| v.powf(563.0 / 256.0)))),
         ProphotoRgb => {
             let lin = c.map(|v| signed(v, |v| if v <= 16.0 / 512.0 { v / 16.0 } else { v.powf(1.8) }));
@@ -191,6 +193,7 @@ fn from_xyz65(space: ColorSpace, c: V3) -> V3 {
             [rgb_to_hsl(rgb)[0], rgb[0].min(rgb[1]).min(rgb[2]), 1.0 - rgb[0].max(rgb[1]).max(rgb[2])]
         }
         DisplayP3 => mul(&XYZ_TO_P3, c).map(srgb_encode),
+        DisplayP3Linear => mul(&XYZ_TO_P3, c),
         A98Rgb => mul(&XYZ_TO_A98, c).map(|v| signed(v, |v| v.powf(256.0 / 563.0))),
         ProphotoRgb => {
             mul(&XYZ50_TO_PROPHOTO, mul(&D65_TO_D50, c)).map(|v| signed(v, |v| if v < 1.0 / 512.0 { v * 16.0 } else { v.powf(1.0 / 1.8) }))
@@ -219,6 +222,18 @@ impl ColorSpace {
             _ => None,
         }
     }
+    /// What each component stands for. `none` survives a conversion to a space with the same.
+    fn roles(self) -> &'static [u8; 3] {
+        use ColorSpace::*;
+        match self {
+            Hsl => b"hCL",
+            Hwb => b"hwk",
+            Lab | Oklab => b"Lab",
+            Lch | Oklch => b"LCh",
+            // Red goes with X, green with Y and blue with Z.
+            _ => b"xyz",
+        }
+    }
     fn is_rgb_like(self) -> bool {
         matches!(self, ColorSpace::Legacy | ColorSpace::Srgb | ColorSpace::Hsl | ColorSpace::Hwb)
     }
@@ -235,7 +250,8 @@ impl AbsoluteColor {
         Self::new(ColorSpace::Legacy, [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0], a)
     }
 
-    /// Convert to another space. Missing components become 0.
+    /// Convert to another space. Missing components become 0, and stay missing if the space has
+    /// something like them. So is the hue of a gray.
     pub fn to_space(self, space: ColorSpace) -> Self {
         use ColorSpace::*;
         if space == self.space {
@@ -261,7 +277,26 @@ impl AbsoluteColor {
                 _ => from_xyz65(space, to_xyz65(self.space, c)),
             }
         };
-        Self::new(space, components, self.alpha)
+        let mut out = Self::new(space, components, self.alpha);
+        out.missing = self.missing & 8;
+        for (_, role) in self.space.roles().iter().enumerate().filter(|(i, _)| self.missing & (1 << i) != 0) {
+            out.missing |= space.roles().iter().position(|r| r == role).map_or(0, |j| 1 << j);
+        }
+        let [_, b, c] = components;
+        let gray = match space {
+            Hsl => b < 1e-5,
+            Hwb => b + c >= 0.99999,
+            Lch => b <= 0.0015,
+            Oklch => b <= 4e-6,
+            _ => false,
+        };
+        if let Some(h) = space.hue().filter(|_| gray) {
+            out.missing |= 1 << h;
+        }
+        for i in (0..3).filter(|i| out.missing & (1 << i) != 0) {
+            out.components[i] = 0.0;
+        }
+        out
     }
 
     /// Non-premultiplied sRGB `[r, g, b, a]`, clamped to 0..=1.
@@ -279,24 +314,6 @@ impl AbsoluteColor {
         let space = how.space;
         let (mut x, mut y) = (a.to_space(space), b.to_space(space));
         let hue = space.hue();
-        // Achromatic colors have a powerless hue: take the other side's.
-        let powerless = |c: &Self| {
-            c.missing != 0 && c.space == space && hue.is_some_and(|h| c.missing & (1 << h) != 0)
-                || match space {
-                    ColorSpace::Hsl => c.components[1].abs() < 1e-4,
-                    ColorSpace::Hwb => c.components[1] + c.components[2] >= 0.9999,
-                    ColorSpace::Lch => c.components[1] < 0.0015,
-                    ColorSpace::Oklch => c.components[1] < 4e-6,
-                    _ => false,
-                }
-        };
-        if let Some(h) = hue {
-            match (powerless(&x), powerless(&y)) {
-                (true, false) => x.components[h] = y.components[h],
-                (false, true) => y.components[h] = x.components[h],
-                _ => {}
-            }
-        }
         for i in 0..3 {
             if x.missing & (1 << i) != 0 {
                 x.components[i] = y.components[i];
@@ -334,7 +351,7 @@ impl AbsoluteColor {
                 lerp(x.components[i] * x.alpha, y.components[i] * y.alpha) / alpha
             };
         }
-        Self::new(space, out, alpha)
+        Self { missing: x.missing & y.missing, ..Self::new(space, out, alpha) }
     }
 }
 
@@ -343,9 +360,26 @@ impl AbsoluteColor {
         [self.components[0], self.components[1], self.components[2], self.alpha]
     }
 
-    /// Animation interpolation: sRGB between legacy colors, Oklab otherwise. `t` may overshoot.
+    /// The space for animations: sRGB between legacy colors, Oklab otherwise.
+    fn common_space(a: &Self, b: &Self) -> ColorSpace {
+        if a.space == ColorSpace::Legacy && b.space == ColorSpace::Legacy { ColorSpace::Legacy } else { ColorSpace::Oklab }
+    }
+
+    /// Both together, for animations that add up.
+    pub fn add(a: Self, b: Self) -> Self {
+        let space = Self::common_space(&a, &b);
+        let (x, y) = (a.to_space(space), b.to_space(space));
+        let alpha = (x.alpha + y.alpha).min(1.0);
+        let sum = std::array::from_fn(|i| {
+            let v = (x.components[i] * x.alpha + y.components[i] * y.alpha) / alpha.max(f32::MIN_POSITIVE);
+            if space == ColorSpace::Legacy { v.clamp(0.0, 1.0) } else { v }
+        });
+        Self::new(space, sum, alpha)
+    }
+
+    /// Animation interpolation. `t` may overshoot.
     pub fn lerp(a: Self, b: Self, t: f32) -> Self {
-        let space = if a.space == ColorSpace::Legacy && b.space == ColorSpace::Legacy { ColorSpace::Legacy } else { ColorSpace::Oklab };
+        let space = Self::common_space(&a, &b);
         let mut c = Self::mix(a, b, t, Interpolation { space, hue: HueMethod::Shorter });
         c.alpha = c.alpha.clamp(0.0, 1.0);
         if space == ColorSpace::Legacy {

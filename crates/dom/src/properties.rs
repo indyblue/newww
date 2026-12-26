@@ -2,7 +2,7 @@
 //! properties, shorthand names and name lookup.
 
 use crate::color::Color;
-use crate::css::{Cx, Res};
+use crate::css::{Mix, Cx, Res};
 use crate::effects::*;
 use crate::grammar::*;
 use crate::style::ComputedStyle;
@@ -49,10 +49,11 @@ macro_rules! longhands {
             pub fn write(&self, out: &mut String) {
                 match self { $(Value::$id(v) => <$g>::write(v, out)),* }
             }
-            /// Interpolate two values of the same property. `None` if they only flip discretely.
-            pub fn lerp(a: &Value, b: &Value, t: f32) -> Option<Value> {
+            /// Interpolate or add up two values of the same property. `None` if there is nothing
+            /// between them.
+            pub fn combine(a: &Value, b: &Value, t: Mix) -> Option<Value> {
                 match (a, b) {
-                    $((Value::$id(a), Value::$id(b)) => <$g>::lerp(a, b, t).map(Value::$id),)*
+                    $((Value::$id(a), Value::$id(b)) => <$g>::combine(a, b, t).map(Value::$id),)*
                     _ => None,
                 }
             }
@@ -381,7 +382,8 @@ impl Grammar for VisibilityProp {
     fn write(v: &Visibility, out: &mut String) {
         K::<Visibility>::write(v, out);
     }
-    fn lerp(a: &Visibility, b: &Visibility, t: f32) -> Option<Visibility> {
+    fn combine(a: &Visibility, b: &Visibility, t: Mix) -> Option<Visibility> {
+        let Mix::At(t) = t else { return None };
         let either = *a == Visibility::Visible || *b == Visibility::Visible;
         either.then_some(if t <= 0.0 {
             *a

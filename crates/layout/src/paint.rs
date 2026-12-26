@@ -710,7 +710,17 @@ impl<'a> Painter<'a> {
         if notch {
             return;
         }
-        let f = Frame::of(b, r);
+        let mut f = Frame::of(b, r);
+        for l in style.background.layers() {
+            match l.attachment {
+                Attachment::Scroll => {}
+                Attachment::Local => {
+                    let (at, (x, y)) = (f.area(GeometryBox::PaddingBox), crate::scene::scroll_of(self.t, self.doc, id, self.viewport));
+                    f.content = b.scrolls().then(|| Rect { x: at.x - x, y: at.y - y, w: b.d.scroll_w.max(at.w), h: b.d.scroll_h.max(at.h) });
+                }
+                Attachment::Fixed => f.unfixed = std::iter::successors(Some(id), |&i| (i != BoxId::ROOT).then(|| self.t[i].parent)).any(|i| self.t[i].is(Is::TRANSFORMED)),
+            }
+        }
         if controls_native(self, id) {
             let shape = RRect::uniform(r, 3.0);
             self.shadows(style, &shape, false);
@@ -832,7 +842,7 @@ impl<'a> Painter<'a> {
                 let (a, z) = (info.cols[from], info.cols[end - 1]);
                 let (a, z) = if a.0 <= z.0 { (a, z) } else { (z, a) };
                 let rect = Rect { x: r.x + a.0, y, w: z.0 + z.1 - a.0, h };
-                me.background(&t[c].style, &Frame { rect, border: Edges::default(), padding: Edges::default(), joined: None });
+                me.background(&t[c].style, &Frame { rect, ..Frame::default() });
             }
         };
         for &c in &t[id].children {
@@ -928,8 +938,8 @@ impl<'a> Painter<'a> {
             return;
         }
         let picture = match r {
-            Replaced::Image(_) if b.part == Part::Main => self.res.element_image(self.doc, b.node),
-            Replaced::Image(u) => self.res.image(u),
+            Replaced::Image(..) if b.part == Part::Main => self.res.element_image(self.doc, b.node),
+            Replaced::Image(u, density) => self.res.image(u).map(|p| p.with_density(*density)),
             Replaced::Node => self.res.node_image(b.node).map(|image| Picture::Bitmap { image, density: 1.0 }),
             Replaced::Svg => {
                 self.state(g.inner);
@@ -950,7 +960,7 @@ impl<'a> Painter<'a> {
             }
         };
         let Some(p) = picture else {
-            if let Replaced::Image(u) = r
+            if let Replaced::Image(u, _) = r
                 && b.part == Part::Main
             {
                 self.state(g.inner);
@@ -973,7 +983,8 @@ impl<'a> Painter<'a> {
             }
         };
         let dst = Rect { x: content.x + l.object_position.x.resolve(content.w - w), y: content.y + l.object_position.y.resolve(content.h - h), w, h };
-        let inside = w <= content.w + 0.01 && h <= content.h + 0.01;
+        let around = content.inflate(0.01, 0.01);
+        let inside = around.intersect(&dst) == dst;
         self.state(if inside && b.style.border.radius == Corners::default() { g.own } else { g.inner });
         match p {
             Picture::Bitmap { image, .. } => {
@@ -1054,7 +1065,7 @@ impl<'a> Painter<'a> {
                 if y1 > y0 {
                     self.state(g.inner);
                     let rect = Rect { x: ox + l.x0, y: oy + y0, w: l.x1 - l.x0, h: y1 - y0 };
-                    self.background(s, &Frame { rect, border: Edges::default(), padding: Edges::default(), joined: None });
+                    self.background(s, &Frame { rect, ..Frame::default() });
                 }
             }
             let mut group: Option<BoxId> = None;

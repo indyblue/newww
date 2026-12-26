@@ -1349,8 +1349,8 @@ impl Layouter<'_> {
                 continue;
             }
             let left = self.t.scrolls_left(id);
-            // The others are laid out by the box around them.
-            let whole = !self.t[id].is_text() && !matches!(self.t[id].kind, Kind::Inline | Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup);
+            // Nobody tells when the others change.
+            let whole = !self.t[id].is_text() && !matches!(self.t[id].kind, Kind::Inline | Kind::Col | Kind::ColGroup);
             let d = &mut self.t[id].d;
             d.settled = whole;
             d.scroll_w = (d.scroll_w - if left { d.border.right } else { d.border.left }).max(d.w - d.border.w());

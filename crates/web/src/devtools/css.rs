@@ -346,7 +346,7 @@ impl Devtools {
         out["inherited"] = parents.into_iter().zip(all).map(|(n, matches)| json!({ "inlineStyle": self.inline_style(s, n), "matchedCSSRules": matches })).collect();
         let names = styles.style_of(id).map(|x| x.animation.names.clone()).unwrap_or_default();
         let frames = names.iter().filter(|n| !n.is_empty()).filter_map(|n| styles.keyframes(&doc, id, n)).map(|k| {
-            let list = k.frames.iter().map(|f| {
+            let list = k.frames().map(|f| {
                 let key: Vec<_> = f.offsets.iter().map(|o| format!("{}%", o * 100.0)).collect();
                 json!({ "origin": "regular", "keyText": { "text": key.join(", ") }, "style": plain_style(&f.style) })
             });

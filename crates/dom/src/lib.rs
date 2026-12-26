@@ -26,7 +26,7 @@ pub mod values;
 mod vars;
 mod xml;
 
-pub use animate::{AnimationEngine, AnimationEvent, AnimationEventKind, AnimationTarget};
+pub use animate::{AnimationEngine, AnimationEvent, AnimationEventKind, AnimationTarget, Clock, Running};
 pub use cascade::MetricsFn;
 pub use dom::MutationRecord;
 pub use engine::*;

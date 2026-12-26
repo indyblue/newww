@@ -208,6 +208,10 @@ impl PseudoElement {
         }
         PSEUDO_ELEMENTS.iter().find(|(n, _)| name.eq_ignore_ascii_case(n)).map(|(_, p)| *p)
     }
+    /// As in a selector.
+    pub fn name(&self) -> String {
+        self.to_css_string()
+    }
 }
 
 impl selectors::parser::PseudoElement for PseudoElement {
@@ -231,7 +235,10 @@ impl ToCss for PseudoElement {
     }
 }
 
-pub(crate) struct SelectorParser;
+pub(crate) struct SelectorParser {
+    /// `:is()` and `:where()` leave out what is invalid.
+    pub forgiving: bool,
+}
 
 impl<'i> selectors::parser::Parser<'i> for SelectorParser {
     type Impl = Impl;
@@ -257,6 +264,9 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
     }
     fn parse_host(&self) -> bool {
         true
+    }
+    fn allow_forgiving_selectors(&self) -> bool {
+        self.forgiving
     }
     fn is_is_alias(&self, name: &str) -> bool {
         name.eq_ignore_ascii_case("-webkit-any") || name.eq_ignore_ascii_case("matches")
@@ -294,7 +304,8 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
 pub(crate) fn parse_list(p: &mut Parser, nested: bool) -> Result<SelectorList, ()> {
     let relative = if nested { ParseRelative::ForNesting } else { ParseRelative::No };
     let start = p.state();
-    let parsed = SelectorList::parse(&SelectorParser, p, relative);
+    let parser = SelectorParser { forgiving: true };
+    let parsed = SelectorList::parse(&parser, p, relative);
     if let Ok(list) = parsed {
         return Ok(list);
     }
@@ -304,7 +315,7 @@ pub(crate) fn parse_list(p: &mut Parser, nested: bool) -> Result<SelectorList, (
     if !css.contains(TRANSITION) {
         return Err(());
     }
-    Parser::new(&transition_parts(css)).parse_entirely(|p| SelectorList::parse(&SelectorParser, p, relative)).map_err(|_| ())
+    Parser::new(&transition_parts(css)).parse_entirely(|p| SelectorList::parse(&parser, p, relative)).map_err(|_| ())
 }
 
 const TRANSITION: &str = "::view-transition";
@@ -632,7 +643,7 @@ pub struct InvalidSelector;
 
 pub fn parse_selector(css: &str) -> Result<SelectorList, InvalidSelector> {
     let mut p = Parser::new(css);
-    p.parse_entirely(|p| SelectorList::parse(&SelectorParser, p, ParseRelative::No)).map_err(|_| InvalidSelector)
+    p.parse_entirely(|p| SelectorList::parse(&SelectorParser { forgiving: true }, p, ParseRelative::No)).map_err(|_| InvalidSelector)
 }
 
 impl Document {
