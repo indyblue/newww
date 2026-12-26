@@ -482,6 +482,7 @@ impl Layouter<'_> {
 
     fn compute_uncached(&mut self, id: BoxId, mut i: LayoutInput, bfc: Option<(&mut Bfc, f32, f32)>) -> LayoutOutput {
         let perform = i.run_mode == RunMode::PerformLayout;
+        self.t[id].d.settled = false;
         let saved = self.content_offset;
         if let (Kind::Flex | Kind::Grid, None, AvailableSpace::Definite(a)) = (&self.t[id].kind, i.known_dimensions.width, i.available_space.width) {
             // Taffy would take the width of the content even if there is less room.
@@ -817,6 +818,7 @@ impl Layouter<'_> {
         if dy == 0.0 {
             return;
         }
+        self.t[id].d.settled = false;
         let kids = if self.t[id].ifc { self.t[id].inline_boxes.clone() } else { self.t[id].children.clone() };
         for c in kids {
             let d = &mut self.t[c].d;
@@ -1255,16 +1257,22 @@ impl Layouter<'_> {
     /// Scrollable overflow of every box, innermost first.
     #[inline(never)]
     fn overflow(&mut self) {
-        // Containers come before what they contain.
+        // Containers come before what they contain. What is inside unchanged boxes is left out.
         let mut order = vec![BoxId::ROOT];
         let mut i = 0;
         while i < order.len() {
-            let b = &self.t[order[i]];
-            order.extend(b.children.iter().chain(&b.marker));
+            let b = &mut self.t[order[i]];
+            b.d.settled &= !b.holds_abs;
+            if !b.d.settled {
+                order.extend(b.children.iter().chain(&b.marker));
+            }
             i += 1;
         }
         for &id in &order {
             let b = &self.t[id];
+            if b.d.settled {
+                continue;
+            }
             let mut r = Rect { x: 0.0, y: 0.0, w: b.d.w, h: b.d.h };
             let mut scroll = (0f32, 0f32);
             if let Some(l) = &b.d.lines {
@@ -1274,6 +1282,7 @@ impl Layouter<'_> {
                 r = r.union(&Rect { x: x + l.x0, y, w: l.w - l.x0, h: l.h });
             }
             let d = &mut self.t[id].d;
+            d.escapes = false;
             d.overflow = r;
             // From the border box for now.
             (d.scroll_w, d.scroll_h) = scroll;
@@ -1296,6 +1305,16 @@ impl Layouter<'_> {
             }
             let r = r.translate(b.d.x + b.d.rel.0, b.d.y + b.d.rel.1);
             let c = b.container;
+            // Sticky parts of a table can go anywhere in it.
+            let part = b.is(Is::STICKY) && matches!(self.t[c].kind, Kind::Row | Kind::RowGroup);
+            if b.abspos() || part {
+                let mut p = b.parent;
+                while p != BoxId::ROOT && if part { self.t[p].kind != Kind::Table } else { p != c } {
+                    self.t[p].d.escapes = true;
+                    p = self.t[p].parent;
+                }
+            }
+            let b = &self.t[id];
             if b.d.x <= -1e5 {
                 continue;
             }
@@ -1326,8 +1345,14 @@ impl Layouter<'_> {
             p.d.overflow = p.d.overflow.union(&r);
         }
         for &id in &order {
+            if self.t[id].d.settled {
+                continue;
+            }
             let left = self.t.scrolls_left(id);
+            // The others are laid out by the box around them.
+            let whole = !self.t[id].is_text() && !matches!(self.t[id].kind, Kind::Inline | Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup);
             let d = &mut self.t[id].d;
+            d.settled = whole;
             d.scroll_w = (d.scroll_w - if left { d.border.right } else { d.border.left }).max(d.w - d.border.w());
             d.scroll_h = (d.scroll_h - d.border.top).max(d.h - d.border.h());
         }

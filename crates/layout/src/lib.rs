@@ -132,6 +132,8 @@ pub struct LayoutEngine {
     viewport: (f32, f32),
     scale: f32,
     lang: String,
+    /// Whether the user can scroll the page.
+    scrolls: bool,
     /// The `@font-face` rules in effect.
     faces: Vec<Face>,
     /// Positions on screen, valid until the next layout or for one `Document::scroll_version`.
@@ -143,7 +145,7 @@ pub struct LayoutEngine {
 
 impl LayoutEngine {
     pub fn new(fonts: FontContext) -> Self {
-        Self { fonts, font_cache: Default::default(), tree: Default::default(), viewport: (0.0, 0.0), scale: 1.0, lang: String::new(), faces: vec![], scene: Default::default(), ink: Default::default(), caret: None }
+        Self { fonts, font_cache: Default::default(), tree: Default::default(), viewport: (0.0, 0.0), scale: 1.0, lang: String::new(), scrolls: true, faces: vec![], scene: Default::default(), ink: Default::default(), caret: None }
     }
 
     pub fn fonts(&self) -> &FontContext {
@@ -305,9 +307,13 @@ impl LayoutEngine {
         if scale != self.scale || lang != self.lang {
             self.invalidate();
         }
-        (self.viewport, self.scale, self.lang) = (viewport, scale, lang);
+        let scrolls = res.scrolls();
+        if self.tree.is_current(doc) && (viewport, scrolls) == (self.viewport, self.scrolls) {
+            return;
+        }
+        (self.viewport, self.scale, self.lang, self.scrolls) = (viewport, scale, lang, scrolls);
         boxes::Builder::update(&mut self.tree, doc, styles, res);
-        if !res.scrolls() {
+        if !scrolls {
             self.tree.viewport_overflow = (Overflow::Hidden, Overflow::Hidden);
         }
         *self.scene.get_mut() = None;

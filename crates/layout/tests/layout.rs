@@ -413,9 +413,21 @@ fn seeded(default: u64) -> impl FnMut(usize) -> usize {
 /// Everything a script or the painter can see.
 fn snapshot(p: &Page) -> (Vec<String>, Vec<u32>) {
     let e = p.engine.borrow();
-    let rects = p.doc.descendants(p.doc.root()).map(|n| format!("{:?}", e.client_rects(&p.doc, n))).collect();
-    drop(e);
-    (rects, p.draw(&PaintOptions::default()).data.to_vec())
+    let pixels = p.draw(&PaintOptions::default()).data.to_vec();
+    let rects = p.doc.descendants(p.doc.root()).map(|n| format!("{:?} {:?}", e.client_rects(&p.doc, n), e.scroll_size(&p.doc, n))).collect();
+    (rects, pixels)
+}
+
+/// What is left out because it is out of view makes no difference.
+fn check_culling(p: &mut Page) {
+    let root = p.doc.document_element().unwrap();
+    p.doc.set_scroll(root, 0.0, 0.0);
+    let opts = PaintOptions { scrollbars: false, ..Default::default() };
+    let (part, e) = (p.draw(&opts), p.engine.borrow());
+    let whole = e.paint_whole(&p.doc, &p.styles, &(), &opts).0;
+    let mut c = Canvas::new(p.media.width as u32, p.media.height as u32);
+    render(&whole, &mut c, 1.0, None);
+    assert!(part.data == c.data, "culling");
 }
 
 #[test]
@@ -477,6 +489,8 @@ fn incremental_updates_match_a_fresh_layout() {
                 "insert".into()
             }
         };
+        let page = p.doc.document_element().unwrap();
+        p.doc.set_scroll(page, 0.0, rnd(400) as f32);
         p.update();
         let got = snapshot(&p);
         let engine = std::mem::replace(&mut p.engine, RefCell::new(LayoutEngine::new(FONTS.with(|f| f.clone()))));
@@ -486,6 +500,7 @@ fn incremental_updates_match_a_fresh_layout() {
         let want = snapshot(&p);
         assert_eq!(got.0, want.0, "step {step}: {what}");
         assert!(got.1 == want.1, "step {step}: {what}: pixels");
+        check_culling(&mut p);
         (p.engine, p.styles) = (engine, styles);
         p.update();
     }

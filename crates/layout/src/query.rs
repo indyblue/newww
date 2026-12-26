@@ -5,7 +5,7 @@ use crate::columns::columns_of;
 use crate::geometry::inset;
 use crate::inline::{Frag, FragKind, InlineContent};
 use crate::paint::{Hit, PaintOptions, Painter, Position, TextRange, caret_rect, selected_text, text_node};
-use crate::scene::{Geo, Scene, SvgShapes};
+use crate::scene::{Geo, Scene, Stage, SvgShapes};
 use crate::{LayoutEngine, Resources};
 use nw_dom::values::*;
 use nw_dom::{Document, NodeId, StyleEngine};
@@ -40,7 +40,7 @@ pub struct SvgBox {
 
 impl LayoutEngine {
     fn svg_content(&self, s: &Scene, id: BoxId) -> Rect {
-        let (b, g) = (&self.tree[id], &s.geo[id.ix()]);
+        let (b, g) = (&self.tree[id], s.at(id));
         inset(Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h }, &b.d.border.plus(&b.d.padding))
     }
     fn svg_shapes(&self, s: &Scene, doc: &Document, styles: &StyleEngine, id: BoxId) -> SvgShapes {
@@ -61,11 +61,11 @@ impl LayoutEngine {
         if self.tree[*id].kind != Kind::Replaced(Replaced::Svg) {
             return None;
         }
-        let s = self.scene(doc);
+        let s = self.scene_with(doc, *id);
         let all = self.svg_shapes(&s, doc, styles, *id);
         let shape = &all.iter().rev().find(|x| x.0 == node)?.1;
         let content = self.svg_content(&s, *id);
-        let screen = s.to_view(s.geo[id.ix()].inner).then(&shape.ctm);
+        let screen = s.to_view(s.at(*id).inner).then(&shape.ctm);
         Some(SvgBox {
             bbox: shape.bbox,
             ctm: Affine::translate(-content.x, -content.y).then(&shape.ctm),
@@ -93,21 +93,40 @@ impl LayoutEngine {
         hit.map(|h| h.0)
     }
 
-    pub(crate) fn scene(&self, doc: &Document) -> Rc<Scene> {
+    fn stage<'a>(&'a self, doc: &'a Document) -> Stage<'a> {
+        Stage { t: &self.tree, doc, fonts: &self.fonts, viewport: self.viewport }
+    }
+
+    /// Where the boxes in view are.
+    fn scene(&self, doc: &Document) -> Rc<Scene> {
         let mut c = self.scene.borrow_mut();
         match &*c {
             Some((v, s)) if *v == doc.scroll_version() => s.clone(),
             _ => {
-                let s = Rc::new(Scene::build(&self.tree, doc, &self.fonts, self.viewport));
+                let s = Rc::new(Scene::build(self.stage(doc), false));
                 *c = Some((doc.scroll_version(), s.clone()));
                 s
             }
         }
     }
 
+    /// The same with the box `id`, wherever it is.
+    fn scene_with(&self, doc: &Document, id: BoxId) -> Rc<Scene> {
+        let s = self.scene(doc);
+        if s.has(id) {
+            return s;
+        }
+        drop(s);
+        let mut c = self.scene.borrow_mut();
+        let s = &mut c.as_mut().expect("just made").1;
+        Rc::make_mut(s).add(self.stage(doc), id);
+        s.clone()
+    }
+
     /// Paint the visible part of the document. Call after `layout`.
     pub fn paint(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> DisplayList {
-        let s = self.scene(doc);
+        let only = opts.only.and_then(|n| self.tree.by_node.get(&n));
+        let s = self.scene_with(doc, only.copied().unwrap_or(BoxId::ROOT));
         Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, self.viewport, self.scale, opts, &self.ink).paint()
     }
 
@@ -116,7 +135,7 @@ impl LayoutEngine {
     pub fn paint_whole(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> (DisplayList, (f32, f32), PageBreaks) {
         let d = &self.tree[BoxId::ROOT].d;
         let size = (self.viewport.0.max(d.scroll_w), self.viewport.1.max(d.scroll_h));
-        let s = Scene::build(&self.tree, doc, &self.fonts, size);
+        let s = Scene::build(Stage { viewport: size, ..self.stage(doc) }, true);
         let mut breaks = PageBreaks::default();
         // Breaks before the first or after the last box of the document change nothing.
         self.page_breaks(&s, BoxId::ROOT, &mut breaks);
@@ -129,7 +148,7 @@ impl LayoutEngine {
         let forced = |v| matches!(v, BreakValue::Page | BreakValue::Always | BreakValue::All | BreakValue::Left | BreakValue::Right);
         let avoid = |v| matches!(v, BreakValue::Avoid | BreakValue::AvoidPage);
         let place = |k: BoxId| {
-            let (g, d) = (&s.geo[k.ix()], &self.tree[k].d);
+            let (g, d) = (s.at(k), &self.tree[k].d);
             let r = s.to_view(g.own).map_rect(&Rect::new(g.x, g.y, d.w, d.h));
             (r.y, r.bottom())
         };
@@ -193,7 +212,7 @@ impl LayoutEngine {
         if let Some(main) = self.tree.by_node.get(&node) {
             bx = *main;
         }
-        let g = s.geo.get(bx.ix()).copied().unwrap_or_default();
+        let g = s.at(bx);
         let (px, py) = unclipped(&s, g.own, x, y);
         let svg = self.tree[bx].kind == Kind::Replaced(Replaced::Svg);
         let node = svg.then_some(bx).and_then(|b| self.svg_hit(&s, doc, styles, b, unclipped(&s, g.inner, x, y))).unwrap_or(node);
@@ -215,7 +234,7 @@ impl LayoutEngine {
         let Some(&id) = self.tree.by_node.get(&node) else {
             return vec![];
         };
-        let s = self.scene(doc);
+        let s = self.scene_with(doc, id);
         let mut out = self.box_rects(&s, id);
         out.extend(self.tree[id].rest.into_iter().flat_map(|r| self.box_rects(&s, r)));
         out
@@ -223,13 +242,13 @@ impl LayoutEngine {
 
     fn box_rects(&self, s: &Scene, id: BoxId) -> Vec<Rect> {
         let b = &self.tree[id];
-        let g = s.geo[id.ix()];
+        let g = s.at(id);
         if !matches!(b.kind, Kind::Inline | Kind::Text(_) | Kind::Br) {
             return vec![self.view_rect(s, g.own, Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h })];
         }
         let c = &self.tree[b.container];
-        let cg = s.geo[b.container.ix()];
-        let (ox, oy) = self.content_origin(&cg, b.container);
+        let cg = s.at(b.container);
+        let (ox, oy) = self.content_origin(cg, b.container);
         let (Some(lines), Some(bx)) = (&c.d.lines, c.inline_boxes.iter().position(|k| *k == id)) else { return vec![] };
         let mut out: Vec<Rect> = Vec::new();
         for l in &lines.lines {
@@ -257,8 +276,8 @@ impl LayoutEngine {
     /// the top left, with transforms. Boxes of inline elements only have their outer edge.
     pub fn quads(&self, doc: &Document, node: NodeId) -> Option<[[(f32, f32); 4]; 4]> {
         let id = *self.tree.by_node.get(&node)?;
-        let (b, s) = (&self.tree[id], self.scene(doc));
-        let g = s.geo[id.ix()];
+        let (b, s) = (&self.tree[id], self.scene_with(doc, id));
+        let g = s.at(id);
         let corners = |m: &Affine, r: Rect| [(r.x, r.y), (r.right(), r.y), (r.right(), r.bottom()), (r.x, r.bottom())].map(|(x, y)| m.apply(x, y)).map(|p| (p.x, p.y));
         if matches!(b.kind, Kind::Inline | Kind::Text(_) | Kind::Br) {
             return Some([corners(&Affine::IDENTITY, self.bounding_rect(doc, node)); 4]);
@@ -300,7 +319,7 @@ impl LayoutEngine {
         let mut at = id;
         while at != BoxId::ROOT {
             let b = &self.tree[at];
-            let stuck = s.geo[at.ix()].stuck;
+            let stuck = s.at(at).stuck;
             x += b.d.x + b.d.rel.0 + stuck.0;
             y += b.d.y + b.d.rel.1 + stuck.1;
             at = b.container;
@@ -333,7 +352,7 @@ impl LayoutEngine {
     /// `offsetLeft`, `offsetTop`, `offsetWidth`, `offsetHeight`.
     pub fn offset_box(&self, doc: &Document, node: NodeId) -> Rect {
         let Some(&id) = self.tree.by_node.get(&node) else { return Rect::default() };
-        let s = self.scene(doc);
+        let s = self.scene_with(doc, id);
         let mut r = self.page_rect(&s, id);
         if let Some(p) = self.offset_parent(doc, node).filter(|p| Some(*p) != doc.body())
             && let Some(&p) = self.tree.by_node.get(&p)
@@ -367,7 +386,7 @@ impl LayoutEngine {
     /// Current scroll offset, clamped to what is possible.
     pub fn scroll_offset(&self, doc: &Document, node: NodeId) -> (f32, f32) {
         let id = if Some(node) == doc.document_element() { Some(BoxId::ROOT) } else { self.tree.by_node.get(&node).copied() };
-        id.map_or((0.0, 0.0), |i| self.scene(doc).geo[i.ix()].scroll)
+        id.map_or((0.0, 0.0), |i| crate::scene::scroll_of(&self.tree, doc, i, self.viewport))
     }
 
     /// The smallest and largest offsets that `node` scrolls to by user input or by scripts:
@@ -413,7 +432,6 @@ impl LayoutEngine {
     /// `node`) into view. Pass each to `Document::set_scroll`. `align` is 0 for the start of
     /// the view, 1 for the end, `None` for the nearest edge.
     pub fn reveal(&self, doc: &Document, node: NodeId, rect: Rect, align: Option<f32>) -> Vec<(NodeId, f32, f32)> {
-        let s = self.scene(doc);
         let mut out = Vec::new();
         let mut rect = rect;
         let mut at = Some(node);
@@ -427,7 +445,8 @@ impl LayoutEngine {
             if !is_root && (!b.scrolls() && !control || n == node && !control) {
                 continue;
             }
-            let g = s.geo[id.ix()];
+            let s = self.scene_with(doc, id);
+            let g = s.at(id);
             let view = if is_root {
                 Rect { x: 0.0, y: 0.0, w: self.viewport.0, h: self.viewport.1 }
             } else {
@@ -468,9 +487,9 @@ impl LayoutEngine {
         let c = self.tree[self.tree.text_box(at.0, at.1)?].container;
         let content = self.tree[c].d.content.as_ref()?;
         let r = caret_rect(&self.tree, c, content, at.0, at.1)?;
-        let s = self.scene(doc);
-        let g = s.geo[c.ix()];
-        let (x, y) = self.content_origin(&g, c);
+        let s = self.scene_with(doc, c);
+        let g = s.at(c);
+        let (x, y) = self.content_origin(g, c);
         Some(self.view_rect(&s, g.inner, r.translate(x, y)))
     }
 
@@ -478,13 +497,12 @@ impl LayoutEngine {
     pub fn range_rects(&self, doc: &Document, range: &TextRange) -> Vec<Rect> {
         let mut parts: Vec<(NodeId, (u32, u32))> = selected_text(doc, range).into_iter().collect();
         parts.sort_by(|a, b| doc.compare_order(a.0, b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let s = self.scene(doc);
         let mut out = Vec::new();
         for (n, (a, z)) in parts {
             // A first letter with a style of its own is a separate box.
             let id = self.tree.text_box(n, 0);
             for id in id.into_iter().chain(id.and_then(|i| self.tree[i].rest)) {
-                self.text_rects(&s, id, a, z, &mut out);
+                self.text_rects(&self.scene_with(doc, id), id, a, z, &mut out);
             }
         }
         out
@@ -494,9 +512,9 @@ impl LayoutEngine {
         let Some((c, bx)) = self.text_context(id) else { return };
         let cb = &self.tree[c];
         let (Some(all), Some(lines)) = (&cb.d.content, &cb.d.lines) else { return };
-        let g = s.geo[c.ix()];
-        let off = s.geo[id.ix()].off;
-        let (ox, oy) = self.content_origin(&g, c);
+        let g = s.at(c);
+        let off = s.at(id).off;
+        let (ox, oy) = self.content_origin(g, c);
         let bytes = |c: &InlineContent| c.byte_of_dom(bx, a).zip(c.byte_of_dom(bx, z));
         let (first, rest) = (bytes(lines.content(0, all)), bytes(all));
         for (li, l) in lines.lines.iter().enumerate() {
@@ -523,20 +541,24 @@ impl LayoutEngine {
         {
             return Some(p);
         }
-        let s = self.scene(doc);
-        let mut root = within.or(hit.map(|h| h.node));
-        while let Some(r) = root {
-            if let Some(&id) = self.tree.by_node.get(&r)
-                && let Some(p) = self.closest(&s, id, x, y)
-            {
-                return Some(p);
+        let near = |s: &Scene| {
+            let mut root = within.or(hit.as_ref().map(|h| h.node));
+            while let Some(r) = root {
+                if let Some(&id) = self.tree.by_node.get(&r)
+                    && let Some(p) = self.closest(s, id, x, y)
+                {
+                    return Some(p);
+                }
+                if within.is_some() {
+                    break;
+                }
+                root = doc.flat_parent_element(r);
             }
-            if within.is_some() {
-                break;
-            }
-            root = doc.flat_parent_element(r);
-        }
-        None
+            None
+        };
+        // Without a hit the point is outside, and the text next to it can be out of view.
+        let p = hit.is_some().then(|| near(&self.scene(doc))).flatten();
+        p.or_else(|| near(&Scene::build(self.stage(doc), true)))
     }
 
     fn closest(&self, s: &Scene, root: BoxId, x: f32, y: f32) -> Option<Position> {
@@ -544,12 +566,15 @@ impl LayoutEngine {
         let mut best: Option<(f32, f32, BoxId, usize, f32)> = None;
         let mut stack = vec![if t[root].kind == Kind::Inline { t[root].container } else { root }];
         while let Some(id) = stack.pop() {
+            if !s.has(id) {
+                continue;
+            }
             let b = &t[id];
             stack.extend(&b.children);
             let (true, Some(lines)) = (b.ifc, &b.d.lines) else { continue };
-            let g = s.geo[id.ix()];
+            let g = s.at(id);
             let (px, py) = unclipped(s, g.inner, x, y);
-            let (ox, oy) = self.content_origin(&g, id);
+            let (ox, oy) = self.content_origin(g, id);
             for (li, l) in lines.lines.iter().enumerate() {
                 let has_text = |f: &Frag| matches!(f.kind, FragKind::Text { .. }) && f.bx != u32::MAX && text_node(&t[b.inline_boxes[f.bx as usize]]).is_some();
                 if !lines.frags(l).iter().any(has_text) {

@@ -133,11 +133,15 @@ struct SheetEntry {
 /// Fetches a stylesheet by absolute URL.
 pub type Loader = Box<dyn FnMut(&str) -> Option<String>>;
 
+const SIZED: Deps = Deps::VIEWPORT.union(Deps::CONTAINER);
+
 /// A cascade result before animations.
 struct Base {
     style: Rc<ComputedStyle>,
     important: Rc<[crate::properties::LonghandId]>,
     inherits: bool,
+    /// Has lengths in units of the viewport or a container.
+    sized: bool,
 }
 
 struct Pseudo {
@@ -731,7 +735,11 @@ impl StyleEngine {
             let old = self.media.replace(*media);
             self.rules_dirty |= old.is_none() || self.rules.media_flipped(media);
             let resized = old.is_some_and(|o| (o.width, o.height) != (media.width, media.height));
-            if resized && self.deps.intersects(Deps::VIEWPORT | Deps::CONTAINER) || old.is_some_and(|o| (o.dark, o.scale) != (media.dark, media.scale)) {
+            if resized && self.deps.intersects(SIZED) {
+                self.shared.clear();
+                self.mark_sized(doc);
+            }
+            if old.is_some_and(|o| (o.dark, o.scale) != (media.dark, media.scale)) {
                 deep = Need::Cascade;
             }
         }
@@ -765,6 +773,21 @@ impl StyleEngine {
             }
         }
         out
+    }
+
+    /// The elements whose style depends on the size of the viewport need a new one.
+    fn mark_sized(&self, doc: &mut Document) {
+        for (i, d) in self.data.iter().enumerate() {
+            let Some(d) = d else { continue };
+            let id = NodeId::new(i, d.generation);
+            if doc.get(id).is_none() {
+                continue;
+            }
+            let animated = |pseudo| self.animations.is_animated(AnimationTarget { node: id, pseudo });
+            if d.base.sized || animated(None) || d.pseudos.iter().any(|p| p.base.sized || animated(Some(p.which))) {
+                doc.mark_style_dirty(id, false);
+            }
+        }
     }
 
     fn walk(&mut self, doc: &mut Document, deep: Need, out: &mut StyleUpdate) {
@@ -1078,7 +1101,7 @@ impl StyleEngine {
         });
         let Output { style, important, inherits, deps } = output;
         self.deps |= deps;
-        let base = Rc::new(Base { style: Rc::new(style), important, inherits });
+        let base = Rc::new(Base { style: Rc::new(style), important, inherits, sized: deps.intersects(SIZED) });
         if shareable {
             if self.shared.len() > 8192 {
                 self.shared.clear();

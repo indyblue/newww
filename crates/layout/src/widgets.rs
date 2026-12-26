@@ -316,7 +316,7 @@ impl Painter<'_> {
     /// Track and thumb of the scrollbars of a box: (vertical, track, thumb).
     pub(crate) fn scrollbars(&self, id: BoxId) -> Vec<(bool, Rect, Rect)> {
         let b = &self.t[id];
-        let g = &self.s.geo[id.ix()];
+        let g = self.s.at(id);
         let root = id == BoxId::ROOT;
         let (ox, oy) = if root { self.t.viewport_overflow } else { (b.style.layout.overflow_x, b.style.layout.overflow_y) };
         let style = if root { self.doc.document_element().and_then(|e| self.t.by_node.get(&e)).map_or(&b.style, |h| &self.t[*h].style) } else { &b.style };
