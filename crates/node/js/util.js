@@ -1,5 +1,4 @@
 'use strict';
-const { inspect, format, formatWithOptions, stripVTControlCharacters, codes } = require('internal/inspect');
 const { codedError, invalidArgType, invalidArgValue, outOfRange, checkBoolean, checkFunction, checkObject, checkString } = require('internal/errors');
 const types = require('util/types');
 const custom = Symbol.for('nodejs.util.promisify.custom');
@@ -68,7 +67,7 @@ function deprecate(f, msg, code) {
 const sections = () => (process.env.NODE_DEBUG ?? '').split(',').filter(Boolean).map((s) => new RegExp(`^${s.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*')}$`, 'i'));
 function debuglog(name, cb) {
   const enabled = sections().some((r) => r.test(name));
-  const log = (...args) => { if (enabled) process.stderr.write(`${name.toUpperCase()} ${process.pid}: ${format(...args)}\n`); };
+  const log = (...args) => { if (enabled) process.stderr.write(`${name.toUpperCase()} ${process.pid}: ${module.exports.format(...args)}\n`); };
   Object.defineProperty(log, 'enabled', { get: () => enabled });
   cb?.(log);
   return log;
@@ -80,6 +79,7 @@ function styleCodes(s) {
     const hex = s.length === 4 ? s.replace(/[^#]/g, '$&$&') : s;
     return [`38;2;${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(';')}`, 39];
   }
+  const { codes } = require('internal/inspect');
   if (typeof s !== 'string' || !codes[s]) throw invalidArgValue('format', s, `must be one of: ${Object.keys(codes).map((k) => `'${k}'`).join(', ')}`);
   return codes[s];
 }
@@ -193,7 +193,7 @@ function parseEnv(text) {
   return out;
 }
 module.exports = {
-  inspect, format, formatWithOptions, stripVTControlCharacters, types, promisify, callbackify, inherits, deprecate, debuglog, debug: debuglog, styleText, parseArgs, parseEnv,
+  types, promisify, callbackify, inherits, deprecate, debuglog, debug: debuglog, styleText, parseArgs, parseEnv,
   TextEncoder, TextDecoder,
   isDeepStrictEqual: (a, b) => require('internal/deep_equal').equal(a, b, true),
   isArray: Array.isArray,
@@ -214,4 +214,6 @@ module.exports = {
     });
   },
 };
-Object.defineProperty(module.exports, 'MIMEType', { enumerable: true, configurable: true, get: () => require('internal/mime').MIMEType });
+const lazy = require('internal/lazy');
+for (const name of ['inspect', 'format', 'formatWithOptions', 'stripVTControlCharacters']) lazy(module.exports, name, () => require('internal/inspect')[name]);
+lazy(module.exports, 'MIMEType', () => require('internal/mime').MIMEType);

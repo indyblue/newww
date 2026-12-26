@@ -4,8 +4,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const zlib = require('zlib');
-const { spawnSync } = require('child_process');
 
 /** Adds the own properties of `more`, accessors included, that `target` does not have yet. */
 function extend(target, more) {
@@ -15,6 +13,7 @@ function extend(target, more) {
 }
 /** A PNG file of BGRA pixels. */
 function png(bgra, width, height) {
+  const zlib = require('zlib');
   const rows = Buffer.alloc((width * 4 + 1) * height);
   for (let y = 0, from = 0, to = 0; y < height; y++) {
     to++; // No filter.
@@ -51,7 +50,7 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
   const recent = [];
   /** Runs one of the desktop's own tools; what it printed, or undefined. */
   const xdg = (tool, ...args) => {
-    const r = spawnSync(tool, args, { encoding: 'utf8' });
+    const r = require('child_process').spawnSync(tool, args, { encoding: 'utf8' });
     return r.status === 0 ? r.stdout.trim() : undefined;
   };
   /** The app as the desktop knows it, which takes an installed .desktop file. */

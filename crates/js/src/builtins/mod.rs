@@ -37,7 +37,7 @@ pub(crate) use math::pow;
 pub(crate) use regexp::{RegExpStatics, new_regexp};
 pub(crate) use weak::{run_finalizer, runs_finalizers};
 
-use crate::context::Context;
+use crate::*;
 
 pub(crate) fn init(ctx: &mut Context) {
     // Function.prototype comes first: every function needs it.
@@ -58,11 +58,23 @@ pub(crate) fn init(ctx: &mut Context) {
     date::init(ctx);
     regexp::init(ctx);
     json::init(ctx);
-    intl::init(ctx);
+
     collections::init(ctx);
     weak::init(ctx);
     disposable::init(ctx);
     typedarray::init(ctx);
     atomics::init(ctx);
     proxy::init(ctx);
+    for name in LAZY {
+        ctx.def(&ctx.global(), name, Value::Uninit, HIDDEN);
+    }
+}
+
+/// Globals that few programs use. They are made when first read.
+const LAZY: [&str; 1] = ["Intl"];
+pub(crate) fn lazy_global(ctx: &mut Context, _name: &PropKey) -> Value {
+    lazy_intl(ctx).into()
+}
+pub(crate) fn lazy_intl(ctx: &mut Context) -> Object {
+    ctx.realm.try_intr(I::Intl).unwrap_or_else(|| intl::create(ctx))
 }
