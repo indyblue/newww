@@ -1110,6 +1110,13 @@ fn databases_are_kept() {
     // Half a transaction at the end did not happen.
     std::fs::write(&file, &whole[..whole.len() - 3]).unwrap();
     assert_eq!(run(read), r#"3[{"x":1,"y":2,"z":"é中"}]"#);
+    // As if the program had just started: only the list of the origin leads to the file.
+    std::fs::write(dir.join("chosen.txt"), "text").unwrap();
+    let name = "0123456789abcdef0123456789abcdef";
+    std::fs::write(dir.join("IndexedDB/http-localhost/handles"), format!("{name} {}\n", dir.join("chosen.txt").display())).unwrap();
+    let clone = |name: &str| run(&format!("const o = {{ [Symbol.for('newww.clone')]: () => ['files', '{name}', 'chosen.txt', 'file'] }};
+        structuredClone(o).getFile().then(f => f.text()).then(say, e => say(e.name));"));
+    assert_eq!([clone(name), clone("0")], ["text", "NotFoundError"]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

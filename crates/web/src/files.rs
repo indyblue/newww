@@ -34,12 +34,37 @@ impl Entry {
 }
 impl Host for Entry {}
 
-/// Entries on their way to another context, by random names. They are good until the program ends.
+/// Entries on their way to another context or into a database, by random names.
 static SENT: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
 /// Files that a sync access handle has for itself.
 static TAKEN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Handles in a database have to work when the program runs again. So each origin has a list of
+/// the names it was given, with their paths.
+fn list(ctx: &mut Context) -> Option<PathBuf> {
+    Some(crate::indexeddb::folder(ctx)?.join("handles"))
+}
+/// The name of a path in the list, which becomes `new` if there is none.
+fn keep(list: &Path, path: &str, new: &str) -> io::Result<String> {
+    let old = fs::read_to_string(list).unwrap_or_default();
+    if let Some((name, _)) = old.lines().filter_map(|l| l.split_once(' ')).find(|l| l.1 == path) {
+        return Ok(name.to_owned());
+    }
+    fs::create_dir_all(list.parent().unwrap_or(list))?;
+    fs::OpenOptions::new().create(true).append(true).open(list)?.write_all(format!("{new} {path}\n").as_bytes())?;
+    Ok(new.to_owned())
+}
+fn kept(list: &Path, name: &str) -> Option<PathBuf> {
+    let all = fs::read_to_string(list).ok()?;
+    all.lines().filter_map(|l| l.split_once(' ')).find(|l| l.0 == name).map(|l| l.1.into())
+}
+/// The folder that an origin has for itself.
+fn root(ctx: &mut Context) -> Option<PathBuf> {
+    let place = crate::indexeddb::folder(ctx)?;
+    Some(place.parent()?.with_file_name("FileSystem").join(place.file_name()?))
 }
 
 /// An open file. What a writable stream gets goes to a second file, which takes the place of the
@@ -174,8 +199,7 @@ pub const NATIVE: Methods = &[
     ("pick", 4, pick),
     // The folder that belongs to the origin alone.
     ("root", 0, |ctx, _, _| {
-        let place = ctx.data::<crate::indexeddb::Place>().and_then(|p| p.0.clone()).map(PathBuf::from).filter(|p| p.is_absolute());
-        let Some(path) = place.and_then(|p| Some(p.parent()?.with_file_name("FileSystem").join(p.file_name()?))) else {
+        let Some(path) = root(ctx) else {
             return Err(exception(ctx, "SecurityError", "There is no storage in this context."));
         };
         if let Err(e) = fs::create_dir_all(&path) {
@@ -276,15 +300,25 @@ pub const NATIVE: Methods = &[
         let e = entry(ctx, args, 0)?;
         let mut name = [0; 16];
         nw_node::crypto::random_fill(&mut name);
-        let name = name.map(|b| format!("{b:02x}")).concat();
+        let mut name = name.map(|b| format!("{b:02x}")).concat();
+        // Without a line in the list it is good until the program ends.
+        if let Some(path) = e.path.to_str().filter(|p| !p.contains(['\n', '\r']))
+            && let Some(list) = list(ctx)
+        {
+            name = keep(&list, path, &name).unwrap_or(name);
+        }
         lock(&SENT).get_or_insert_default().insert(name.clone(), e);
         Ok(js_str(&name))
     }),
     ("receive", 1, |ctx, _, args| {
         let name = str_arg(ctx, args, 0)?;
-        let e = lock(&SENT).as_ref().and_then(|s| s.get(&name).cloned());
-        // There is nothing at this place, ever.
-        let e = e.unwrap_or_else(|| Entry { path: Path::new("/dev/null/gone").to_owned(), grant: Arc::default() });
+        let sent = lock(&SENT).as_ref().and_then(|s| s.get(&name).cloned());
+        let e = sent.unwrap_or_else(|| {
+            // There is nothing at this place, ever.
+            let path = list(ctx).and_then(|l| kept(&l, &name)).unwrap_or_else(|| "/dev/null/gone".into());
+            let own = root(ctx).is_some_and(|r| path.starts_with(r));
+            Entry::chosen(path, own)
+        });
         Ok(new_entry(ctx, e))
     }),
     ("open", 3, open),

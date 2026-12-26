@@ -76,6 +76,8 @@ pub struct Event {
     /// Made by the embedder rather than by a script.
     pub trusted: Cell<bool>,
     pub canceled: Cell<bool>,
+    /// A listener ended with an error.
+    pub failed: Cell<bool>,
     pub stopped: Cell<bool>,
     pub stopped_now: Cell<bool>,
     pub phase: Cell<Phase>,
@@ -455,7 +457,7 @@ fn invoke(ctx: &mut Context, ev: &Event, event: &Object, target: &Object, store:
             remove(ctx, target, &ty, &l.callback, capture);
         }
         ev.in_passive.set(l.passive);
-        event_loop::enter(ctx, |ctx| call_listener(ctx, ev, event, target, &l));
+        event_loop::enter(ctx, |ctx| call_listener(ctx, ev, event, target, &l).inspect_err(|_| ev.failed.set(true)));
         ev.in_passive.set(false);
         if ev.stopped_now.get() {
             break;
@@ -530,6 +532,7 @@ fn make(ctx: &mut Context, class: Rc<EventClass>, proto: Object, ty: JsStr) -> O
         composed: Cell::default(),
         trusted: Cell::default(),
         canceled: Cell::default(),
+        failed: Cell::default(),
         stopped: Cell::default(),
         stopped_now: Cell::default(),
         phase: Cell::new(Phase::None),

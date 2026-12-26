@@ -129,11 +129,16 @@ class IDBRequest extends EventTarget {
 }
 class IDBOpenDBRequest extends IDBRequest {}
 
-/** Fires the event for how a request ended. False if its error is to abort the transaction. */
+/** Dispatches an event. Returns why the transaction is to be aborted, if a listener failed. */
+function tell(target, event) {
+  target.dispatchEvent(event);
+  return native.failed(event) ? fail('AbortError', 'A listener ended with an exception.') : undefined;
+}
+/** Fires the event for how a request ended. Returns why the transaction is to be aborted, if so. */
 function settle(request, result, error) {
   Object.assign(request[S], { done: true, result: error ? undefined : result, error: error ?? null });
-  if (!error) return request.dispatchEvent(new Event('success'));
-  return !request.dispatchEvent(new Event('error', { bubbles: true, cancelable: true }));
+  const event = error ? new Event('error', { bubbles: true, cancelable: true }) : new Event('success');
+  return tell(request, event) ?? (event.defaultPrevented ? undefined : error);
 }
 
 // ---------------------------------------------------------------- transactions
@@ -177,7 +182,9 @@ function step(tx) {
     native.step(t.id);
     const { begin } = t;
     t.begin = null;
-    return begin();
+    const why = begin();
+    if (why && !t.over) abort(tx, why);
+    return;
   }
   while (t.queue.length) {
     const { request, op } = t.queue.shift();
@@ -192,10 +199,11 @@ function step(tx) {
       continue;
     }
     native.step(t.id);
-    if (!settle(request, result, error) && error && !t.over) abort(tx, error);
+    const why = settle(request, result, error);
+    if (why && !t.over) abort(tx, why);
     return;
   }
-  const why = native.end(t.id, true);
+  const why = native.end(t.id, true, t.durability === 'strict');
   if (why !== undefined) t.error = fail('QuotaExceededError', `The database could not be written: ${why}`);
   t.over = true;
   end(tx);
@@ -575,7 +583,7 @@ class IDBFactory {
           native.setVersion(tx[S].id, to);
           d.version = to;
           Object.assign(r, { done: true, result: db });
-          request.dispatchEvent(new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old, newVersion: to }));
+          return tell(request, new IDBVersionChangeEvent('upgradeneeded', { oldVersion: old, newVersion: to }));
         });
         tx[S].after = failed => {
           r.tx = d.upgrade = null;
