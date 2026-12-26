@@ -31,6 +31,7 @@ mod style;
 mod url;
 mod view;
 mod window;
+mod worker;
 
 pub use desktop::{DragKind, FileRequest, Notification};
 pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};

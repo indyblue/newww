@@ -15,7 +15,7 @@ use nw_node::url::{file_url_to_path, path_to_file_url};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,15 +40,25 @@ pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), Str
     std::io::Read::read_to_end(&mut r.body, &mut body).map_err(|e| e.to_string())?;
     Ok((body, r.url.href()))
 }
+/// Reads what needs no embedder. `None` for other schemes.
+pub fn fetch_here(url: &str, user_agent: &str) -> Option<Result<Vec<u8>, String>> {
+    Some(match url.split(':').next()? {
+        "data" => decode_data_url(url).map(|d| d.1).ok_or_else(|| "invalid data URL".to_owned()),
+        "blob" => nw_node::blob_urls::get(url).map(|b| b.0.to_vec()).ok_or_else(|| "unknown blob URL".to_owned()),
+        "http" | "https" => read_remote(url, user_agent).map(|r| r.0),
+        _ => return None,
+    })
+}
 /// Reads a resource right away: from its URL, over HTTP, or through the embedder.
 pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
-    match url.split(':').next() {
-        Some("data") => decode_data_url(url).map(|d| d.1).ok_or_else(|| "invalid data URL".to_owned()),
-        Some("blob") => nw_node::blob_urls::get(url).map(|b| b.0.to_vec()).ok_or_else(|| "unknown blob URL".to_owned()),
-        Some("http" | "https") => read_remote(url, &hooks.user_agent).map(|r| r.0),
-        _ => hooks.shell.load(url),
-    }
+    fetch_here(url, &hooks.user_agent).unwrap_or_else(|| hooks.shell.load(url))
 }
+/// [`fetch`] for the current context, a page or a worker.
+pub struct Reader(pub Box<dyn Fn(&str) -> Result<Vec<u8>, String>>);
+pub fn read(ctx: &Context, url: &str) -> Result<Vec<u8>, String> {
+    ctx.data::<Reader>().ok_or("no page")?.0(url)
+}
+
 /// UTF-8 text without its byte order mark.
 pub fn decode(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).into_owned()
@@ -651,7 +661,10 @@ impl Shared {
 
 /// Finds modules by import map and URL. What neither can resolve goes to Node's loader.
 pub struct Modules {
-    pub s: std::rc::Weak<Shared>,
+    /// The page, unless this is for a worker.
+    pub page: Option<Weak<Shared>>,
+    /// Address of a worker's script.
+    pub base: String,
     pub fallback: Rc<dyn ModuleLoader>,
 }
 /// Whether a file belongs to an installed package.
@@ -663,11 +676,20 @@ fn is_asset(path: &str) -> bool {
     let ext = path.rsplit_once('.').map_or("", |p| p.1);
     matches!(ext, "css" | "svg" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "avif" | "ico" | "ttf" | "woff" | "woff2")
 }
+impl Modules {
+    fn page(&self, ctx: &mut Context) -> JsResult<Option<Rc<Shared>>> {
+        match &self.page {
+            Some(s) => s.upgrade().map(Some).ok_or_else(|| ctx.type_error("The page is gone")),
+            None => Ok(None),
+        }
+    }
+}
 impl ModuleLoader for Modules {
     fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String> {
         let spec = specifier.to_string();
-        let Some(s) = self.s.upgrade() else { return Err(ctx.type_error("The page is gone")) };
-        let base = Url::parse(referrer, None).or_else(|| Url::parse(&s.location.href(), None));
+        let s = self.page(ctx)?;
+        let here = s.as_ref().map_or_else(|| self.base.clone(), |s| s.location.href());
+        let base = Url::parse(referrer, None).or_else(|| Url::parse(&here, None));
         let relative = ["/", "./", "../"].iter().any(|p| spec.starts_with(p));
         let url = if relative { Url::parse(&spec, base.as_ref()) } else { Url::parse(&spec, None) }.map(|u| u.href());
         let find = |m: &Mapping| {
@@ -680,11 +702,11 @@ impl ModuleLoader for Modules {
                 hit(&spec).or_else(|| url.as_deref().and_then(hit))
             })
         };
-        let mapped = {
+        let mapped = s.and_then(|s| {
             let map = s.loading.import_map.borrow();
             let scoped = map.scopes.iter().filter(|(prefix, _)| referrer.starts_with(prefix.as_str())).find_map(|(_, m)| find(m));
             scoped.or_else(|| find(&map.imports))
-        };
+        });
         if let Some(m) = mapped {
             return Ok(m);
         }
@@ -695,7 +717,7 @@ impl ModuleLoader for Modules {
             });
         }
         // npm packages work without a bundler: they are looked up in `node_modules`, as in Node.
-        let from = if file_url_to_path(referrer).is_some() { referrer.to_owned() } else { s.location.href() };
+        let from = if file_url_to_path(referrer).is_some() { referrer.to_owned() } else { here };
         let found = self.fallback.resolve(ctx, specifier, &from)?;
         let g = ctx.global();
         if found.starts_with("node:") && !ctx.has_own(&g, "require")? {
@@ -704,7 +726,7 @@ impl ModuleLoader for Modules {
         Ok(if found.starts_with('/') { path_to_file_url(&found) } else { found })
     }
     fn load(&self, ctx: &mut Context, name: &str, attributes: &[(JsStr, JsStr)]) -> JsResult<ModuleSource> {
-        let Some(s) = self.s.upgrade() else { return Err(ctx.type_error("The page is gone")) };
+        let s = self.page(ctx)?;
         if name.starts_with("node:") {
             return self.fallback.load(ctx, name, attributes);
         }
@@ -729,6 +751,7 @@ impl ModuleLoader for Modules {
                 // Also from the habits of bundlers: importing a style sheet applies it, importing
                 // a picture gives its URL.
                 "css" => {
+                    let Some(s) = s else { return Ok(ModuleSource::Synthetic(vec![])) };
                     let link = s.doc_mut().create_element("link");
                     s.set_attr(ctx, link, "rel", Some("stylesheet"));
                     s.set_attr(ctx, link, "href", Some(name));
@@ -738,17 +761,17 @@ impl ModuleLoader for Modules {
                     }
                     return Ok(ModuleSource::Synthetic(vec![]));
                 }
-                "json" => return fetch(&s.hooks, name).map(ModuleSource::Json).map_err(|e| ctx.type_error(&e)),
+                "json" => return read(ctx, name).map(ModuleSource::Json).map_err(|e| ctx.type_error(&e)),
                 _ if is_asset(&path) => {
                     return Ok(ModuleSource::Synthetic(vec![("default".into(), js_str(name))]));
                 }
                 _ => {}
             }
         }
-        if !s.arrived(name) {
+        if s.as_ref().is_some_and(|s| !s.arrived(name)) {
             return Ok(ModuleSource::Pending);
         }
-        let bytes = match s.take(name) {
+        let bytes = match s.map_or_else(|| read(ctx, name), |s| s.take(name)) {
             Ok(b) => b,
             Err(e) => return Err(ctx.type_error(&format!("Failed to fetch module {name}: {e}"))),
         };
@@ -758,10 +781,12 @@ impl ModuleLoader for Modules {
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let hooks = s.hooks.clone();
+    ctx.set_data(Rc::new(Reader(Box::new(move |url| fetch(&hooks, url)))));
+    let hooks = s.hooks.clone();
     s.styles.borrow_mut().set_loader(Box::new(move |url| if is_remote(url) { None } else { fetch(&hooks, url).ok().map(|b| decode(&b)) }));
     let fallback = ctx.loader.take().unwrap_or_else(nw_node::modules::loader);
     nw_node::modules::modules(ctx).conditions.borrow_mut().push("browser".into());
-    ctx.loader = Some(Rc::new(Modules { s: Rc::downgrade(s), fallback }));
+    ctx.loader = Some(Rc::new(Modules { page: Some(Rc::downgrade(s)), base: String::new(), fallback }));
 
     fn picture(ctx: &mut Context, this: &Value) -> JsResult<Option<Picture>> {
         let h = this_element(ctx, this)?;

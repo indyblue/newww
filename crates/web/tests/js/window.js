@@ -141,3 +141,22 @@ test('images', async () => {
   const load = src => new Promise(r => { const i = new Image(); i.onload = () => r([i.naturalWidth, i.naturalHeight]); i.src = src; });
   eq(await load('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="7" height="5"/>'), [7, 5]);
 });
+const blobUrl = code => URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+const answer = w => new Promise((ok, no) => { w.onmessage = e => ok(e.data); w.onerror = e => { e.preventDefault(); no(e); }; });
+test('Worker', async () => {
+  const lib = blobUrl('self.twice = x => x * 2');
+  const w = new Worker(blobUrl(`importScripts('${lib}'); let n = 0;
+    onmessage = e => postMessage([twice(e.data.x), ++n, typeof document, typeof process, self instanceof WorkerGlobalScope, name, e.data.b.byteLength, navigator.hardwareConcurrency > 0]);`), { name: 'w1' });
+  const b = new ArrayBuffer(8);
+  w.postMessage({ x: 21, b }, [b]);
+  eq(await answer(w), [42, 1, 'undefined', 'undefined', true, 'w1', 8, true]);
+  eq(b.byteLength, 0, 'transferred');
+  w.terminate();
+  const dep = blobUrl('export default 5');
+  const m = new Worker(blobUrl(`import x from '${dep}'; const r = await fetch('data:,hi'); addEventListener('message', async e => { e.ports[0].postMessage([x, await r.text(), e.data]); setTimeout(() => { throw new Error('later'); }); })`), { type: 'module' });
+  const c = new MessageChannel();
+  const failure = new Promise(r => m.addEventListener('error', e => { e.preventDefault(); r([e.message, e.lineno]); }));
+  m.postMessage('x', [c.port2]);
+  eq(await new Promise(r => (c.port1.onmessage = e => r(e.data))), [5, 'hi', 'x']);
+  eq(await failure, ['Uncaught Error: later', 1]);
+});

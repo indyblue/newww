@@ -3,6 +3,9 @@
 use crate::bind::*;
 use crate::shared::*;
 use nw_gfx::{Affine, Path, PathSegment};
+use rustc_hash::FxHashMap;
+use std::cell::RefCell;
+use std::rc::Rc;
 use nw_js::{Args, CONFIGURABLE, Context, Desc, HIDDEN, JsResult, Object, PropKey, Value};
 
 /// Name, source, and the globals it exports.
@@ -14,14 +17,21 @@ const PARTS: &[(&str, &str, &str)] = &[
     ),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
     ("svg", include_str!("js/svg.js"), "SVGLength SVGTransform SVGTransformList"),
+    ("worker", include_str!("js/worker.js"), "Worker"),
+    ("worker_scope", include_str!("js/worker_scope.js"), ""),
     ("xpath", include_str!("js/xpath.js"), "XPathEvaluator XPathExpression XPathResult"),
 ];
 
+/// Exports of the parts in use.
+#[derive(Default)]
+struct Parts(RefCell<FxHashMap<&'static str, Object>>);
+
 /// What a part exports.
-fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
-    let s = shared(ctx);
-    if let Some(o) = s.parts.borrow().get(name) {
-        return Ok(o.clone());
+pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
+    let Some(parts) = ctx.data::<Parts>() else { return Err(ctx.type_error("The page is gone")) };
+    let known = parts.0.borrow().get(name).cloned();
+    if let Some(o) = known {
+        return Ok(o);
     }
     let Some((name, src, _)) = PARTS.iter().find(|p| p.0 == name) else { return Err(ctx.type_error("No such part")) };
     let strict = [b"'use strict';", src.as_bytes()].concat();
@@ -30,7 +40,7 @@ fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     methods(ctx, &native, NATIVE);
     let exports = ctx.call(&f.into(), &U, &[native.into()])?;
     let Value::Object(o) = exports else { return Err(ctx.type_error("Nothing exported")) };
-    s.parts.borrow_mut().insert(name, o.clone());
+    parts.0.borrow_mut().insert(name, o.clone());
     Ok(o)
 }
 
@@ -51,10 +61,12 @@ pub fn members(ctx: &mut Context, proto: &Object, part: &str, methods: &str, get
     }
 }
 
-/// Classes that replace themselves with the real thing when first read.
-fn globals(ctx: &mut Context) {
+/// Defines what the parts export as globals, apart from some. They replace themselves with the
+/// real thing when first read.
+pub fn globals(ctx: &mut Context, without: &[&str]) {
+    ctx.set_data(Rc::new(Parts::default()));
     let g = ctx.global();
-    for (part_name, _, names) in PARTS {
+    for (part_name, _, names) in PARTS.iter().filter(|p| !without.contains(&p.0)) {
         for name in names.split_ascii_whitespace() {
             let data = vec![js_str(part_name), js_str(name)];
             let get = ctx.new_data_function(
@@ -170,7 +182,6 @@ fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         headers.push(string(ctx, &v)?);
     }
     let headers = headers.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
-    let hooks = shared(ctx).hooks.clone();
     let (status, text, headers, url, body) = if crate::loader::is_remote(&url) {
         let Some(url) = nw_node::url::Url::parse(&url, None) else { return Ok(U) };
         let r = Request { method, url, headers, body: nw_node::util::with_bytes(args.at(3), <[u8]>::to_vec) };
@@ -181,7 +192,7 @@ fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         }
         (r.head.status, r.head.reason, r.head.headers, r.url.href(), body)
     } else {
-        let Ok(body) = crate::loader::fetch(&hooks, &url) else { return Ok(U) };
+        let Ok(body) = crate::loader::read(ctx, &url) else { return Ok(U) };
         (200, "OK".to_owned(), vec![], url, body)
     };
     let headers = headers.iter().flat_map(|(k, v)| [js_str(k), js_str(v)]).collect();
@@ -198,10 +209,28 @@ const NATIVE: Methods = &[
     }),
     ("load", 1, |ctx, _, args| {
         let url = str_arg(ctx, args, 0)?;
-        let bytes = crate::loader::fetch(&shared(ctx).hooks, &url).map_err(|e| ctx.error(&e))?;
+        let bytes = crate::loader::read(ctx, &url).map_err(|e| ctx.error(&e))?;
         Ok(nw_node::util::uint8_array(ctx, bytes))
     }),
     ("request", 4, request),
+    ("startWorker", 4, crate::worker::start),
+    ("closeWorker", 0, |ctx, _, _| {
+        nw_node::event_loop::EventLoop::of(ctx).stop();
+        Ok(U)
+    }),
+    // Runs a classic script: (url)
+    ("run", 1, |ctx, _, args| {
+        let url = str_arg(ctx, args, 0)?;
+        let code = match crate::loader::read(ctx, &url) {
+            Ok(c) => c,
+            Err(e) => return Err(exception(ctx, "NetworkError", &format!("Failed to load '{url}': {e}"))),
+        };
+        ctx.eval(code.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&code), &url)
+    }),
+    ("import", 1, |ctx, _, args| {
+        let url = str_arg(ctx, args, 0)?;
+        Ok(ctx.import_module(&url, &url)?.into())
+    }),
     // (element, to the screen instead of the svg)
     ("matrix", 2, |ctx, _, args| {
         let h = this_element(ctx, args.at(0))?;
@@ -231,7 +260,7 @@ const NATIVE: Methods = &[
     }),
 ];
 
-pub fn setup(ctx: &mut Context, s: &std::rc::Rc<Shared>) {
-    globals(ctx);
+pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
+    globals(ctx, &[]);
     members(ctx, &s.proto("Document"), "xpath", "createExpression createNSResolver evaluate", "");
 }

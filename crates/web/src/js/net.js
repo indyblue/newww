@@ -3,11 +3,12 @@ const node = native.require('internal/fetch');
 const { bytesOf } = native.require('internal/blob');
 const { Request, Response, Headers } = globalThis;
 
+const base = () => globalThis.document?.baseURI ?? location.href;
 const TYPES = { html: 'text/html', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', wasm: 'application/wasm', txt: 'text/plain' };
 const typeOf = url => TYPES[/\.(\w+)(?:[?#]|$)/.exec(url)?.[1]?.toLowerCase()] ?? 'application/octet-stream';
 const failed = cause => new TypeError('Failed to fetch', { cause });
 async function fetch(input, init) {
-  const req = new Request(input instanceof Request ? input : new URL(input, document.baseURI), init);
+  const req = new Request(input instanceof Request ? input : new URL(input, base()), init);
   if (/^https?:/.test(req.url)) {
     if (!req.headers.has('user-agent')) req.headers.set('user-agent', navigator.userAgent);
     try { return await node.fetch(req); } catch (e) { throw req.signal.aborted ? req.signal.reason : failed(e); }
@@ -48,7 +49,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   upload = new XMLHttpRequestUpload();
   open(method, url, async = true, user, password) {
     this.#cancel();
-    url = new URL(url, document.baseURI);
+    url = new URL(url, base());
     if (user != null) url.username = user;
     if (password != null) url.password = password;
     this.#method = /^(get|post|put|delete|head|options)$/i.test(method) ? method.toUpperCase() : String(method);
@@ -70,7 +71,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     this.#check();
     this.#sent = true;
     if (this.#method === 'GET' || this.#method === 'HEAD') body = null;
-    if (body instanceof Document) { body = body.documentElement.outerHTML; if (!this.#headers.has('content-type')) this.#headers.set('content-type', 'text/html;charset=UTF-8'); }
+    if (globalThis.Document && body instanceof Document) { body = body.documentElement.outerHTML; if (!this.#headers.has('content-type')) this.#headers.set('content-type', 'text/html;charset=UTF-8'); }
     if (!this.#async) return this.#sync(body);
     this.#run(body, this.#id, body !== null);
   }
