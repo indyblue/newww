@@ -59,12 +59,21 @@ pub fn pointer() -> Option<(f64, f64)> {
     None
 }
 
+/// Milliseconds since the last input. Only X11 tells.
+pub fn idle() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        return x11::idle();
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 mod x11 {
     use super::*;
     use std::sync::Arc;
     use x11rb::connection::Connection;
-    use x11rb::protocol::Event;
+    use x11rb::protocol::{Event, screensaver};
     use x11rb::protocol::xproto::{ConnectionExt, GrabMode, ModMask};
     use x11rb::rust_connection::RustConnection;
 
@@ -148,6 +157,12 @@ mod x11 {
         let (x, screen) = x11rb::connect(None).ok()?;
         let at = x.query_pointer(x.setup().roots.get(screen)?.root).ok()?.reply().ok()?;
         Some((at.root_x.into(), at.root_y.into()))
+    }
+
+    pub fn idle() -> Option<u32> {
+        let (x, screen) = x11rb::connect(None).ok()?;
+        let info = screensaver::ConnectionExt::screensaver_query_info(&x, x.setup().roots.get(screen)?.root);
+        Some(info.ok()?.reply().ok()?.ms_since_user_input)
     }
 
     fn keysym(key: &str) -> Option<u32> {

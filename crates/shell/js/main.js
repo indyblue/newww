@@ -1244,4 +1244,9 @@ module.exports = {
     return require('newww/tray').Tray;
   },
 };
+// Parts that load when an app first asks for them.
+for (const [file, names] of Object.entries({
+  'safe-storage': ['safeStorage'],
+  power: ['powerMonitor', 'powerSaveBlocker'],
+})) for (const name of names) Object.defineProperty(module.exports, name, { get: () => require('newww/' + file)[name], enumerable: true });
 require('newww/remote').serve(ipcMain, module.exports);

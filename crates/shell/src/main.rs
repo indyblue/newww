@@ -1,5 +1,6 @@
 //! `newww`: runs desktop apps and scripts.
 
+mod bus;
 mod cli;
 mod clipboard;
 mod data;

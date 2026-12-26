@@ -4,9 +4,8 @@ const assert = require('assert');
 const { spawn, spawnSync } = require('child_process');
 const { once } = require('events');
 const { Bus, Variant, DBUS, encode, decode } = require('newww/dbus');
+const { sleep, within, run } = require('./harness.js');
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const within = (promise, what) => Promise.race([promise, sleep(4000).then(() => Promise.reject(new Error(`Waited too long for ${what}`)))]);
 const signal = (bus, member) => within(new Promise((resolve) => bus.on('signal', function f(m) {
   if (m.member === member) bus.off('signal', f), resolve(m);
 })), member);
@@ -37,19 +36,21 @@ async function desktop() {
   return bus;
 }
 
-const tests = {
-  async 'nothing happens without a bus'() {
-    process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=/nonexistent/bus';
-    const tray = new Tray(image);
-    tray.setToolTip('x');
-    tray.setContextMenu(Menu.buildFromTemplate([{ label: 'a' }]));
-    await sleep(20);
-    tray.destroy();
-    assert.throws(() => tray.setTitle('x'), /destroyed/);
-    assert.throws(() => new Tray('no.png'), /Failed to load image/);
-    const n = new Notification({ title: 'x' });
-    n.show();
-    await within(once(n, 'failed'), 'failure');
+run({
+  lonely: {
+    async 'nothing happens without a bus'() {
+      process.env.DBUS_SESSION_BUS_ADDRESS = 'unix:path=/nonexistent/bus';
+      const tray = new Tray(image);
+      tray.setToolTip('x');
+      tray.setContextMenu(Menu.buildFromTemplate([{ label: 'a' }]));
+      await sleep(20);
+      tray.destroy();
+      assert.throws(() => tray.setTitle('x'), /destroyed/);
+      assert.throws(() => new Tray('no.png'), /Failed to load image/);
+      const n = new Notification({ title: 'x' });
+      n.show();
+      await within(once(n, 'failed'), 'failure');
+    },
   },
   async 'messages survive the trip'() {
     const signature = 'ybnqiuxtdsogaya{sv}(iav)aai';
@@ -172,29 +173,4 @@ const tests = {
     await within(over, 'closing');
     host.close();
   },
-};
-
-(async () => {
-  let daemon;
-  let failed = 0;
-  for (const [name, run] of Object.entries(tests)) {
-    if (!daemon && name !== 'nothing happens without a bus') {
-      // Never the user's own bus.
-      daemon = spawn('dbus-daemon', ['--session', '--print-address', '--nofork', `--address=unix:tmpdir=${require('os').tmpdir()}`], { stdio: ['ignore', 'pipe', 'inherit'] });
-      const address = await Promise.race([once(daemon.stdout, 'data').then(String), once(daemon, 'error').then(() => null)]);
-      if (!address) {
-        console.log('skipped: no dbus-daemon');
-        break;
-      }
-      process.env.DBUS_SESSION_BUS_ADDRESS = address.trim();
-    }
-    try {
-      await run();
-    } catch (e) {
-      failed++;
-      console.error(`FAIL ${name}:`, e);
-    }
-  }
-  daemon?.kill();
-  app.exit(failed ? 1 : 0);
-})();
+});

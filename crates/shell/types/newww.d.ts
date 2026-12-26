@@ -452,6 +452,34 @@ declare module 'newww' {
     themeSource: 'system' | 'light' | 'dark';
   };
 
+  /** Encryption with a key kept by the desktop's keyring (Secret Service). Calls may wait for the user to unlock it. */
+  export const safeStorage: {
+    /** False before `ready` and where there is no keyring. */
+    isEncryptionAvailable(): boolean;
+    encryptString(plainText: string): Buffer;
+    decryptString(encrypted: Buffer): string;
+    /** Without a keyring, lets `encryptString` pass text through. Nothing is encrypted then. */
+    setUsePlainTextEncryption(usePlainText: boolean): void;
+    /** `basic_text` means that there is no keyring. */
+    getSelectedStorageBackend(): 'unknown' | 'basic_text' | 'gnome_libsecret';
+  };
+  /** Events come from logind and UPower. */
+  export const powerMonitor: EventEmitter & {
+    on(event: 'suspend' | 'resume' | 'on-ac' | 'on-battery' | 'shutdown' | 'lock-screen' | 'unlock-screen', listener: () => void): EventEmitter;
+    readonly onBatteryPower: boolean;
+    isOnBatteryPower(): boolean;
+    /** In seconds. Known on X11 and GNOME; elsewhere 0 until the desktop itself takes the session for idle. */
+    getSystemIdleTime(): number;
+    getSystemIdleState(idleThreshold: number): 'active' | 'idle' | 'locked';
+    getCurrentThermalState(): 'unknown';
+  };
+  export const powerSaveBlocker: {
+    start(type: 'prevent-app-suspension' | 'prevent-display-sleep'): number;
+    stop(id: number): boolean;
+    /** Turns false if the desktop has no service for it. */
+    isStarted(id: number): boolean;
+  };
+
   // ------------------------------------------------------------ both sides
 
   export const clipboard: { readText(): string; writeText(text: string): void };

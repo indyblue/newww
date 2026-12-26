@@ -88,25 +88,36 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         lock: RefCell::default(),
         shortcuts: RefCell::default(),
     }));
-    let main = include_str!("../js/main.js");
-    nw_node::builtin::register_module(ctx, "newww", main);
-    nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
-    nw_node::builtin::register_module(ctx, "newww/net", include_str!("../js/net.js"));
-    nw_node::builtin::register_module(ctx, "newww/remote", include_str!("../js/remote.js"));
-    // Always on here.
-    nw_node::builtin::register_module(ctx, "@electron/remote/main", "module.exports = { initialize() {}, enable() {}, isInitialized: () => true };");
-    nw_node::builtin::register_module(ctx, "newww/dialog", include_str!("../js/dialog.js"));
-    nw_node::builtin::register_module(ctx, "newww/print", include_str!("../js/print.js"));
-    nw_node::builtin::register_module(ctx, "newww/watch", include_str!("../js/watch.js"));
-    nw_node::builtin::register_module(ctx, "newww/dbus", include_str!("../js/dbus.js"));
-    nw_node::builtin::register_module(ctx, "newww/notifier", include_str!("../js/notifier.js"));
-    nw_node::builtin::register_module(ctx, "newww/tray", include_str!("../js/tray.js"));
+    for (name, source) in [
+        ("newww", include_str!("../js/main.js")),
+        ("electron", "module.exports = require('newww');"),
+        ("newww/net", include_str!("../js/net.js")),
+        ("newww/remote", include_str!("../js/remote.js")),
+        // Always on here.
+        ("@electron/remote/main", "module.exports = { initialize() {}, enable() {}, isInitialized: () => true };"),
+        ("newww/dialog", include_str!("../js/dialog.js")),
+        ("newww/print", include_str!("../js/print.js")),
+        ("newww/watch", include_str!("../js/watch.js")),
+        ("newww/dbus", include_str!("../js/dbus.js")),
+        ("newww/bus-sync", include_str!("../js/bus_sync.js")),
+        ("newww/notifier", include_str!("../js/notifier.js")),
+        ("newww/tray", include_str!("../js/tray.js")),
+        ("newww/safe-storage", include_str!("../js/safe_storage.js")),
+        ("newww/power", include_str!("../js/power.js")),
+    ] {
+        nw_node::builtin::register_module(ctx, name, source);
+    }
     nw_node::builtin::register_native(ctx, "tray", crate::tray::native);
+    nw_node::builtin::register_native(ctx, "bus", crate::bus::native);
     nw_node::builtin::register_native(ctx, "ui", native);
 }
 
 fn bridge(ctx: &mut Context) -> JsResult<Rc<Bridge>> {
     ctx.data::<Bridge>().ok_or_else(|| ctx.type_error("not the main process"))
+}
+
+pub fn is_headless(ctx: &mut Context) -> JsResult<bool> {
+    Ok(bridge(ctx)?.info.headless)
 }
 
 fn native(ctx: &mut Context) -> JsResult<Object> {
