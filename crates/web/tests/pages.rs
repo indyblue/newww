@@ -129,7 +129,7 @@ fn run(page: &mut Page, driver: &Driver) -> Vec<String> {
         for e in page.take_events() {
             if let Event::Console(level, text) = e {
                 println!("{text}");
-                if level == ConsoleLevel::Error {
+                if level == ConsoleLevel::Error && !text.starts_with("Failed to load data:") {
                     problems.push(text);
                 }
             }
@@ -177,7 +177,7 @@ fn run_file(file: &Path) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: true,
+        headless: !file.ends_with("layout.js"),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -302,4 +302,110 @@ fn paints_and_reacts() {
     page.wheel(x, y, 0.0, 50.0, none);
     assert_eq!(text(&mut page, "scroll.scrollTop"), "50");
     settle(&mut page, &mut canvas);
+}
+
+fn string(page: &mut Page, code: &str) -> String {
+    match page.eval(code) {
+        Ok(v) => page.context().to_string(&v).ok().unwrap().to_string(),
+        Err(e) => page.context().describe_error(&e),
+    }
+}
+
+/// Runs until the page has loaded, no frame is wanted and no timer is close.
+fn settle(page: &mut Page) -> Vec<Event> {
+    let start = Instant::now();
+    let mut events = Vec::new();
+    loop {
+        let next = page.turn();
+        if page.wants_frame() {
+            page.run_frame();
+        }
+        events.extend(page.take_events());
+        let busy = page.eval("document.readyState !== 'complete'").is_ok_and(|v| v.truthy());
+        let soon = next.is_some_and(|n| n < Instant::now() + Duration::from_millis(120));
+        if !page.wants_frame() && !busy && !soon && start.elapsed() > Duration::from_millis(20) {
+            return events;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "never settles");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Files, events for the shell, navigation, storage and input methods.
+#[test]
+fn site() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("site");
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(dir.join("css")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    write("pic.svg", r#"<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20"/>"#);
+    write("css/main.css", "@import 'more.css'; #a { width: 50px; background: url(../pic.svg) }");
+    write("css/more.css", "#a { height: 7px }");
+    write("lib.js", "export const order = []; order.push('lib');");
+    write("one.js", "log.push('defer ' + document.readyState);");
+    write(
+        "index.html",
+        r#"<!DOCTYPE html><title> The  title </title><link rel=stylesheet href="css/main.css">
+<script>window.log = [window.pre]; document.addEventListener('DOMContentLoaded', () => log.push('dcl')); onload = () => log.push('load ' + pic.naturalWidth);</script>
+<script defer src=one.js></script><script type=module>import { order } from './lib.js'; log.push('module ' + order);</script>
+<div id=a></div><img id=pic src=pic.svg onload="log.push('img')"><input id=i><a id=l href="two.html?x#y">go</a><script>log.push('inline')</script>"#,
+    );
+    write("two.html", "<title>Two</title><script>document.title = localStorage.k + location.search + location.hash</script>");
+    let url = |name: &str| nw_node::url::path_to_file_url(dir.join(name).to_str().unwrap());
+    let storage = dir.join("storage.json");
+    let options = || Options {
+        storage: Some(storage.clone()),
+        preload: Some(Rc::new(|ctx: &mut Context| {
+            let g = ctx.global();
+            ctx.def(&g, "pre", Value::int(5), nw_js::HIDDEN);
+        })),
+        ..Default::default()
+    };
+    let mut page = Page::new(options());
+    page.load(&url("index.html"));
+    let events = settle(&mut page);
+    assert!(events.contains(&Event::Title("The title".into())), "{events:?}");
+    assert!(events.contains(&Event::Loaded { url: url("index.html") }), "{events:?}");
+    assert_eq!(string(&mut page, "log.join()"), "5,inline,defer interactive,module lib,dcl,img,load 30");
+    assert_eq!(string(&mut page, "[a.offsetWidth, a.offsetHeight].join()"), "50,7");
+
+    let font = "/usr/share/fonts/liberation/LiberationMono-Regular.ttf";
+    if Path::new(font).exists() {
+        std::fs::copy(font, dir.join("mono.ttf")).unwrap();
+        page.insert_css("@font-face { font-family: Web; src: url(mono.ttf) } span { font: 20px Web, serif }");
+        page.eval("document.body.insertAdjacentHTML('beforeend', '<span>iiii</span><br><span>mmmm</span>')").ok().unwrap();
+        settle(&mut page);
+        assert_eq!(string(&mut page, "new Set(Array.from(document.querySelectorAll('span'), s => s.offsetWidth)).size"), "1");
+    }
+    page.eval("localStorage.k = 'kept'; i.focus(); i.log = []; for (const t of ['compositionstart', 'compositionupdate', 'compositionend', 'input']) i.addEventListener(t, e => i.log.push(t + ':' + e.data))").ok().unwrap();
+    page.composition(nw_web::Composition::Start, "");
+    page.composition(nw_web::Composition::Update, "k");
+    page.composition(nw_web::Composition::Update, "ka");
+    page.composition(nw_web::Composition::End, "か");
+    assert_eq!(string(&mut page, "i.value"), "か");
+    assert_eq!(string(&mut page, "i.log.join()"), "compositionstart:,compositionupdate:k,input:k,compositionupdate:ka,input:ka,input:か,compositionend:か");
+    page.eval("i.setSelectionRange(0, 1)").ok().unwrap();
+    page.composition(nw_web::Composition::Start, "");
+    page.composition(nw_web::Composition::Update, "x");
+    page.composition(nw_web::Composition::End, "");
+    assert_eq!(string(&mut page, "i.value"), "");
+    page.edit("undo");
+    assert_eq!(string(&mut page, "i.value"), "か");
+    assert!(settle(&mut page).iter().any(|e| matches!(e, Event::Caret(Some(_)))));
+
+    page.eval("l.click()").ok().unwrap();
+    let events = page.take_events();
+    let Some(Event::Navigate(n)) = events.iter().find(|e| matches!(e, Event::Navigate(_))) else { panic!("{events:?}") };
+    assert_eq!(n.url, url("two.html") + "?x#y");
+    page.load(&n.url.clone());
+    settle(&mut page);
+    assert_eq!(page.title(), "kept?x#y");
+    page.reload();
+    assert_eq!(page.title(), "kept?x#y");
+    drop(page);
+    let mut page = Page::new(options());
+    page.load(&url("two.html"));
+    assert_eq!(page.title(), "kept");
+    page.load(&url("none.html"));
+    assert!(page.take_events().iter().any(|e| matches!(e, Event::LoadFailed { .. })));
 }

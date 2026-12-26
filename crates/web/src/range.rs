@@ -161,6 +161,17 @@ fn text_between(doc: &Document, start: Point, end: Point) -> String {
     out
 }
 
+/// The part of a node between two points, in bytes for text. None if it is outside.
+pub fn clip(doc: &Document, id: NodeId, start: Point, end: Point) -> Option<std::ops::Range<usize>> {
+    if compare(doc, (id, length(doc, id)), start) == Some(Ordering::Less) || compare(doc, (id, 0), end) == Some(Ordering::Greater) {
+        return None;
+    }
+    let text = doc.text(id).unwrap_or("");
+    let from = if id == start.0 { byte_at(text, start.1 as usize) } else { 0 };
+    let to = if id == end.0 { byte_at(text, end.1 as usize) } else { text.len() };
+    Some(from..to.max(from))
+}
+
 /// Copies or moves everything between two points into a fragment.
 fn take(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point, remove: bool) -> JsResult<NodeId> {
     let fragment = s.doc_mut().create_fragment();
@@ -319,7 +330,11 @@ impl Shared {
 }
 
 pub fn selected_text(s: &Rc<Shared>) -> String {
-    s.selected_range().map(|(a, b)| text_between(&s.doc(), a, b)).unwrap_or_default()
+    let Some((a, b)) = s.selected_range() else { return String::new() };
+    let doc = s.doc();
+    let Some(scope) = common(&doc, a.0, b.0) else { return String::new() };
+    let scope = if doc.text(scope).is_some() { doc.parent(scope).unwrap_or(scope) } else { scope };
+    crate::html::inner_text(&doc, scope, Some((a, b)))
 }
 pub fn select_all(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
     let scope = {

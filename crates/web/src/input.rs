@@ -80,6 +80,8 @@ pub struct State {
     /// The last focus change came from the keyboard.
     keyboard: Cell<bool>,
     pub composing: Cell<bool>,
+    /// Length of the unfinished text before the caret.
+    pub composed: Cell<u32>,
     /// Elements whose `click()` is running.
     clicking: RefCell<Vec<NodeId>>,
     /// Pressed with the space key.
@@ -151,6 +153,7 @@ impl Shared {
         };
         if let Some(o) = old {
             self.input.composing.set(false);
+            self.input.composed.set(0);
             send(ctx, o, "blur", false, target);
             send(ctx, o, "focusout", true, target);
         }
@@ -866,11 +869,21 @@ pub fn composition(ctx: &mut Context, s: &Rc<Shared>, kind: Composition, data: &
         Composition::Update => "compositionupdate",
         Composition::End => "compositionend",
     };
-    s.input.composing.set(kind != Composition::End);
-    if kind == Composition::End && !data.is_empty() {
-        crate::editing::insert(ctx, s, id, data, "insertCompositionText");
+    let event = |ctx: &mut Context| fire(ctx, &target, "CompositionEvent", ty, CANCELABLE, &[("data", js_str(data))]);
+    if kind != Composition::End {
+        s.input.composing.set(true);
+        event(ctx);
     }
-    fire(ctx, &target, "CompositionEvent", ty, CANCELABLE, &[("data", js_str(data))]);
+    if kind == Composition::Start {
+        s.input.composed.set(0);
+    } else {
+        s.input.composed.set(crate::editing::compose(ctx, s, id, data, s.input.composed.get(), kind == Composition::End));
+    }
+    if kind == Composition::End {
+        s.input.composing.set(false);
+        s.input.composed.set(0);
+        event(ctx);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

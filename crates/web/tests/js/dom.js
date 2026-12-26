@@ -273,7 +273,7 @@ test('walkers and ranges', () => {
   eq(root.innerHTML, '<p>o</p><hr><i>ree</i>');
   const s = getSelection();
   s.selectAllChildren(root);
-  eq(s.toString(), 'oree');
+  eq(s.toString(), 'o\n\nree');
   eq(s.rangeCount, 1);
   s.removeAllRanges();
   eq(s.rangeCount, 0);

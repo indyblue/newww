@@ -51,6 +51,9 @@ impl Resources {
     pub fn set_base(&self, url: &str) {
         *self.base.borrow_mut() = Url::parse(url, None);
     }
+    fn absolute(&self, url: &str) -> Option<String> {
+        Url::parse(url, self.base.borrow().as_ref()).map(|u| u.href())
+    }
     /// The image behind an absolute URL. Starts loading it if needed; `Shared::image_done` hears
     /// about the end.
     pub fn picture(&self, url: &str) -> Picture {
@@ -85,7 +88,7 @@ impl nw_layout::Resources for Resources {
         let known = self.images.borrow().get(url).cloned();
         let picture = match known {
             Some(p) => p,
-            None => self.picture(&Url::parse(url, self.base.borrow().as_ref())?.href()),
+            None => self.picture(&self.absolute(url)?),
         };
         if let Picture::Ready(p) = picture { Some(p) } else { None }
     }
@@ -93,7 +96,7 @@ impl nw_layout::Resources for Resources {
         if self.bad_fonts.borrow().contains(url) {
             return None;
         }
-        let bytes = fetch(&self.hooks, url).ok();
+        let bytes = self.absolute(url).and_then(|u| fetch(&self.hooks, &u).ok());
         // The engine asks again until it gets a font.
         self.bad_fonts.borrow_mut().insert(url.to_owned());
         bytes

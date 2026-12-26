@@ -2,6 +2,7 @@
 
 use crate::bind::*;
 use crate::collection::{self, Query};
+use crate::range::Point;
 use crate::shared::*;
 use nw_dom::{Document, NodeId, NodeKind};
 use nw_js::{Args, Context, Object, Value};
@@ -158,8 +159,8 @@ fn is_block(doc: &Document, id: NodeId) -> bool {
         )
     })
 }
-/// `innerText`, going by tag names rather than by layout.
-pub fn inner_text(s: &Shared, id: NodeId) -> String {
+/// `innerText`, going by tag names rather than by layout. Only the part between two points if given.
+pub fn inner_text(doc: &Document, id: NodeId, part: Option<(Point, Point)>) -> String {
     /// Appends text with collapsed white space.
     fn push(out: &mut String, t: &str, pre: bool) {
         if pre {
@@ -183,10 +184,14 @@ pub fn inner_text(s: &Shared, id: NodeId) -> String {
             (have..n).for_each(|_| out.push('\n'));
         }
     }
-    fn walk(doc: &Document, id: NodeId, pre: bool, out: &mut String) {
+    fn walk(doc: &Document, id: NodeId, pre: bool, part: Option<(Point, Point)>, out: &mut String) {
         for c in doc.children(id) {
+            let clipped = part.map(|(a, b)| crate::range::clip(doc, c, a, b));
+            if clipped == Some(None) {
+                continue;
+            }
             match &doc.node(c).kind {
-                NodeKind::Text(t) => push(out, t, pre),
+                NodeKind::Text(t) => push(out, clipped.flatten().map_or(&**t, |r| &t[r]), pre),
                 NodeKind::Element(e) => {
                     let name = &**e.local_name();
                     if matches!(name, "script" | "style" | "template" | "head" | "title" | "noscript") || e.has_attr("hidden") {
@@ -204,7 +209,7 @@ pub fn inner_text(s: &Shared, id: NodeId) -> String {
                     }
                     let gap = if name == "p" { 2 } else { is_block(doc, c) as usize };
                     newlines(out, gap.min(1) * gap);
-                    walk(doc, c, pre || matches!(name, "pre" | "textarea"), out);
+                    walk(doc, c, pre || matches!(name, "pre" | "textarea"), part, out);
                     newlines(out, gap);
                     if matches!(name, "td" | "th") && doc.next_element(c).is_some() {
                         out.push('\t');
@@ -214,14 +219,13 @@ pub fn inner_text(s: &Shared, id: NodeId) -> String {
             }
         }
     }
-    let doc = s.doc();
     let mut out = String::new();
-    walk(&doc, id, doc.element(id).is_some_and(|e| e.is("pre")), &mut out);
+    walk(doc, id, doc.element(id).is_some_and(|e| e.is("pre")), part, &mut out);
     out.trim_end_matches(['\n', ' ']).to_owned()
 }
 fn get_inner_text(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    Ok(js_str(&inner_text(&h.s, h.id)))
+    Ok(js_str(&inner_text(&h.s.doc(), h.id, None)))
 }
 fn text_with_breaks(h: &NodeHost, text: &str) -> NodeId {
     let mut doc = h.s.doc_mut();
