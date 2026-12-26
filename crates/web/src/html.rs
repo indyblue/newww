@@ -758,29 +758,6 @@ fn svg_members(tag: &str) -> (&'static str, &'static str) {
         _ => ("", ""),
     }
 }
-/// `className` of SVG elements is an object.
-fn svg_class_name(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
-    let o = ctx.new_object();
-    for name in ["baseVal", "animVal"] {
-        data_accessor(
-            ctx,
-            &o,
-            name,
-            |ctx, _, _, d| {
-                let h = this_element(ctx, &d[0])?;
-                Ok(js_str(&h.s.attr(h.id, "class").unwrap_or_default()))
-            },
-            Some(|ctx, _, args, d| {
-                let v = string(ctx, args.at(0))?;
-                let h = this_element(ctx, &d[0])?;
-                h.s.set_attr(ctx, h.id, "class", Some(&v));
-                Ok(U)
-            }),
-            vec![this.clone()],
-        );
-    }
-    Ok(o.into())
-}
 
 /// Members HTML and SVG elements have in common.
 fn html_or_svg(ctx: &mut Context, proto: &Object) {
@@ -855,10 +832,14 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
         let name = intern(format!("HTML{short}Element"));
         let (_, proto) = class(ctx, name, Some(parent), 0, illegal);
         crate::reflect::define(ctx, &proto, attrs);
+        if *short == "Track" {
+            crate::script::members(ctx, &proto, "platform", "", "track");
+        }
         register(name, tags, proto);
     }
     let base = class(ctx, "HTMLMediaElement", Some(parent), 0, illegal);
     media(ctx, &base.1);
+    crate::script::members(ctx, &base.1, "platform", "addTextTrack", "textTracks buffered played seekable");
     let audio = class(ctx, "HTMLAudioElement", Some((&base.0, &base.1)), 0, illegal);
     register("HTMLAudioElement", "audio", audio.1);
     let video = class(ctx, "HTMLVideoElement", Some((&base.0, &base.1)), 0, illegal);
@@ -962,9 +943,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
         &[
             ("ownerSVGElement", |ctx, this, _| svg_owner(ctx, this, false)),
             ("viewportElement", |ctx, this, _| svg_owner(ctx, this, false)),
-            ("className", svg_class_name),
         ],
     );
+    crate::script::members(ctx, &svg.1, "svg", "", "className");
     let graphics = class(ctx, "SVGGraphicsElement", Some((&svg.0, &svg.1)), 0, illegal);
     getters(ctx, &graphics.1, &[("farthestViewportElement", |ctx, this, _| svg_owner(ctx, this, true))]);
     methods(ctx, &graphics.1, &[("getBBox", 0, crate::view::svg_bbox)]);

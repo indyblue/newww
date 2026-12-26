@@ -68,8 +68,18 @@ fn inspect() {
 }
 
 #[test]
+fn elements() {
+    run_alone("elements");
+}
+
+#[test]
 fn todo() {
     run("examples/todo/test.js", "examples/todo");
+}
+
+#[test]
+fn browser() {
+    run("examples/browser/test.js", "examples/browser");
 }
 
 /// Needs `newww add` in the app's folder.

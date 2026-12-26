@@ -1,10 +1,16 @@
 // The parts of the SVG DOM that libraries use: animated values, transforms and coordinates.
 const { DOMMatrix, DOMPoint } = globalThis;
-const animated = (read, write) => {
-  const o = { get baseVal() { return read(); }, get animVal() { return read(); } };
-  if (write) Object.defineProperty(o, 'baseVal', { get: read, set: write, enumerable: true, configurable: true });
-  return o;
-};
+class Animated {
+  #read; #write;
+  static make(read, write) { const o = new this(); o.#read = read; o.#write = write; return o; }
+  get baseVal() { return this.#read(); }
+  set baseVal(v) { this.#write?.(v); }
+  get animVal() { return this.#read(); }
+}
+class SVGAnimatedString extends Animated {}
+class SVGAnimatedLength extends Animated {}
+class SVGAnimatedRect extends Animated {}
+class SVGAnimatedTransformList extends Animated {}
 const UNITS = ['', '', '%', 'em', 'ex', 'px', 'cm', 'mm', 'in', 'pt', 'pc'];
 const PX = { '': 1, px: 1, cm: 96 / 2.54, mm: 9.6 / 2.54, in: 96, pt: 4 / 3, pc: 16 };
 const VERTICAL = new Set(['y', 'height', 'cy', 'ry', 'y1', 'y2']);
@@ -30,7 +36,7 @@ class SVGLength {
   convertToSpecifiedUnits(type) { this.valueAsString = this.value / this.factor(UNITS[type]) + UNITS[type]; }
 }
 const full = el => el.localName === 'svg' ? '100%' : '0';
-const length = name => function () { const l = new SVGLength(this, name, name === 'width' || name === 'height' ? full(this) : '0'); return animated(() => l); };
+const length = name => function () { const l = new SVGLength(this, name, name === 'width' || name === 'height' ? full(this) : '0'); return SVGAnimatedLength.make(() => l); };
 const numbers = s => (s?.match(/[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? []).map(Number);
 
 // Transform lists write themselves back into the attribute.
@@ -73,7 +79,7 @@ class SVGTransformList {
     return this.appendItem(new SVGTransform(1, m));
   }
 }
-const transforms = name => function () { return animated(() => new SVGTransformList(this, name)); };
+const transforms = name => function () { return SVGAnimatedTransformList.make(() => new SVGTransformList(this, name)); };
 const matrix = (el, screen) => { const m = native.matrix(el, screen); return m && new DOMMatrix(m); };
 const outline = el => { const p = native.outline(el); if (!p) throw new DOMException('The element has no outline.', 'InvalidStateError'); return p; };
 const constants = (c, prefix, names) => names.forEach((n, i) => { for (const o of [c, c.prototype]) Object.defineProperty(o, prefix + n, { value: i, enumerable: true }); });
@@ -82,10 +88,11 @@ constants(SVGLength, "SVG_LENGTHTYPE_", ["UNKNOWN", "NUMBER", "PERCENTAGE", "EMS
 const lengths = {};
 for (const n of ['x', 'y', 'width', 'height', 'cx', 'cy', 'r', 'rx', 'ry', 'x1', 'y1', 'x2', 'y2']) lengths[n] = length(n);
 return {
-  SVGLength, SVGTransform, SVGTransformList, ...lengths,
+  SVGAnimatedString, SVGAnimatedLength, SVGAnimatedRect, SVGAnimatedTransformList, SVGLength, SVGTransform, SVGTransformList, ...lengths,
   transform: transforms('transform'), gradientTransform: transforms('gradientTransform'), patternTransform: transforms('patternTransform'),
-  href() { return animated(() => this.getAttribute('href') ?? this.getAttribute('xlink:href') ?? '', v => this.setAttribute('href', v)); },
-  viewBox() { return animated(() => { const [x = 0, y = 0, w = 0, h = 0] = numbers(this.getAttribute('viewBox')); return new DOMRect(x, y, w, h); }); },
+  className() { return SVGAnimatedString.make(() => this.getAttribute('class') ?? '', v => this.setAttribute('class', v)); },
+  href() { return SVGAnimatedString.make(() => this.getAttribute('href') ?? this.getAttribute('xlink:href') ?? '', v => this.setAttribute('href', v)); },
+  viewBox() { return SVGAnimatedRect.make(() => { const [x = 0, y = 0, w = 0, h = 0] = numbers(this.getAttribute('viewBox')); return new DOMRect(x, y, w, h); }); },
   points() {
     const n = numbers(this.getAttribute('points')), items = [];
     for (let i = 0; i + 1 < n.length; i += 2) items.push(new DOMPoint(n[i], n[i + 1]));

@@ -8,7 +8,8 @@ use crate::rules::{RuleSet, ancestor_hashes};
 use crate::selector::El;
 use crate::shadow::FlatCursor;
 use crate::style::ComputedStyle;
-use crate::stylesheet::{DeclarationBlock, FontFace, Keyframe, Keyframes, Origin, PageRule, Rule, StyleSheet, join_url};
+use crate::selector::SelectorList;
+use crate::stylesheet::{DeclarationBlock, FontFace, ImportRule, Keyframe, Keyframes, Origin, PageRule, Rule, StyleRule, StyleSheet, join_url};
 use crate::tree::{Document, ElementState, NodeFlags, NodeId, QuirksMode};
 use crate::values::{ContainerType, Content, Display, Overflow, Str};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -84,6 +85,11 @@ pub struct StyleUpdate {
 /// A stylesheet known to the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SheetId(u32);
+impl SheetId {
+    pub fn number(self) -> u32 {
+        self.0
+    }
+}
 
 struct SheetEntry {
     id: SheetId,
@@ -94,8 +100,12 @@ struct SheetEntry {
     /// Source text or URL, to notice real changes.
     key: String,
     sheet: Rc<StyleSheet>,
+    /// The owner's `disabled` attribute. Scripts can change the sheet's own state apart from it.
+    disabled: bool,
     /// Changes with every edit; equal versions mean equal sheets.
     version: u64,
+    /// A script changed it.
+    edited: bool,
 }
 
 /// Fetches a stylesheet by absolute URL.
@@ -188,6 +198,8 @@ pub struct StyleEngine {
     /// Sheets delivered through `provide_sheet`.
     provided: FxHashMap<String, String>,
     missing: Vec<String>,
+    /// Remember the source of loaded sheets.
+    keep_sources: bool,
     /// Every URL ever put in `missing`.
     requested: FxHashSet<String>,
     sheets_dirty: bool,
@@ -379,6 +391,7 @@ impl StyleEngine {
         let sheet = self.sheets.iter_mut().find(|s| s.id == id)?;
         self.versions += 1;
         sheet.version = self.versions;
+        sheet.edited = true;
         let uses = |l: &Vec<SheetId>| l.contains(&id);
         let trees = self.adopted.iter().filter(|(_, l)| uses(l)).map(|(r, _)| *r).chain(sheet.tree);
         self.stale.extend(trees);
@@ -404,7 +417,7 @@ impl StyleEngine {
         let id = SheetId(self.next_sheet);
         self.next_sheet += 1;
         self.versions += 1;
-        self.sheets.push(SheetEntry { id, owner, tree, key, sheet, version: self.versions });
+        self.sheets.push(SheetEntry { id, owner, tree, key, disabled: sheet.disabled, sheet, version: self.versions, edited: false });
         id
     }
 
@@ -419,13 +432,17 @@ impl StyleEngine {
         css
     }
 
+    fn parse(&self, css: &str, url: &str, origin: Origin) -> StyleSheet {
+        if self.keep_sources { StyleSheet::parse_kept(css, url, origin) } else { StyleSheet::parse_from(css, url, origin) }
+    }
+
     fn load_imports(&mut self, sheet: &mut StyleSheet, base: &str, depth: u32) {
         for rule in &mut sheet.rules {
             let Rule::Import(import) = rule else { continue };
             if import.sheet.is_none() && import.supported && depth < 16 {
                 let url = join_url(base, &import.url);
                 if let Some(css) = self.load(&url) {
-                    let mut inner = StyleSheet::parse_from(&css, &url, sheet.origin);
+                    let mut inner = self.parse(&css, &url, sheet.origin);
                     self.load_imports(&mut inner, &url, depth + 1);
                     import.sheet = Some(Box::new(inner));
                 }
@@ -493,6 +510,13 @@ impl StyleEngine {
                     entry.version = self.versions;
                     changed = true;
                 }
+                if entry.disabled != disabled {
+                    entry.disabled = disabled;
+                    Rc::make_mut(&mut entry.sheet).disabled = disabled;
+                    self.versions += 1;
+                    entry.version = self.versions;
+                    changed = true;
+                }
                 self.sheets.push(entry);
                 continue;
             }
@@ -505,7 +529,7 @@ impl StyleEngine {
             }
             let (mut sheet, from) = if link {
                 let Some(css) = self.load(&key) else { continue };
-                (StyleSheet::parse_from(&css, &key, Origin::Author), key.clone())
+                (self.parse(&css, &key, Origin::Author), key.clone())
             } else {
                 (StyleSheet::parse(&key, Origin::Author), base.clone())
             };
@@ -1131,6 +1155,149 @@ impl Subject<'_> {
 
 // ---------------------------------------------------------------------------------------------
 // Reading styles
+
+/// A sheet, or one that it imports: the places of the `@import` rules that lead there.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SheetRef {
+    pub id: SheetId,
+    pub imports: Vec<usize>,
+}
+
+/// A style rule that applies to an element.
+#[derive(Clone, Debug)]
+pub struct MatchedRule {
+    /// `None` for the built-in sheet.
+    pub sheet: Option<SheetRef>,
+    pub path: Vec<usize>,
+    pub origin: Origin,
+    pub rule: StyleRule,
+    /// Which of its selectors match.
+    pub selectors: Vec<usize>,
+}
+
+/// For developer tools.
+impl StyleEngine {
+    /// From now on, keep the source of sheets that are loaded.
+    pub fn keep_sources(&mut self) {
+        self.keep_sources = true;
+    }
+
+    /// All sheets with those they import. Also returns the owner and a number that changes with
+    /// every edit.
+    pub fn all_sheets(&self) -> Vec<(SheetRef, Option<NodeId>, u64)> {
+        fn add(sheet: &StyleSheet, at: SheetRef, entry: &SheetEntry, out: &mut Vec<(SheetRef, Option<NodeId>, u64)>) {
+            out.push((at.clone(), entry.owner, entry.version));
+            for (i, r) in sheet.rules.iter().enumerate() {
+                if let Rule::Import(ImportRule { sheet: Some(s), .. }) = r {
+                    let mut at = at.clone();
+                    at.imports.push(i);
+                    add(s, at, entry, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for s in &self.sheets {
+            add(&s.sheet, SheetRef { id: s.id, imports: vec![] }, s, &mut out);
+        }
+        out
+    }
+
+    pub fn sheet_at(&self, at: &SheetRef) -> Option<&StyleSheet> {
+        at.imports.iter().try_fold(self.sheet(at.id)?, |s, i| match s.rules.get(*i)? {
+            Rule::Import(i) => i.sheet.as_deref(),
+            _ => None,
+        })
+    }
+
+    /// The text a sheet was parsed from. `None` if it is unknown or a script changed the sheet.
+    pub fn source(&self, at: &SheetRef) -> Option<Rc<str>> {
+        let entry = self.sheets.iter().find(|s| s.id == at.id)?;
+        let sheet = self.sheet_at(at).filter(|_| !entry.edited)?;
+        sheet.source.clone().or_else(|| (sheet.href.is_none() && entry.owner.is_some()).then(|| (&*entry.key).into()))
+    }
+
+    /// Replaces the rules of a sheet with those in `css`.
+    pub fn set_source(&mut self, at: &SheetRef, css: &str) {
+        let base = self.document_base.clone();
+        let Some(entry) = self.sheets.iter().position(|s| s.id == at.id) else { return };
+        let was_edited = self.sheets[entry].edited;
+        let Some(root) = self.sheet_mut(at.id) else { return };
+        let sheet = at.imports.iter().try_fold(root, |s, i| match s.rules.get_mut(*i)? {
+            Rule::Import(i) => i.sheet.as_deref_mut(),
+            _ => None,
+        });
+        let Some(sheet) = sheet else { return };
+        let from = sheet.href.as_ref().map_or(base, |h| h.to_string());
+        let mut new = StyleSheet::parse(css, sheet.origin);
+        self.load_imports(&mut new, &from, 0);
+        let Some(root) = self.sheet_mut(at.id) else { return };
+        let sheet = at.imports.iter().fold(root, |s, i| match &mut s.rules[*i] {
+            Rule::Import(ImportRule { sheet: Some(s), .. }) => s,
+            _ => unreachable!("it was there a moment ago"),
+        });
+        sheet.rules = new.rules;
+        sheet.source = Some(css.into());
+        self.sheets[entry].edited = was_edited && !at.imports.is_empty();
+    }
+
+    /// The rules for elements or pseudo-elements of them, from the least to the most important.
+    pub fn matched_rules(&self, doc: &Document, subjects: impl IntoIterator<Item = (NodeId, Option<PseudoElement>)>) -> Vec<Vec<MatchedRule>> {
+        let ua = ua_sheet();
+        // The blocks of rules tell where they are from.
+        let mut places = FxHashMap::default();
+        let mut path = Vec::new();
+        for (at, ..) in self.all_sheets() {
+            if let Some(s) = self.sheet_at(&at) {
+                rule_places(&s.rules, &Some(at), &mut path, None, &mut places);
+            }
+        }
+        rule_places(&ua.rules, &None, &mut path, None, &mut places);
+        let mut matcher = Matcher { bloom: None, caches: SelectorCaches::default() };
+        let rules_of = |(id, pseudo)| {
+            let mut out: Vec<(*const DeclarationBlock, MatchedRule)> = Vec::new();
+            for &i in matcher.run(&self.rules, doc, id, pseudo).iter() {
+                let flat = &self.rules.rules[i as usize];
+                let key = Rc::as_ptr(&flat.block);
+                let Some((sheet, path, rule, selectors)) = places.get(&key) else { continue };
+                let mut found = vec![];
+                // With several matching selectors, the strongest counts.
+                if let Some(i) = out.iter().position(|o| o.0 == key) {
+                    found = out.remove(i).1.selectors;
+                }
+                found.extend(selectors.slice().iter().position(|s| *s == flat.selector));
+                let rule = StyleRule { rules: vec![], ..(*rule).clone() };
+                out.push((key, MatchedRule { sheet: sheet.clone(), path: path.clone(), origin: flat.origin, rule, selectors: found }));
+            }
+            out.into_iter().map(|o| o.1).collect()
+        };
+        subjects.into_iter().map(rules_of).collect()
+    }
+
+    /// `@keyframes` that an animation name stands for.
+    pub fn keyframes(&self, doc: &Document, id: NodeId, name: &str) -> Option<Rc<Keyframes>> {
+        self.rules.keyframes(doc, id, name).cloned()
+    }
+}
+
+type Place<'a> = (Option<SheetRef>, Vec<usize>, &'a StyleRule, SelectorList);
+/// Finds the style rules in a list, with their selectors after nesting is resolved.
+fn rule_places<'a>(
+    rules: &'a [Rule], at: &Option<SheetRef>, path: &mut Vec<usize>, parent: Option<&SelectorList>, out: &mut FxHashMap<*const DeclarationBlock, Place<'a>>,
+) {
+    for (i, r) in rules.iter().enumerate() {
+        path.push(i);
+        let mut own = None;
+        if let Rule::Style(r) = r {
+            let selectors = parent.map_or_else(|| r.selectors.clone(), |p| r.selectors.replace_parent_selector(p));
+            out.entry(Rc::as_ptr(&r.style)).or_insert_with(|| (at.clone(), path.clone(), r, selectors.clone()));
+            own = Some(selectors);
+        }
+        if let Some(inner) = r.rules() {
+            rule_places(inner, at, path, own.as_ref().or(parent), out);
+        }
+        path.pop();
+    }
+}
 
 impl StyleEngine {
     /// Style of an element after `update`. `None` for non-elements and inside `display: none`.

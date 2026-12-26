@@ -644,3 +644,58 @@ fn monospace_size() {
         assert_eq!(size(css), want, "{css}");
     }
 }
+
+#[test]
+fn rules_tell_where_they_are_from() {
+    use nw_dom::source::{Lines, scan};
+    let css = "@layer x { p { top: 1px } }\n  p, .a, i { color: red; &.a { left: 0 } }\n@media screen { .a { color: blue } }";
+    let mut doc = Document::parse_html(&format!("<style>{css}</style><p class=a>x"));
+    let mut styles = StyleEngine::new();
+    styles.update(&mut doc, &MediaContext::default());
+    let p = doc.query_selector(doc.root(), &nw_dom::selector::parse_selector("p").unwrap()).unwrap();
+    let (all, lines) = (scan(css), Lines::new(css));
+    let found = |styles: &StyleEngine, doc: &Document| {
+        let rules = styles.matched_rules(doc, [(p, None)]).remove(0);
+        assert!(rules[0].sheet.is_none());
+        rules.into_iter().filter(|r| r.sheet.is_some()).map(|r| (r.path, r.selectors, r.rule.place)).collect::<Vec<_>>()
+    };
+    let rules = found(&styles, &doc);
+    assert_eq!(rules.iter().map(|r| (&*r.0, &*r.1)).collect::<Vec<_>>(), [(&[0, 0][..], &[0][..]), (&[1], &[0, 1]), (&[2, 0], &[0]), (&[1, 0], &[0])]);
+    let block = |i: usize| all.find(lines.byte(rules[i].2.unwrap()).unwrap()).unwrap();
+    assert_eq!((&css[block(1).prelude.clone()], &css[block(3).prelude.clone()]), ("p, .a, i", "&.a"));
+
+    let sheet = styles.all_sheets()[0].0.clone();
+    assert_eq!(styles.source(&sheet).as_deref(), Some(css));
+    styles.set_source(&sheet, ".a { color: lime }");
+    styles.update(&mut doc, &MediaContext::default());
+    assert_eq!((found(&styles, &doc).len(), styles.source(&sheet).as_deref()), (1, Some(".a { color: lime }")));
+    styles.sheet_mut(sheet.id).unwrap().insert_rule(&[], 0, "p { top: 0 }").unwrap();
+    assert_eq!(styles.source(&sheet), None);
+}
+
+#[test]
+fn forced_states_stay() {
+    use nw_dom::ElementState;
+    let mut doc = Document::parse_html("<style>p:hover { color: red }</style><p>x<i>y");
+    let find = |doc: &Document, s: &str| doc.query_selector(doc.root(), &nw_dom::selector::parse_selector(s).unwrap());
+    let p = find(&doc, "p").unwrap();
+    doc.force_state(p, ElementState::HOVER);
+    doc.set_hovered(Some(p));
+    doc.set_hovered(None);
+    assert_eq!(find(&doc, "p:hover"), Some(p));
+    let i = find(&doc, "i");
+    doc.set_hovered(i);
+    doc.force_state(p, ElementState::empty());
+    assert_eq!(find(&doc, "p:hover"), Some(p));
+    doc.set_hovered(None);
+    assert_eq!(find(&doc, "p:hover"), None);
+}
+
+#[test]
+fn quirks_mode_tables() {
+    let body = "<style>body { font: italic 20px/2 serif }</style><center><table><tr><td id=c>x</table></center>";
+    let old = Page::new(body);
+    assert_eq!([old.get("#c", "text-align"), old.get("#c", "font-size"), old.get("#c", "font-style")], ["start", "16px", "normal"]);
+    let new = Page::new(&format!("<!doctype html>{body}"));
+    assert_eq!([new.get("#c", "text-align"), new.get("#c", "font-size"), new.get("#c", "font-style")], ["-webkit-center", "20px", "italic"]);
+}

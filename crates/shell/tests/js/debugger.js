@@ -49,10 +49,14 @@ runAll({
     assert.strictEqual(Buffer.from(data, 'base64').toString('latin1', 1, 4), 'PNG');
     await dbg.sendCommand('Input.insertText', { text: 'typed' });
     assert.strictEqual(await evaluate('document.querySelector("input").value'), 'typed');
+    const { root } = await dbg.sendCommand('DOM.getDocument', { depth: -1 });
+    const { nodeId } = await dbg.sendCommand('DOM.querySelector', { nodeId: root.nodeId, selector: 'input' });
+    assert.match((await dbg.sendCommand('DOM.getOuterHTML', { nodeId })).outerHTML, /^<input autofocus/);
   },
   async 'stopping'() {
     await dbg.sendCommand('Runtime.enable');
     await dbg.sendCommand('Debugger.enable');
+    await dbg.sendCommand('Page.enable');
     await dbg.sendCommand('Page.navigate', { url: 'file://' + page });
     await message('Page.loadEventFired');
     const sum = evaluate('add(1, 2)');

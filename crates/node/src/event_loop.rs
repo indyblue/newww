@@ -160,7 +160,7 @@ pub struct EventLoop {
     rejections: RefCell<Vec<(Object, Value)>>,
     refs: Cell<usize>,
     next_id: Cell<u64>,
-    depth: Cell<u32>,
+    checking: Cell<bool>,
     stopped: Cell<bool>,
     /// Async context as of the last [`EventLoop::of`], for new channels to remember.
     context: RefCell<Value>,
@@ -203,7 +203,7 @@ impl EventLoop {
             rejections: RefCell::default(),
             refs: Cell::new(0),
             next_id: Cell::new(1),
-            depth: Cell::new(0),
+            checking: Cell::new(false),
             stopped: Cell::new(false),
             on_uncaught: RefCell::default(),
             observer: RefCell::default(),
@@ -461,43 +461,29 @@ impl EventLoop {
             q = self.shared.wake.wait_timeout(q, left).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
-    /// Runs `f` as part of a running script, so that microtasks wait for the caller.
-    pub(crate) fn nested<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.depth.set(self.depth.get() + 1);
-        let r = f();
-        self.depth.set(self.depth.get() - 1);
-        r
-    }
-    fn is_calling(&self) -> bool {
-        self.depth.get() > 0
-    }
 }
 
 /// Runs JS or anything that may call JS as one task: errors are reported as uncaught, and when
-/// this is the outermost call, ticks and microtasks run afterwards. Every call from Rust into a
+/// no script waits for this call, ticks and microtasks run afterwards. Every call from Rust into a
 /// context should go through here.
 pub fn enter<R: Default>(ctx: &mut Context, f: impl FnOnce(&mut Context) -> JsResult<R>) -> R {
-    let l = EventLoop::of(ctx);
-    l.depth.set(l.depth.get() + 1);
     let r = ctx.guard(f);
     let r = r.unwrap_or_else(|e| {
         report_uncaught(ctx, &e);
         R::default()
     });
-    l.depth.set(l.depth.get() - 1);
     checkpoint(ctx);
     r
 }
 
 /// Runs `nextTick` callbacks, then microtasks, until none are left, and reports unhandled
-/// rejections. Does nothing inside [`enter`].
+/// rejections. Does nothing while a script or another checkpoint runs.
 pub fn checkpoint(ctx: &mut Context) {
     let l = EventLoop::of(ctx);
     // In a function called from a sibling context, whoever called it goes first.
-    if l.is_calling() || ctx.is_running() {
+    if ctx.is_running() || l.checking.replace(true) {
         return;
     }
-    l.depth.set(1);
     loop {
         while !l.stopped.get() {
             let Some(f) = l.ticks.borrow_mut().pop_front() else { break };
@@ -522,7 +508,7 @@ pub fn checkpoint(ctx: &mut Context) {
             report(ctx, &e, Uncaught::Rejection, Some(&p));
         }
     }
-    l.depth.set(0);
+    l.checking.set(false);
 }
 
 /// Hands an error nobody caught to the loop's hook.

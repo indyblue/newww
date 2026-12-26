@@ -1651,6 +1651,7 @@ version = "0.1.0"
 dependencies = [
  "nw-dom",
  "nw-gfx",
+ "nw-inspect",
  "nw-js",
  "nw-layout",
  "nw-node",

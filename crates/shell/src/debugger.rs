@@ -2,16 +2,16 @@
 
 use crate::data::Data;
 use crate::main_process::MainHandle;
-use nw_inspect::{Client, Target};
+use nw_inspect::{Connection, Target};
 use nw_js::{Args, Context, JsResult, Value};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// By window. The main process sends to them directly, as a page that is stopped at a breakpoint
 /// holds up the UI thread.
-static CLIENTS: Mutex<BTreeMap<u32, Client>> = Mutex::new(BTreeMap::new());
+static CLIENTS: Mutex<BTreeMap<u32, Connection>> = Mutex::new(BTreeMap::new());
 
-fn clients() -> MutexGuard<'static, BTreeMap<u32, Client>> {
+fn clients() -> MutexGuard<'static, BTreeMap<u32, Connection>> {
     CLIENTS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

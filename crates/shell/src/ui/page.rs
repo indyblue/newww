@@ -35,7 +35,8 @@ pub struct PageOptions {
 
 /// What the page wants from its window.
 pub enum PageEvent {
-    Loaded(String),
+    /// With the status of the server's answer.
+    Loaded(String, u16),
     Failed(String, String),
     Title(String),
     Console(&'static str, String),
@@ -101,6 +102,9 @@ impl nw_web::Shell for Shell {
             Some(Data::Str(why)) => Err(why),
             _ => Err("no answer".into()),
         }
+    }
+    fn leave_anyway(&self) -> bool {
+        (self.bridge.ask_main)("leave-anyway", vec![]).is_some_and(|a| a.bool() == Some(true))
     }
     fn alert(&self, text: &str) {
         self.ask("alert", text, "");
@@ -175,6 +179,7 @@ impl Page {
             background: o.background,
             user_agent: crate::session::user_agent(),
             storage: o.storage.map(|d| d.join("localStorage.json")),
+            inspect: debug.get().is_some(),
             preload: Some(Rc::new(move |ctx: &mut Context| {
                 let wake = wake.clone();
                 EventLoop::of(ctx).set_waker(move || wake());
@@ -243,6 +248,10 @@ impl Page {
         self.leave();
         self.page.load(url);
     }
+    /// Whether the page does not object to being closed.
+    pub fn may_leave(&mut self) -> bool {
+        self.page.may_leave()
+    }
     pub fn load_html(&mut self, html: &str, base: &str) {
         self.leave();
         self.page.load_html(html, base);
@@ -278,6 +287,10 @@ impl Page {
     }
     pub fn stop_find(&mut self, select: bool) {
         self.page.stop_find(select);
+    }
+    /// The size `@page` rules ask for, or the one given.
+    pub fn css_page_size(&self, size: (f32, f32)) -> (f32, f32) {
+        self.page.css_page_size(size)
     }
     pub fn pdf(&mut self, options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
         self.page.pdf(options, backgrounds)
@@ -321,6 +334,7 @@ impl Page {
         debug.get_or_init(|| {
             let t = nw_inspect::Inspector::private().target(nw_inspect::TargetKind::Page);
             t.describe(page.title(), &page.url());
+            page.inspect();
             page.enter(|ctx| {
                 t.attach(ctx);
                 Ok(())
@@ -418,7 +432,7 @@ impl Page {
             out.push(match e {
                 Event::Loaded { url } => {
                     self.loaded = true;
-                    PageEvent::Loaded(url)
+                    PageEvent::Loaded(url, self.page.status())
                 }
                 Event::LoadFailed { url, reason } => PageEvent::Failed(url, reason),
                 Event::Title(t) => PageEvent::Title(t),

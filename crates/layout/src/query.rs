@@ -253,6 +253,42 @@ impl LayoutEngine {
         }
     }
 
+    /// The corners of the margin, border, padding and content box in the viewport, clockwise from
+    /// the top left, with transforms. Boxes of inline elements only have their outer edge.
+    pub fn quads(&self, doc: &Document, node: NodeId) -> Option<[[(f32, f32); 4]; 4]> {
+        let id = *self.tree.by_node.get(&node)?;
+        let (b, s) = (&self.tree[id], self.scene(doc));
+        let g = s.geo[id.ix()];
+        let corners = |m: &Affine, r: Rect| [(r.x, r.y), (r.right(), r.y), (r.right(), r.bottom()), (r.x, r.bottom())].map(|(x, y)| m.apply(x, y)).map(|p| (p.x, p.y));
+        if matches!(b.kind, Kind::Inline | Kind::Text(_) | Kind::Br) {
+            return Some([corners(&Affine::IDENTITY, self.bounding_rect(doc, node)); 4]);
+        }
+        let border = Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h };
+        let m = &b.d.margin;
+        // What is left of the line is not part of what was asked for.
+        let right = match &b.style.layout.margin.right {
+            nw_dom::values::LengthPercentageAuto::Length(nw_dom::values::LengthPercentage::Px(v)) => *v,
+            _ => m.right,
+        };
+        let margin = Rect::from_edges(border.x - m.left.max(0.0), border.y - m.top.max(0.0), border.right() + right.max(0.0), border.bottom() + m.bottom.max(0.0));
+        let padding = inset(border, &b.d.border);
+        let view = s.to_view(g.own);
+        Some([margin, border, padding, inset(padding, &b.d.padding)].map(|r| corners(&view, r)))
+    }
+
+    /// The fonts that text in a style is drawn with, and how many glyphs of each.
+    pub fn fonts_for(&self, style: &nw_dom::ComputedStyle, text: &str) -> Vec<(std::sync::Arc<nw_gfx::Font>, usize)> {
+        let set = self.fonts.resolve(&crate::convert::font_desc(&style.font, ""));
+        let mut out: Vec<(std::sync::Arc<nw_gfx::Font>, usize)> = Vec::new();
+        for run in nw_gfx::shape(&self.fonts, &set, text, 0..text.len(), false, true) {
+            match out.iter_mut().find(|f| f.0.id == run.font.id) {
+                Some(f) => f.1 += run.glyphs.len(),
+                None => out.push((run.font, run.glyphs.len())),
+            }
+        }
+        out
+    }
+
     /// Whether the node generates a box at all.
     pub fn has_box(&self, node: NodeId) -> bool {
         self.tree.by_node.contains_key(&node)

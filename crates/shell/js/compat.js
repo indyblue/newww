@@ -233,9 +233,49 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
       return this.getTitle();
     },
   });
-  BrowserWindow.fromBrowserView ??= () => null;
   WebContents.fromFrame ??= (frame) => WebContents.fromId(frame?.processId);
   WebContents.fromDevToolsTargetId ??= () => undefined;
+  // BrowserViews, on top of the newer views.
+  const browserViews = new WeakMap();
+  const viewsOf = (win) => {
+    if (!browserViews.has(win)) {
+      const views = [];
+      browserViews.set(win, views);
+      let [w, h] = win.getSize();
+      win.on('resize', () => {
+        const [w1, h1] = win.getSize();
+        for (const v of views) v._grow(w1 - w, h1 - h);
+        [w, h] = [w1, h1];
+      });
+    }
+    return browserViews.get(win);
+  };
+  extend(BrowserWindow.prototype, {
+    addBrowserView(view) {
+      this.removeBrowserView(view);
+      viewsOf(this).push(view);
+      this.contentView.addChildView(view._view);
+    },
+    removeBrowserView(view) {
+      const views = viewsOf(this);
+      if (views.includes(view)) views.splice(views.indexOf(view), 1);
+      this.contentView.removeChildView(view._view);
+    },
+    setBrowserView(view) {
+      for (const v of [...viewsOf(this)]) this.removeBrowserView(v);
+      if (view) this.addBrowserView(view);
+    },
+    getBrowserView() {
+      return viewsOf(this)[0] ?? null;
+    },
+    getBrowserViews() {
+      return [...viewsOf(this)];
+    },
+    setTopBrowserView(view) {
+      this.addBrowserView(view);
+    },
+  });
+  BrowserWindow.fromBrowserView = (view) => BrowserWindow.getAllWindows().find((w) => viewsOf(w).includes(view)) ?? null;
 
   // ---------------------------------------------------------------- webContents
 

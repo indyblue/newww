@@ -21,9 +21,8 @@ use std::time::Duration;
 pub fn is_remote(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
-/// Reads over HTTP, following redirects. Returns the final URL too. Blocks, so this is for pool
-/// threads.
-pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), String> {
+/// Sends a GET request, following redirects. Blocks, so this is for pool threads.
+pub fn request(url: &str, user_agent: &str) -> Result<nw_node::http_client::Response, String> {
     use nw_node::http_client::{Cancel, Redirect, Request, send};
     let request = Request {
         method: "GET".into(),
@@ -32,7 +31,11 @@ pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), Str
         body: None,
         cookies: true,
     };
-    let mut r = send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())?;
+    send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())
+}
+/// Reads over HTTP. Returns the final URL too. Blocks as well.
+pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), String> {
+    let mut r = request(url, user_agent)?;
     if !(200..300).contains(&r.head.status) {
         return Err(format!("{} {}", r.head.status, r.head.reason));
     }
@@ -102,6 +105,9 @@ pub struct State {
     loaded: Cell<bool>,
     /// Text from `document.write()` for a document in a frame.
     pub written: RefCell<Option<String>>,
+    /// When the document became interactive, `DOMContentLoaded` started and ended, the document
+    /// was complete, and `load` started and ended.
+    pub times: RefCell<Vec<f64>>,
 }
 impl State {
     pub fn is_loaded(&self) -> bool {
@@ -109,6 +115,7 @@ impl State {
     }
     /// The document is about to be replaced by another in the same window.
     pub fn restart(&self) {
+        self.times.take();
         self.loaded.set(false);
         self.ready_state.set("loading");
     }
@@ -134,6 +141,7 @@ impl Default for State {
             proceeding: Cell::new(false),
             loaded: Cell::new(false),
             written: RefCell::default(),
+            times: RefCell::default(),
         }
     }
 }
@@ -267,12 +275,20 @@ impl Shared {
             }
         }
     }
+    fn reached(&self, ctx: &mut Context) {
+        self.loading.times.borrow_mut().push(nw_node::events::now(ctx));
+    }
     fn content_loaded(self: &Rc<Self>, ctx: &mut Context) {
         let document = self.document();
+        self.reached(ctx);
         enter(ctx, |ctx| {
             fire(ctx, &document, "Event", "DOMContentLoaded", EventInit { bubbles: true, ..Default::default() }, &[]);
             Ok(())
         });
+        self.reached(ctx);
+        if let Some(d) = self.devtools.get() {
+            d.reached(ctx, self, false);
+        }
     }
     fn finish_document(self: &Rc<Self>, ctx: &mut Context) {
         let root = self.doc().root();
@@ -307,6 +323,7 @@ impl Shared {
     }
     fn set_ready_state(self: &Rc<Self>, ctx: &mut Context, state: &'static str) {
         self.loading.ready_state.set(state);
+        self.reached(ctx);
         let document = self.document();
         enter(ctx, |ctx| {
             fire(ctx, &document, "Event", "readystatechange", EventInit::default(), &[]);
@@ -324,9 +341,14 @@ impl Shared {
         EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
             s.set_ready_state(ctx, "complete");
             let g = ctx.global();
+            s.reached(ctx);
             fire(ctx, &g, "Event", "load", EventInit::default(), &[]);
+            s.reached(ctx);
             fire(ctx, &g, "Event", "pageshow", EventInit::default(), &[]);
             s.hooks.emit(Event::Loaded { url: s.location.href() });
+            if let Some(d) = s.devtools.get() {
+                d.reached(ctx, &s, true);
+            }
             Ok(())
         });
     }
@@ -519,14 +541,11 @@ impl Shared {
             None => (page.clone(), Some(text.into_bytes())),
         };
         let external = self.doc().attr(id, "src").is_some();
+        // Microtasks right after a script still see it as the current one.
+        let before = self.loading.current_script.replace(if kind == Kind::Classic { Some(id) } else { None });
         enter(ctx, |ctx| match (kind, code) {
             (Kind::ImportMap, Some(code)) => self.set_import_map(ctx, &decode(&code)),
-            (Kind::Classic, Some(code)) => {
-                let before = self.loading.current_script.replace(Some(id));
-                let r = ctx.eval(code.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&code), &url);
-                self.loading.current_script.set(before);
-                r.map(drop)
-            }
+            (Kind::Classic, Some(code)) => ctx.eval(code.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&code), &url).map(drop),
             (_, code) => {
                 let name = if code.is_some() { self.loading.inline.borrow_mut().remove(&id) } else { None };
                 let done = ctx.import_module(&name.unwrap_or(url), &page)?;
@@ -538,6 +557,7 @@ impl Shared {
                 Ok(())
             }
         });
+        self.loading.current_script.set(before);
         if external {
             let o = self.wrap(id);
             enter(ctx, |ctx| {

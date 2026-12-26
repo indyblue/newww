@@ -1,0 +1,15 @@
+<!doctype html>
+<title>Elements</title>
+<link rel="stylesheet" href="style.css">
+<style>
+  body { margin: 0; font: 16px sans-serif; background: #eee }
+  #box { width: 100px; height: 50px; padding: 5px; border: 1px solid; animation: spin 1s paused }
+</style>
+<div id="box" class="a b" style="opacity: 1; top: 3px">Some <b>bold</b> text</div>
+<ul id="list"><li class="item">one</li>
+  <li class="item">two</li>
+</ul>
+<div id="host"></div>
+<template><i>content</i></template>
+<!-- note -->
+<script>document.getElementById('host').attachShadow({ mode: 'open' }).innerHTML = '<em>shadow</em><slot></slot>';</script>

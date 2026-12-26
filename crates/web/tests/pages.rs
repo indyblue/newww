@@ -419,7 +419,7 @@ const n = new Notification('Hi', { body: 'there', tag: 't', data: 5 }); for (con
     assert_eq!(log(&mut page), "dragenter a,dragover a,dragenter b,dragleave a,dragover b");
     assert!(page.drag_files(DragKind::Drop, 10.0, 60.0, files));
     settle(&mut page);
-    assert_eq!(log(&mut page), "drop b,Filesnote.txttext/plain5true,hello");
+    assert_eq!(log(&mut page), "Filesnote.txttext/plain5true,hello,drop b");
     assert!(!page.drag_files(DragKind::Drop, 10.0, 10.0, files));
     assert_eq!(log(&mut page), "dragenter a,dragover a,dragleave a");
 
@@ -465,7 +465,7 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
                         Some(f) => ("200 OK", f.1.to_owned()),
                         None => ("404 Not Found", "nothing".to_owned()),
                     };
-                    let head = format!("HTTP/1.1 {status}\r\ncontent-type: text/plain\r\nx-test: yes\r\ncontent-length: {}\r\n\r\n", text.len());
+                    let head = format!("HTTP/1.1 {status}\r\ncontent-type: {}\r\nx-test: yes\r\ncontent-length: {}\r\n\r\n", if text.starts_with('<') { "text/html" } else { "text/plain" }, text.len());
                     r.get_mut().write_all((head + &text).as_bytes()).unwrap();
                 }
             });
@@ -478,7 +478,7 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
 fn network() {
     let base = serve(&[
         ("/", r#"<!DOCTYPE html><title>net</title><link rel=stylesheet href="/a.css" onload="log.push('css')"><script>window.log = [getComputedStyle(document.documentElement).color]</script>
-<script src=one.js></script><script>log.push('inline')</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
+<script src=one.js></script><script>log.push('inline'); Promise.resolve().then(() => log.push(document.currentScript.localName))</script><script type=module>import { x } from './m/a.js'; log.push(x); import('./m/late.js').then(m => log.push(m.default)); import('./m/none.js').catch(e => log.push(e.name));</script>
 <script async src=async.js></script><script src=missing.js onerror="log.push('missing')"></script><img id=pic src=pic.svg><script>onload = () => log.push('load ' + pic.naturalWidth)</script>"#),
         ("/a.css", "@import 'b.css';"),
         ("/b.css", ":root { color: rgb(1, 2, 3) }"),
@@ -517,7 +517,7 @@ fn network() {
         assert!(parts.contains(&free), "{log}");
         parts.retain(|p| *p != free);
     }
-    assert_eq!(parts.join(","), "rgb(1, 2, 3),one loading,inline,missing,b,module c,late2,late", "{log}");
+    assert_eq!(parts.join(","), "rgb(1, 2, 3),one loading,inline,script,missing,b,module c,late2,late", "{log}");
     assert!(slowest < Duration::from_millis(1000), "the page was stuck for {slowest:?}");
 
     page.eval(r#"out = null; (async () => {

@@ -8,17 +8,19 @@
 mod agent;
 mod console;
 mod debugger;
+mod domains;
 mod remote;
 mod server;
 
 use agent::Agent;
+pub use domains::{Client, Domains, Handler};
 use nw_js::Context;
 use nw_node::event_loop::{EventLoop, LoopHandle};
 use ring::rand::{SecureRandom, SystemRandom};
-use serde_json::{Value as Json, json};
+pub use serde_json::{Value as Json, json};
 use server::{In, Out};
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, TcpListener};
 use std::rc::Rc;
@@ -73,6 +75,8 @@ pub(crate) struct TargetState {
 #[derive(Default)]
 pub(crate) struct Session {
     pub client: Option<(u64, server::Send)>,
+    /// Those that got `enable`
+    pub domains: BTreeSet<String>,
     pub runtime: bool,
     pub debugger: bool,
     pub breakpoints: BTreeMap<String, debugger::Breakpoint>,
@@ -92,18 +96,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// A connection to a target from within the process. Dropping it ends the session.
-pub struct Client {
+pub struct Connection {
     id: u64,
     target: Arc<Shared>,
 }
 
-impl Client {
+impl Connection {
     /// Sends a request, as JSON.
     pub fn send(&self, message: String) {
         self.target.push(In::Message(self.id, message));
     }
 }
-impl Drop for Client {
+impl Drop for Connection {
     fn drop(&mut self) {
         self.target.push(In::Disconnect(self.id));
     }
@@ -222,8 +226,8 @@ impl Target {
     }
     /// Debugs from within the process, in place of any other client. `receive` gets the answers
     /// and events as JSON, and None when another client takes over or the target is gone.
-    pub fn connect(&self, receive: impl Fn(Option<String>) + Send + Sync + 'static) -> Client {
-        let client = Client { id: self.0.registry.next_client(), target: self.0.shared.clone() };
+    pub fn connect(&self, receive: impl Fn(Option<String>) + Send + Sync + 'static) -> Connection {
+        let client = Connection { id: self.0.registry.next_client(), target: self.0.shared.clone() };
         let out = move |o| match o {
             Out::Text(t) => receive(Some(t)),
             Out::Close => receive(None),

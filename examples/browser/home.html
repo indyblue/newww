@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>New Tab</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      body {
+        display: grid;
+        place-content: center;
+        gap: 20px;
+        height: 100vh;
+        margin: 0;
+        background: light-dark(#f7f8fa, #1c1f25);
+        color: light-dark(#1d2129, #e8eaee);
+        font: 15px/1.5 system-ui, 'Inter', 'Noto Sans', sans-serif;
+        text-align: center;
+      }
+      nav {
+        display: grid;
+        grid-template-columns: repeat(3, 170px);
+        gap: 12px;
+      }
+      a {
+        padding: 18px;
+        border-radius: 14px;
+        background: light-dark(#fff, #262a32);
+        box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
+        color: inherit;
+        text-decoration: none;
+        transition: transform 0.15s;
+      }
+      a:hover {
+        transform: translateY(-3px);
+      }
+      small {
+        display: block;
+        color: light-dark(#6a7280, #969eab);
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Where to?</h1>
+    <nav>
+      <a href="https://en.wikipedia.org/wiki/Web_browser">Wikipedia<small>Web browser</small></a>
+      <a href="https://doc.rust-lang.org/book/">Rust book<small>doc.rust-lang.org</small></a>
+      <a href="https://news.ycombinator.com/">Hacker News<small>news.ycombinator.com</small></a>
+      <a href="https://preactjs.com/guide/v10/getting-started">Preact<small>Getting started</small></a>
+      <a href="https://www.electronjs.org/docs/latest/api/web-contents-view">Electron<small>WebContentsView</small></a>
+      <a href="https://example.com/">Example<small>example.com</small></a>
+    </nav>
+  </body>
+</html>
