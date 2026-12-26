@@ -15,6 +15,37 @@ test('timing', async () => {
   await 0;
   eq([css(d), a.playState, events.join(), d.getAnimations().length], ['0.5', 'finished', 'finish,2000', 0]);
 });
+test('it starts with a frame', async () => {
+  const d = box(), a = d.animate({ opacity: [0, 1] }, 1000), { ready } = a;
+  const later = performance.now() + 30;
+  while (performance.now() < later);
+  eq([a.pending, a.currentTime, a.startTime, a.playState, String(a)], [true, 0, null, 'running', '[object Animation]']);
+  eq(await ready, a);
+  ok(!a.pending && a.startTime > later - 1, a.startTime);
+  const { currentTime } = a;
+  while (performance.now() < later + 30);
+  eq(a.currentTime, currentTime, 'time stands still within a frame');
+  a.pause();
+  const paused = a.ready;
+  a.cancel();
+  eq([await paused.catch(e => e.name), a.pending], ['AbortError', false]);
+});
+test('finished animations make room for later ones', async () => {
+  const d = box(), removed = [], animate = (to, properties = { opacity: to }) => {
+    const a = d.animate(properties, { duration: 1, fill: 'forwards' });
+    a.onremove = () => removed.push(to);
+    return a;
+  };
+  const kept = animate(0.1);
+  kept.persist();
+  await animate(0.2).finished;
+  await animate(0.3, { opacity: 0.3, width: '5px' }).finished;
+  const last = animate(0.4);
+  await last.finished;
+  await 0;
+  eq([removed, d.getAnimations().length, css(d)], [[0.2], 3, '0.4']);
+  for (const a of d.getAnimations()) a.cancel();
+});
 test('it plays by itself', async () => {
   const d = box(), seen = [];
   const a = d.animate({ width: ['10px', '110px'], easing: 'linear' }, { duration: 60, fill: 'forwards' });
