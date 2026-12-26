@@ -205,7 +205,7 @@ fn public_key(cert: &[u8]) -> Option<&[u8]> {
     /// An element's contents, and where it ends.
     fn element(b: &[u8]) -> Option<(&[u8], usize)> {
         let first = usize::from(*b.get(1)?);
-        let more = if first < 128 { 0 } else { first - 128 };
+        let more = first.saturating_sub(128);
         let size =
             if more == 0 { first } else { b.get(2..2 + more)?.iter().try_fold(0usize, |n, x| n.checked_mul(256)?.checked_add((*x).into()))? };
         let end = size.checked_add(2 + more)?;
