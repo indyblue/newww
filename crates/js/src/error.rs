@@ -51,13 +51,13 @@ impl Context {
     }
     /// `\n    at name (file:line:col)` for each active call.
     pub fn write_stack(&self, s: &mut String, skip: usize) {
-        for a in self.activations.iter().rev().skip(skip).take(20) {
-            let (line, col) = a.code.position(a.pc as usize);
-            let file = &a.code.source.name;
-            if a.code.name.is_empty() {
+        for (code, pc) in self.active_calls().skip(skip).take(20) {
+            let (line, col) = code.position(pc);
+            let file = &code.source.name;
+            if code.name.is_empty() {
                 let _ = write!(s, "\n    at {file}:{line}:{col}");
             } else {
-                let _ = write!(s, "\n    at {} ({file}:{line}:{col})", a.code.name);
+                let _ = write!(s, "\n    at {} ({file}:{line}:{col})", code.name);
             }
         }
     }

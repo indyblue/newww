@@ -91,6 +91,9 @@ impl Compiler<'_> {
             self.emit(Op::GetBind(scope));
             self.emit(Op::DisposeError);
             self.emit(Op::Loop(next));
+        } else {
+            // Never reached: nothing to await
+            self.emit(Op::Drop);
         }
         self.bind_label(done);
     }
@@ -517,6 +520,8 @@ impl Compiler<'_> {
             self.emit(Op::AsyncIterClose);
             self.emit(Op::Await);
             self.emit(Op::PopHandler);
+            self.emit(Op::GetBind(e));
+            self.emit(Op::Throw);
             self.bind_label(h2);
             self.emit(Op::GetBind(e));
             self.emit(Op::Throw);
@@ -1107,6 +1112,7 @@ impl Compiler<'_> {
             Some(Op::Ge) => Op::JumpNotGe(target),
             Some(Op::StrictEq) => Op::JumpNotStrictEq(target),
             Some(Op::StrictNe) => Op::JumpNotStrictNe(target),
+            Some(Op::Not) => Op::JumpIf(target),
             _ => {
                 self.emit(Op::JumpIfNot(target));
                 return Ok(());
@@ -1239,6 +1245,7 @@ impl Compiler<'_> {
                 self.call_args(args, e.pos, Op::Call, Op::CallSpread)?;
             }
             ExprKind::New { callee, args } => {
+                self.emit(Op::Reserve);
                 self.expr(callee)?;
                 self.call_args(args, e.pos, Op::New, Op::NewSpread)?;
             }
@@ -1324,6 +1331,18 @@ impl Compiler<'_> {
         }
         self.expr(cur)?;
         for (op, b, pos) in spine.into_iter().rev() {
+            if let ExprKind::String(s) = &b.kind
+                && let Some(t) = JsType::from_name(s)
+                && matches!(op, BinaryOp::Eq | BinaryOp::StrictEq | BinaryOp::Ne | BinaryOp::StrictNe)
+                && self.last_op() == Some(Op::TypeOf)
+            {
+                self.f().ops.pop();
+                self.emit(Op::TypeIs(t));
+                if matches!(op, BinaryOp::Ne | BinaryOp::StrictNe) {
+                    self.emit(Op::Not);
+                }
+                continue;
+            }
             self.expr(b)?;
             self.mark(pos);
             self.binary_op(op);
@@ -1950,11 +1969,11 @@ impl Compiler<'_> {
             ..Func::default()
         });
     }
-    fn finish_synthetic(&mut self, name: JsStr, span: Span) -> u32 {
-        let (code, _, _) = self.finish(name, 0, span);
+    fn finish_synthetic(&mut self, name: JsStr, span: Span) -> Res<u32> {
+        let (code, _, _) = self.finish(name, 0, span)?;
         let f = self.f();
         f.children.push(code);
-        f.children.len() as u32 - 1
+        Ok(f.children.len() as u32 - 1)
     }
 
     /// [-> ctor]
@@ -1996,7 +2015,7 @@ impl Compiler<'_> {
                 self.f().children[i as usize].span = c.span;
                 i
             }
-            None => self.default_ctor(c, name),
+            None => self.default_ctor(c, name)?,
         };
         self.emit(Op::Closure(ctor));
         self.mark(c.superclass.as_ref().map_or(c.span.start, |e| e.pos));
@@ -2110,7 +2129,7 @@ impl Compiler<'_> {
                 }
             }
             this.emit(Op::ReturnUndef);
-            Ok(this.finish_synthetic(JsStr::from("<instance_members_initializer>"), c.span))
+            this.finish_synthetic(JsStr::from("<instance_members_initializer>"), c.span)
         };
         // The class name is visible to initializers but those run later, or after it is bound.
         let has_statics = !statics.is_empty();
@@ -2139,7 +2158,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn default_ctor(&mut self, c: &Class, name: JsStr) -> u32 {
+    fn default_ctor(&mut self, c: &Class, name: JsStr) -> Res<u32> {
         let derived = c.superclass.is_some();
         self.synthetic(false);
         self.f().is_derived = derived;
@@ -2154,10 +2173,10 @@ impl Compiler<'_> {
         } else {
             self.emit(Op::ReturnUndef);
         }
-        let i = self.finish_synthetic(name, c.span);
+        let i = self.finish_synthetic(name, c.span)?;
         let code = &mut self.f().children[i as usize];
         code.is_class = true;
         code.is_ctor = true;
-        i
+        Ok(i)
     }
 }

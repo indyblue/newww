@@ -204,7 +204,6 @@ impl Animation {
     }
 }
 
-#[derive(Default)]
 struct State {
     transitions: Vec<Transition>,
     animations: Vec<Animation>,
@@ -303,9 +302,8 @@ impl AnimationEngine {
         if self.targets.is_empty() {
             return;
         }
-        let gone: Vec<AnimationTarget> = self.targets.keys().filter(|t| t.node == node).copied().collect();
-        for target in gone {
-            self.cancel(target);
+        for pseudo in std::iter::once(None).chain(crate::engine::PSEUDOS.map(Some)) {
+            self.remove_pseudo(AnimationTarget { node, pseudo });
         }
     }
 
@@ -339,7 +337,7 @@ impl AnimationEngine {
             return false;
         }
         let now = self.now;
-        let state = self.targets.entry(u.target).or_default();
+        let state = self.targets.entry(u.target).or_insert_with(|| State { transitions: vec![], animations: vec![], style: style.clone() });
         let mut events = Vec::new();
         let mut send = |kind, name: Str| events.push(AnimationEvent { target: u.target, kind, name, elapsed: 0.0 });
 

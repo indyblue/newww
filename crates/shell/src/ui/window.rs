@@ -30,6 +30,11 @@ pub trait Host {
     fn center(&self) {}
     fn resizable(&self, _on: bool) {}
     fn on_top(&self, _on: bool) {}
+    /// Asks for the user's attention.
+    fn flash(&self, _on: bool) {}
+    /// Whether the pointer hits the window or what is behind it.
+    fn hittable(&self, _on: bool) {}
+    fn icon(&self, _file: &str) {}
     fn cursor(&self, _name: &str) {}
     fn is_maximized(&self) -> bool {
         false
@@ -101,6 +106,8 @@ pub struct Window {
     bar_auto_hide: bool,
     /// Alt is down and no other key was pressed since.
     alt_alone: bool,
+    /// The main process wants to see keys first.
+    before_input: bool,
     /// Without a frame, the page moves the window and we resize it.
     frame: bool,
     resizable: bool,
@@ -237,6 +244,7 @@ impl Window {
                 self.bar = (!items.is_empty()).then(|| Bar::new(items));
                 self.fit();
             }
+            "before-input" => self.before_input = flag,
             "menu-shown" => {
                 (self.bar_shown, self.bar_auto_hide) = (flag, a.at(1).bool() == Some(true));
                 self.close_menu();
@@ -281,6 +289,9 @@ impl Window {
                 self.resizable = flag;
                 self.host.resizable(flag);
             }
+            "flash" => self.host.flash(flag),
+            "hittable" => self.host.hittable(flag),
+            "icon" => self.host.icon(&text),
             "on-top" => self.host.on_top(flag),
             "title" => self.host.title(&text),
             "background" => self.page.set_background(color(&text)),
@@ -437,6 +448,25 @@ impl Window {
         let alone = std::mem::replace(&mut self.alt_alone, down && k.key == "Alt");
         if alone && !down && k.key == "Alt" && self.bar_auto_hide {
             self.op("menu-shown", Data::List(vec![(!self.bar_shown).into(), true.into()]), None);
+        }
+        if down && let Some(name) = crate::global::find(k.modifiers, &k.key) {
+            return self.main.emit(0, "shortcut", vec![name.into()]);
+        }
+        if self.before_input {
+            let m = k.modifiers;
+            let input = map([
+                ("type", if down { "keyDown" } else { "keyUp" }.into()),
+                ("key", k.key.as_str().into()),
+                ("code", k.code.as_str().into()),
+                ("isAutoRepeat", k.repeat.into()),
+                ("shift", m.shift.into()),
+                ("control", m.ctrl.into()),
+                ("alt", m.alt.into()),
+                ("meta", m.meta.into()),
+            ]);
+            if let Some(Data::Bool(true)) = self.main.ask(self.id, "before-input", vec![input]) {
+                return;
+            }
         }
         if let Some((menu, purpose)) = &mut self.menu {
             if !down {
@@ -710,6 +740,15 @@ fn color(s: &str) -> Color {
     }
 }
 
+/// Position and size in CSS px.
+pub struct Screen {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+}
+
 /// All windows of the program.
 pub struct Windows {
     handle: UiHandle,
@@ -735,12 +774,14 @@ impl Windows {
             headless: true,
         }
     }
-    /// The backend is up; screen size in CSS px.
-    pub fn ready(&mut self, width: f64, height: f64, scale: f64, dark: bool) {
-        (self.scale, self.dark) = (scale as f32, dark);
+    /// The backend is up, with these screens; the main one comes first.
+    pub fn ready(&mut self, screens: &[Screen], dark: bool) {
+        (self.scale, self.dark) = (screens.first().map_or(1.0, |s| s.scale as f32), dark);
         self.main.emit(0, "theme", vec![dark.into()]);
-        let screen = map([("width", width.into()), ("height", height.into()), ("scaleFactor", scale.into())]);
-        self.main.emit(0, "ready", vec![screen]);
+        let list = screens.iter().map(|s| {
+            map([("x", s.x.into()), ("y", s.y.into()), ("width", s.width.into()), ("height", s.height.into()), ("scaleFactor", s.scale.into())])
+        });
+        self.main.emit(0, "ready", vec![Data::List(list.collect())]);
     }
     pub fn desktop(&mut self) {
         self.headless = false;
@@ -804,6 +845,7 @@ impl Windows {
             bar_shown: frame && !auto_hide,
             bar_auto_hide: frame && auto_hide,
             alt_alone: false,
+            before_input: false,
             frame,
             resizable: o.get("resizable").bool() != Some(false),
             pressed: None,

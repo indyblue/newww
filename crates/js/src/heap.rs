@@ -8,7 +8,7 @@
 //! This needs no `unsafe` and no root registration: an untraced reference can only make the
 //! collector keep something too long, never free it too early.
 
-use crate::object::{Kind, ObjData, ObjInner, Object};
+use crate::object::{Elems, Kind, ObjInner, Object, Slot};
 use crate::value::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -103,7 +103,9 @@ impl PartialEq for WeakKey {
     }
 }
 
-type Garbage = (ObjData, Kind);
+type Garbage = (Vec<Slot>, Elems, Option<Object>, Kind);
+/// How deeply objects free each other.
+const MAX_DROP_DEPTH: u32 = 32;
 type HostHook = Rc<dyn HostRoots>;
 
 /// Lets an embedder with its own object graph (a DOM tree) take part in cycle collection. The
@@ -118,14 +120,20 @@ pub trait HostRoots {
     fn sweep(&self, t: &Tracer);
 }
 
+/// All objects, and the unused entries.
+struct Registry {
+    all: Vec<Weak<ObjInner>>,
+    free: Vec<u32>,
+}
+
 struct Heap {
-    objects: RefCell<Vec<Weak<ObjInner>>>,
-    free: RefCell<Vec<u32>>,
+    objects: RefCell<Registry>,
     live: Cell<usize>,
     threshold: Cell<usize>,
     epoch: Cell<u32>,
     weak: RefCell<HashMap<usize, WeakInfo>>,
-    dropping: Cell<bool>,
+    /// Nesting of objects being freed.
+    dropping: Cell<u32>,
     queue: RefCell<Vec<Garbage>>,
     /// (registry, held value) pairs whose target died.
     finalized: RefCell<Vec<(Object, Value)>>,
@@ -138,13 +146,12 @@ struct Heap {
 
 thread_local! {
     static HEAP: Heap = Heap {
-        objects: RefCell::new(Vec::new()),
-        free: RefCell::new(Vec::new()),
+        objects: RefCell::new(Registry { all: Vec::new(), free: Vec::new() }),
         live: Cell::new(0),
         threshold: Cell::new(20_000),
         epoch: Cell::new(0),
         weak: RefCell::new(HashMap::new()),
-        dropping: Cell::new(false),
+        dropping: Cell::new(0),
         queue: RefCell::new(Vec::new()),
         finalized: RefCell::new(Vec::new()),
         hosts: RefCell::new(Vec::new()),
@@ -159,15 +166,15 @@ thread_local! {
 pub(crate) fn register(o: &Object) {
     HEAP.with(|h| {
         let w = Rc::downgrade(&o.0);
-        let mut objects = h.objects.borrow_mut();
-        let slot = match h.free.borrow_mut().pop() {
+        let r = &mut *h.objects.borrow_mut();
+        let slot = match r.free.pop() {
             Some(i) => {
-                objects[i as usize] = w;
+                r.all[i as usize] = w;
                 i
             }
             None => {
-                objects.push(w);
-                (objects.len() - 1) as u32
+                r.all.push(w);
+                (r.all.len() - 1) as u32
             }
         };
         o.0.header.slot.set(slot);
@@ -179,10 +186,13 @@ impl Drop for ObjInner {
     fn drop(&mut self) {
         let _ = HEAP.try_with(|h| {
             let slot = self.header.slot.get();
-            if let Some(w) = h.objects.borrow_mut().get_mut(slot as usize) {
-                *w = Weak::new();
+            {
+                let r = &mut *h.objects.borrow_mut();
+                if let Some(w) = r.all.get_mut(slot as usize) {
+                    *w = Weak::new();
+                }
+                r.free.push(slot);
             }
-            h.free.borrow_mut().push(slot);
             h.live.set(h.live.get().saturating_sub(1));
             if self.header.has_weak.get() {
                 let info = h.weak.borrow_mut().remove(&(self as *const ObjInner as usize));
@@ -197,24 +207,36 @@ impl Drop for ObjInner {
                     drop(info.values);
                 }
             }
-            // Free children through a queue, so that long chains do not recurse.
-            let data = std::mem::take(self.d.get_mut());
-            let kind = std::mem::replace(&mut self.kind, Kind::Ordinary);
-            if h.dropping.get() {
-                h.queue.borrow_mut().push((data, kind));
-            } else {
-                h.dropping.set(true);
-                drop(data);
-                drop(kind);
-                loop {
-                    let next = h.queue.borrow_mut().pop();
-                    match next {
-                        Some(g) => drop(g),
-                        None => break,
-                    }
-                }
-                h.dropping.set(false);
+            // Children are freed right away up to some depth, and further down through a queue, so
+            // that long chains do not exhaust the stack.
+            let d = self.d.get_mut();
+            let depth = h.dropping.get();
+            if depth == MAX_DROP_DEPTH {
+                h.queue.borrow_mut().push((
+                std::mem::take(&mut d.slots),
+                std::mem::replace(&mut d.elems, Elems::Dense(Vec::new())),
+                d.proto.take(),
+                std::mem::replace(&mut self.kind, Kind::Ordinary),
+                ));
+                return;
             }
+            h.dropping.set(depth + 1);
+            d.slots.clear();
+            match &mut d.elems {
+                Elems::Dense(v) => v.clear(),
+                sparse => *sparse = Elems::Dense(Vec::new()),
+            }
+            d.proto = None;
+            if !matches!(self.kind, Kind::Ordinary | Kind::Array(_)) {
+                self.kind = Kind::Ordinary;
+            }
+            if depth == 0 {
+                let next = || h.queue.borrow_mut().pop();
+                while let Some(garbage) = next() {
+                    drop(garbage);
+                }
+            }
+            h.dropping.set(depth);
         });
     }
 }
@@ -318,13 +340,13 @@ pub fn add_host_roots(h: &HostHook) {
 
 /// Collects garbage cycles now. Must not run while an object is mutably borrowed.
 pub fn collect() {
-    if HEAP.with(|h| h.collecting.replace(true) || h.dropping.get()) {
+    if HEAP.with(|h| h.collecting.replace(true) || h.dropping.get() > 0) {
         HEAP.with(|h| h.collecting.set(false));
         return;
     }
     sweep_weak_ids();
     let objs: Vec<Object> = HEAP.with(|h| {
-        h.objects.borrow().iter().filter_map(|w| w.upgrade().map(Object)).collect()
+        h.objects.borrow().all.iter().filter_map(|w| w.upgrade().map(Object)).collect()
     });
     let hosts: Vec<HostHook> = HEAP.with(|h| {
         h.hosts.borrow_mut().retain(|w| w.strong_count() > 0);
@@ -386,6 +408,8 @@ pub fn collect() {
     let (alive, dead): (Vec<_>, Vec<_>) =
         objs.into_iter().partition(|o| o.0.header.epoch.get() == t.epoch);
     let live = alive.len();
+    // Reference counts free the rest, so look less often when there are few cycles.
+    let growth = if dead.len() < live / 8 { 4 } else { 2 };
     drop(alive);
     for o in &dead {
         o.clear();
@@ -395,7 +419,7 @@ pub fn collect() {
     crate::shape::sweep_shapes();
     crate::atom::sweep_atoms();
     HEAP.with(|h| {
-        h.threshold.set((live * 2).max(20_000));
+        h.threshold.set((live * growth).max(20_000));
         h.collecting.set(false);
     });
 }

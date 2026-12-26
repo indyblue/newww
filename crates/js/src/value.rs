@@ -70,6 +70,47 @@ impl Clone for Value {
     }
 }
 
+/// A result of `typeof`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum JsType {
+    Undefined,
+    Object,
+    Boolean,
+    Number,
+    String,
+    Symbol,
+    BigInt,
+    Function,
+}
+
+impl JsType {
+    const ALL: [JsType; 8] = [
+        JsType::Undefined,
+        JsType::Object,
+        JsType::Boolean,
+        JsType::Number,
+        JsType::String,
+        JsType::Symbol,
+        JsType::BigInt,
+        JsType::Function,
+    ];
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            JsType::Undefined => "undefined",
+            JsType::Object => "object",
+            JsType::Boolean => "boolean",
+            JsType::Number => "number",
+            JsType::String => "string",
+            JsType::Symbol => "symbol",
+            JsType::BigInt => "bigint",
+            JsType::Function => "function",
+        }
+    }
+    pub(crate) fn from_name(s: &[u16]) -> Option<JsType> {
+        JsType::ALL.into_iter().find(|t| t.name().encode_utf16().eq(s.iter().copied()))
+    }
+}
+
 impl Value {
     #[inline(never)]
     fn clone_other(&self) -> Value {
@@ -86,18 +127,38 @@ impl Value {
             Value::Uninit => Value::Uninit,
         }
     }
-    /// Drops the value, skipping the call for types that own nothing.
     #[inline(always)]
-    pub(crate) fn discard(self) {
-        if let Value::String(_) | Value::Symbol(_) | Value::BigInt(_) | Value::Object(_) = self {
-            drop(self);
-        } else {
-            std::mem::forget(self);
-        }
+    fn owns_heap(&self) -> bool {
+        matches!(self, Value::String(_) | Value::Symbol(_) | Value::BigInt(_) | Value::Object(_))
     }
+    /// Assignment, skipping the call when the old value owns nothing.
     #[inline(always)]
     pub(crate) fn store(&mut self, v: Value) {
-        std::mem::replace(self, v).discard();
+        if self.owns_heap() {
+            self.store_over_heap(v);
+        } else {
+            std::mem::forget(std::mem::replace(self, v));
+        }
+    }
+    #[inline(never)]
+    fn store_over_heap(&mut self, v: Value) {
+        *self = v;
+    }
+    /// Same for an integer, which usually replaces one.
+    #[inline(always)]
+    pub(crate) fn store_int(&mut self, i: i32) {
+        if let Value::Int(n) = self {
+            *n = i as i64;
+        } else {
+            self.store(Value::int(i));
+        }
+    }
+    /// Drops what a register holds.
+    #[inline(always)]
+    pub(crate) fn release(&mut self) {
+        if self.owns_heap() {
+            *self = Value::Undefined;
+        }
     }
     pub const TRUE: Value = Value::Bool(Bool::True);
     pub const FALSE: Value = Value::Bool(Bool::False);
@@ -202,17 +263,20 @@ impl Value {
     }
     /// `typeof`.
     pub fn type_of(&self) -> &'static str {
+        self.js_type().name()
+    }
+    pub(crate) fn js_type(&self) -> JsType {
         match self {
-            Value::Undefined | Value::Uninit => "undefined",
-            Value::Null => "object",
-            Value::Bool(_) => "boolean",
-            Value::Int(_) | Value::Float(_) => "number",
-            Value::String(_) => "string",
-            Value::Symbol(_) => "symbol",
-            Value::BigInt(_) => "bigint",
-            Value::Object(o) if o.is_htmldda() => "undefined",
-            Value::Object(o) if o.is_callable() => "function",
-            Value::Object(_) => "object",
+            Value::Undefined | Value::Uninit => JsType::Undefined,
+            Value::Null => JsType::Object,
+            Value::Bool(_) => JsType::Boolean,
+            Value::Int(_) | Value::Float(_) => JsType::Number,
+            Value::String(_) => JsType::String,
+            Value::Symbol(_) => JsType::Symbol,
+            Value::BigInt(_) => JsType::BigInt,
+            Value::Object(o) if o.is_htmldda() => JsType::Undefined,
+            Value::Object(o) if o.is_callable() => JsType::Function,
+            Value::Object(_) => JsType::Object,
         }
     }
     /// `===`.

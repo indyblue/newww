@@ -35,6 +35,8 @@ pub(crate) struct Tracking {
     pub style_changes: Vec<StyleChange>,
     /// Bumped by every change that can affect style, layout or painting.
     pub version: u64,
+    /// Bumped when something scrolls.
+    pub scrolls: u64,
     /// `<style>`/`<link>`/`<base>` elements were added, removed or edited.
     pub sheets_changed: bool,
     /// Roots of subtrees that left the document since the last style update.
@@ -809,7 +811,11 @@ impl Document {
         let changed = old ^ e.state;
         if !changed.is_empty() && self.is_connected(id) {
             self.track.style_changes.push(StyleChange::State(id, changed));
-            self.track.version += 1;
+            if changed.intersects(ElementState::CHECKED | ElementState::MODAL | ElementState::POPOVER_OPEN) {
+                self.mark_paint_dirty(id);
+            } else {
+                self.track.version += 1;
+            }
         }
     }
 
@@ -1023,6 +1029,7 @@ impl Document {
         if e.scroll != (left, top) {
             e.scroll = (left, top);
             self.track.version += 1;
+            self.track.scrolls += 1;
         }
     }
 
@@ -1034,6 +1041,11 @@ impl Document {
         self.track.version
     }
 
+    /// Changes whenever something was scrolled.
+    pub fn scroll_version(&self) -> u64 {
+        self.track.scrolls
+    }
+
     pub fn needs_restyle(&self) -> bool {
         !self.track.style_changes.is_empty()
             || self.track.sheets_changed
@@ -1041,7 +1053,7 @@ impl Document {
     }
 
     pub fn needs_relayout(&self) -> bool {
-        self.node(self.root).flags.intersects(NodeFlags::LAYOUT_DIRTY | NodeFlags::LAYOUT_DESCENDANT | NodeFlags::BOXES_DIRTY)
+        self.node(self.root).flags.intersects(NodeFlags::LAYOUT_ANY)
     }
 
     fn mark(&mut self, id: NodeId, own: NodeFlags, ancestor: NodeFlags) {
@@ -1079,13 +1091,18 @@ impl Document {
         self.mark(id, NodeFlags::LAYOUT_DIRTY | NodeFlags::BOXES_DIRTY, NodeFlags::LAYOUT_DESCENDANT);
     }
 
+    /// The boxes of `id` keep their geometry but must copy its style and state again.
+    pub(crate) fn mark_paint_dirty(&mut self, id: NodeId) {
+        self.mark(id, NodeFlags::PAINT_DIRTY, NodeFlags::LAYOUT_DESCENDANT);
+    }
+
     pub(crate) fn clear_style_flags(&mut self, id: NodeId) {
         self.node_mut(id).flags -= STYLE_FLAGS;
     }
 
     /// Clear one node's layout flags, once layout has dealt with it.
     pub fn clear_layout_flags(&mut self, id: NodeId) {
-        self.node_mut(id).flags -= NodeFlags::LAYOUT_DIRTY | NodeFlags::LAYOUT_DESCENDANT | NodeFlags::BOXES_DIRTY;
+        self.node_mut(id).flags -= NodeFlags::LAYOUT_ANY;
     }
 
     /// Clear layout flags everywhere, only visiting dirty branches.
@@ -1093,10 +1110,7 @@ impl Document {
         let mut stack = vec![self.root];
         while let Some(id) = stack.pop() {
             if self.node(id).flags.contains(NodeFlags::LAYOUT_DESCENDANT) {
-                stack.extend(
-                    self.children(id)
-                        .filter(|&c| self.node(c).flags.intersects(NodeFlags::LAYOUT_DIRTY | NodeFlags::LAYOUT_DESCENDANT | NodeFlags::BOXES_DIRTY)),
-                );
+                stack.extend(self.children(id).filter(|&c| self.node(c).flags.intersects(NodeFlags::LAYOUT_ANY)));
             }
             self.clear_layout_flags(id);
         }
@@ -1198,9 +1212,12 @@ impl Document {
 /// Attributes that layout reads directly rather than through CSS.
 fn affects_layout(e: &Element, name: &str) -> bool {
     match &*e.name.local {
-        "img" | "video" | "canvas" | "iframe" | "image" => matches!(name, "src" | "srcset" | "width" | "height" | "alt" | "href"),
+        "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "image" => matches!(name, "src" | "srcset" | "width" | "height" | "alt" | "href"),
         "input" | "textarea" | "select" | "option" | "optgroup" | "progress" | "meter" => {
-            matches!(name, "type" | "value" | "placeholder" | "rows" | "cols" | "size" | "label" | "multiple" | "selected" | "max" | "min" | "wrap")
+            matches!(
+                name,
+                "type" | "value" | "placeholder" | "rows" | "cols" | "size" | "label" | "multiple" | "selected" | "disabled" | "max" | "min" | "wrap" | "src"
+            )
         }
         "td" | "th" | "col" | "colgroup" => matches!(name, "colspan" | "rowspan" | "span"),
         "ol" | "li" | "ul" => matches!(name, "start" | "value" | "reversed"),

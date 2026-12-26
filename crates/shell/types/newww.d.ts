@@ -37,6 +37,9 @@ declare module 'newww' {
     /** False if the app runs already: quit then. That run gets `second-instance`. */
     requestSingleInstanceLock(additionalData?: any): boolean;
     releaseSingleInstanceLock(): void;
+    /** Does something only in packaged apps. */
+    setLoginItemSettings(settings: { openAtLogin?: boolean; args?: string[] }): void;
+    getLoginItemSettings(): { openAtLogin: boolean };
     setAboutPanelOptions(options: { applicationName?: string; applicationVersion?: string; copyright?: string; credits?: string }): void;
     showAboutPanel(): void;
     on(event: 'second-instance', listener: (event: object, argv: string[], workingDirectory: string, additionalData: any) => void): this;
@@ -133,6 +136,9 @@ declare module 'newww' {
     center(): void;
     setResizable(on: boolean): void;
     setAlwaysOnTop(on: boolean): void;
+    setIcon(image: string | NativeImage): void;
+    flashFrame(on: boolean): void;
+    setIgnoreMouseEvents(ignore: boolean): void;
     setBackgroundColor(color: string): void;
     setMenu(menu: Menu | null): void;
     removeMenu(): void;
@@ -160,6 +166,16 @@ declare module 'newww' {
     | { type: 'mouseWheel'; x: number; y: number; deltaX?: number; deltaY?: number }
     | { type: 'keyDown' | 'keyUp' | 'char'; keyCode: string }
   );
+  export interface KeyInput {
+    type: 'keyDown' | 'keyUp';
+    key: string;
+    code: string;
+    isAutoRepeat: boolean;
+    shift: boolean;
+    control: boolean;
+    alt: boolean;
+    meta: boolean;
+  }
   export interface WebContents extends EventEmitter {
     readonly id: number;
     /** IPC from this window only. */
@@ -206,6 +222,8 @@ declare module 'newww' {
     on(event: 'did-fail-load', listener: (event: object, code: number, reason: string, url: string) => void): this;
     /** A bug in newww closed the window; the app goes on. */
     on(event: 'render-process-gone', listener: (event: object, details: { reason: 'crashed'; exitCode: number }) => void): this;
+    /** Before the page sees a key, unless prevented. */
+    on(event: 'before-input-event', listener: (event: Preventable, input: KeyInput) => void): this;
     on(event: 'will-navigate', listener: (event: Preventable, url: string) => void): this;
     on(event: 'console-message', listener: (event: { level: string; message: string }) => void): this;
     on(event: 'destroyed', listener: () => void): this;
@@ -245,8 +263,14 @@ declare module 'newww' {
     fetch: (typeof net)['fetch'];
   }
   export const session: { defaultSession: Session };
-  /** Not supported: `register` returns false. */
-  export const globalShortcut: { register(accelerator: string, callback: () => void): boolean; unregisterAll(): void };
+  /** On X11 these work in all programs, elsewhere only in the app's own windows. */
+  export const globalShortcut: {
+    /** False if another program has the keys. */
+    register(accelerator: string, callback: () => void): boolean;
+    isRegistered(accelerator: string): boolean;
+    unregister(accelerator: string): void;
+    unregisterAll(): void;
+  };
 
   export interface IpcMainEvent {
     readonly sender: WebContents;
@@ -341,6 +365,7 @@ declare module 'newww' {
     /** Resolves to an error message, or an empty string. */
     openPath(path: string): Promise<string>;
     showItemInFolder(path: string): void;
+    trashItem(path: string): Promise<void>;
     beep(): void;
   };
   export interface NotificationOptions {
@@ -386,7 +411,14 @@ declare module 'newww' {
     size: { width: number; height: number };
     workAreaSize: { width: number; height: number };
   }
-  export const screen: EventEmitter & { getPrimaryDisplay(): Display; getAllDisplays(): Display[] };
+  export const screen: EventEmitter & {
+    getPrimaryDisplay(): Display;
+    getAllDisplays(): Display[];
+    getDisplayNearestPoint(point: { x: number; y: number }): Display;
+    getDisplayMatching(rect: Rectangle): Display;
+    /** The top left corner where the system does not tell, as on Wayland. */
+    getCursorScreenPoint(): { x: number; y: number };
+  };
   export const nativeTheme: EventEmitter & {
     readonly shouldUseDarkColors: boolean;
     themeSource: 'system' | 'light' | 'dark';

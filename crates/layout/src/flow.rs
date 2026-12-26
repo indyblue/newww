@@ -3,7 +3,7 @@
 
 use crate::boxes::*;
 use crate::columns::columns_of;
-use crate::convert::{self, Calcs};
+use crate::convert;
 use nw_dom::style::{ComputedStyle, FontStyleGroup};
 use nw_dom::values::*;
 use nw_gfx::{FontContext, FontSet, Rect};
@@ -20,7 +20,6 @@ pub(crate) struct Layouter<'a> {
     pub fonts: &'a FontContext,
     pub font_cache: &'a mut FontCache,
     pub lang: &'a str,
-    pub calcs: Calcs,
     pub viewport: (f32, f32),
     /// Offset of the content box being laid out inside its border box.
     pub content_offset: (f32, f32),
@@ -998,6 +997,7 @@ impl Layouter<'_> {
     }
 
     /// Scrollable overflow of every box, innermost first.
+    #[inline(never)]
     fn overflow(&mut self) {
         // Containers come before what they contain.
         let mut order = vec![BoxId::ROOT];
@@ -1034,7 +1034,7 @@ impl Layouter<'_> {
             if clip_y {
                 (r.y, r.h) = (0.0, b.d.h);
             }
-            if b.style.effects.has_transform() {
+            if b.is(Is::TRANSFORMED) {
                 r = crate::geometry::transform_of(b, (0.0, 0.0)).map_rect(&r);
             }
             let r = r.translate(b.d.x + b.d.rel.0, b.d.y + b.d.rel.1);
@@ -1094,7 +1094,7 @@ impl Layouter<'_> {
     fn style(&self, n: taffy::NodeId) -> &TStyle {
         let b = &self.t[BoxId(u64::from(n) as u32)];
         b.taffy.get_or_init(|| {
-            let mut s = convert::taffy_style(b, &self.calcs);
+            let mut s = convert::taffy_style(b, &self.t.calcs);
             // The height that follows from the width of a picture must not count as its minimum
             // contribution to a row if `min-height` says otherwise. We derive it ourselves when asked for the size.
             let l = &b.style.layout;
@@ -1145,7 +1145,7 @@ impl taffy::LayoutPartialTree for Layouter<'_> {
         self.style(n)
     }
     fn resolve_calc_value(&self, v: taffy::style::CalcHandle, basis: f32) -> f32 {
-        self.calcs.resolve(v, basis)
+        self.t.calcs.resolve(v, basis)
     }
     fn set_unrounded_layout(&mut self, n: taffy::NodeId, l: &taffy::Layout) {
         let id = bid(n);

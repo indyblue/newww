@@ -137,7 +137,7 @@ fn capture_stack_trace(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult
     let mut skip = 0;
     if let Value::Object(f) = args.at(1)
         && let Kind::Function(f) = f.kind()
-        && let Some(i) = ctx.activations.iter().rev().position(|a| Rc::ptr_eq(&a.code, &f.code))
+        && let Some(i) = ctx.active_calls().position(|(code, _)| Rc::ptr_eq(code, &f.code))
     {
         skip = i + 1;
     }

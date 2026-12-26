@@ -362,6 +362,26 @@ impl Object {
         }
     }
 
+    /// Whether this is an ordinary object without properties.
+    pub(crate) fn is_blank(&self) -> bool {
+        let d = self.0.d.borrow();
+        matches!(self.0.kind, Kind::Ordinary)
+            && d.shape.props.is_empty()
+            && !d.shape.is_dict()
+            && matches!(&d.elems, Elems::Dense(v) if v.is_empty())
+    }
+    /// Flags of an own property in ordinary storage.
+    pub(crate) fn raw_flags(&self, key: &PropKey) -> Option<u8> {
+        let d = self.0.d.borrow();
+        match key {
+            PropKey::Atom(a) => d.shape.find(a).map(|i| d.shape.flags(i)),
+            PropKey::Index(i) => match &d.elems {
+                Elems::Dense(v) => v.get(*i as usize).filter(|v| !v.is_uninit()).map(|_| ALL),
+                Elems::Sparse(m) => m.get(i).map(|p| p.flags),
+            },
+        }
+    }
+
     /// Adds or replaces an own property in ordinary storage. No checks. Keeps an array's
     /// `length` above the index.
     pub(crate) fn raw_put(&self, key: &PropKey, slot: Slot, flags: u8) {

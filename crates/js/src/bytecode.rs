@@ -1,25 +1,116 @@
-//! Bytecode: a stack machine like QuickJS's, with fixed-size decoded instructions.
+//! Bytecode. The compiler emits code for a stack machine like QuickJS's, with fixed-size decoded
+//! instructions; `lower` then turns the common ones into register instructions.
 
 use crate::atom::Atom;
+use crate::ic::Ic;
 use crate::shape::Shape;
 use crate::string::JsStr;
-use crate::value::Value;
+use crate::value::{JsType, Value};
 use nw_syntax::ast::Span;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 /// Stack effects are written `[before -> after]`, top of stack last. While compiling, `Bind`
 /// operands are binding ids and jump operands are label ids; finalization rewrites both.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Op {
-    // Pairs fused by `Compiler::finish`
-    GetLoc2(u16, u32),
-    GetLocField(u16, u32),
-    GetThisField(u32),
-    AddInt(i32),
-    SubInt(i32),
-    JumpNotLtInt(i16, u32),
-    JumpNotStrictEqInt(i16, u32),
+    // ---------------------------------------- register code
+    // Made by `lower`. The first operand is the destination; registers from
+    // `FunctionCode::first_temp` on are stack positions, which are cleared when read.
+    Copy(u16, u16),
+    /// Moves out of a stack position.
+    Take(u16, u16),
+    Clear(u16),
+    LoadInt(u16, i32),
+    LoadConst(u16, u32),
+    LoadPrim(u16, Prim),
+    LoadUp(u16, u32),
+    LoadUpCheck(u16, u32),
+    LoadCell(u16, u32),
+    LoadCellCheck(u16, u32),
+    LoadGlobal(u16, u32),
+    /// Here the register is the source.
+    StoreUp(u16, u32),
+    StoreCell(u16, u32),
+    /// Throws if in the temporal dead zone.
+    CheckVar(u16),
+    /// Destination, object, inline cache
+    Field(u16, u16, u16),
+    /// Object, value, inline cache
+    SetField(u16, u16, u16),
+    Length(u16, u16),
+    /// Destination, object, key
+    Index(u16, u16, u16),
+    /// Object, key, value
+    SetIndex(u16, u16, u16),
+    /// Object, key: `ToKey2`
+    CheckKey(u16, u16),
+    /// Calls with `this`, the function and `.1` arguments in the registers from `.0`, where the
+    /// result goes. `CallFunction` passes undefined as `this`.
+    CallFunction(u16, u16),
+    CallMethod(u16, u16),
+    /// The same for `new`; the first register is free.
+    NewR(u16, u16),
+    AddR(u16, u16, u16),
+    SubR(u16, u16, u16),
+    MulR(u16, u16, u16),
+    DivR(u16, u16, u16),
+    ModR(u16, u16, u16),
+    ShlR(u16, u16, u16),
+    ShrR(u16, u16, u16),
+    UShrR(u16, u16, u16),
+    BitAndR(u16, u16, u16),
+    BitOrR(u16, u16, u16),
+    BitXorR(u16, u16, u16),
+    // With a constant
+    AddK(u16, u16, i16),
+    SubK(u16, u16, i16),
+    MulK(u16, u16, i16),
+    DivK(u16, u16, i16),
+    ModK(u16, u16, i16),
+    ShlK(u16, u16, i16),
+    ShrK(u16, u16, i16),
+    UShrK(u16, u16, i16),
+    BitAndK(u16, u16, i16),
+    BitOrK(u16, u16, i16),
+    BitXorK(u16, u16, i16),
+    LtR(u16, u16, u16),
+    LeR(u16, u16, u16),
+    GtR(u16, u16, u16),
+    GeR(u16, u16, u16),
+    EqR(u16, u16, u16),
+    NeR(u16, u16, u16),
+    StrictEqR(u16, u16, u16),
+    StrictNeR(u16, u16, u16),
+    NotR(u16, u16),
+    TypeIsR(u16, u16, JsType),
+    IncR(u16, u16),
+    DecR(u16, u16),
+    /// Old value as a number, new value, operand
+    PostIncR(u16, u16, u16),
+    PostDecR(u16, u16, u16),
+    BranchIf(u16, u32),
+    BranchIfNot(u16, u32),
+    /// Jump and keep the value, or clear it and continue.
+    KeepIf(u16, u32),
+    KeepIfNot(u16, u32),
+    KeepIfNotNullish(u16, u32),
+    // Compare and branch when false; the last operand is relative to the next instruction.
+    JumpNotLtR(u16, u16, i16),
+    JumpNotLeR(u16, u16, i16),
+    JumpNotGtR(u16, u16, i16),
+    JumpNotGeR(u16, u16, i16),
+    JumpNotStrictEqR(u16, u16, i16),
+    JumpNotStrictNeR(u16, u16, i16),
+    JumpNotLtK(u16, i16, i16),
+    JumpNotLeK(u16, i16, i16),
+    JumpNotGtK(u16, i16, i16),
+    JumpNotGeK(u16, i16, i16),
+    JumpNotStrictEqK(u16, i16, i16),
+    JumpNotStrictNeK(u16, i16, i16),
+    ReturnR(u16),
+
+    // ---------------------------------------- stack code
     // Constants
     Undef,
     Null,
@@ -30,6 +121,8 @@ pub(crate) enum Op {
     Const(u32),
     /// The function's `this`, already coerced.
     This,
+    /// Room for the `this` of a constructor call
+    Reserve,
     // Stack shuffling
     Drop,
     /// [a -> a a]
@@ -219,9 +312,9 @@ pub(crate) enum Op {
     Call(u32),
     /// [this f arr -> r]
     CallSpread,
-    /// [f args.. -> r]
+    /// [reserved f args.. -> r]
     New(u32),
-    /// [f arr -> r]
+    /// [reserved f arr -> r]
     NewSpread,
     /// [func -> parent constructor]
     SuperCtor,
@@ -265,6 +358,8 @@ pub(crate) enum Op {
     Not,
     BitNot,
     TypeOf,
+    /// `typeof x === "..."`
+    TypeIs(JsType),
     Inc,
     Dec,
     /// [v -> old new] with old converted to a numeric
@@ -383,17 +478,21 @@ pub(crate) enum Op {
     PushHome,
     /// Marks the end of module instantiation
     ModuleBody,
+
 }
 
-/// Inline cache for one property access site.
-pub(crate) struct Ic {
-    pub atom: Atom,
-    /// Layout of the receiver the cache is valid for; 0 is empty.
-    pub shape: Cell<u64>,
-    /// Layout of the prototype holding the property; 0 when the receiver holds it.
-    pub holder: Cell<u64>,
-    pub slot: Cell<u32>,
+/// Constants without payload
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Prim {
+    Undefined,
+    Null,
+    True,
+    False,
+    Uninit,
 }
+
+/// First register of the parameters, after `this` and `new.target`.
+pub(crate) const FIRST_PARAM: u32 = 2;
 
 /// Where a closure finds a captured variable when it is created.
 #[derive(Clone, Copy, Debug)]
@@ -494,8 +593,27 @@ pub(crate) struct GlobalDecls {
     pub annex_b: Vec<Atom>,
 }
 
+/// What is known about the state before an instruction.
+#[derive(Clone, Copy)]
+pub(crate) struct OpInfo {
+    /// Stack depth
+    pub depth: u16,
+    /// Index of the active exception handler, or 0
+    pub handler: u16,
+}
+
+/// Where to continue after an exception, with the stack cut to `depth` and the exception on top.
+#[derive(Clone, Copy)]
+pub(crate) struct Handler {
+    pub target: u32,
+    pub depth: u32,
+}
+
 pub struct FunctionCode {
     pub(crate) ops: Box<[Op]>,
+    /// For each instruction
+    pub(crate) info: Box<[OpInfo]>,
+    pub(crate) handlers: Box<[Handler]>,
     pub(crate) consts: Box<[Value]>,
     pub(crate) atoms: Box<[Atom]>,
     pub(crate) ics: Box<[Ic]>,
@@ -512,15 +630,20 @@ pub struct FunctionCode {
     pub(crate) nparams: u32,
     /// Cell of each parameter aliased by `arguments`.
     pub(crate) mapped: Box<[Option<u32>]>,
-    /// Frame slots including parameters.
-    pub(crate) nlocals: u32,
+    /// Register of the bottom of the stack; variables come before.
+    pub(crate) first_temp: u16,
+    /// Number of registers.
+    pub(crate) frame_size: u32,
     pub(crate) ncells: u32,
     pub(crate) name: JsStr,
     pub(crate) length: u32,
     /// Uses `arguments` or a rest parameter.
     pub(crate) uses_args: bool,
-    /// Uses `this`, which sloppy code coerces to an object.
-    pub(crate) uses_this: bool,
+    /// Sloppy code using `this`, which must be an object then.
+    pub(crate) coerces_this: bool,
+    /// Runs to the end in registers alone: no generator, no captured variables, no `arguments`.
+    pub(crate) is_simple: bool,
+    pub(crate) uses_new_target: bool,
     pub(crate) strict: bool,
     pub(crate) is_async: bool,
     pub(crate) is_generator: bool,

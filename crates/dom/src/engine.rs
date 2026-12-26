@@ -152,7 +152,12 @@ struct Frame {
     container: bool,
 }
 
-type SharedKey = (usize, Rc<[u32]>, Option<PseudoElement>, [u32; 2]);
+/// What a cascaded style can depend on besides the document: the parent, rules and container size.
+type SharedKey = (ParentKey, Rc<[u32]>, Option<PseudoElement>, [u32; 2]);
+
+/// The inherited groups of the parent by address and its `display`. The last part is the address of
+/// the whole style, set only for elements that explicitly inherit something else.
+type ParentKey = ([usize; 6], Display, usize);
 
 #[derive(Default)]
 pub struct StyleEngine {
@@ -175,15 +180,16 @@ pub struct StyleEngine {
     containers: FxHashMap<NodeId, (f32, f32)>,
     /// Parsed presentational hints by their text.
     hints: FxHashMap<String, Rc<DeclarationBlock>>,
-    /// Results for elements with the same parent style and rules.
-    shared: FxHashMap<SharedKey, (Rc<ComputedStyle>, Rc<Base>)>,
+    /// Results for elements with the same parent style and rules. `None` if the whole parent
+    /// matters. Keeps parents alive so that addresses stay unique.
+    shared: FxHashMap<SharedKey, (Rc<ComputedStyle>, Option<Rc<Base>>)>,
     /// Union of what any style depended on.
     deps: Deps,
     /// Root font size and line height.
     root_font: (f32, f32),
 }
 
-const PSEUDOS: [PseudoElement; 18] = {
+pub(crate) const PSEUDOS: [PseudoElement; 18] = {
     use PseudoElement::*;
     [
         Before,
@@ -530,7 +536,7 @@ impl StyleEngine {
             match damage {
                 Damage::Rebuild => doc.mark_boxes_dirty(id),
                 Damage::Relayout => doc.mark_layout_dirty(id),
-                _ => doc.track.version += 1,
+                _ => doc.mark_paint_dirty(id),
             }
         }
         out
@@ -794,9 +800,26 @@ impl StyleEngine {
         let env = self.env(s);
         let attrs = s.pseudo.is_some() && matched.iter().any(|&r| rules.rules[r as usize].has_content);
         let shareable = !s.root && inline.is_none() && hints.is_none() && vars.is_none() && !attrs;
-        let key = (Rc::as_ptr(s.parent) as usize, matched, s.pseudo, [env.cqw.to_bits(), env.cqh.to_bits()]);
-        if shareable && let Some((_, base)) = self.shared.get(&key) {
-            return base.clone();
+        let p = s.parent;
+        let at = |p: *const ()| p as usize;
+        let groups = [
+            at(Rc::as_ptr(&p.font).cast()),
+            at(Rc::as_ptr(&p.text).cast()),
+            at(Rc::as_ptr(&p.inherited).cast()),
+            at(Rc::as_ptr(&p.svg).cast()),
+            at(Rc::as_ptr(&p.vars).cast()),
+            at(Rc::as_ptr(&p.own_vars).cast()),
+        ];
+        let mut key = ((groups, p.layout.display, 0), matched, s.pseudo, [env.cqw.to_bits(), env.cqh.to_bits()]);
+        if shareable {
+            let mut found = self.shared.get(&key);
+            if let Some((_, None)) = found {
+                key.0.2 = Rc::as_ptr(p) as usize;
+                found = self.shared.get(&key);
+            }
+            if let Some((_, Some(base))) = found {
+                return base.clone();
+            }
         }
         let output = self.cascader.cascade(&Inputs {
             rules: &rules,
@@ -818,8 +841,11 @@ impl StyleEngine {
             if self.shared.len() > 8192 {
                 self.shared.clear();
             }
-            // Keeping the parent alive keeps its address unique.
-            self.shared.insert(key, (s.parent.clone(), base.clone()));
+            if inherits && key.0.2 == 0 {
+                self.shared.insert(key.clone(), (s.parent.clone(), None));
+                key.0.2 = Rc::as_ptr(p) as usize;
+            }
+            self.shared.insert(key, (s.parent.clone(), Some(base.clone())));
         }
         base
     }
