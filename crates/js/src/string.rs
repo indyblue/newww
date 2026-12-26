@@ -445,6 +445,11 @@ impl PartialEq for JsStr {
     }
 }
 impl Eq for JsStr {}
+impl std::hash::Hash for JsStr {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u32(JsStr::hash(self))
+    }
+}
 
 impl PartialOrd for JsStr {
     fn partial_cmp(&self, o: &JsStr) -> Option<std::cmp::Ordering> {

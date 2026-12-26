@@ -54,10 +54,13 @@ pub enum Sym {
     Replace,
     Search,
     Split,
+    Dispose,
+    AsyncDispose,
 }
-pub const SYMBOL_NAMES: [&str; 13] = [
+pub const SYMBOL_NAMES: [&str; 15] = [
     "iterator", "asyncIterator", "hasInstance", "toPrimitive", "toStringTag", "species",
     "isConcatSpreadable", "unscopables", "match", "matchAll", "replace", "search", "split",
+    "dispose", "asyncDispose",
 ];
 
 /// Intrinsic objects of a realm. Prototypes end in `P`.
@@ -348,6 +351,10 @@ impl Context {
     #[inline]
     pub fn sym(&self, s: Sym) -> &Atom {
         &self.symbols[s as usize]
+    }
+    /// Symbols in the order of [`SYMBOL_NAMES`].
+    pub(crate) fn well_known_symbols(&self) -> &[Atom] {
+        &self.symbols
     }
     #[inline]
     pub fn intr(&self, i: I) -> Object {
