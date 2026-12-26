@@ -1,5 +1,7 @@
 'use strict';
 // Installs packages from an npm registry. Never runs their scripts.
+const { Buffer } = require('buffer');
+const process = require('process');
 const fs = require('fs'), path = require('path'), zlib = require('zlib'), crypto = require('crypto');
 const semver = require('internal/semver');
 const LOCK = 'newww-lock.json';

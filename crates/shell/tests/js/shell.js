@@ -35,6 +35,22 @@ const tests = {
     assert.deepStrictEqual(await win.js('seen'), ['undefined', 'undefined', 'undefined']);
     await assert.rejects(win.js(`import('fs')`), /nodeIntegration/);
   },
+  async 'preload scripts as modules'() {
+    write('part.mjs', `export const late = async () => [process.type, typeof Buffer.from, typeof (await import('electron')).ipcRenderer].join();`);
+    const preload = write('preload.mjs', `
+      import { contextBridge } from 'electron';
+      import { late } from './part.mjs';
+      contextBridge.exposeInMainWorld('process', { late, dir: import.meta.dirname });`);
+    const win = await open('<script>const seen = [typeof require, typeof Buffer, typeof global]</script>', { webPreferences: { preload } });
+    assert.deepStrictEqual(await win.js('seen'), ['undefined', 'undefined', 'undefined']);
+    assert.strictEqual(await win.js('process.late()'), 'renderer,function,object');
+    assert.strictEqual(await win.js('process.dir'), dir);
+    // Also in a page from elsewhere, where relative addresses are its own.
+    protocol.handle('far', () => new Response('<p>far', { headers: { 'content-type': 'text/html' } }));
+    await win.loadURL('far://away/page');
+    assert.strictEqual(await win.js('process.late()'), 'renderer,function,object');
+    protocol.unhandle('far');
+  },
   async 'nodeIntegration'() {
     const win = await open(`<script>const v = require('fs').existsSync(process.cwd())</script>`, { webPreferences: { nodeIntegration: true } });
     assert.strictEqual(await win.js('v'), true);
@@ -348,7 +364,8 @@ const tests = {
   },
   async 'clipboard'() {
     const { clipboard } = require('electron');
-    const red = await (await open('<style>html { background: #f00 }</style>')).capturePage({ x: 0, y: 0, width: 4, height: 2 });
+    const red = await (await open('<style>html { background: #f00 }</style>', { backgroundColor: '#800000ff' })).capturePage({ x: 0, y: 0, width: 4, height: 2 });
+    assert.strictEqual(BrowserWindow.getAllWindows().at(-1).getBackgroundColor(), '#0000ff');
     clipboard.write({ text: 'plain', html: '<b>rich</b>', image: red });
     assert.deepStrictEqual(clipboard.availableFormats(), ['text/plain', 'text/html', 'image/png']);
     assert.strictEqual(clipboard.read('text/html'), '<b>rich</b>');
@@ -516,6 +533,7 @@ const tests = {
     await view.webContents.loadHTML('<title>v</title><style>body{margin:0;background:#ff0000}</style>');
     assert.strictEqual(await view.webContents.executeJavaScript('innerWidth + "x" + innerHeight'), '200x100');
     assert.strictEqual(BrowserWindow.fromWebContents(view.webContents), win);
+    assert(require('electron').webContents.getAllWebContents().includes(view.webContents));
     assert.strictEqual(BrowserWindow.getAllWindows().length, 1);
     await view.webContents.settle();
     await sleep(40);
@@ -569,6 +587,7 @@ const tests = {
     assert.strictEqual(await win.js('document.body.textContent'), 'one');
     await sleep(30);
     assert.deepStrictEqual([page.canGoBack(), page.canGoForward()], [false, true]);
+    assert.deepStrictEqual(page.navigationHistory.getAllEntries().map((e) => e.title), ['t', 'Two', 'Two']);
     page.clearHistory();
     await sleep(30);
     assert.strictEqual(page.navigationHistory.length(), 1);

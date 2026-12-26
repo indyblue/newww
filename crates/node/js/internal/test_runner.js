@@ -1,5 +1,6 @@
 'use strict';
 // `node:test`: tests form a tree below a root, whose events go to a reporter.
+const process = require('process');
 const { AsyncLocalStorage } = require('async_hooks');
 const { codedError, invalidArgType, AbortError } = require('internal/errors');
 const { MockTracker } = require('internal/mock');

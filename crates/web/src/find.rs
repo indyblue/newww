@@ -89,7 +89,7 @@ fn control_text(doc: &Document, id: NodeId, e: &Element) -> Vec<(NodeId, String)
         return options.into_iter().map(|o| (o, nw_layout::option_label(doc, o))).collect();
     }
     let value = doc.value(id);
-    let text = if value.is_empty() { nw_layout::placeholder(e) } else { Some(value).filter(|_| crate::forms::shows_value(e)) };
+    let text = if value.is_empty() { nw_layout::placeholder(e) } else { crate::forms::shows_value(e).then_some(value) };
     text.into_iter().map(|t| (id, t)).collect()
 }
 

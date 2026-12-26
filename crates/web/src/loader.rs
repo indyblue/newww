@@ -15,6 +15,7 @@ use nw_node::url::{file_url_to_path, path_to_file_url};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 
@@ -75,9 +76,20 @@ pub fn fetch_here(url: &str, user_agent: &str) -> Option<Result<Vec<u8>, String>
         _ => return None,
     })
 }
-/// Reads a resource right away: from its URL, over HTTP, or through the embedder.
-pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
+pub fn is_file(url: &str) -> bool {
+    url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:"))
+}
+pub fn not_allowed(url: &str) -> String {
+    format!("Not allowed to load local resource: {url}")
+}
+/// Reads right away: from the URL, over HTTP, or through the embedder.
+pub fn open(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
     fetch_here(url, &hooks.user_agent()).unwrap_or_else(|| hooks.shell.load(url))
+}
+/// [`open`] for the document, which may not have everything.
+pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
+    let shown = hooks.shown.borrow().upgrade();
+    if shown.is_some_and(|s| !s.may_load(url)) { Err(not_allowed(url)) } else { open(hooks, url) }
 }
 /// [`fetch`] for something in the page, which a debugger may want to know about.
 pub fn fetch_as(kind: &'static str, hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
@@ -717,6 +729,9 @@ impl Shared {
     }
 }
 
+/// Loads the modules of preload scripts. They have paths for names, those of the page URLs.
+const PRELOAD: nw_node::modules::Loader = nw_node::modules::Loader { preload: true };
+
 /// Finds modules by import map and URL. What neither can resolve goes to Node's loader.
 pub struct Modules {
     /// The page, unless this is for a worker.
@@ -753,6 +768,9 @@ impl Modules {
 }
 impl ModuleLoader for Modules {
     fn resolve(&self, ctx: &mut Context, specifier: &JsStr, referrer: &str) -> JsResult<String> {
+        if Path::new(referrer).is_absolute() {
+            return PRELOAD.resolve(ctx, specifier, referrer);
+        }
         let spec = specifier.to_string();
         let s = self.page(ctx)?;
         let here = s.as_ref().map_or_else(|| self.base.clone(), |s| s.location.href());
@@ -778,7 +796,7 @@ impl ModuleLoader for Modules {
             return Ok(m);
         }
         if let Some(u) = url.filter(|u| !u.starts_with("node:") && !in_package(referrer)) {
-            return Ok(match file_url_to_path(&u).filter(|p| !std::path::Path::new(p).is_file()).and_then(|p| find_file(&p)) {
+            return Ok(match file_url_to_path(&u).filter(|p| !Path::new(p).is_file()).and_then(|p| find_file(&p)) {
                 Some(p) => path_to_file_url(&p),
                 None => u,
             });
@@ -794,8 +812,15 @@ impl ModuleLoader for Modules {
     }
     fn load(&self, ctx: &mut Context, name: &str, attributes: &[(JsStr, JsStr)]) -> JsResult<ModuleSource> {
         let s = self.page(ctx)?;
+        if Path::new(name).is_absolute() {
+            return PRELOAD.load(ctx, name, attributes);
+        }
         if name.starts_with("node:") {
             return self.fallback.load(ctx, name, attributes);
+        }
+        let local = s.as_ref().map_or_else(|| crate::worker::is_local(ctx), |s| s.local);
+        if !local && is_file(name) {
+            return Err(ctx.type_error(&not_allowed(name)));
         }
         let path = file_url_to_path(name);
         if let Some(path) = path.as_ref().filter(|p| in_package(name) && !is_asset(p)) {
@@ -850,6 +875,16 @@ impl ModuleLoader for Modules {
             Err(e) => return Err(ctx.type_error(&format!("Failed to fetch module {name}: {e}"))),
         };
         Ok(if ty.as_deref() == Some("json") { ModuleSource::Json(bytes) } else { ModuleSource::Js(bytes) })
+    }
+    fn meta(&self, ctx: &mut Context, name: &str, meta: &nw_js::Object) -> JsResult<()> {
+        if Path::new(name).is_absolute() {
+            return PRELOAD.meta(ctx, name, meta);
+        }
+        ctx.def(meta, "url", name, nw_js::ALL);
+        Ok(())
+    }
+    fn ambient_imports(&self, name: &str) -> Option<(&str, &[&str])> {
+        PRELOAD.ambient_imports(name).filter(|_| Path::new(name).is_absolute())
     }
 }
 

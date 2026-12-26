@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const notSupported = () => { throw require('internal/errors').codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'Not supported by this engine'); };
 const memory = () => process.memoryUsage().rss;
 module.exports = {

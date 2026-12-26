@@ -2,7 +2,7 @@
 
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};
 use nw_gfx::{Canvas, Color, FontContext, IRect, Rect, render};
-use nw_layout::{LayoutEngine, PaintOptions, TextRange};
+use nw_layout::{LayoutEngine, Mark, PaintOptions, TextRange};
 use std::cell::RefCell;
 
 thread_local! {
@@ -533,7 +533,7 @@ fn highlights() {
     let t = ends("a");
     let (yellow, green) = (Color::rgb(255, 255, 0), Color::rgb(0, 200, 0));
     let range = |start, end| TextRange { start, end };
-    let opts = PaintOptions { highlights: vec![(range((t[0], 2), (t[2], 3)), None, yellow), (range((t[1], 0), (t[1], 2)), Some(green), Color::BLACK)], ..Default::default() };
+    let opts = PaintOptions { highlights: vec![(range((t[0], 2), (t[2], 3)), Mark::Colors(None, yellow)), (range((t[1], 0), (t[1], 2)), Mark::Colors(Some(green), Color::BLACK))], ..Default::default() };
     let c = p.draw(&opts);
     let w = p.rect("a").2 / 400.0 * 9.6;
     // At the top of the line there is only background.
@@ -689,4 +689,63 @@ fn wrapped_inline_boxes_share_their_pictures() {
     assert_eq!(dark(0), [0, 1, 2, 3]);
     assert!(dark(1).is_empty());
     assert!(dark(2).len() == 4 && dark(2)[0] > 20);
+}
+
+#[test]
+fn hidden_text_counts_for_scrolling() {
+    let long = "This is a long text here and more and more";
+    let p = Page::new(&format!(
+        "<style>div {{ width: 50px; overflow: hidden }}</style>
+         <div id=a style='text-overflow:ellipsis;white-space:nowrap'><span id=b>{long}</span></div>
+         <div id=c style='white-space:nowrap'><span id=d>{long}</span></div>
+         <div id=e style='display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2'>{long}</div>
+         <div id=f>{long}</div>"
+    ));
+    let size = |i: &str| p.engine.borrow().scroll_size(&p.doc, p.id(i));
+    assert_eq!((size("a"), p.rect("b").2), (size("c"), p.rect("d").2));
+    assert_eq!(size("e"), size("f"));
+    assert!(p.rect("e").3 < p.rect("f").3 / 2.0);
+}
+
+#[test]
+fn flex_items_with_sizes_of_their_own() {
+    let p = Page::new(
+        "<div style='display:flex;align-items:start'><canvas id=a width=20 height=20 style='width:30px;max-height:10px'></canvas><canvas id=b width=20 height=20 style='max-width:10px;height:30px'></canvas></div>
+         <div style='display:flex;width:50px'><div id=c style='display:table;width:10px;max-width:10px'><i style='display:block;width:100px'></i></div></div>",
+    );
+    assert_eq!(["a", "b"].map(|i| (p.rect(i).2, p.rect(i).3)), [(30.0, 10.0), (10.0, 30.0)]);
+    assert_eq!(p.rect("c").2, 100.0);
+}
+
+#[test]
+fn controls_fill_the_space_between_insets() {
+    let p = Page::new(
+        "<style>div { position: relative; width: 200px; height: 100px } div > * { position: absolute; inset: 0; margin: 0; box-sizing: border-box }</style>
+         <div><button id=a>x</button></div><div><input id=b></div><div><select id=c><option>x</select></div><div><textarea id=d></textarea></div><div><progress id=e></progress></div>",
+    );
+    assert_eq!(["a", "b", "c", "d"].map(|i| (p.rect(i).2, p.rect(i).3)), [(200.0, 100.0); 4]);
+    assert_eq!((p.rect("e").2, p.rect("e").3), (160.0, 16.0));
+}
+
+#[test]
+fn positioned_in_wrapped_inline_boxes() {
+    let p = Page::new("<div style='width:60px;font-size:10px'><i style='display:inline-block;width:40px'></i><span style='position:relative'><i style='display:inline-block;width:20px'></i><br><i style='display:inline-block;width:30px'></i><b id=a style='position:absolute;left:100%;width:5px'></b><b id=b style='position:absolute;left:0;width:5px'></b></span></div>");
+    assert_eq!((p.rect("a").0, p.rect("b").0), (40.0, 40.0));
+}
+
+#[test]
+fn clips_end_inside_faded_inline_boxes() {
+    let p = Page::new(
+        "<p style='margin:0'><span style='opacity:.5'>x<b style='display:inline-block;overflow:hidden;width:10px;height:10px;text-indent:99px'>word</b></span><i id=t style='display:inline-block;width:20px;height:20px;background:red'></i></p>",
+    );
+    let c = p.draw(&PaintOptions::default());
+    let r = p.rect("t");
+    assert_eq!(c.pixel(r.0 as u32 + 10, r.1 as u32 + 10), Color::rgb(255, 0, 0));
+}
+
+/// Spaces at the end of a line are then narrower than nothing.
+#[test]
+fn hanging_spaces_with_negative_letter_spacing() {
+    let p = Page::new("<p id=a style='white-space:pre-wrap;letter-spacing:-30px;width:50px;margin:0'>a b   \nc   </p>");
+    assert_eq!(p.rect("a").2, 50.0);
 }

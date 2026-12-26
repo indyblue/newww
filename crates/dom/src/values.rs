@@ -391,7 +391,7 @@ keywords! {
     }
     /// What happens to an aligned box that is too large. `Default` differs only for positioned boxes.
     Safety { Default = "", Safe = "safe", Unsafe = "unsafe" }
-    GridAutoFlow { Row = "row", Column = "column", RowDense = "row dense" | "dense" | "dense row", ColumnDense = "column dense" | "dense column" }
+    GridAutoFlow { Row = "row", Column = "column", RowDense = "dense" | "row dense" | "dense row", ColumnDense = "column dense" | "dense column" }
 }
 
 /// An alignment keyword that may have `safe` or `unsafe` in front.

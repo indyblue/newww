@@ -1,4 +1,5 @@
 'use strict';
+const { Buffer } = require('buffer');
 const n = native('net');
 const EE = require('events');
 const { Duplex } = require('stream');

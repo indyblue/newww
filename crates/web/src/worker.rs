@@ -1,7 +1,7 @@
 //! Dedicated workers: a context on a thread of its own, without a document.
 
 use crate::bind::*;
-use crate::loader::{Modules, Reader};
+use crate::loader::{Modules, Reader, is_file, not_allowed};
 use crate::page::{ConsoleLevel, WorkerPreload};
 use crate::shared::Shared;
 use nw_js::{Args, Context, Host, I, Value};
@@ -29,9 +29,9 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         enter(ctx, |ctx| ctx.call(&on_error, &U, &[js_str(&text), js_str(&file), line.into(), col.into()]).map(drop));
     });
     let page = l.handle();
-    let (agent, preload) = match ctx.data::<Shared>() {
-        Some(s) => (s.hooks.user_agent(), s.hooks.worker_preload),
-        None => ctx.data::<Inherited>().map(|i| (i.0.clone(), i.1)).unwrap_or_default(),
+    let own = match ctx.data::<Shared>() {
+        Some(s) => Inherited { agent: s.hooks.user_agent(), preload: s.hooks.worker_preload, local: s.local },
+        None => ctx.data::<Inherited>().map(|i| (*i).clone()).unwrap_or_default(),
     };
     let databases = ctx.data::<crate::indexeddb::Place>().and_then(|p| p.0.clone());
     let fonts = crate::canvas::fonts_to_share(ctx);
@@ -45,7 +45,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         web_api::install(ctx);
         nw_node::events::install_global(ctx);
         crate::canvas::setup_worker(ctx, fonts.clone());
-        ctx.set_data(Rc::new(Inherited(agent.clone(), preload)));
+        ctx.set_data(Rc::new(own.clone()));
         ctx.set_data(Rc::new(crate::indexeddb::Place(databases.clone())));
         let to = page.clone();
         web_api::set_console_hook(ctx, move |_, level, text| console(&to, level, text.to_owned()));
@@ -61,6 +61,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
             let (file, line, col) = web_api::position(&text);
             errors.send((format!("Uncaught {}", text.lines().next().unwrap_or_default()), file.to_owned(), line, col));
         });
+        let Inherited { agent, preload, local } = own.clone();
         let (to, ua) = (page.clone(), agent.clone());
         let own = url.clone();
         ctx.set_data(Rc::new(Reader(Box::new(move |url| {
@@ -69,6 +70,9 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
             }
             if let Some(r) = crate::loader::fetch_here(url, &ua) {
                 return r;
+            }
+            if !local && is_file(url) {
+                return Err(not_allowed(url));
             }
             if let Some(path) = nw_node::url::file_url_to_path(url) {
                 return std::fs::read(path).map_err(|e| e.to_string());
@@ -105,5 +109,16 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     }
 }
 
-/// `navigator.userAgent` and [`crate::Options::worker_preload`], for the workers a worker starts.
-struct Inherited(String, Option<WorkerPreload>);
+/// What workers have from their page, also those that a worker starts.
+#[derive(Clone, Default)]
+struct Inherited {
+    /// `navigator.userAgent`
+    agent: String,
+    /// [`crate::Options::worker_preload`]
+    preload: Option<WorkerPreload>,
+    /// See [`Shared::may_load`].
+    local: bool,
+}
+pub fn is_local(ctx: &Context) -> bool {
+    ctx.data::<Inherited>().is_some_and(|i| i.local)
+}

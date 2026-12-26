@@ -1,4 +1,6 @@
 'use strict';
+const { Buffer } = require('buffer');
+const process = require('process');
 const w = native('worker');
 const EventEmitter = require('events');
 const { codedError, invalidArgType } = require('internal/errors');

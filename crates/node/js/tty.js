@@ -1,4 +1,6 @@
 'use strict';
+const { Buffer } = require('buffer');
+const process = require('process');
 const s = native('stdio');
 const { Writable, Readable } = require('stream');
 function WriteStream(fd) {

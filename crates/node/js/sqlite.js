@@ -1,4 +1,5 @@
 'use strict';
+const { Buffer } = require('buffer');
 const n = native('sqlite');
 const { codedError, invalidArgType, checkFunction, checkString, checkInteger } = require('internal/errors');
 const invalidState = (msg) => codedError(Error, 'ERR_INVALID_STATE', msg);

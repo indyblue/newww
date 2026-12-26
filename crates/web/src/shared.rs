@@ -143,6 +143,8 @@ pub struct Shared {
     /// What scripts read as `origin`, and whose pages may use this one's objects.
     pub origin: String,
     pub site: String,
+    /// May load `file:` URLs, see [`Shared::may_load`].
+    pub local: bool,
     /// The global object, and what this page has instead of those of other sites.
     pub window: RefCell<Option<Object>>,
     pub remotes: RefCell<Vec<Object>>,
@@ -176,6 +178,7 @@ pub struct Shared {
 
 /// What a window needs from outside.
 pub struct Setup {
+    pub local: bool,
     pub hooks: Rc<Embedder>,
     pub resources: Rc<crate::layout::Resources>,
     pub url: crate::url::Url,
@@ -207,6 +210,7 @@ impl Shared {
             location: crate::location::Location::new(setup.url),
             origin: setup.origin,
             site: setup.site,
+            local: setup.local,
             window: RefCell::default(),
             remotes: RefCell::default(),
             realm: RefCell::default(),

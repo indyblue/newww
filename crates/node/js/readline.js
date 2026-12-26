@@ -1,4 +1,5 @@
 'use strict';
+const process = require('process');
 const EventEmitter = require('events');
 const { StringDecoder } = require('string_decoder');
 const { codedError, checkFunction, checkSignal, AbortError, invalidArgValue } = require('internal/errors');

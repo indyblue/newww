@@ -146,7 +146,7 @@ impl Layouter<'_> {
                 let style = self.t[k].style.clone();
                 let m = self.margins(&style, w);
                 y = f.h + pending.collapse_with_margin(m.top).resolve();
-                let kw = self.used_width(k, w, h, w - m.w(), true);
+                let kw = self.used_width(k, w, h, w - m.w(), self.fills_line(k));
                 let out = self.sized(k, kw, None, (w, h), true);
                 let free = (w - kw - m.w()).max(0.0);
                 let x = match (style.layout.margin.left.is_auto(), style.layout.margin.right.is_auto()) {

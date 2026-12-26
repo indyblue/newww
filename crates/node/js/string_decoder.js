@@ -1,4 +1,5 @@
 'use strict';
+const { Buffer } = require('buffer');
 const { incompleteTail } = native('encoding');
 const { codedError, invalidArgType } = require('internal/errors');
 const kRest = Symbol('kRest');

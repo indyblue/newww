@@ -151,11 +151,15 @@ fn mix_pos(a: &f32, b: &f32, t: f32) -> Option<f32> {
     Some(lerp(*a, *b, t).max(0.0))
 }
 
+fn below_zero(v: &f32) -> bool {
+    *v < 0.0
+}
+
 scalar_grammars! {
     /// A length in px.
     Len: f32 = |p, cx| length(p, cx), |v, out| write_px(out, *v), mix;
-    PosLen: f32 = |p, cx| length(p, cx).and_then(non_negative), |v, out| write_px(out, *v), mix_pos;
-    PosNum: f32 = |p, cx| number(p, cx).and_then(non_negative), |v, out| write_num(out, *v), mix_pos;
+    PosLen: f32 = |p, cx| non_negative(p, |p| length(p, cx), below_zero), |v, out| write_px(out, *v), mix_pos;
+    PosNum: f32 = |p, cx| non_negative(p, |p| number(p, cx), below_zero), |v, out| write_num(out, *v), mix_pos;
     /// Border and outline widths, with keywords.
     LineWidth: f32 = |p, cx| line_width(p, cx), |v, out| write_px(out, *v), mix_pos;
     /// `<number> | <percentage>` clamped to 0..=1.
@@ -177,7 +181,7 @@ scalar_grammars! {
     FontStretch: f32 = |p, cx| font_stretch(p, cx), |v, out| write_unit(out, v * 100.0, "%"), mix_pos;
     Family: Rc<[FontFamily]> = |p, _cx| p.parse_comma_separated(family).map(Into::into), |v, out| join(out, v, ", ", write_family), |_, _, _| None;
     /// Non-negative `<length-percentage>`.
-    PosLp: LengthPercentage = |p, cx| LengthPercentage::parse(p, cx)?.non_negative(), |v, out| v.write(out), LengthPercentage::lerp;
+    PosLp: LengthPercentage = |p, cx| non_negative(p, |p| LengthPercentage::parse(p, cx), LengthPercentage::is_negative), |v, out| v.write(out), LengthPercentage::lerp;
     /// SVG lengths may be unitless.
     SvgLen: LengthPercentage = |p, cx| match p.try_parse(|p| number(p, cx)) {
         Ok(v) => Ok(LengthPercentage::Px(v)),
@@ -260,7 +264,7 @@ pub(crate) fn line_width(p: &mut Parser, cx: &Cx) -> Res<f32> {
             return Ok(v);
         }
     }
-    let v = length(p, cx).and_then(non_negative)?;
+    let v = PosLen::parse(p, cx)?;
     // Thin lines never vanish; wider ones snap down to whole pixels.
     Ok(if v > 0.0 && v < 1.0 { 1.0 } else { v.floor() })
 }
@@ -303,7 +307,7 @@ fn font_size(p: &mut Parser, cx: &Cx) -> Res<f32> {
             _ => bad(),
         };
     }
-    match LengthPercentage::parse(p, cx)?.non_negative()? {
+    match PosLp::parse(p, cx)? {
         LengthPercentage::Px(v) => Ok(v),
         v => Ok(v.resolve(cx.uses(Deps::FONT).em).max(0.0)),
     }
@@ -344,7 +348,7 @@ fn font_stretch(p: &mut Parser, cx: &Cx) -> Res<f32> {
         ("extra-expanded", 1.5),
         ("ultra-expanded", 2.0),
     ];
-    KEYWORDS.iter().find(|(k, _)| ident(p, k)).map(|(_, v)| *v).map_or_else(|| percent(p, cx).and_then(non_negative), Ok)
+    KEYWORDS.iter().find(|(k, _)| ident(p, k)).map(|(_, v)| *v).map_or_else(|| non_negative(p, |p| percent(p, cx), below_zero), Ok)
 }
 
 fn family(p: &mut Parser) -> Res<FontFamily> {
@@ -405,10 +409,10 @@ impl Css for LineHeight {
         if ident(p, "normal") {
             return Ok(Self::Normal);
         }
-        if let Ok(n) = p.try_parse(|p| number(p, cx).and_then(non_negative)) {
+        if let Ok(n) = p.try_parse(|p| PosNum::parse(p, cx)) {
             return Ok(Self::Number(n));
         }
-        match LengthPercentage::parse(p, cx)?.non_negative()? {
+        match PosLp::parse(p, cx)? {
             LengthPercentage::Px(v) => Ok(Self::Px(v)),
             v => Ok(Self::Px(v.resolve(cx.uses(Deps::FONT).em).max(0.0))),
         }
@@ -691,8 +695,8 @@ fn shadow(p: &mut Parser, cx: &Cx, is_box: bool) -> Res<Shadow> {
             lengths = true;
             s.x = x;
             s.y = length(p, cx)?;
-            if let Ok(b) = p.try_parse(|p| length(p, cx)) {
-                s.blur = non_negative(b)?;
+            if let Ok(b) = p.try_parse(|p| PosLen::parse(p, cx)) {
+                s.blur = b;
                 if is_box {
                     s.spread = p.try_parse(|p| length(p, cx)).unwrap_or(0.0);
                 }
@@ -1723,7 +1727,9 @@ impl Css for TrackList {
 impl GridAreas {
     /// Build from one string per row. `None` if rows differ in length or areas are not rectangles.
     pub(crate) fn from_rows(rows: &[&str]) -> Option<Self> {
-        let cells: Vec<Vec<&str>> = rows.iter().map(|r| r.split_ascii_whitespace().collect()).collect();
+        let is_empty = |cell: &str| cell.bytes().all(|b| b == b'.');
+        let cells: Vec<Vec<&str>> =
+            rows.iter().map(|r| r.split_ascii_whitespace().map(|cell| if is_empty(cell) { "." } else { cell }).collect()).collect();
         let columns = cells.first()?.len();
         if columns == 0 || cells.iter().any(|r| r.len() != columns) {
             return None;
@@ -1731,7 +1737,7 @@ impl GridAreas {
         let mut out = Self { rows: cells.len() as u32, columns: columns as u32, ..Self::default() };
         for (y, row) in cells.iter().enumerate() {
             for (x, &name) in row.iter().enumerate() {
-                if name.bytes().all(|b| b == b'.') {
+                if name == "." {
                     continue;
                 }
                 let (x, y) = (x as u32 + 1, y as u32 + 1);
@@ -1784,7 +1790,7 @@ impl Css for GridLine {
             {
                 number = Some(n);
             } else if name.is_none()
-                && let Ok(n) = p.try_parse(custom_ident)
+                && let Ok(n) = p.try_parse(|p| custom_ident(p).and_then(|n| if n.eq_ignore_ascii_case("auto") { bad() } else { Ok(n) }))
             {
                 name = Some(n);
             } else {

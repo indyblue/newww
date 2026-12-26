@@ -1064,10 +1064,11 @@ impl<'a> Painter<'a> {
                 if self.probe.is_none() {
                     let o = if bx == id { None } else { self.faded(bx, id) };
                     if o != group {
+                        // Ends the clips of what was inside the group first.
+                        self.state(g.inner);
                         if group.is_some() {
                             self.list.push(Cmd::PopLayer);
                         }
-                        self.state(g.inner);
                         if let Some(o) = o {
                             self.list.push(Cmd::PushLayer(Box::new(gfx::Layer { opacity: t[o].style.effects.opacity, ..Default::default() })));
                         }
