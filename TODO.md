@@ -71,8 +71,10 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 ## Later
 - [x] TypeScript/JSX via `oxc`, behind an off-by-default feature
 - [x] SQLite, behind an off-by-default feature
+- [x] Debugger: Chrome DevTools and VS Code attach through `--inspect`
+- [ ] Elements panel (`DOM` and `CSS` domains)
 - [ ] Type checking (`check` command)
 - [ ] macOS and Windows testing
 
 ## Out of scope for the prototype
-JIT, GPU rendering, video, WebRTC, accessibility tree, devtools UI, process sandboxing, signed installers, native addons. For trusted local apps only, not untrusted web pages.
+JIT, GPU rendering, video, WebRTC, accessibility tree, process sandboxing, signed installers, native addons. For trusted local apps only, not untrusted web pages.

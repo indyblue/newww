@@ -148,6 +148,7 @@ pub enum Uncaught {
 
 /// `(ctx, error, kind, promise)`; the promise is set for rejections.
 type UncaughtHook = Rc<dyn Fn(&mut Context, &Value, Uncaught, Option<&Object>)>;
+type UncaughtObserver = Rc<dyn Fn(&mut Context, &Value, Uncaught)>;
 
 pub struct EventLoop {
     shared: Arc<Shared>,
@@ -164,6 +165,7 @@ pub struct EventLoop {
     /// Async context as of the last [`EventLoop::of`], for new channels to remember.
     context: RefCell<Value>,
     on_uncaught: RefCell<Option<UncaughtHook>>,
+    observer: RefCell<Option<UncaughtObserver>>,
 }
 
 impl Drop for EventLoop {
@@ -199,6 +201,7 @@ impl EventLoop {
             depth: Cell::new(0),
             stopped: Cell::new(false),
             on_uncaught: RefCell::default(),
+            observer: RefCell::default(),
             context: RefCell::new(ctx.async_context.clone()),
         });
         ctx.set_data(l.clone());
@@ -224,6 +227,11 @@ impl EventLoop {
     /// Receives uncaught exceptions and unhandled rejections. Without a hook they go to stderr.
     pub fn set_uncaught_hook(&self, f: impl Fn(&mut Context, &Value, Uncaught, Option<&Object>) + 'static) {
         *self.on_uncaught.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Is told about errors before the hook gets them. For a debugger.
+    pub fn set_uncaught_observer(&self, f: impl Fn(&mut Context, &Value, Uncaught) + 'static) {
+        *self.observer.borrow_mut() = Some(Rc::new(f));
     }
 
     fn fresh_id(&self) -> u64 {
@@ -507,6 +515,10 @@ fn report(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>
     if ctx.is_terminated() {
         EventLoop::of(ctx).stop();
         return;
+    }
+    let observer = EventLoop::of(ctx).observer.borrow().clone();
+    if let Some(f) = observer {
+        f(ctx, e, kind);
     }
     let hook = EventLoop::of(ctx).on_uncaught.borrow().clone();
     match hook {

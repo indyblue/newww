@@ -55,6 +55,8 @@ enum VarRef {
 struct Up {
     capture: Capture,
     kind: EvalNameKind,
+    /// Only known when compiling for a debugger
+    name: Option<Name>,
 }
 
 #[derive(Clone, Copy)]
@@ -69,6 +71,8 @@ struct ScopeInfo {
     dynamic: Option<DynScope>,
     /// `var` scope of the function.
     is_var_scope: bool,
+    /// Its latest entry in `DebugInfo::scopes`
+    debug: Option<u32>,
 }
 
 enum Target {
@@ -186,6 +190,7 @@ struct Func {
     has_super_prop: bool,
     globals: GlobalDecls,
     var_object: Option<u32>,
+    debug: Option<Box<DebugInfo>>,
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -330,10 +335,12 @@ impl Compiler<'_> {
     // ------------------------------------------------------------ bindings
 
     fn new_binding(&mut self, kind: BindKind, tdz: bool) -> u32 {
+        // A debugger reaches variables through their cells.
+        let captured = self.source.debug && kind != BindKind::Hidden;
         let f = self.f();
         f.bindings.push(Binding {
             kind,
-            captured: false,
+            captured,
             tdz,
             init: false,
             in_switch: false,
@@ -401,7 +408,7 @@ impl Compiler<'_> {
                     i
                 }
                 None => {
-                    ups.push(Up { capture: cap, kind });
+                    ups.push(Up { capture: cap, kind, name: None });
                     ups.len() - 1
                 }
             };
@@ -483,10 +490,11 @@ impl Compiler<'_> {
         if let Some(b) = self.funcs[level].arguments {
             return b;
         }
+        let captured = self.source.debug;
         let f = &mut self.funcs[level];
         f.bindings.push(Binding {
             kind: BindKind::Var,
-            captured: false,
+            captured,
             tdz: false,
             init: true,
             in_switch: false,
@@ -506,10 +514,11 @@ impl Compiler<'_> {
         if let Some(b) = self.funcs[level].fn_name {
             return b;
         }
+        let captured = self.source.debug;
         let f = &mut self.funcs[level];
         f.bindings.push(Binding {
             kind: BindKind::FnName,
-            captured: false,
+            captured,
             tdz: false,
             init: true,
             in_switch: false,
@@ -522,6 +531,13 @@ impl Compiler<'_> {
     }
 
     fn resolve(&mut self, name: &str) -> Resolved {
+        let r = self.resolve_inner(name);
+        if let Target::Var(v, _) = r.target {
+            self.name_capture(v, name);
+        }
+        r
+    }
+    fn resolve_inner(&mut self, name: &str) -> Resolved {
         let mut dynamic = Vec::new();
         for level in (0..self.funcs.len()).rev() {
             for s in (0..self.funcs[level].scopes.len()).rev() {
@@ -804,6 +820,7 @@ impl Compiler<'_> {
         };
         f.scopes.push(ScopeInfo { is_var_scope: true, ..ScopeInfo::default() });
         self.funcs.push(f);
+        self.start_debugging();
         if is_eval && let Some(s) = self.outer_scope {
             self.check_eval_conflicts(p, s)?;
         }
@@ -830,6 +847,7 @@ impl Compiler<'_> {
         if is_module {
             self.emit(Op::ModuleBody);
         }
+        self.debug_stop(StatementKind::Entry, 0);
         self.statements_with_resources(&p.body)?;
         match self.f().completion {
             Some(c) => {
@@ -964,6 +982,7 @@ impl Compiler<'_> {
         };
         f.scopes.push(ScopeInfo { is_var_scope: true, ..ScopeInfo::default() });
         self.funcs.push(f);
+        self.start_debugging();
         self.function_body(func)?;
         let fname = match name {
             Some(n) => n,
@@ -1013,6 +1032,7 @@ impl Compiler<'_> {
                 }
             }
         }
+        self.debug_stop(StatementKind::Entry, 0);
         if sloppy_eval {
             self.new_var_object();
         }
@@ -1071,9 +1091,13 @@ impl Compiler<'_> {
         self.declare_lexicals(&func.scope, false);
         if func.is_generator {
             self.emit(Op::InitialYield);
+            self.debug_stop(StatementKind::Entry, 0);
         }
         self.hoist_functions(&func.body, true)?;
         self.statements_with_resources(&func.body)?;
+        if !matches!(func.body.last(), Some(Stmt { kind: StmtKind::Return(_), .. })) {
+            self.stop_at(func.span.end - 1);
+        }
         if self.f().is_derived {
             self.emit(Op::Undef);
             self.special(Special::This, true);
@@ -1115,7 +1139,12 @@ impl Compiler<'_> {
     /// Rewrites binding ids and labels, and builds the final code. Also returns captured
     /// bindings and the slot of every binding.
     fn finish(&mut self, name: JsStr, length: u32, span: Span) -> Res<(FunctionCode, Vec<u32>, Vec<u32>)> {
+        self.capture_visible();
         let mut f = self.funcs.pop().unwrap_or_default();
+        if let Some(mut d) = f.debug.take() {
+            self.debug_captures(&mut d, &f);
+            f.debug = Some(d);
+        }
         let mut nvars = FIRST_PARAM + f.nparams;
         let mut ncells = 0;
         for b in &mut f.bindings {
@@ -1232,6 +1261,10 @@ impl Compiler<'_> {
                 names.iter_mut().for_each(|n| fix(&mut n.cell));
             }
         }
+        if let Some(d) = &mut f.debug {
+            d.scopes.iter_mut().flat_map(|s| &mut s.names).chain(&mut d.captured).for_each(|n| fix(&mut n.cell));
+            d.this.iter_mut().for_each(fix);
+        }
         let slots = binds.iter().map(|b| b.slot).collect();
         let captured = (0..binds.len() as u32).filter(|b| binds[*b as usize].captured).collect();
         let mapped = if mapped {
@@ -1243,6 +1276,7 @@ impl Compiler<'_> {
         let coerces_this = !f.strict && out.contains(&Op::This);
         let uses_new_target = out.contains(&Op::PushNewTarget);
         let code = FunctionCode {
+            debug: f.debug,
             uses_args,
             coerces_this,
             is_simple: !uses_args && ncells == 0 && !f.is_async && !f.is_generator,
@@ -1285,6 +1319,7 @@ impl Compiler<'_> {
 }
 
 include!("compiler_code.rs");
+include!("compiler_debug.rs");
 
 /// True when `name` is only var-scoped through Annex B block functions.
 fn is_annex_b_only(body: &[Stmt], name: &str) -> bool {

@@ -63,6 +63,10 @@ pub struct PromiseData {
 }
 
 impl PromiseData {
+    /// Whether something will take a rejection.
+    pub(crate) fn is_awaited(&self) -> bool {
+        self.handled || !self.reactions.is_empty()
+    }
     pub(crate) fn trace(&self, t: &mut Tracer) {
         t.value(&self.result);
         for (r, context) in &self.reactions {
@@ -185,10 +189,11 @@ impl Context {
             Reaction::Native { target, f } => f(self, &target, v, ok),
             Reaction::Js { ok: on_ok, err: on_err, cap } => {
                 let handler = if ok { on_ok } else { on_err };
-                let r = match handler {
-                    Some(h) => self.call(&h.into(), &Value::Undefined, &[v]),
-                    None if ok => Ok(v),
-                    None => Err(v),
+                let r = match (handler, &cap) {
+                    (Some(h), Capability::Direct(p)) => self.settling(Some(p), |ctx| ctx.call(&h.into(), &Value::Undefined, &[v])),
+                    (Some(h), _) => self.call(&h.into(), &Value::Undefined, &[v]),
+                    (None, _) if ok => Ok(v),
+                    (None, _) => Err(v),
                 };
                 if !self.is_terminated() {
                     self.settle_capability(&cap, r)?;

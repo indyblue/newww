@@ -1,0 +1,15 @@
+[package]
+name = "nw-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+nw-js.workspace = true
+nw-node.workspace = true
+nw-regexp.workspace = true
+ring = "0.17"
+serde_json = { version = "1", default-features = false, features = ["std"] }

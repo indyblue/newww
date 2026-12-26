@@ -238,9 +238,10 @@ type RejectionHook = Rc<dyn Fn(&mut Context, &Object, &Value, RejectionEvent)>;
 pub struct Context {
     pub realm: Rc<Realm>,
     names: Rc<[Atom]>,
-    symbols: Rc<[Atom]>,
+    pub(crate) symbols: Rc<[Atom]>,
     pub(crate) jobs: VecDeque<Job>,
     pub(crate) activations: Vec<Activation>,
+    pub(crate) debugging: Option<Rc<crate::debug::Debugging>>,
     /// After the instruction of the innermost activation that last called out of the main loop.
     pub(crate) pc: u32,
     /// Value going with an `End`.
@@ -296,6 +297,7 @@ impl Context {
             symbols,
             jobs: VecDeque::new(),
             activations: Vec::new(),
+            debugging: None,
             pc: 0,
             passed: Value::Undefined,
             stack_limit: 0,
@@ -590,7 +592,7 @@ impl Context {
                 }
             }
             self.kept_alive.clear();
-            for (registry, held) in crate::heap::take_finalized() {
+            for (registry, held) in crate::heap::take_finalized(|r| crate::builtins::runs_finalizers(self, r)) {
                 self.enqueue_job(move |ctx| crate::builtins::run_finalizer(ctx, &registry, held));
             }
             if self.jobs.is_empty() {
@@ -716,12 +718,14 @@ impl<T: ToKey + ?Sized> ToKey for &T {
 /// Realms, functions and globals refer to each other through plain `Rc`s, so take them apart.
 impl Drop for Context {
     fn drop(&mut self) {
+        drop(crate::heap::take_finalized(|r| crate::builtins::runs_finalizers(self, r)));
         self.jobs.clear();
         self.async_waits.clear();
         self.kept_alive.clear();
         self.on_rejection = None;
         self.async_context = Value::Undefined;
         self.loader = None;
+        self.debugging = None;
         self.data.clear();
         for r in self.realms.iter().filter_map(|r| r.upgrade()) {
             drop(r.waiting.take());

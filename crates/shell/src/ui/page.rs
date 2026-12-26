@@ -28,6 +28,8 @@ pub struct PageOptions {
     pub ask_main: Box<dyn Fn(&'static str, Vec<Data>) -> Option<Data>>,
     /// Wakes the UI thread for this page.
     pub wake: Arc<dyn Fn() + Send + Sync>,
+    /// Lets a debugger attach.
+    pub debug: Option<nw_inspect::Target>,
 }
 
 /// What the page wants from its window.
@@ -137,6 +139,7 @@ pub struct Page {
     deadline: Option<Instant>,
     /// The open `<select>`.
     select: Option<nw_dom::NodeId>,
+    debug: Option<Rc<nw_inspect::Target>>,
 }
 
 impl Page {
@@ -150,6 +153,8 @@ impl Page {
             zoom: Cell::new(1.0),
         });
         let (b, preload, node, wake, production) = (bridge.clone(), o.preload, o.node, o.wake, o.production);
+        let debug = o.debug.map(Rc::new);
+        let target = debug.clone();
         let options = nw_web::Options {
             shell: Rc::new(Shell { headless: o.headless, bridge: bridge.clone() }),
             fonts: o.fonts,
@@ -163,6 +168,10 @@ impl Page {
                 b.on_message.take();
                 b.on_reply.take();
                 b.calls.set(0);
+                if let Some(t) = &target {
+                    t.describe("", &href(ctx));
+                    t.attach(ctx);
+                }
                 nw_node::builtin::register_module(ctx, "newww", include_str!("../../js/renderer.js"));
                 nw_node::builtin::register_module(ctx, "newww/remote", include_str!("../../js/remote.js"));
                 nw_node::builtin::register_module(ctx, "@electron/remote", "module.exports = require('newww').remote;");
@@ -198,6 +207,7 @@ impl Page {
             sheets: vec![],
             deadline: None,
             select: None,
+            debug,
         }
     }
 
@@ -348,6 +358,9 @@ impl Page {
     pub fn take_events(&mut self) -> Vec<PageEvent> {
         let mut out = self.bridge.events.take();
         for e in self.page.take_events() {
+            if let (Event::Loaded { .. } | Event::Title(_), Some(t)) = (&e, &self.debug) {
+                t.describe(self.page.title(), &self.page.url());
+            }
             out.push(match e {
                 Event::Loaded { url } => {
                     self.loaded = true;
@@ -405,12 +418,14 @@ impl Page {
 /// The native half of `js/renderer.js`.
 /// What `__filename` is in a page. Pages from elsewhere get a name in the current folder.
 fn file_of_page(ctx: &mut Context) -> PathBuf {
-    let g = ctx.global();
-    let href = ctx.get(&g, "location").and_then(|l| ctx.get_v(&l, "href")).and_then(|h| ctx.to_string(&h));
-    href.ok()
-        .and_then(|h| nw_node::url::file_url_to_path(&h.to_string()))
+    nw_node::url::file_url_to_path(&href(ctx))
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default().join("[window]"))
+}
+fn href(ctx: &mut Context) -> String {
+    let g = ctx.global();
+    let href = ctx.get(&g, "location").and_then(|l| ctx.get_v(&l, "href")).and_then(|h| ctx.to_string(&h));
+    href.map(|h| h.to_string()).unwrap_or_default()
 }
 fn native(ctx: &mut Context) -> JsResult<Object> {
     fn bridge(ctx: &mut Context) -> JsResult<Rc<Bridge>> {

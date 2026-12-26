@@ -218,7 +218,7 @@ declare module 'newww' {
     getPrintersAsync(): Promise<{ name: string; displayName: string; description: string; isDefault: boolean }[]>;
     insertText(text: string): Promise<void>;
     sendInputEvent(event: InputEvent): void;
-    /** Resolves once loading, pending work and painting are done. For tests. */
+    /** Resolves once loading, pending work and painting are done, or after two seconds of endless animation. For tests. */
     settle(): Promise<void>;
     /** `rect` is in device pixels. */
     capturePage(rect?: Rectangle): Promise<NativeImage>;

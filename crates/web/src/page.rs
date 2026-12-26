@@ -361,7 +361,7 @@ impl Page {
 
     /// Runs timers and finished background work. Returns when to call again at the latest.
     pub fn turn(&mut self) -> Option<Instant> {
-        let next = event_loop::turn(&mut self.ctx);
+        let mut next = event_loop::turn(&mut self.ctx);
         self.after();
         let landed = self.hooks.landed.take();
         if let Some(l) = landed {
@@ -373,6 +373,16 @@ impl Page {
         {
             self.load_entry(&url, Some(i));
             return Some(Instant::now());
+        }
+        if let Some(due) = self.s.resources.next_frame.get() {
+            if due <= Instant::now() {
+                self.s.resources.next_frame.set(None);
+                let epoch = &self.s.view.epoch;
+                epoch.set(epoch.get() + 1);
+                self.hooks.request_frame();
+            } else {
+                next = Some(next.map_or(due, |n| n.min(due)));
+            }
         }
         if self.caret.is_none() || !self.focused {
             return next;

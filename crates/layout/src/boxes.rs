@@ -4,7 +4,7 @@
 
 use crate::controls::Control;
 use crate::counters::Counters;
-use crate::inline::{InlineContent, Lines};
+use crate::inline::{FirstLine, InlineContent, Lines};
 use crate::table::TableInfo;
 use nw_dom::style::{ComputedStyle, FlexGridStyle};
 use nw_dom::values::*;
@@ -35,6 +35,8 @@ pub(crate) enum Part {
     /// Text inside a form control: value, label or placeholder.
     Value,
     Placeholder,
+    /// `::first-letter`
+    Letter,
     Anon,
 }
 
@@ -149,6 +151,8 @@ pub(crate) struct Data {
     /// Offset applied to the content for vertical centering or cell alignment.
     pub shift: f32,
     pub content: Option<Rc<InlineContent>>,
+    /// The same in the style of `LBox::first_line`.
+    pub first: Option<Rc<FirstLine>>,
     pub lines: Option<Rc<Lines>>,
     pub table: Option<Rc<TableInfo>>,
     pub cache: crate::cache::Cache,
@@ -166,6 +170,8 @@ bitflags::bitflags! {
         const WRITES = 2;
         /// Depends on a picture that may still arrive or change its size.
         const VOLATILE = 4;
+        /// Holds the first letter or line of an element further up that styles it.
+        const FIRST = 8;
     }
 }
 
@@ -239,6 +245,12 @@ pub(crate) struct LBox {
     pub inline_boxes: Vec<BoxId>,
     /// An out-of-flow box that would have been inline-level.
     pub inline_abs: bool,
+    /// Where the text of the box starts in its node, in UTF-16 units.
+    pub from: u32,
+    /// The box with the other part of a text node whose first letter this is.
+    pub rest: Option<BoxId>,
+    /// Style of `::first-line`, on the box whose line it is.
+    pub first_line: Option<Rc<ComputedStyle>>,
     pub d: Data,
     pub taffy: OnceCell<Box<taffy::Style<Rc<str>>>>,
 }
@@ -269,6 +281,9 @@ impl LBox {
             cell_border: None,
             inline_boxes: Vec::new(),
             inline_abs: false,
+            from: 0,
+            rest: None,
+            first_line: None,
             d: Data::default(),
             taffy: OnceCell::new(),
         }
@@ -413,6 +428,19 @@ pub(crate) struct Tree {
     reads: bool,
 }
 
+impl Tree {
+    /// The text box at an offset into a text node, or the one in a text control.
+    pub fn text_box(&self, node: NodeId, at: u32) -> Option<BoxId> {
+        let id = *self.by_node.get(&node)?;
+        let b = &self[id];
+        if matches!(b.kind, Kind::Control(_)) {
+            let inner = &self[*b.children.first()?];
+            return inner.inline_boxes.iter().copied().find(|&k| self[k].node == node && self[k].is_text());
+        }
+        Some(b.rest.filter(|&r| at >= self[r].from).unwrap_or(id))
+    }
+}
+
 impl std::ops::Index<BoxId> for Tree {
     type Output = LBox;
     fn index(&self, i: BoxId) -> &LBox {
@@ -445,6 +473,8 @@ pub(crate) struct Builder<'a> {
     skipped: bool,
     /// Shared by anonymous boxes whose parent has the same style.
     anon: Option<(Rc<ComputedStyle>, Rc<ComputedStyle>)>,
+    /// Still looking for the first text of an element that styles its first letter or line.
+    first: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -459,6 +489,7 @@ impl<'a> Builder<'a> {
             marks: Marks::empty(),
             skipped: false,
             anon: None,
+            first: false,
         };
         if b.tree.calcs.len() > 10_000 {
             b.tree.calcs = Default::default();
@@ -499,7 +530,7 @@ impl<'a> Builder<'a> {
 
     /// The box of an element from the previous build, if it is still right.
     fn reuse(&mut self, id: NodeId, style: &ComputedStyle, item: bool) -> Option<BoxId> {
-        if self.doc.node(id).flags().intersects(NodeFlags::LAYOUT_ANY) {
+        if self.first || self.doc.node(id).flags().intersects(NodeFlags::LAYOUT_ANY) {
             return None;
         }
         let b = *self.tree.by_node.get(&id)?;
@@ -507,7 +538,7 @@ impl<'a> Builder<'a> {
         // The borders of cells depend on the whole table.
         let cell = style.inherited.border_collapse == BorderCollapse::Collapse
             && matches!(x.kind, Kind::Cell | Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup);
-        let avoid = Marks::READS | Marks::VOLATILE | if self.tree.reads { Marks::WRITES } else { Marks::empty() };
+        let avoid = Marks::READS | Marks::VOLATILE | Marks::FIRST | if self.tree.reads { Marks::WRITES } else { Marks::empty() };
         // The boxes of the root and the body give their overflow to the viewport.
         let special = self.doc.document_element() == Some(id) || self.doc.element(id)?.is("body");
         if x.item != item || x.top_layer || cell || special || x.marks.intersects(avoid) {
@@ -725,6 +756,9 @@ impl<'a> Builder<'a> {
             x.span = if x.kind == Kind::Cell { (n("colspan").clamp(1, 1000), n("rowspan")) } else { (n("span").clamp(1, 1000), 1) };
         }
         let mut kids = Vec::new();
+        let first = [PseudoElement::FirstLine, PseudoElement::FirstLetter].map(|p| self.styles.pseudo_style(id, p));
+        let outer_first = self.first;
+        self.first |= first.iter().any(|f| f.is_some());
         if atomic {
             self.control_content(b, id, &style, &mut kids);
         } else {
@@ -741,8 +775,113 @@ impl<'a> Builder<'a> {
             }
         }
         self.finish(b, kids);
+        // Text beside the flow is not what is looked for.
+        self.first = outer_first && (self.first || !self.tree[b].in_flow());
+        if let Some(s) = &first[0] {
+            self.first_line(b, s);
+        }
+        if let Some(s) = &first[1] {
+            self.first_letter(b, s);
+        }
         self.tree[b].marks = self.marks;
         out.push(b);
+    }
+
+    /// Give the box with the first line of the block `b` a style for it.
+    fn first_line(&mut self, b: BoxId, style: &Rc<ComputedStyle>) {
+        let mut at = b;
+        loop {
+            let x = &self.tree[at];
+            if x.kind != Kind::Block && !(at == b && matches!(x.kind, Kind::Cell | Kind::Caption)) {
+                return;
+            }
+            if x.ifc {
+                break;
+            }
+            let Some(&k) = x.children.iter().find(|&&k| self.tree[k].in_flow()) else { return };
+            self.tree[k].marks |= Marks::FIRST;
+            at = k;
+        }
+        self.tree[at].first_line.get_or_insert_with(|| style.clone());
+    }
+
+    /// Split the first letter of the block `b` off into a box of its own.
+    fn first_letter(&mut self, b: BoxId, style: &Rc<ComputedStyle>) {
+        if !matches!(self.tree[b].kind, Kind::Block | Kind::Cell | Kind::Caption) {
+            return;
+        }
+        let Some(Some((parent, i))) = self.first_text(b) else { return };
+        let t = self.tree[parent].children[i];
+        let Kind::Text(text) = self.tree[t].kind.clone() else { return };
+        let n = first_letter_len(&text);
+        let (node, part) = (self.tree[t].node, self.tree[t].part);
+        // The letter inherits from what it is in.
+        let own = crate::inline::rebase(style, &self.tree[b].style, &self.tree[parent].style);
+        let style = &Rc::new(own);
+        let letter = self.text(node, part, &text[..n], style);
+        let floats = style.layout.float != Float::None;
+        let wrap = self.push(self.tree[parent].node, Part::Letter, if floats { Kind::Block } else { Kind::Inline }, style.clone());
+        self.tree[wrap].inline_level = !floats;
+        self.finish(wrap, vec![letter]);
+        self.tree[wrap].parent = parent;
+        let mut new = vec![wrap];
+        if n < text.len() {
+            self.tree[t].kind = Kind::Text(text[n..].into());
+            self.tree[t].from = text[..n].encode_utf16().count() as u32;
+            self.tree[letter].rest = Some(t);
+            new.push(t);
+        }
+        if let Some(e) = self.tree.by_node.get_mut(&node).filter(|e| **e == t) {
+            *e = letter;
+        }
+        self.tree[parent].children.splice(i..=i, new);
+        // The boxes in between can only be used again together with `b`.
+        let mut at = parent;
+        let mut flow = floats;
+        let mut lines = false;
+        loop {
+            let x = &mut self.tree[at];
+            x.has_floats |= flow;
+            if x.ifc && !lines {
+                lines = true;
+                let mut v = Vec::new();
+                crate::inline::inline_boxes(&self.tree.boxes, &self.tree[at].children, &mut v);
+                self.tree[at].inline_boxes = v;
+            }
+            if at == b {
+                return;
+            }
+            let x = &mut self.tree[at];
+            x.marks |= Marks::FIRST;
+            flow &= x.kind == Kind::Inline || !x.bfc_root();
+            at = x.parent;
+        }
+    }
+
+    /// Where the text a first letter comes from is: its parent and place there. `Some(None)` when
+    /// something else comes first.
+    fn first_text(&self, b: BoxId) -> Option<Option<(BoxId, usize)>> {
+        for (i, &k) in self.tree[b].children.iter().enumerate() {
+            let x = &self.tree[k];
+            match &x.kind {
+                _ if x.part == Part::Letter => return Some(None),
+                _ if !x.in_flow() || x.part == Part::Marker => {}
+                Kind::Text(t) if t.trim().is_empty() => {}
+                Kind::Text(_) => return Some(Some((b, i))),
+                Kind::Inline => {
+                    if let r @ Some(_) = self.first_text(k) {
+                        return r;
+                    }
+                }
+                Kind::Block if !x.inline_level => {
+                    if let r @ Some(_) = self.first_text(k) {
+                        return r;
+                    }
+                }
+                _ => return Some(None),
+            }
+        }
+        None
     }
 
     fn natural(&mut self, b: BoxId, id: NodeId) -> Natural {
@@ -799,6 +938,7 @@ impl<'a> Builder<'a> {
             match &self.doc.node(c).kind {
                 NodeKind::Element(e) if !closed || e.is("summary") => self.element(c, item, out),
                 NodeKind::Text(t) if !closed && !t.is_empty() => {
+                    self.first = self.first && t.trim().is_empty();
                     let b = self.text(c, Part::Main, t, style);
                     self.tree.by_node.insert(c, b);
                     out.push(b);
@@ -1078,6 +1218,36 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// Length in bytes of what `::first-letter` covers, with punctuation around the letter.
+fn first_letter_len(t: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mark = |g: &str| {
+        let c = g.chars().next().unwrap();
+        c.is_ascii_punctuation() && !"$+<=>^`|~-_".contains(c)
+            || matches!(c, '¡' | '§' | '«' | '¶' | '·' | '»' | '¿' | '\u{2016}'..='\u{2027}' | '\u{2030}'..='\u{205e}' | '\u{3001}'..='\u{3003}' | '\u{3008}'..='\u{3011}' | '\u{3014}'..='\u{301f}')
+    };
+    let mut seen = false;
+    let mut end = 0;
+    for (i, g) in t.grapheme_indices(true) {
+        if g.trim().is_empty() {
+            if end > 0 {
+                break;
+            }
+            continue;
+        }
+        if !mark(g) {
+            if seen {
+                break;
+            }
+            seen = true;
+        } else if seen && "([{‘“«".contains(g) {
+            break;
+        }
+        end = i + g.len();
+    }
+    end
+}
+
 fn marks_of(c: &ContentItem) -> Marks {
     match c {
         ContentItem::Counter { .. } | ContentItem::Counters { .. } => Marks::READS,
@@ -1176,6 +1346,12 @@ fn carry_over(t: &mut Tree, n: BoxId, o: BoxId) -> bool {
             && a.natural == b.natural
             && a.part == b.part
             && a.cell_border == b.cell_border
+            && a.from == b.from
+            && match (&a.first_line, &b.first_line) {
+                (None, None) => true,
+                (Some(a), Some(b)) => same_layout(a, b),
+                _ => false,
+            }
             && same_layout(&a.style, &b.style)
             && a.children.len() == b.children.len()
             && a.marker.is_some() == b.marker.is_some()

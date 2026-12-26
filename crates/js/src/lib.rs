@@ -11,6 +11,7 @@ mod cold;
 mod compiler;
 pub mod context;
 pub mod convert;
+pub mod debug;
 mod error;
 mod eval;
 pub mod function;
@@ -31,6 +32,7 @@ pub mod string;
 pub mod typed;
 pub mod value;
 
+pub use bytecode::{ScopeKind, Source};
 pub use atom::{Atom, PropKey};
 pub use context::{Context, I, K, Realm, RejectionEvent, Sym, ToKey};
 pub use object::{Desc, Exotic, Host, Kind, Object, Prop, Slot};
