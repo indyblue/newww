@@ -8,7 +8,7 @@
 //! This needs no `unsafe` and no root registration: an untraced reference can only make the
 //! collector keep something too long, never free it too early.
 
-use crate::object::{Kind, ObjData, ObjInner, Object};
+use crate::object::{Elems, Kind, ObjInner, Object, Slot};
 use crate::value::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -103,7 +103,9 @@ impl PartialEq for WeakKey {
     }
 }
 
-type Garbage = (ObjData, Kind);
+type Garbage = (Vec<Slot>, Elems, Option<Object>, Kind);
+/// How deeply objects free each other.
+const MAX_DROP_DEPTH: u32 = 32;
 type HostHook = Rc<dyn HostRoots>;
 
 /// Lets an embedder with its own object graph (a DOM tree) take part in cycle collection. The
@@ -125,7 +127,8 @@ struct Heap {
     threshold: Cell<usize>,
     epoch: Cell<u32>,
     weak: RefCell<HashMap<usize, WeakInfo>>,
-    dropping: Cell<bool>,
+    /// Nesting of objects being freed.
+    dropping: Cell<u32>,
     queue: RefCell<Vec<Garbage>>,
     /// (registry, held value) pairs whose target died.
     finalized: RefCell<Vec<(Object, Value)>>,
@@ -144,7 +147,7 @@ thread_local! {
         threshold: Cell::new(20_000),
         epoch: Cell::new(0),
         weak: RefCell::new(HashMap::new()),
-        dropping: Cell::new(false),
+        dropping: Cell::new(0),
         queue: RefCell::new(Vec::new()),
         finalized: RefCell::new(Vec::new()),
         hosts: RefCell::new(Vec::new()),
@@ -197,24 +200,28 @@ impl Drop for ObjInner {
                     drop(info.values);
                 }
             }
-            // Free children through a queue, so that long chains do not recurse.
-            let data = std::mem::take(self.d.get_mut());
-            let kind = std::mem::replace(&mut self.kind, Kind::Ordinary);
-            if h.dropping.get() {
-                h.queue.borrow_mut().push((data, kind));
-            } else {
-                h.dropping.set(true);
-                drop(data);
-                drop(kind);
-                loop {
-                    let next = h.queue.borrow_mut().pop();
-                    match next {
-                        Some(g) => drop(g),
-                        None => break,
-                    }
-                }
-                h.dropping.set(false);
+            // Children are freed right away up to some depth, and further down through a queue, so
+            // that long chains do not exhaust the stack.
+            let d = self.d.get_mut();
+            let garbage = (
+                std::mem::take(&mut d.slots),
+                std::mem::replace(&mut d.elems, Elems::Dense(Vec::new())),
+                d.proto.take(),
+                std::mem::replace(&mut self.kind, Kind::Ordinary),
+            );
+            let depth = h.dropping.get();
+            if depth == MAX_DROP_DEPTH {
+                h.queue.borrow_mut().push(garbage);
+                return;
             }
+            h.dropping.set(depth + 1);
+            drop(garbage);
+            while depth == 0 {
+                let next = h.queue.borrow_mut().pop();
+                let Some(next) = next else { break };
+                drop(next);
+            }
+            h.dropping.set(depth);
         });
     }
 }
@@ -318,7 +325,7 @@ pub fn add_host_roots(h: &HostHook) {
 
 /// Collects garbage cycles now. Must not run while an object is mutably borrowed.
 pub fn collect() {
-    if HEAP.with(|h| h.collecting.replace(true) || h.dropping.get()) {
+    if HEAP.with(|h| h.collecting.replace(true) || h.dropping.get() > 0) {
         HEAP.with(|h| h.collecting.set(false));
         return;
     }
