@@ -1199,16 +1199,29 @@ impl Compiler<'_> {
         for op in pro {
             lower(op, &mut out);
         }
+        let mut targets = vec![false; f.ops.len() + 1];
+        f.labels.iter().filter(|l| **l != u32::MAX).for_each(|l| targets[*l as usize] = true);
+        let mut barrier = out.len();
         let mut map: Vec<u32> = Vec::with_capacity(f.ops.len() + 1);
         for op in &f.ops {
-            map.push(out.len() as u32);
+            if targets[map.len()] {
+                barrier = out.len();
+            }
+            let start = out.len();
             lower(*op, &mut out);
+            if out.len() == start + 1 && start > barrier && fuse(&mut out) {
+                map.push(start as u32 - 1);
+            } else {
+                map.push(start as u32);
+            }
         }
         map.push(out.len() as u32);
         let to = |l: u32| map[f.labels[l as usize] as usize];
         for op in &mut out {
             match op {
                 Op::Jump(l)
+                | Op::JumpNotLtInt(_, l)
+                | Op::JumpNotStrictEqInt(_, l)
                 | Op::Loop(l)
                 | Op::JumpIf(l)
                 | Op::JumpIfNot(l)
@@ -1265,7 +1278,7 @@ impl Compiler<'_> {
             Box::new([]) as Box<[_]>
         };
         let uses_args = out.iter().any(|o| matches!(o, Op::Arguments | Op::MappedArguments | Op::Rest(_)));
-        let uses_this = out.contains(&Op::This);
+        let uses_this = out.iter().any(|o| matches!(o, Op::This | Op::GetThisField(_)));
         let code = FunctionCode {
             uses_args,
             uses_this,
@@ -1307,6 +1320,36 @@ impl Compiler<'_> {
 }
 
 include!("compiler_code.rs");
+
+/// Merges the last two instructions if there is a combined form.
+fn fuse(out: &mut Vec<Op>) -> bool {
+    let [.., a, b] = out[..] else { return false };
+    let short = |i: u32| u16::try_from(i).ok();
+    let op = match (a, b) {
+        (Op::GetLoc(a), Op::GetLoc(b)) => short(a).map(|a| Op::GetLoc2(a, b)),
+        (Op::GetLoc(a), Op::GetField(b)) => short(a).map(|a| Op::GetLocField(a, b)),
+        (Op::GetLoc2(a, b), Op::GetField(c)) => {
+            if let Some(b) = short(b) {
+                let n = out.len();
+                out[n - 2] = Op::GetLoc(a as u32);
+                out[n - 1] = Op::GetLocField(b, c);
+            }
+            None
+        }
+        (Op::This, Op::GetField(i)) => Some(Op::GetThisField(i)),
+        (Op::Int(i), Op::Add) => Some(Op::AddInt(i)),
+        (Op::Int(i), Op::Sub) => Some(Op::SubInt(i)),
+        (Op::Int(i), Op::JumpNotLt(l)) => i16::try_from(i).ok().map(|i| Op::JumpNotLtInt(i, l)),
+        (Op::Int(i), Op::JumpNotStrictEq(l)) => i16::try_from(i).ok().map(|i| Op::JumpNotStrictEqInt(i, l)),
+        _ => None,
+    };
+    let Some(op) = op else { return false };
+    out.pop();
+    if let Some(last) = out.last_mut() {
+        *last = op;
+    }
+    true
+}
 
 /// True when `name` is only var-scoped through Annex B block functions.
 fn is_annex_b_only(body: &[Stmt], name: &str) -> bool {

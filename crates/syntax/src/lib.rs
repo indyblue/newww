@@ -90,6 +90,11 @@ pub fn parse_dynamic_function(
     is_generator: bool,
     opts: &ParseOptions,
 ) -> Result<(Program, Vec<u8>), ParseError> {
+    // Text such as `/*` or `) {` could join the parameters to the body, so check each alone.
+    if !body.is_empty() && !params.is_empty() && params.iter().any(|b| b"/`(){}".contains(b)) {
+        parse_dynamic_function(params, b"", is_async, is_generator, opts)?;
+        parse_dynamic_function(b"", body, is_async, is_generator, opts)?;
+    }
     let mut src = Vec::with_capacity(params.len() + body.len() + 40);
     if is_async {
         src.extend_from_slice(b"async ");

@@ -1,5 +1,6 @@
 //! Promises.
 
+use crate::atom::PropKey;
 use crate::context::*;
 use crate::heap::Tracer;
 use crate::iter::IterRecord;
@@ -369,9 +370,46 @@ enum Combinator {
     Race,
 }
 
-fn combinator(ctx: &mut Context, c: &Value, iterable: &Value, kind: Combinator) -> JsResult<Value> {
+/// Where a combinator gets its promises from.
+enum Source {
+    Iterator(IterRecord),
+    /// Object, its keys, next position, and the keys used so far.
+    Keyed { object: Object, keys: Vec<PropKey>, next: usize, used: Object },
+}
+
+impl Source {
+    fn next(&mut self, ctx: &mut Context) -> JsResult<Option<Value>> {
+        match self {
+            Source::Iterator(it) => ctx.iter_step(it),
+            Source::Keyed { object, keys, next, used } => {
+                while let Some(k) = keys.get(*next) {
+                    *next += 1;
+                    if ctx.get_own(object, k)?.is_some_and(|p| p.enumerable()) {
+                        let v = ctx.get(object, k)?;
+                        used.with_dense_mut(|u| u.push(k.to_value()));
+                        return Ok(Some(v));
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+    fn close(&self, ctx: &mut Context) {
+        if let Source::Iterator(it) = self {
+            ctx.iter_close_silent(&it.iter);
+        }
+    }
+    fn used_keys(&self) -> Value {
+        match self {
+            Source::Keyed { used, .. } => used.into(),
+            Source::Iterator(_) => Value::Undefined,
+        }
+    }
+}
+
+fn combinator(ctx: &mut Context, c: &Value, input: &Value, kind: Combinator, keyed: bool) -> JsResult<Value> {
     let cap = ctx.new_capability(c)?;
-    let r = combinator_inner(ctx, c, iterable, kind, &cap);
+    let r = combinator_inner(ctx, c, input, kind, keyed, &cap);
     if let Err(e) = r {
         if ctx.is_terminated() {
             return Err(e);
@@ -381,12 +419,19 @@ fn combinator(ctx: &mut Context, c: &Value, iterable: &Value, kind: Combinator) 
     Ok(cap.promise())
 }
 
-fn combinator_inner(ctx: &mut Context, c: &Value, iterable: &Value, kind: Combinator, cap: &Capability) -> JsResult<()> {
+fn combinator_inner(ctx: &mut Context, c: &Value, input: &Value, kind: Combinator, keyed: bool, cap: &Capability) -> JsResult<()> {
     let resolve = ctx.get_v(c, K::resolve)?;
     if !resolve.is_callable() {
         return Err(ctx.type_error("Promise.resolve is not a function"));
     }
-    let it = ctx.get_iterator(iterable)?;
+    let source = if keyed {
+        let Value::Object(o) = input else {
+            return Err(ctx.type_error("Promise combinator argument must be an object"));
+        };
+        Source::Keyed { object: o.clone(), keys: ctx.own_keys(o)?, next: 0, used: ctx.new_array(Vec::new()) }
+    } else {
+        Source::Iterator(ctx.get_iterator(input)?)
+    };
     // One closure pair for every element would be observable, so each gets its own.
     let (res, rej) = match cap {
         Capability::Direct(p) => {
@@ -396,18 +441,17 @@ fn combinator_inner(ctx: &mut Context, c: &Value, iterable: &Value, kind: Combin
         Capability::Custom { resolve, reject, .. } => (resolve.clone(), reject.clone()),
         Capability::None => return Ok(()),
     };
-    combinator_loop(ctx, c, &it, kind, &resolve, res, rej)
+    combinator_loop(ctx, c, source, kind, &resolve, res, rej)
 }
 
-/// Shared state of `all` etc: [values array, remaining count (array of one), resolve, reject]
-fn combinator_loop(ctx: &mut Context, c: &Value, it: &IterRecord, kind: Combinator, resolve: &Value, res: Value, rej: Value) -> JsResult<()> {
+fn combinator_loop(ctx: &mut Context, c: &Value, mut source: Source, kind: Combinator, resolve: &Value, res: Value, rej: Value) -> JsResult<()> {
     let values = ctx.new_array(Vec::new());
     let remaining = ctx.new_array(vec![Value::int(1)]);
     let mut index = 0i32;
     loop {
-        let Some(v) = ctx.iter_step(it)? else {
+        let Some(v) = source.next(ctx)? else {
             if kind != Combinator::Race && count(&remaining, -1) == 0 {
-                finish(ctx, kind, &values, &res, &rej)?;
+                finish(ctx, kind, &values, &source.used_keys(), &res, &rej)?;
             }
             return Ok(());
         };
@@ -431,6 +475,7 @@ fn combinator_loop(ctx: &mut Context, c: &Value, it: &IterRecord, kind: Combinat
                         Value::int(how),
                         Value::from(&done),
                         Value::int(kind as i32),
+                        source.used_keys(),
                     ];
                     ctx.new_data_function("", 1, element_done, data).into()
                 };
@@ -444,7 +489,7 @@ fn combinator_loop(ctx: &mut Context, c: &Value, it: &IterRecord, kind: Combinat
             Ok(())
         })(ctx);
         if let Err(e) = r {
-            ctx.iter_close_silent(&it.iter);
+            source.close(ctx);
             return Err(e);
         }
         index += 1;
@@ -492,16 +537,25 @@ fn element_done(ctx: &mut Context, _: &Value, args: &[Value], d: &[Value]) -> Js
             Value::Int(1) => Combinator::AllSettled,
             _ => Combinator::Any,
         };
-        return finish(ctx, kind, values, &d[2], &d[3]);
+        return finish(ctx, kind, values, &d[8], &d[2], &d[3]);
     }
     Ok(Value::Undefined)
 }
 
-fn finish(ctx: &mut Context, kind: Combinator, values: &Object, res: &Value, rej: &Value) -> JsResult<Value> {
+fn finish(ctx: &mut Context, kind: Combinator, values: &Object, keys: &Value, res: &Value, rej: &Value) -> JsResult<Value> {
     if kind == Combinator::Any {
         let e = ctx.new_error(I::AggregateErrorP, "All promises were rejected");
         ctx.def(&e, K::errors, values, crate::HIDDEN);
         return ctx.call(rej, &Value::Undefined, &[e.into()]);
+    }
+    if let Value::Object(keys) = keys {
+        let o = ctx.new_object_with_proto(None);
+        let list = |a: &Object| a.with_dense_mut(|v| v.clone()).unwrap_or_default();
+        for (k, v) in list(keys).iter().zip(list(values)) {
+            let k = ctx.to_key(k)?;
+            o.raw_put(&k, Slot::Value(v), crate::ALL);
+        }
+        return ctx.call(res, &Value::Undefined, &[o.into()]);
     }
     ctx.call(res, &Value::Undefined, &[values.into()])
 }
@@ -528,10 +582,12 @@ pub(crate) fn init(ctx: &mut Context) {
         ctx.settle_capability(&cap, Err(args.at(0).clone()))?;
         Ok(cap.promise())
     });
-    ctx.method(&ctor, "all", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::All));
-    ctx.method(&ctor, "allSettled", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::AllSettled));
-    ctx.method(&ctor, "any", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::Any));
-    ctx.method(&ctor, "race", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::Race));
+    ctx.method(&ctor, "all", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::All, false));
+    ctx.method(&ctor, "allSettled", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::AllSettled, false));
+    ctx.method(&ctor, "allKeyed", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::All, true));
+    ctx.method(&ctor, "allSettledKeyed", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::AllSettled, true));
+    ctx.method(&ctor, "any", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::Any, false));
+    ctx.method(&ctor, "race", 1, |ctx, this, a| combinator(ctx, this, a.at(0), Combinator::Race, false));
     ctx.method(&ctor, "try", 1, |ctx, this, args| {
         if !this.is_object() {
             return Err(ctx.type_error("Promise.try called on non-object"));

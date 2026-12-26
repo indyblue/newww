@@ -579,8 +579,11 @@ impl Compiler<'_> {
             self.emit(Op::Gosub(fin));
             self.emit(Op::Jump(end));
             self.bind_label(fin_handler);
-            // [error]
+            // Off the stack, so that jumping out of the block leaves nothing behind.
+            let error = self.hidden();
+            self.emit(Op::PutBind(error));
             self.emit(Op::Gosub(fin));
+            self.emit(Op::GetBind(error));
             self.emit(Op::Throw);
             self.bind_label(fin);
             self.f().blocks.push(Block::InFinally);
@@ -1133,7 +1136,8 @@ impl Compiler<'_> {
                 self.bind_label(end);
             }
             ExprKind::Call { callee, args, optional } => {
-                if let (ExprKind::Ident(n), false) = (&callee.kind, *optional)
+                let bare = if let ExprKind::Paren(x) = &callee.kind { x } else { callee };
+                if let (ExprKind::Ident(n), false) = (&bare.kind, *optional)
                     && &**n == "eval"
                 {
                     return self.direct_eval(args, e.pos);
@@ -1595,7 +1599,9 @@ impl Compiler<'_> {
                 self.prepare_expr(e)?;
                 self.emit(Op::SuperGet);
             }
-            ExprKind::OptionalChain(x) => {
+            ExprKind::OptionalChain(x)
+                if matches!(x.kind, ExprKind::Member { .. } | ExprKind::Index { .. } | ExprKind::PrivateMember { .. }) =>
+            {
                 let (short, end) = (self.label(), self.label());
                 self.chains.push(short);
                 self.callee(x)?;

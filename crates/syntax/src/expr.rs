@@ -568,6 +568,10 @@ impl Parser<'_> {
                             self.f.has_direct_eval |= !optional && &**name == "eval";
                             pos
                         }
+                        ExprKind::Paren(x) => {
+                            self.f.has_direct_eval |= !optional && matches!(&x.kind, ExprKind::Ident(n) if &**n == "eval");
+                            pos
+                        }
                         ExprKind::Member { .. }
                         | ExprKind::Index { .. }
                         | ExprKind::PrivateMember { .. }

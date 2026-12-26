@@ -5,7 +5,7 @@ use crate::engine::{MediaContext, PseudoElement};
 use crate::media::MediaQueryList;
 use crate::selector::{El, Impl, PseudoClass, Selector, SelectorList};
 use crate::stylesheet::*;
-use crate::tree::{Atom, Document, Element, ElementState, NodeId, QuirksMode};
+use crate::tree::{Atom, Document, ElementState, NodeId, QuirksMode};
 use crate::values::Str;
 use html5ever::local_name;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -33,6 +33,7 @@ pub(crate) struct FlatRule {
 
 #[derive(Default)]
 struct Buckets {
+    root: Vec<u32>,
     id: FxHashMap<Atom, Vec<u32>>,
     class: FxHashMap<Atom, Vec<u32>>,
     tag: FxHashMap<Atom, Vec<u32>>,
@@ -94,6 +95,9 @@ impl RuleSet {
         };
         let e = el.data();
         let lower = |a: &Atom| if self.quirks { Atom::from(a.to_ascii_lowercase()) } else { a.clone() };
+        if selectors::Element::is_root(&el) {
+            test(&buckets.root);
+        }
         if let Some(l) = e.id().and_then(|id| buckets.id.get(&lower(id))) {
             test(l);
         }
@@ -262,6 +266,7 @@ impl Flattener<'_> {
             let lower = |a: Atom| if self.set.quirks { Atom::from(a.to_ascii_lowercase()) } else { a };
             let key = subject_key(&rule.selector);
             let list = match key {
+                Some(Key::Root) => &mut bucket.root,
                 Some(Key::Id(a)) => bucket.id.entry(lower(a)).or_default(),
                 Some(Key::Class(a)) => bucket.class.entry(lower(a)).or_default(),
                 Some(Key::Tag(a)) => bucket.tag.entry(a).or_default(),
@@ -281,6 +286,8 @@ impl Flattener<'_> {
 /// Something an element must have for a compound selector to match.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
+    /// `:root`.
+    Root,
     Id(Atom),
     Class(Atom),
     Tag(Atom),
@@ -290,14 +297,17 @@ pub(crate) enum Key {
 impl Key {
     fn rank(&self) -> u8 {
         match self {
+            Self::Root => 5,
             Self::Id(_) => 4,
             Self::Class(_) => 3,
             Self::Tag(_) => 2,
             Self::Attr(_) => 1,
         }
     }
-    fn matches(&self, e: &Element, quirks: bool) -> bool {
+    fn matches(&self, doc: &Document, id: NodeId, quirks: bool) -> bool {
+        let Some(e) = doc.element(id) else { return false };
         match self {
+            Self::Root => doc.document_element() == Some(id),
             Self::Id(a) => e.id().is_some_and(|i| i == a || quirks && i.eq_ignore_ascii_case(a)),
             Self::Class(a) => e.classes().iter().any(|c| c == a || quirks && c.eq_ignore_ascii_case(a)),
             Self::Tag(a) => e.local_name() == a,
@@ -331,6 +341,7 @@ fn compound_key(compound: &Compound) -> Option<Key> {
     let mut rank = 0;
     for c in compound {
         let (r, key) = match c {
+            Component::Root => (5, Key::Root),
             Component::ID(a) => (4, Key::Id(a.0.clone())),
             Component::Class(a) => (3, Key::Class(a.0.clone())),
             Component::LocalName(n) if n.name == n.lower_name => (2, Key::Tag(n.name.0.clone())),
@@ -534,8 +545,10 @@ impl RuleSet {
                 continue;
             }
             let mut apply = |doc: &Document, id: NodeId, effects: &mut dyn Iterator<Item = &Effect>| {
-                let Some(e) = doc.element(id) else { return };
-                for f in effects.filter(|f| f.own.as_ref().is_none_or(|k| k.matches(e, quirks))) {
+                if doc.element(id).is_none() {
+                    return;
+                }
+                for f in effects.filter(|f| f.own.as_ref().is_none_or(|k| k.matches(doc, id, quirks))) {
                     let root = if f.scope == Scope::Document { doc.root() } else { id };
                     walks.entry((root, f.scope)).or_default().insert(f.target.clone());
                 }
@@ -557,13 +570,12 @@ impl RuleSet {
                     }
                 }
                 StyleChange::State(id, s) => {
-                    let Some(e) = doc.element(id) else { continue };
+                    if doc.element(id).is_none() {
+                        continue;
+                    }
                     let hits = |list: &&Vec<_>| list.iter().any(|(bits, _): &(ElementState, Effect)| bits.intersects(s));
-                    let mut lists: Vec<&Vec<(ElementState, Effect)>> = if quirks {
-                        inv.states.values().collect()
-                    } else {
-                        keys(e).filter_map(|k| inv.states.get(&k)).collect()
-                    };
+                    let mut lists: Vec<&Vec<(ElementState, Effect)>> =
+                        if quirks { inv.states.values().collect() } else { keys(doc, id).filter_map(|k| inv.states.get(&k)).collect() };
                     lists.retain(hits);
                     apply(doc, id, &mut lists.into_iter().flatten().filter(|(bits, _)| bits.intersects(s)).map(|(_, e)| e));
                 }
@@ -588,7 +600,7 @@ impl RuleSet {
                                 continue;
                             }
                             for &c in &children {
-                                if f.own.as_ref().is_some_and(|k| !k.matches(doc.element(c).unwrap(), quirks)) {
+                                if f.own.as_ref().is_some_and(|k| !k.matches(doc, c, quirks)) {
                                     continue;
                                 }
                                 let root = if f.scope == Scope::Document { doc.root() } else { c };
@@ -613,10 +625,12 @@ impl RuleSet {
 type Walks = FxHashMap<(NodeId, Scope), FxHashSet<Option<Key>>>;
 
 /// Everything about an element that an effect's `own` can name.
-fn keys(e: &Element) -> impl Iterator<Item = Option<Key>> {
+fn keys(doc: &Document, id: NodeId) -> impl Iterator<Item = Option<Key>> + use<'_> {
+    let e = doc.element(id).unwrap();
+    let root = (doc.document_element() == Some(id)).then_some(Key::Root);
     let classes = e.classes().iter().map(|c| Some(Key::Class(c.clone())));
     let attrs = e.attributes().iter().map(|a| Some(Key::Attr(a.name.local.clone())));
-    [None, Some(Key::Tag(e.local_name().clone())), e.id().map(|i| Key::Id(i.clone()))]
+    [None, Some(Key::Tag(e.local_name().clone())), e.id().map(|i| Key::Id(i.clone())), root]
         .into_iter()
         .enumerate()
         .filter(|(i, k)| *i == 0 || k.is_some())
@@ -628,8 +642,13 @@ fn keys(e: &Element) -> impl Iterator<Item = Option<Key>> {
 fn walk(doc: &mut Document, root: NodeId, scope: Scope, targets: &FxHashSet<Option<Key>>, quirks: bool) {
     let all = targets.contains(&None);
     let hit = |n: NodeId| {
-        let Some(e) = doc.element(n) else { return false };
-        if all || !quirks && targets.len() > 8 { all || keys(e).any(|k| k.is_some() && targets.contains(&k)) } else { targets.iter().flatten().any(|k| k.matches(e, quirks)) }
+        if doc.element(n).is_none() {
+            return false;
+        }
+        if !quirks && targets.len() > 8 {
+            return all || keys(doc, n).any(|k| k.is_some() && targets.contains(&k));
+        }
+        all || targets.iter().flatten().any(|k| k.matches(doc, n, quirks))
     };
     let mut hits = Vec::new();
     let below = |n: NodeId, hits: &mut Vec<NodeId>| hits.extend(doc.descendants(n).filter(|&d| hit(d)));

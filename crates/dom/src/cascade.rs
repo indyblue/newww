@@ -6,7 +6,7 @@ use crate::engine::PseudoElement;
 use crate::properties::{LONGHAND_COUNT, LonghandId, PropertyId, Value};
 use crate::rules::RuleSet;
 use crate::shorthand::prototype;
-use crate::style::{ComputedStyle, CustomProperties, FontStyleGroup};
+use crate::style::{ComputedStyle, CustomProperties, FontSizeBasis, FontStyleGroup};
 use crate::stylesheet::*;
 use crate::tree::Element;
 use crate::values::*;
@@ -227,11 +227,14 @@ impl Cascader {
         let mut advance = |upto: LonghandId, style: &mut ComputedStyle, env: &mut Env| {
             if stage < 1 && upto > L::FontStretch {
                 stage = 1;
-                let sized = winners.iter().any(|w| w.id == L::FontSize);
-                let (now, before) = (is_mono(&style.font), is_mono(&parent.font));
-                if !sized && now != before && i.element.is_some() {
+                // `medium` and friends start from the default size, others from the parent's.
+                let (now, before) = (is_mono(&style.font), style.font.size_basis != FontSizeBasis::Keyword && is_mono(&parent.font));
+                if style.font.size_basis != FontSizeBasis::Fixed && now != before && i.element.is_some() {
                     let ratio = if now { 13.0 / 16.0 } else { 16.0 / 13.0 };
                     Rc::make_mut(&mut style.font).size *= ratio;
+                }
+                if style.font.size_basis == FontSizeBasis::Keyword {
+                    Rc::make_mut(&mut style.font).size_basis = FontSizeBasis::Default;
                 }
                 env.em = style.font.size;
                 if i.root {
@@ -281,14 +284,27 @@ impl Cascader {
                 out.inherits = true;
                 style.copy_from(id, i.parent);
             }
-            CssWide::Initial if id.inherited() => style.copy_from(id, &ComputedStyle::initial()),
+            CssWide::Initial if id.inherited() => {
+                style.copy_from(id, &ComputedStyle::initial());
+                if id == LonghandId::FontSize {
+                    Rc::make_mut(&mut style.font).size_basis = FontSizeBasis::Keyword;
+                }
+            }
             _ => {}
+        };
+        let typed = |t: &Typed, style: &mut ComputedStyle| {
+            style.set(&t.resolve(id, env, &metrics));
+            if id == LonghandId::FontSize
+                && let Some(basis) = t.font_size_basis()
+            {
+                Rc::make_mut(&mut style.font).size_basis = basis;
+            }
         };
         match &declaration.value {
             DeclaredValue::Wide(w) => wide(*w, style),
             DeclaredValue::Typed(t) => {
                 out.deps |= t.deps();
-                style.set(&t.resolve(id, env, &metrics));
+                typed(t, style);
             }
             DeclaredValue::Pending(p) => {
                 let DeclaredProperty::Known(property) = declaration.property else { return };
@@ -297,7 +313,7 @@ impl Cascader {
                 match list.iter().find(|(p, _)| *p == property).map(|(_, v)| v) {
                     Some(DeclaredValue::Typed(t)) => {
                         out.deps |= t.deps();
-                        style.set(&t.resolve(id, env, &metrics));
+                        typed(t, style);
                     }
                     Some(DeclaredValue::Wide(w)) => wide(*w, style),
                     _ => {}

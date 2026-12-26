@@ -241,7 +241,7 @@ pub struct Context {
     /// Pending `Atomics.waitAsync` calls.
     pub(crate) async_waits: Vec<crate::builtins::AsyncWait>,
     pub(crate) terminated: bool,
-    pub(crate) frame_pool: Vec<Vec<Value>>,
+    pub(crate) stack_pool: Vec<Vec<Value>>,
     pub(crate) async_ids: Cell<u64>,
     data: HashMap<TypeId, Rc<dyn Any>>,
     /// Every realm made here, to take apart at the end.
@@ -283,7 +283,7 @@ impl Context {
             can_block: true,
             async_waits: Vec::new(),
             terminated: false,
-            frame_pool: Vec::new(),
+            stack_pool: Vec::new(),
             async_ids: Cell::new(1),
             data: HashMap::new(),
             realms: Vec::new(),

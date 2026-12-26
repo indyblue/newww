@@ -79,10 +79,24 @@ impl CustomProperties {
     }
 }
 
+/// Where a font size comes from. Browsers give `monospace` a smaller default size, which matters
+/// to every size that is not an absolute length.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontSizeBasis {
+    /// The default size, possibly scaled on the way down.
+    #[default]
+    Default,
+    /// A keyword such as `medium` on this element. Only seen while cascading.
+    Keyword,
+    /// An absolute length, here or on an ancestor.
+    Fixed,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FontStyleGroup {
     pub family: Rc<[FontFamily]>,
     pub size: f32,
+    pub size_basis: FontSizeBasis,
     /// 1..=1000
     pub weight: f32,
     pub style: FontStyle,
@@ -109,6 +123,7 @@ impl Default for FontStyleGroup {
         Self {
             family: Rc::new([FontFamily::Generic(GenericFamily::Serif)]),
             size: 16.0,
+            size_basis: FontSizeBasis::Default,
             weight: 400.0,
             style: FontStyle::Normal,
             stretch: 1.0,
