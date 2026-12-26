@@ -101,7 +101,7 @@ fn run(case: &Case) -> String {
                 _ => (ns!(html), context.as_str()),
             };
             let context = doc.create_element_ns(QualName::new(None, ns, local.into()));
-            doc.parse_fragment_with(context, &case.data, scripting)
+            doc.parse_fragment_with(context, &case.data, scripting, false)
         }
     };
     dump(&doc, root, 0, &mut out);

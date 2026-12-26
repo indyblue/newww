@@ -39,14 +39,33 @@ struct Buckets {
     tag: FxHashMap<Atom, Vec<u32>>,
     attr: FxHashMap<Atom, Vec<u32>>,
     other: Vec<u32>,
+    /// `:host`, `::slotted()` and `::part()` match elements of other trees.
+    host: Vec<u32>,
+    slotted: Vec<u32>,
+    part: Vec<u32>,
 }
+
+/// The rules of one list of style sheets, shared by all shadow trees that have the same.
+#[derive(Default)]
+struct Compiled {
+    /// Rules for elements, then for each pseudo-element.
+    buckets: Vec<Buckets>,
+    keyframes: FxHashMap<Str, Rc<Keyframes>>,
+}
+/// Scopes that always exist.
+const UA: usize = 0;
+const DOCUMENT: usize = 1;
 
 #[derive(Default)]
 pub(crate) struct RuleSet {
     pub rules: Vec<FlatRule>,
-    /// Rules for elements, then for each pseudo-element.
-    buckets: Vec<Buckets>,
-    pub keyframes: FxHashMap<Str, Rc<Keyframes>>,
+    scopes: Vec<Compiled>,
+    /// Shadow roots with style sheets, and the scopes by the versions of their sheets.
+    trees: FxHashMap<NodeId, usize>,
+    by_sheets: FxHashMap<Vec<u64>, usize>,
+    layers: u32,
+    /// Pseudo-elements that some rule is for.
+    pseudos: u32,
     pub font_faces: Vec<Rc<FontFace>>,
     pub properties: FxHashMap<Str, Rc<PropertyRule>>,
     /// Media queries met on the way with their result, to notice when one flips.
@@ -56,43 +75,144 @@ pub(crate) struct RuleSet {
     quirks: bool,
 }
 
-/// Builder state for one origin's worth of sheets.
+/// Builder state for one scope.
 struct Flattener<'a> {
-    set: RuleSet,
+    set: &'a mut RuleSet,
+    rules: Vec<FlatRule>,
+    keyframes: FxHashMap<Str, Rc<Keyframes>>,
     context: &'a MediaContext,
     /// `(parent, name)`; index 0 is the unlayered root.
     layers: Vec<(usize, Str)>,
     order: u32,
-    /// Sort keys parallel to `set.rules`: origin, layer (index until ranked), specificity, order.
+    /// Sort keys parallel to `rules`: origin, layer (index until ranked), specificity, order.
     keys: Vec<(Origin, usize, u32, u32)>,
 }
 
 impl RuleSet {
-    pub fn build<'s>(sheets: impl Iterator<Item = &'s StyleSheet>, context: &MediaContext, quirks: bool) -> Self {
-        let mut f =
-            Flattener { set: RuleSet { quirks, ..Default::default() }, context, layers: vec![(usize::MAX, "".into())], order: 0, keys: Vec::new() };
+    pub fn build<'s>(ua: &StyleSheet, document: impl Iterator<Item = &'s StyleSheet>, context: &MediaContext, quirks: bool) -> Self {
+        let mut set = RuleSet { quirks, ..Default::default() };
+        set.add_scope(std::iter::once(ua), context);
+        set.add_scope(document, context);
+        set
+    }
+
+    fn add_scope<'s>(&mut self, sheets: impl Iterator<Item = &'s StyleSheet>, context: &MediaContext) -> usize {
+        let layers = vec![(usize::MAX, "".into())];
+        let mut f = Flattener { set: self, rules: Vec::new(), keyframes: FxHashMap::default(), context, layers, order: 0, keys: Vec::new() };
         for sheet in sheets {
             f.sheet(sheet, 0);
         }
-        f.finish()
+        f.finish();
+        self.scopes.len() - 1
+    }
+
+    /// Give a shadow tree its sheets, each with its version. Returns whether its rules are new.
+    /// Rules of other trees keep their numbers.
+    pub fn set_tree(&mut self, root: NodeId, sheets: &[(u64, &StyleSheet)], context: &MediaContext) -> bool {
+        if sheets.is_empty() {
+            return self.trees.remove(&root).is_some();
+        }
+        let key: Vec<u64> = sheets.iter().map(|s| s.0).collect();
+        let scope = match self.by_sheets.get(&key) {
+            Some(&s) => s,
+            None => {
+                let s = self.add_scope(sheets.iter().map(|s| s.1), context);
+                self.by_sheets.insert(key, s);
+                s
+            }
+        };
+        self.trees.insert(root, scope) != Some(scope)
+    }
+    pub fn remove_tree(&mut self, root: NodeId) {
+        self.trees.remove(&root);
+    }
+    /// Many scopes are left over from sheets that have changed since.
+    pub fn is_stale(&self) -> bool {
+        self.scopes.len() > 64 && self.scopes.len() > 4 * self.trees.values().collect::<FxHashSet<_>>().len()
+    }
+
+    /// `@keyframes` as seen by an element: from its own shadow tree or those around it.
+    pub fn keyframes(&self, doc: &Document, id: NodeId, name: &str) -> Option<&Rc<Keyframes>> {
+        if !self.trees.is_empty() {
+            let around = doc.composed_ancestors(id).filter(|&n| doc.as_shadow(n).is_some());
+            for root in doc.shadow_root(id).into_iter().chain(around) {
+                if let Some(k) = self.trees.get(&root).and_then(|&s| self.scopes[s].keyframes.get(name)) {
+                    return Some(k);
+                }
+            }
+        }
+        self.scopes.get(DOCUMENT)?.keyframes.get(name)
     }
 
     pub fn media_flipped(&self, context: &MediaContext) -> bool {
         self.media.iter().any(|(q, was)| q.matches(context) != *was)
     }
 
-    /// Indices of matching rules, in ascending priority.
+    /// Indices of matching rules, in ascending priority among normal declarations.
     pub fn matching(&self, el: El, pseudo: Option<PseudoElement>, cx: &mut MatchingContext<Impl>) -> Vec<u32> {
         let mut out = Vec::new();
-        let Some(buckets) = self.buckets.get(pseudo.map_or(0, |p| p as usize + 1)) else { return out };
-        let mut test = |list: &[u32]| {
-            for &i in list {
-                let r = &self.rules[i as usize];
-                if matches_selector(&r.selector, 0, Some(&r.hashes), el, cx) {
-                    out.push(i);
-                }
+        let at = pseudo.map_or(0, |p| p as usize + 1);
+        self.match_own(UA, at, el, cx, &mut out);
+        let (doc, id) = (el.doc, el.id);
+        if self.trees.is_empty() {
+            if doc.containing_shadow(id).is_none() {
+                self.match_own(DOCUMENT, at, el, cx, &mut out);
+            }
+            return out;
+        }
+        // Rules of inner trees lose to those of the trees around them.
+        let host_of = |root: Option<NodeId>| root.and_then(|r| doc.as_shadow(r)).map(|s| El::new(doc, s.host()));
+        let scope_of = |root: Option<NodeId>| root.map_or(Some(DOCUMENT), |r| self.trees.get(&r).copied());
+        let mut test = |root: Option<NodeId>, cx: &mut MatchingContext<Impl>, list: fn(&Buckets) -> &Vec<u32>| {
+            let Some(scope) = scope_of(root) else { return };
+            let list = list(&self.scopes[scope].buckets[at]);
+            if !list.is_empty() {
+                cx.with_shadow_host(host_of(root), |cx| self.test(list, el, cx, &mut out));
             }
         };
+        if let Some(r) = doc.shadow_root(id) {
+            test(Some(r), cx, |b| &b.host);
+        }
+        let slots: Vec<_> = std::iter::successors(doc.assigned_slot(id), |&s| doc.assigned_slot(s)).collect();
+        for s in slots.into_iter().rev() {
+            test(doc.containing_shadow(s), cx, |b| &b.slotted);
+        }
+        let own = doc.containing_shadow(id);
+        if own.is_some() && el.data().has_attr("part") {
+            // From the tree around the host outwards, below.
+            test(own, cx, |b| &b.part);
+        }
+        if let Some(scope) = scope_of(own) {
+            cx.with_shadow_host(host_of(own), |cx| self.match_own(scope, at, el, cx, &mut out));
+        }
+        if el.data().has_attr("part") {
+            let mut tree = own;
+            while let Some(host) = host_of(tree) {
+                tree = doc.containing_shadow(host.id);
+                if let Some(scope) = scope_of(tree) {
+                    let list = &self.scopes[scope].buckets[at].part;
+                    cx.with_shadow_host(host_of(tree), |cx| self.test(list, el, cx, &mut out));
+                }
+            }
+        }
+        out
+    }
+
+    /// Append the rules of `list` that match, sorted.
+    fn test(&self, list: &[u32], el: El, cx: &mut MatchingContext<Impl>, out: &mut Vec<u32>) {
+        for &i in list {
+            let r = &self.rules[i as usize];
+            if matches_selector(&r.selector, 0, Some(&r.hashes), el, cx) {
+                out.push(i);
+            }
+        }
+    }
+
+    /// Rules of the tree the element is in.
+    fn match_own(&self, scope: usize, at: usize, el: El, cx: &mut MatchingContext<Impl>, out: &mut Vec<u32>) {
+        let Some(buckets) = self.scopes.get(scope).map(|s| &s.buckets[at]) else { return };
+        let start = out.len();
+        let mut test = |list: &[u32]| self.test(list, el, cx, out);
         let e = el.data();
         let lower = |a: &Atom| if self.quirks { Atom::from(a.to_ascii_lowercase()) } else { a.clone() };
         if selectors::Element::is_root(&el) {
@@ -115,14 +235,40 @@ impl RuleSet {
             }
         }
         test(&buckets.other);
-        out.sort_unstable();
-        out.dedup();
-        out
+        out[start..].sort_unstable();
+        // An element can be found by several of its attributes or classes.
+        let mut last = None;
+        let mut i = 0;
+        out.retain(|&r| {
+            i += 1;
+            i <= start || last.replace(r) != Some(r)
+        });
     }
 
     pub fn has_pseudo(&self, pseudo: PseudoElement) -> bool {
-        let b = &self.buckets.get(pseudo as usize + 1);
-        b.is_some_and(|b| !(b.id.is_empty() && b.class.is_empty() && b.tag.is_empty() && b.attr.is_empty() && b.other.is_empty()))
+        self.pseudos & 1 << pseudo as u32 != 0
+    }
+}
+
+/// Collect the `@page` rules of a sheet. Layers do not change their order here.
+pub fn pages(sheet: &StyleSheet, context: &MediaContext, out: &mut PageRule) {
+    fn walk(rules: &[Rule], context: &MediaContext, out: &mut PageRule) {
+        for rule in rules {
+            match rule {
+                Rule::Page(p) => out.add(p),
+                Rule::Media { query, rules } if query.matches(context) => walk(rules, context, out),
+                Rule::Supports { matches: true, rules, .. } | Rule::Layer { rules, .. } => walk(rules, context, out),
+                Rule::Import(i) if i.supported && i.media.matches(context) => {
+                    if let Some(s) = &i.sheet {
+                        pages(s, context, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !sheet.disabled && sheet.media.matches(context) {
+        walk(&sheet.rules, context, out);
     }
 }
 
@@ -200,12 +346,12 @@ impl Flattener<'_> {
                 }
                 Rule::FontFace(f) => self.set.font_faces.push(f.clone()),
                 Rule::Keyframes(k) => {
-                    self.set.keyframes.insert(k.name.clone(), k.clone());
+                    self.keyframes.insert(k.name.clone(), k.clone());
                 }
                 Rule::Property(p) => {
                     self.set.properties.insert(p.name.clone(), p.clone());
                 }
-                Rule::Other(_) => {}
+                Rule::Page(_) | Rule::Other(_) => {}
             }
         }
     }
@@ -216,7 +362,7 @@ impl Flattener<'_> {
         for selector in selectors.slice() {
             self.order += 1;
             self.keys.push((origin, layer, selector.specificity(), self.order));
-            self.set.rules.push(FlatRule {
+            self.rules.push(FlatRule {
                 selector: selector.clone(),
                 hashes: AncestorHashes::new(selector, quirks),
                 origin,
@@ -231,7 +377,7 @@ impl Flattener<'_> {
         }
     }
 
-    fn finish(mut self) -> RuleSet {
+    fn finish(self) {
         // A layer's own rules beat its sublayers, and later siblings beat earlier ones: rank
         // by post-order. The root, holding unlayered rules, comes last.
         let mut ranks = vec![0u32; self.layers.len()];
@@ -248,24 +394,42 @@ impl Flattener<'_> {
         }
         rank(0, &children, &mut 0, &mut ranks);
 
-        let mut rules: Vec<_> = self.keys.into_iter().zip(self.set.rules).collect();
+        let mut rules: Vec<_> = self.keys.into_iter().zip(self.rules).collect();
         for ((_, layer, ..), rule) in &mut rules {
             *layer = ranks[*layer] as usize;
-            rule.layer = *layer as u32;
+            rule.layer = self.set.layers + *layer as u32;
         }
         rules.sort_by_key(|(k, _)| *k);
-        self.set.rules = rules.into_iter().map(|(_, r)| r).collect();
+        self.set.layers += self.layers.len() as u32;
 
-        self.set.buckets.resize_with(PseudoElement::Unknown as usize + 1, Buckets::default);
-        for (i, rule) in self.set.rules.iter().enumerate() {
+        let mut scope = Compiled { keyframes: self.keyframes, ..Compiled::default() };
+        scope.buckets.resize_with(PseudoElement::Unknown as usize + 1, Buckets::default);
+        for (_, rule) in rules {
+            let i = self.set.rules.len() as u32;
             let pseudo = rule.selector.pseudo_element().copied();
+            if let Some(p) = pseudo {
+                self.set.pseudos |= 1 << p as u32;
+            }
+            // Rules keep their numbers, so those that never match are stored as well.
             if pseudo == Some(PseudoElement::Unknown) {
+                self.set.rules.push(rule);
                 continue;
             }
-            let bucket = &mut self.set.buckets[pseudo.map_or(0, |p| p as usize + 1)];
+            let bucket = &mut scope.buckets[pseudo.map_or(0, |p| p as usize + 1)];
             let lower = |a: Atom| if self.set.quirks { Atom::from(a.to_ascii_lowercase()) } else { a };
             let key = subject_key(&rule.selector);
+            let (host, only) = names_host(&compounds(&rule.selector)[0].0);
+            if host {
+                bucket.host.push(i);
+            }
             let list = match key {
+                _ if only => {
+                    self.set.invalidation.add(&rule.selector);
+                    self.set.rules.push(rule);
+                    continue;
+                }
+                _ if rule.selector.is_slotted() => &mut bucket.slotted,
+                _ if rule.selector.is_part() => &mut bucket.part,
                 Some(Key::Root) => &mut bucket.root,
                 Some(Key::Id(a)) => bucket.id.entry(lower(a)).or_default(),
                 Some(Key::Class(a)) => bucket.class.entry(lower(a)).or_default(),
@@ -273,11 +437,22 @@ impl Flattener<'_> {
                 Some(Key::Attr(a)) => bucket.attr.entry(a).or_default(),
                 None => &mut bucket.other,
             };
-            list.push(i as u32);
+            list.push(i);
             self.set.invalidation.add(&rule.selector);
+            if rule.has_content {
+                self.set.invalidation.content(&rule);
+            }
+            self.set.rules.push(rule);
         }
-        self.set
+        self.set.scopes.push(scope);
     }
+}
+
+/// Whether a compound can match the host of the tree it is written in, and whether nothing else.
+fn names_host(compound: &Compound) -> (bool, bool) {
+    let inside = |l: &SelectorList| l.slice().iter().any(|s| names_host(&compounds(s)[0].0).0);
+    let only = compound.iter().any(|c| matches!(c, Component::Host(_)));
+    (only || compound.iter().any(|c| matches!(c, Component::Is(l) | Component::Where(l) if inside(l))), only)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -383,8 +558,8 @@ impl Scope {
     /// Move one compound to the left.
     fn across(self, c: Combinator) -> Self {
         match (self, c) {
-            (Self::Document, _) => self,
-            (_, Combinator::Child | Combinator::Descendant) => Self::Descendants,
+            (Self::Document, _) | (_, Combinator::SlotAssignment) => Self::Document,
+            (_, Combinator::Child | Combinator::Descendant | Combinator::Part) => Self::Descendants,
             (Self::Itself | Self::LaterSiblings, Combinator::NextSibling | Combinator::LaterSibling) => Self::LaterSiblings,
             (_, Combinator::NextSibling | Combinator::LaterSibling) => Self::SiblingDescendants,
             _ => self,
@@ -431,6 +606,16 @@ impl Invalidation {
         self.complex(s, Scope::Itself, &target);
     }
 
+    /// `content: attr(name)` depends on the attribute as well.
+    fn content(&mut self, rule: &FlatRule) {
+        for d in rule.block.declarations().iter().filter(|d| d.property.name() == "content") {
+            for part in d.css().split("attr(").skip(1) {
+                let name = part.trim_start().split(|c: char| c == ',' || c == ')' || c.is_whitespace()).next().unwrap_or("");
+                self.note(Feature::Attr(name.into()), Effect { own: None, scope: Scope::Itself, target: subject_key(&rule.selector) });
+            }
+        }
+    }
+
     fn complex(&mut self, s: &Selector, mut scope: Scope, target: &Option<Key>) {
         for (compound, left) in compounds(s) {
             let own = compound_key(&compound);
@@ -458,6 +643,8 @@ impl Invalidation {
             }
             Component::AttributeOther(a) => self.note(Feature::Attr(a.local_name.0.clone()), bare()),
             Component::Negation(l) | Component::Is(l) | Component::Where(l) => l.slice().iter().for_each(|s| self.complex(s, scope, target)),
+            Component::Host(Some(s)) | Component::Slotted(s) => self.complex(s, scope, target),
+            Component::Part(_) => self.note(Feature::Attr("part".into()), bare()),
             Component::NthOf(n) => {
                 self.note(Feature::Structure, effect());
                 // Changing one sibling renumbers the others in both directions.
@@ -470,6 +657,7 @@ impl Invalidation {
             }
             Component::NonTSPseudoClass(pc) => {
                 let attrs: &[&str] = match pc {
+                    PseudoClass::Custom(n) => return self.note(Feature::Attr(format!(":{n}").into()), effect()),
                     PseudoClass::State(_, s) => return self.note(Feature::State(*s), effect()),
                     PseudoClass::Enabled | PseudoClass::Disabled => &["disabled"],
                     PseudoClass::Default => &["checked", "selected"],
@@ -586,6 +774,11 @@ impl RuleSet {
                     if !inv.has.is_empty() {
                         apply(doc, id, &mut inv.has.iter());
                     }
+                    if doc.as_shadow(id).is_some() && !inv.structure.is_empty() {
+                        // Nothing was noted for a parent that is not an element.
+                        let children: Vec<_> = doc.child_elements(id).collect();
+                        children.into_iter().for_each(|c| doc.mark_style_dirty(c, true));
+                    }
                     let Some(e) = doc.element(id) else { continue };
                     let flags = ElementSelectorFlags::from_bits_truncate(e.selector_flags.get() as _);
                     if flags.contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
@@ -651,7 +844,7 @@ fn walk(doc: &mut Document, root: NodeId, scope: Scope, targets: &FxHashSet<Opti
         all || targets.iter().flatten().any(|k| k.matches(doc, n, quirks))
     };
     let mut hits = Vec::new();
-    let below = |n: NodeId, hits: &mut Vec<NodeId>| hits.extend(doc.descendants(n).filter(|&d| hit(d)));
+    let below = |n: NodeId, hits: &mut Vec<NodeId>| hits.extend(doc.composed_descendants(n).filter(|&d| hit(d)));
     let later = || std::iter::successors(doc.next_element(root), |&n| doc.next_element(n));
     match scope {
         Scope::Itself => hits.push(root),

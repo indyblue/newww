@@ -8,6 +8,7 @@ use nw_dom::values::*;
 use nw_gfx::{FontSet, GlyphRun, Metrics, PosGlyph, ShapedRun};
 use std::rc::Rc;
 use std::sync::Arc;
+use taffy::tree::CollapsibleMarginSet as Margins;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// `text` byte offset where a run of characters taken one-to-one from the DOM starts.
@@ -142,6 +143,8 @@ pub(crate) struct InlineResult {
     pub h: f32,
     pub first_base: Option<f32>,
     pub last_base: Option<f32>,
+    /// Bottom margin of a block at the end.
+    pub trailing: Margins,
 }
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -809,13 +812,15 @@ struct Cur {
     off: u32,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Atom {
     w: f32,
     h: f32,
     margin: Edges,
     /// Distance from the top border edge to the baseline.
     base: f32,
+    /// Bottom margins of the content that collapse through the bottom of a block.
+    trailing: Margins,
 }
 
 enum Fill {
@@ -869,11 +874,18 @@ struct LineCtx<'c> {
     boxes: &'c [BoxId],
     atoms: Vec<Option<Atom>>,
     width: f32,
-    /// Bottom margin of the block that makes up the line above, if it is one.
-    above: Option<f32>,
+    /// Bottom of the lines so far, without the margin of a block that makes up the last one.
+    y: f32,
+    above: Margins,
+    /// Nothing but margins so far, which collapse through the top of the container.
+    at_top: bool,
 }
 
 impl LineCtx<'_> {
+    /// Where the next line starts.
+    fn here(&self) -> f32 {
+        if self.at_top { self.y } else { self.y + self.above.resolve() }
+    }
     fn style<'a>(&'a self, t: &'a crate::boxes::Tree, bx: u32) -> &'a ComputedStyle {
         self.first.map_or(&t[self.boxes[bx as usize]].style, |f| &f[bx as usize])
     }
@@ -899,12 +911,12 @@ impl Layouter<'_> {
         let size = style.font.size;
         if matches!(k, Bullet::Closed | Bullet::Open) {
             let w = (size * 0.66).round();
-            return Atom { w, h: w, margin: Edges { right: size * 0.4, ..Default::default() }, base: w };
+            return Atom { w, h: w, margin: Edges { right: size * 0.4, ..Default::default() }, base: w, trailing: Margins::ZERO };
         }
         let third = (ascent * 2.0 / 3.0).floor();
         let w = ((third + 1.0) / 2.0).floor();
         let top = (3.0 * (ascent - third) / 2.0).floor();
-        Atom { w, h: w, margin: Edges::default(), base: ascent - top }
+        Atom { w, h: w, margin: Edges::default(), base: ascent - top, trailing: Margins::ZERO }
     }
 
     fn atom(&mut self, l: &mut LineCtx, bx: u32, h: Option<f32>, perform: bool) -> Atom {
@@ -937,11 +949,11 @@ impl Layouter<'_> {
         let base = match self.t[id].kind {
             _ if clipped => None,
             Kind::Replaced(_) => None,
-            Kind::Control(crate::controls::Control::Checkbox | crate::controls::Control::Radio) => Some(out.size.height),
+            Kind::Control(crate::controls::Control::Checkbox | crate::controls::Control::Radio | crate::controls::Control::Range) => Some(out.size.height),
             Kind::Block => out.baselines.last.or(out.baselines.first),
             _ => out.baselines.first,
         };
-        let a = Atom { w, h: out.size.height, margin, base: base.unwrap_or(out.size.height + margin.bottom) };
+        let a = Atom { w, h: out.size.height, margin, base: base.unwrap_or(out.size.height + margin.bottom), trailing: out.bottom_margin };
         if perform {
             let d = &mut self.t[id].d;
             d.margin = margin;
@@ -1063,7 +1075,10 @@ impl Layouter<'_> {
         let c = self.inline_content(id);
         let boxes = std::mem::take(&mut self.t[id].inline_boxes);
         let style = self.t[id].style.clone();
-        let mut l = LineCtx { c: &c, first: None, boxes: &boxes, atoms: vec![None; boxes.len()], width, above: None };
+        let b = &self.t[id];
+        let (border, padding) = self.frame(id, width);
+        let at_top = !b.bfc_root() && border.top + padding.top == 0.0;
+        let mut l = LineCtx { c: &c, first: None, boxes: &boxes, atoms: vec![None; boxes.len()], width, y: 0.0, above: Margins::ZERO, at_top };
         let has_floats = !bfc.is_empty() || c.pieces.iter().any(|p| p.kind == ItemKind::Float);
         let mut limit = width;
         if style.text.wrap_style == TextWrapStyle::Balance && !has_floats && !no_wrap(&style) {
@@ -1076,7 +1091,6 @@ impl Layouter<'_> {
 
         let mut lines = Lines::default();
         let mut cur = Cur { p: 0, off: 0 };
-        let mut y = 0.0f32;
         let mut placed = vec![false; c.pieces.len()];
         let mut open: Vec<u32> = Vec::new();
         let (mut first_base, mut last_base) = (None, None);
@@ -1111,6 +1125,7 @@ impl Layouter<'_> {
             let ind = if count == 0 || style.text.indent.each_line { indent } else { 0.0 };
             let (mut left, mut right);
             let mut later: Vec<usize> = Vec::new();
+            let mut y = l.here();
             let end = loop {
                 (left, right) = (0.0, limit);
                 if has_floats {
@@ -1125,6 +1140,7 @@ impl Layouter<'_> {
                             && !self.breaks_inside(l.c, cur, end)
                         {
                             y = ny - oy;
+                            (l.y, l.above, l.at_top) = (y, Margins::ZERO, false);
                             continue;
                         }
                         break end;
@@ -1153,15 +1169,13 @@ impl Layouter<'_> {
                 None
             };
             let r = self.line(id, &mut l, cur, end, &mut open, LineBox { y, left, right: if limit < width { width } else { right }, indent: ind, hard }, strut, height, perform, cut, &mut lines);
-            if let Some((h, base)) = r {
-                if first_base.is_none() {
-                    first_base = Some(y + base);
-                }
-                last_base = Some(y + base);
-                y += h;
+            if let Some(base) = r {
+                first_base.get_or_insert(base);
+                last_base = Some(base);
             } else {
                 count -= 1;
             }
+            let y = l.here();
             for p in later {
                 let fid = boxes[c.pieces[p].bx as usize];
                 self.place_float(fid, width, height, perform, bfc, ox, oy, y);
@@ -1174,6 +1188,8 @@ impl Layouter<'_> {
                 break;
             }
         }
+        let y = l.y;
+        let trailing = if l.at_top { Margins::ZERO } else { l.above };
         if perform {
             lines.h = y;
             lines.w = lines.lines.iter().map(|l| l.x1).fold(0.0, f32::max);
@@ -1199,7 +1215,7 @@ impl Layouter<'_> {
             self.t[id].d.lines = Some(Rc::new(lines));
         }
         self.t[id].inline_boxes = boxes;
-        InlineResult { h: y, first_base, last_base }
+        InlineResult { h: y, first_base, last_base, trailing }
     }
 
     /// Content after the last line of a clamped block is laid out, but out of sight.
@@ -1249,10 +1265,10 @@ impl Layouter<'_> {
         hi
     }
 
-    /// Position the content between two cursors. Returns height and baseline, or `None` for
-    /// lines without content.
+    /// Position the content between two cursors and move on below it. Returns the baseline, or
+    /// `None` for lines without content.
     #[allow(clippy::too_many_arguments)]
-    fn line(&mut self, id: BoxId, l: &mut LineCtx, from: Cur, to: Cur, open: &mut Vec<u32>, lb: LineBox, strut: Vert, h: Option<f32>, perform: bool, cut: Option<bool>, out: &mut Lines) -> Option<(f32, f32)> {
+    fn line(&mut self, id: BoxId, l: &mut LineCtx, from: Cur, to: Cur, open: &mut Vec<u32>, lb: LineBox, strut: Vert, h: Option<f32>, perform: bool, cut: Option<bool>, out: &mut Lines) -> Option<f32> {
         let c = l.c;
         let boxes = l.boxes;
         let mut cells: Vec<Cell> = Vec::new();
@@ -1340,7 +1356,7 @@ impl Layouter<'_> {
             }
         }
         if block && !visible {
-            return Some(self.block_line(l, &cells, lb, perform, out));
+            return self.block_line(l, &cells, lb, perform, out);
         }
         if !visible {
             // Nothing to show, but positioned boxes still need their static position.
@@ -1351,7 +1367,6 @@ impl Layouter<'_> {
             }
             return None;
         }
-        l.above = None;
 
         // Spaces at the end of the line hang.
         let mut hang = 0.0;
@@ -1472,10 +1487,11 @@ impl Layouter<'_> {
             }
         }
         let height = asc + desc;
-        if !perform {
-            return Some((height, asc));
-        }
+        (l.y, l.above, l.at_top) = (lb.y + height, Margins::ZERO, false);
         let base = lb.y + asc;
+        if !perform {
+            return Some(base);
+        }
 
         // Horizontal positions.
         let mut hyphen = None;
@@ -1663,20 +1679,22 @@ impl Layouter<'_> {
         let _ = ends_with_br;
         let x1 = if limit.is_finite() { lb.right.min(x1) } else { x1 };
         out.lines.push(Line { y: lb.y, h: height, x0, x1, frags: ff..out.frags.len() as u32 });
-        Some((height, asc))
+        Some(base)
     }
 
     /// A line holding a block-level box.
-    fn block_line(&mut self, l: &mut LineCtx, cells: &[Cell], lb: LineBox, perform: bool, out: &mut Lines) -> (f32, f32) {
+    fn block_line(&mut self, l: &mut LineCtx, cells: &[Cell], lb: LineBox, perform: bool, out: &mut Lines) -> Option<f32> {
         let q = cells.iter().find(|q| q.kind == ItemKind::Block).unwrap();
         let a = l.atoms[q.bx as usize].unwrap();
         // Vertical margins of neighbouring blocks collapse.
-        let mut top = a.margin.top;
-        if let Some(m) = l.above.replace(a.margin.bottom) {
-            top = m.max(top).max(0.0) + m.min(top).min(0.0) - m;
+        let (lead, through) = self.leading(l.boxes[q.bx as usize], l.width);
+        l.above = l.above.collapse_with_set(lead);
+        let y = l.here();
+        let base = y + a.base;
+        let empty = through && a.h == 0.0;
+        if !empty {
+            (l.y, l.above, l.at_top) = (y + a.h, a.trailing.collapse_with_margin(a.margin.bottom), false);
         }
-        let height = top + a.h + a.margin.bottom;
-        let base = top + a.base;
         if perform {
             let b = l.boxes[q.bx as usize];
             let style = self.t[b].style.clone();
@@ -1688,7 +1706,7 @@ impl Layouter<'_> {
                 _ => 0.0,
             }
             .max(0.0);
-            let (x, y) = (a.margin.left + dx, lb.y + top);
+            let x = a.margin.left + dx;
             let off = self.content_offset;
             let rel = self.relative_offset(b, l.width, None);
             let d = &mut self.t[b].d;
@@ -1698,12 +1716,12 @@ impl Layouter<'_> {
             }
             let ff = out.frags.len() as u32;
             for o in cells.iter().filter(|q| q.kind == ItemKind::Open) {
-                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x, y, w: a.w, h: a.h, base: lb.y + base });
+                out.frags.push(Frag { kind: FragKind::Around, bx: o.bx, x, y, w: a.w, h: a.h, base });
             }
-            out.frags.push(Frag { kind: FragKind::Atomic, bx: q.bx, x, y, w: a.w, h: a.h, base: lb.y + base });
-            out.lines.push(Line { y: lb.y, h: height, x0: x, x1: x + a.w, frags: ff..out.frags.len() as u32 });
+            out.frags.push(Frag { kind: FragKind::Atomic, bx: q.bx, x, y, w: a.w, h: a.h, base });
+            out.lines.push(Line { y, h: a.h, x0: x, x1: x + a.w, frags: ff..out.frags.len() as u32 });
         }
-        (height, base)
+        (!empty).then_some(base)
     }
 
     fn static_position(&mut self, b: BoxId, x: f32, top: f32, bottom: f32) {

@@ -32,6 +32,16 @@ test('blocks', async () => {
   await input.type('m');
   eq(e.lastChild.outerHTML, '<p>n<br>m</p>');
 });
+test('arrow keys stop at the start of the next block', async () => {
+  const [p, q] = (edit('<p>ab</p><p>cd</p>'), e.children);
+  caret(p.firstChild, 1);
+  const at = [];
+  for (const k of ['Right', 'Right', 'Right', 'Left', 'Left', 'Left']) {
+    await input.key('Arrow' + k);
+    at.push(getSelection().focusNode.data + getSelection().focusOffset);
+  }
+  eq(at.join(), 'ab2,cd0,cd1,cd0,ab2,ab1');
+});
 test('delete across blocks', async () => {
   edit('<p>one</p><ul><li>two</li><li>three</li></ul><p>four</p>');
   const [p, ul] = e.children;

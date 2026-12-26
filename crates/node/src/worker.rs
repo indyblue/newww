@@ -22,6 +22,13 @@ struct Control {
     worker: Mutex<Option<LoopHandle>>,
 }
 impl Control {
+    fn adopt(self: &Arc<Self>, ctx: &mut Context) {
+        ctx.set_stack_size(STACK - (4 << 20));
+        ctx.can_block = true;
+        let flag = self.clone();
+        ctx.interrupt = Some(Rc::new(move || flag.stop.load(Ordering::Relaxed)));
+        *self.worker.lock().unwrap_or_else(PoisonError::into_inner) = Some(EventLoop::of(ctx).handle());
+    }
     fn terminate(&self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(l) = &*self.worker.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -38,6 +45,34 @@ impl Host for Handle {}
 impl Drop for Handle {
     fn drop(&mut self) {
         self.control.terminate();
+    }
+}
+
+/// A thread with a context and event loop of its own. Dropping this ends it.
+pub struct Thread(Arc<Control>);
+impl Thread {
+    /// `setup` runs first. The loop goes on until it is stopped.
+    pub fn spawn(name: &str, setup: impl FnOnce(&mut Context) + Send + 'static) -> std::io::Result<Thread> {
+        let control = Arc::new(Control::default());
+        let own = control.clone();
+        std::thread::Builder::new().name(name.replace('\0', "")).stack_size(STACK).spawn(move || {
+            // A panic ends only this thread.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let mut ctx = Context::new();
+                own.adopt(&mut ctx);
+                if !own.stop.load(Ordering::Relaxed) {
+                    setup(&mut ctx);
+                    EventLoop::of(&mut ctx).add_ref();
+                    crate::event_loop::run(&mut ctx);
+                }
+            }));
+        })?;
+        Ok(Thread(control))
+    }
+}
+impl Drop for Thread {
+    fn drop(&mut self) {
+        self.0.terminate();
     }
 }
 
@@ -67,16 +102,12 @@ struct Own {
 fn run(spec: Spec, id: u32, tx: crate::event_loop::Sender<Event>, control: &Arc<Control>) -> i32 {
     let mut ctx = Context::new();
     let ctx = &mut ctx;
-    ctx.set_stack_size(STACK - (4 << 20));
-    ctx.can_block = true;
-    let flag = control.clone();
-    ctx.interrupt = Some(Rc::new(move || flag.stop.load(Ordering::Relaxed)));
+    control.adopt(ctx);
     crate::install(ctx, spec.argv);
     let p = process::process(ctx);
     *p.env.borrow_mut() = Some(spec.env);
     *p.on_exit.borrow_mut() = Some(Rc::new(|ctx, _| EventLoop::of(ctx).stop()));
     ctx.set_data(Rc::new(Own { id, name: spec.name, data: RefCell::new(Some(spec.data)), tx }));
-    *control.worker.lock().unwrap_or_else(PoisonError::into_inner) = Some(EventLoop::of(ctx).handle());
     if control.stop.load(Ordering::Relaxed) {
         return 1;
     }

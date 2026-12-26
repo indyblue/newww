@@ -3,10 +3,13 @@
 //! These are the primitive steps. Validity checks that throw in JS (hierarchy errors) are
 //! exposed as [`Document::can_insert`]; the primitives only guard against corrupting the tree.
 
+use crate::shadow::Slots;
 use crate::stylesheet::DeclarationBlock;
 use crate::tree::*;
 use html5ever::{LocalName, QualName, local_name, ns};
+use rustc_hash::FxHashSet;
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 /// A queued DOM change, in the shape `MutationObserver` needs.
 #[derive(Clone, Debug, PartialEq)]
@@ -37,8 +40,10 @@ pub(crate) struct Tracking {
     pub version: u64,
     /// Bumped when something scrolls.
     pub scrolls: u64,
-    /// `<style>`/`<link>`/`<base>` elements were added, removed or edited.
-    pub sheets_changed: bool,
+    /// Trees whose `<style>`/`<link>`/`<base>` elements were added, removed or edited, by root.
+    pub sheets_changed: FxHashSet<NodeId>,
+    /// Shadow trees whose slots must be filled again, with what was in them.
+    pub slots: Vec<(NodeId, Option<Rc<Slots>>)>,
     /// Roots of subtrees that left the document since the last style update.
     pub removed: Vec<NodeId>,
     /// Roots of detached trees that may have become unreachable.
@@ -91,6 +96,8 @@ impl Document {
             id: None,
             classes: Vec::new(),
             template_content: None,
+            shadow: None,
+            custom_states: None,
             state: ElementState::empty(),
             form: None,
             scroll: (0.0, 0.0),
@@ -271,17 +278,17 @@ impl Document {
             }
             n = match self.node(id).kind {
                 NodeKind::Fragment { host } => host,
-                _ => self.node(id).parent,
+                _ => self.composed_parent(id),
             };
         }
         let is_document = match self.node(parent).kind {
             NodeKind::Document => true,
-            NodeKind::Fragment { .. } | NodeKind::Element(_) => false,
+            NodeKind::Fragment { .. } | NodeKind::Shadow(_) | NodeKind::Element(_) => false,
             _ => return false,
         };
         let has_element = || self.children(parent).any(|c| c != child && self.node(c).is_element());
         match &self.node(child).kind {
-            NodeKind::Document => false,
+            NodeKind::Document | NodeKind::Shadow(_) => false,
             NodeKind::Doctype(_) => is_document && !self.children(parent).any(|c| c != child && matches!(self.node(c).kind, NodeKind::Doctype(_))),
             NodeKind::Text(_) => !is_document,
             NodeKind::Element(_) => !is_document || !has_element(),
@@ -301,7 +308,7 @@ impl Document {
     /// child from its old parent first. Does nothing if this would create a cycle.
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, mut before: Option<NodeId>) {
         debug_assert!(before.is_none_or(|b| self.node(b).parent == Some(parent)));
-        if self.contains(child, parent) {
+        if self.composed_ancestors(parent).any(|n| n == child) {
             return;
         }
         if before == Some(child) {
@@ -350,7 +357,7 @@ impl Document {
     /// Put `new` where `old` is and detach `old`.
     pub fn replace(&mut self, new: NodeId, old: NodeId) {
         let Some(parent) = self.node(old).parent else { return };
-        if new == old || self.contains(new, parent) {
+        if new == old || self.composed_ancestors(parent).any(|n| n == new) {
             return;
         }
         let mut before = self.node(old).next_sibling;
@@ -390,7 +397,7 @@ impl Document {
         node.prev_sibling = prev;
         node.next_sibling = before;
         if self.is_connected(parent) {
-            self.set_connected(child, true);
+            self.set_connected(child, parent, true);
             self.children_changed(parent);
             self.mark_style_dirty(child, true);
         }
@@ -410,7 +417,7 @@ impl Document {
         }
         if self.is_connected(parent) {
             self.leave_states(id, parent);
-            self.set_connected(id, false);
+            self.set_connected(id, parent, false);
             self.track.removed.push(id);
             self.children_changed(parent);
         }
@@ -418,7 +425,7 @@ impl Document {
 
     /// What is hovered or pressed in a removed tree passes to the parent; focus is lost.
     fn leave_states(&mut self, top: NodeId, parent: NodeId) {
-        let inside = |doc: &Self, n: Option<NodeId>| n.is_some_and(|n| doc.get(n).is_some() && doc.ancestors_or_self(n).any(|a| a == top));
+        let inside = |doc: &Self, n: Option<NodeId>| n.is_some_and(|n| doc.get(n).is_some() && doc.composed_ancestors(n).any(|a| a == top));
         if inside(self, self.hovered) {
             self.set_hovered(Some(parent));
         }
@@ -431,26 +438,55 @@ impl Document {
         }
     }
 
-    fn set_connected(&mut self, top: NodeId, connected: bool) {
+    fn set_connected(&mut self, top: NodeId, parent: NodeId, connected: bool) {
+        let shadow = self.node(parent).flags.contains(NodeFlags::IN_SHADOW);
+        let tree = if shadow { self.root_of(parent) } else { self.root };
+        self.connect_tree(top, tree, connected);
+    }
+    /// Everything below a shadow root, and the root itself.
+    pub(crate) fn connect_shadow(&mut self, root: NodeId, connected: bool) {
+        if connected {
+            self.shadows.insert(root);
+        } else {
+            self.shadows.remove(&root);
+        }
+        self.track.sheets_changed.insert(root);
+        self.connect_tree(root, root, connected);
+        self.slots_changed(root);
+    }
+
+    fn connect_tree(&mut self, top: NodeId, tree: NodeId, connected: bool) {
+        let shadow = tree != self.root;
+        // Dirty bits are meaningless while detached and are set again on insertion.
+        let mut flags = if connected { NodeFlags::CONNECTED } else { NodeFlags::empty() };
+        flags.set(NodeFlags::IN_SHADOW, connected && shadow);
+        let mut slots = false;
         let mut next = Some(top);
         while let Some(id) = next {
             let node = self.node_mut(id);
-            // Dirty bits are meaningless while detached and are set again on insertion.
-            node.flags = if connected { NodeFlags::CONNECTED } else { NodeFlags::empty() };
+            node.flags = flags;
             if let NodeKind::Element(e) = &mut node.kind {
                 if !connected {
                     e.state -=
                         ElementState::HOVER | ElementState::ACTIVE | ElementState::FOCUS | ElementState::FOCUS_VISIBLE | ElementState::FOCUS_WITHIN;
                 }
-                let id_attr = e.id.clone();
+                let id_attr = e.id.clone().filter(|_| !shadow);
+                let inner = e.shadow;
+                slots |= e.name.local == local_name!("slot");
                 if matches!(e.name.local, local_name!("style") | local_name!("link") | local_name!("base")) {
-                    self.track.sheets_changed = true;
+                    self.track.sheets_changed.insert(tree);
                 }
                 if let Some(key) = id_attr {
                     self.index_id(id, &key, connected);
                 }
+                if let Some(root) = inner {
+                    self.connect_shadow(root, connected);
+                }
             }
             next = self.next_in(top, id);
+        }
+        if shadow && slots && top != tree {
+            self.slots_changed(tree);
         }
     }
 
@@ -469,13 +505,20 @@ impl Document {
         self.track.style_changes.push(StyleChange::Children(parent));
         self.mark_boxes_dirty(parent);
         self.sheet_content_changed(parent);
+        if let Some(root) = self.shadow_root(parent) {
+            self.slots_changed(root);
+        }
     }
 
     /// Text inside `<style>` changed.
     fn sheet_content_changed(&mut self, parent: NodeId) {
         if self.element(parent).is_some_and(|e| *e.local_name() == local_name!("style")) {
-            self.track.sheets_changed = true;
+            self.sheet_element_changed(parent);
         }
+    }
+    fn sheet_element_changed(&mut self, id: NodeId) {
+        let tree = self.containing_shadow(id).unwrap_or(self.root);
+        self.track.sheets_changed.insert(tree);
     }
 
     /// Clone a node. Not connected, no parent. Form values and checkedness are copied.
@@ -486,7 +529,7 @@ impl Document {
                 let d = d.clone();
                 self.create_doctype(d)
             }
-            NodeKind::Fragment { .. } => self.create_fragment(),
+            NodeKind::Fragment { .. } | NodeKind::Shadow(_) => self.create_fragment(),
             NodeKind::Text(t) => {
                 let t = t.clone();
                 self.create_text(&t)
@@ -497,12 +540,18 @@ impl Document {
             }
             NodeKind::Element(e) => {
                 let (name, attrs, form, content) = (e.name.clone(), e.attrs.clone(), e.form.clone(), e.template_content);
+                let shadow = e.shadow.and_then(|r| Some((r, self.as_shadow(r)?.options))).filter(|s| s.1.clonable);
                 let state = e.state & (ElementState::CHECKED | ElementState::CHECKED_DIRTY | ElementState::INDETERMINATE);
                 let copy = self.create_element_with(name, attrs);
                 let el = self.element_mut(copy);
                 el.form = form;
                 el.state = state;
                 if let (true, Some(from), Some(to)) = (deep, content, self.element(copy).unwrap().template_content) {
+                    self.clone_children(from, to);
+                }
+                if let Some((from, options)) = shadow
+                    && let Some(to) = self.attach_shadow(copy, options)
+                {
                     self.clone_children(from, to);
                 }
                 copy
@@ -539,7 +588,7 @@ impl Document {
             }
             NodeKind::Document => self.alloc(NodeKind::Document),
             NodeKind::Doctype(d) => self.alloc(NodeKind::Doctype(d.clone())),
-            NodeKind::Fragment { .. } => self.create_fragment(),
+            NodeKind::Fragment { .. } | NodeKind::Shadow(_) => self.create_fragment(),
             NodeKind::Text(t) => self.create_text(t),
             NodeKind::Comment(t) => self.create_comment(t),
         };
@@ -623,7 +672,7 @@ impl Document {
     pub fn set_text_content(&mut self, id: NodeId, text: &str) {
         match self.node(id).kind {
             NodeKind::Text(_) | NodeKind::Comment(_) => self.set_text(id, text),
-            NodeKind::Element(_) | NodeKind::Fragment { .. } => {
+            NodeKind::Element(_) | NodeKind::Fragment { .. } | NodeKind::Shadow(_) => {
                 let child = (!text.is_empty()).then(|| self.create_text(text));
                 self.replace_children(id, child);
             }
@@ -692,8 +741,9 @@ impl Document {
                 let e = self.element(id).unwrap();
                 let layout = affects_layout(e, &name.local);
                 if matches!(*e.local_name(), local_name!("link") | local_name!("style") | local_name!("base")) {
-                    self.track.sheets_changed = true;
+                    self.sheet_element_changed(id);
                 }
+                self.slot_attribute_changed(id, &name.local);
                 if name.local == local_name!("style") {
                     self.mark_style_dirty(id, false);
                 } else if layout {
@@ -706,12 +756,24 @@ impl Document {
         self.record(|| MutationRecord::Attributes { target: id, name, old_value });
     }
 
+    fn slot_attribute_changed(&mut self, id: NodeId, name: &Atom) {
+        let root = match &**name {
+            "slot" => self.parent(id).and_then(|p| self.shadow_root(p)),
+            "name" if self.element(id).is_some_and(|e| e.is("slot")) => self.containing_shadow(id),
+            _ => None,
+        };
+        if let Some(root) = root {
+            self.slots_changed(root);
+        }
+    }
+
     /// Update state derived from an attribute.
     fn apply_attribute(&mut self, id: NodeId, name: &QualName, value: Option<&str>) {
         if !name.ns.is_empty() {
             return;
         }
         let connected = self.is_connected(id);
+        let indexed = connected && !self.node(id).flags.contains(NodeFlags::IN_SHADOW);
         match name.local {
             local_name!("id") => {
                 let new = value.filter(|v| !v.is_empty()).map(Atom::from);
@@ -719,7 +781,9 @@ impl Document {
                 if connected {
                     for (key, add) in [(old, false), (new, true)] {
                         if let Some(key) = key {
-                            self.index_id(id, &key, add);
+                            if indexed {
+                                self.index_id(id, &key, add);
+                            }
                             self.track.style_changes.push(StyleChange::Id(id, key));
                         }
                     }
@@ -819,6 +883,22 @@ impl Document {
         }
     }
 
+    /// `internals.states`, for `:state(name)`.
+    pub fn set_custom_state(&mut self, id: NodeId, name: &str, on: bool) {
+        let list = self.element_mut(id).custom_states.get_or_insert_default();
+        let had = list.iter().position(|n| **n == *name);
+        match had {
+            Some(i) if !on => drop(list.remove(i)),
+            None if on => list.push(name.into()),
+            _ => return,
+        }
+        if self.is_connected(id) {
+            // Goes by a name that no attribute has.
+            self.track.style_changes.push(StyleChange::Attr(id, format!(":{name}").into()));
+            self.track.version += 1;
+        }
+    }
+
     /// Move `:hover` to the element under the pointer and its ancestors.
     pub fn set_hovered(&mut self, target: Option<NodeId>) {
         let old = self.hovered.take();
@@ -842,6 +922,18 @@ impl Document {
             self.set_state(new, ElementState::FOCUS, true);
             self.set_state(new, ElementState::FOCUS_VISIBLE, visible);
         }
+        let hosts = |doc: &Self, n: Option<NodeId>| -> Vec<NodeId> {
+            let Some(n) = n.filter(|&n| doc.get(n).is_some()) else { return vec![] };
+            let shadows = doc.composed_ancestors(n).filter_map(|n| doc.as_shadow(n));
+            shadows.filter(|s| s.options.delegates_focus).map(|s| s.host).collect()
+        };
+        let now = hosts(self, self.focused);
+        for h in hosts(self, old).into_iter().filter(|h| !now.contains(h)) {
+            self.set_state(h, ElementState::FOCUS, false);
+        }
+        for h in now {
+            self.set_state(h, ElementState::FOCUS, true);
+        }
     }
 
     pub fn hovered(&self) -> Option<NodeId> {
@@ -858,7 +950,7 @@ impl Document {
     fn move_chain(&mut self, old: Option<NodeId>, new: Option<NodeId>, bit: ElementState) -> Option<NodeId> {
         let chain = |doc: &Self, id: Option<NodeId>| -> Vec<NodeId> {
             let Some(id) = id.filter(|&i| doc.get(i).is_some()) else { return vec![] };
-            doc.ancestors_or_self(id).filter(|&n| doc.node(n).is_element()).collect()
+            doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()).collect()
         };
         let (from, to) = (chain(self, old), chain(self, new));
         for &n in from.iter().filter(|n| !to.contains(n)) {
@@ -904,7 +996,7 @@ impl Document {
     /// The form a control belongs to: the `form` attribute, else the nearest ancestor.
     pub fn form_owner(&self, id: NodeId) -> Option<NodeId> {
         if let Some(form) = self.attr(id, "form") {
-            return self.get_element_by_id(form).filter(|&f| self.element(f).unwrap().is("form"));
+            return self.element_by_id_near(id, form).filter(|&f| self.element(f).unwrap().is("form"));
         }
         self.ancestors_or_self(id).skip(1).find(|&n| self.element(n).is_some_and(|e| e.is("form")))
     }
@@ -994,24 +1086,8 @@ impl Document {
     pub fn is_disabled(&self, id: NodeId) -> bool {
         let Some(e) = self.element(id).filter(|e| e.is_html()) else { return false };
         match &*e.name.local {
-            "button" | "input" | "select" | "textarea" | "fieldset" => {
-                if e.has_attr("disabled") {
-                    return true;
-                }
-                let mut child = id;
-                for a in self.ancestors_or_self(id).skip(1) {
-                    let Some(p) = self.element(a) else { break };
-                    if p.is("fieldset") && p.has_attr("disabled") {
-                        // Controls in the first legend stay enabled.
-                        let legend = self.child_elements(a).find(|&c| self.element(c).unwrap().is("legend"));
-                        if legend != Some(child) {
-                            return true;
-                        }
-                    }
-                    child = a;
-                }
-                false
-            }
+            _ if e.state.contains(ElementState::FORM_CONTROL) => self.is_control_disabled(id, e),
+            "button" | "input" | "select" | "textarea" | "fieldset" => self.is_control_disabled(id, e),
             "option" => {
                 e.has_attr("disabled")
                     || self
@@ -1021,6 +1097,24 @@ impl Document {
             "optgroup" => e.has_attr("disabled"),
             _ => false,
         }
+    }
+    fn is_control_disabled(&self, id: NodeId, e: &Element) -> bool {
+        if e.has_attr("disabled") {
+            return true;
+        }
+        let mut child = id;
+        for a in self.ancestors_or_self(id).skip(1) {
+            let Some(p) = self.element(a) else { break };
+            if p.is("fieldset") && p.has_attr("disabled") {
+                // Controls in the first legend stay enabled.
+                let legend = self.child_elements(a).find(|&c| self.element(c).unwrap().is("legend"));
+                if legend != Some(child) {
+                    return true;
+                }
+            }
+            child = a;
+        }
+        false
     }
 
     /// Scroll offset in CSS px. Clamping is up to layout. Only affects painting.
@@ -1048,7 +1142,7 @@ impl Document {
 
     pub fn needs_restyle(&self) -> bool {
         !self.track.style_changes.is_empty()
-            || self.track.sheets_changed
+            || !self.track.sheets_changed.is_empty()
             || self.node(self.root).flags.intersects(NodeFlags::STYLE_DESCENDANT | NodeFlags::STYLE_SUBTREE)
     }
 
@@ -1062,14 +1156,14 @@ impl Document {
             return;
         }
         self.node_mut(id).flags |= own;
-        let mut next = self.node(id).parent;
+        let mut next = self.mark_parent(id);
         while let Some(n) = next {
             let node = self.node_mut(n);
             if node.flags.contains(ancestor) {
                 break;
             }
             node.flags |= ancestor;
-            next = node.parent;
+            next = self.mark_parent(n);
         }
     }
 
@@ -1110,7 +1204,7 @@ impl Document {
         let mut stack = vec![self.root];
         while let Some(id) = stack.pop() {
             if self.node(id).flags.contains(NodeFlags::LAYOUT_DESCENDANT) {
-                stack.extend(self.children(id).filter(|&c| self.node(c).flags.intersects(NodeFlags::LAYOUT_ANY)));
+                stack.extend(self.shadow_root(id).into_iter().chain(self.children(id)).filter(|&c| self.node(c).flags.intersects(NodeFlags::LAYOUT_ANY)));
             }
             self.clear_layout_flags(id);
         }
@@ -1165,12 +1259,13 @@ impl Document {
             if self.get(id).is_none() || self.is_connected(id) {
                 continue;
             }
-            // Template content lives and dies with its host's tree.
+            // Template content and shadow trees live and die with their host's tree.
             let mut top = id;
             loop {
                 top = self.root_of(top);
                 match self.node(top).kind {
                     NodeKind::Fragment { host: Some(h) } if self.get(h).is_some() => top = h,
+                    NodeKind::Shadow(ref s) if self.get(s.host).is_some() => top = s.host,
                     _ => break,
                 }
             }
@@ -1184,6 +1279,7 @@ impl Document {
                 let node = self.node(all[i]);
                 retained = node.refs > 0;
                 all.extend(node.as_element().and_then(|e| e.template_content));
+                all.extend(node.as_element().and_then(|e| e.shadow));
                 let children = self.children(all[i]);
                 all.extend(children);
                 i += 1;
@@ -1212,7 +1308,7 @@ impl Document {
 /// Attributes that layout reads directly rather than through CSS.
 fn affects_layout(e: &Element, name: &str) -> bool {
     match &*e.name.local {
-        "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "image" => matches!(name, "src" | "srcset" | "width" | "height" | "alt" | "href"),
+        "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "image" => matches!(name, "src" | "srcset" | "sizes" | "loading" | "width" | "height" | "alt" | "href"),
         "input" | "textarea" | "select" | "option" | "optgroup" | "progress" | "meter" => {
             matches!(
                 name,

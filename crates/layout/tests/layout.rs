@@ -77,11 +77,62 @@ fn blocks_inside_padded_inlines() {
 }
 
 #[test]
+fn margins_collapse_through_inlines() {
+    let p = Page::new(
+        "<div id=a><a> <i><p id=b style='margin:10px 0 20px;height:5px'></p></i></a></div><div id=c><b><div id=d><p id=e style='margin:30px 0;height:5px'></p></div></b></div>
+         <div id=f>x<b><p id=g style='margin:7px 0 9px;height:5px'></p></b>y</div>",
+    );
+    assert_eq!((p.rect("a"), p.rect("b")), ((0.0, 10.0, 400.0, 5.0), (0.0, 10.0, 400.0, 5.0)));
+    assert_eq!((p.rect("c"), p.rect("d"), p.rect("e")), ((0.0, 45.0, 400.0, 5.0), (0.0, 45.0, 400.0, 5.0), (0.0, 45.0, 400.0, 5.0)));
+    assert_eq!((p.rect("f"), p.rect("g")), ((0.0, 80.0, 400.0, 61.0), (0.0, 107.0, 400.0, 5.0)));
+}
+
+#[test]
 fn pictures_fill_grid_tracks() {
     for (style, h, below) in [("width:100%;height:100%;min-height:0", 150.0, 185.0), ("width:100%;min-height:0", 210.0, 185.0), ("width:100%;height:100%", 210.0, 245.0)] {
         let p = Page::new(&format!("<div style='width:140px;height:220px;display:grid;grid-template-rows:auto 1fr auto;gap:5px'><i style='height:30px'></i><canvas id=c width=160 height=240 style='{style}'></canvas><i id=p style='height:30px'></i></div>"));
         assert_eq!((p.rect("c").3, p.rect("p").1), (h, below + 5.0), "{style}");
     }
+}
+
+#[test]
+fn pages_break_where_asked() {
+    let p = Page::new(
+        "<style>i{display:block;height:20px;margin:10px 0}</style><section style='break-before:page'><i></i></section>
+         <section><h1 style='break-before:page;margin:30px 0 0;height:10px;break-after:avoid;font-size:10px'></h1><i style='break-after:always'></i></section>
+         <section><i style='break-inside:avoid'></i><div style='columns:2'><i style='break-before:page'></i></div><i style='float:left;break-before:page'></i><b style='break-after:page'>x</b></section>",
+    );
+    let (_, size, breaks) = p.engine.borrow().paint_whole(&p.doc, &p.styles, &(), &PaintOptions::default());
+    assert_eq!(size.0, 400.0);
+    // The heading is at 60, below its margin.
+    assert_eq!(breaks.forced, [30.0, 110.0]);
+    assert_eq!(breaks.whole, [(60.0, 100.0), (110.0, 130.0)]);
+}
+
+#[test]
+fn columns_and_what_spans_them() {
+    let p = Page::new(
+        "<style>i{display:block;height:20px}</style><div id=c style='columns:2;column-gap:20px'><i id=a></i><i id=b></i><h1 id=h style='column-span:all;margin:5px 0;height:10px'></h1><i id=d></i><i id=e></i><i id=f></i></div>",
+    );
+    assert_eq!((p.rect("a"), p.rect("b")), ((0.0, 0.0, 190.0, 20.0), (210.0, 0.0, 190.0, 20.0)));
+    assert_eq!(p.rect("h"), (0.0, 25.0, 400.0, 10.0));
+    assert_eq!((p.rect("d"), p.rect("e"), p.rect("f")), ((0.0, 40.0, 190.0, 20.0), (0.0, 60.0, 190.0, 20.0), (210.0, 40.0, 190.0, 20.0)));
+    assert_eq!(p.rect("c"), (0.0, 0.0, 400.0, 80.0));
+}
+
+#[test]
+fn cards_flip() {
+    let html = |turn: &str| {
+        format!(
+            "<style>.s div{{position:absolute;inset:0;backface-visibility:hidden}}</style><div style='perspective:500px;width:100px;height:100px'>
+             <div class=s style='position:relative;height:100px;transform-style:preserve-3d;transform:{turn}'><div id=front></div><div id=back style='transform:rotateY(180deg)'></div></div></div>"
+        )
+    };
+    assert_eq!(Page::new(&html("none")).hit(30.0, 30.0), "front");
+    assert_eq!(Page::new(&html("rotateY(180deg)")).hit(30.0, 30.0), "back");
+    assert_eq!(Page::new(&html("rotateY(60deg)")).hit(50.0, 30.0), "front");
+    let p = Page::new("<div id=a style='width:100px;height:100px;transform:perspective(200px) translateZ(100px)'></div>");
+    assert_eq!(p.rect("a"), (-50.0, -50.0, 200.0, 200.0));
 }
 
 #[test]
@@ -243,10 +294,15 @@ const PROPS: &[(&str, &[&str])] = &[
     ("grid-template-columns", &["1fr 2fr", "repeat(auto-fill, minmax(0, 1fr))", "repeat(auto-fit, 10px)", "auto min-content"]),
     ("grid-column", &["span 3", "2 / -1", "-5"]),
     ("columns", &["3", "20px", "2 50px"]),
+    ("column-span", &["all"]),
     ("line-height", &["0", "3", "1px"]),
     ("font-size", &["0", "1px", "40px"]),
     ("letter-spacing", &["-5px", "2px"]),
     ("transform", &["rotate(30deg)", "scale(0)", "translate(50%, 1e6px)", "matrix(1,1,1,1,0,0)"]),
+    ("transform", &["rotateY(180deg)", "perspective(50px) rotateX(80deg) translateZ(30px)"]),
+    ("transform-style", &["preserve-3d"]),
+    ("perspective", &["100px"]),
+    ("backface-visibility", &["hidden"]),
     ("opacity", &["0", "0.5"]),
     ("filter", &["blur(3px)", "drop-shadow(0 0 2px red)"]),
     ("clip-path", &["circle(10px)", "inset(60%)"]),
@@ -377,6 +433,23 @@ fn first_letter_and_line() {
     assert_eq!(c(9).y, c(0).y);
     assert_eq!(c(11).y, c(0).y + 20.0);
     near(c(12).x, w);
+}
+
+#[test]
+fn highlights() {
+    let p = Page::new("<p id=a style='margin:0'>some <b>text</b> here</p>");
+    let ends = |id: &str| p.doc.descendants(p.id(id)).filter(|n| p.doc.text(*n).is_some()).collect::<Vec<_>>();
+    let t = ends("a");
+    let (yellow, green) = (Color::rgb(255, 255, 0), Color::rgb(0, 200, 0));
+    let range = |start, end| TextRange { start, end };
+    let opts = PaintOptions { highlights: vec![(range((t[0], 2), (t[2], 3)), None, yellow), (range((t[1], 0), (t[1], 2)), Some(green), Color::BLACK)], ..Default::default() };
+    let c = p.draw(&opts);
+    let w = p.rect("a").2 / 400.0 * 9.6;
+    // At the top of the line there is only background.
+    let at = |i: f32| c.data[400 + (i * w) as usize];
+    let rgb = |c: Color| u32::from_le_bytes([c.r, c.g, c.b, 255]);
+    assert_eq!([0.5, 1.9, 2.5, 4.5, 5.5, 6.5, 7.5, 11.5, 13.5].map(at), [Color::WHITE, Color::WHITE, yellow, yellow, Color::BLACK, Color::BLACK, yellow, yellow, Color::WHITE].map(rgb));
+    assert!(c.data.contains(&rgb(green)) || c.data.iter().any(|p| p.to_le_bytes()[1] > 90 && p.to_le_bytes()[0] == 0));
 }
 
 #[test]

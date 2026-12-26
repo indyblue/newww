@@ -50,6 +50,10 @@ pub fn main() -> i32 {
     #[cfg(feature = "typescript")]
     nw_node::modules::set_transpiler(nw_transpile::transpile);
     let args: Vec<String> = std::env::args().collect();
+    // Set for the children of an app, which would otherwise be the app again.
+    if std::env::var_os("ELECTRON_RUN_AS_NODE").is_some_and(|v| !v.is_empty()) {
+        return as_node(&args);
+    }
     if let Some(app) = packaged_app() {
         return run(&app, true, &Options::default(), &args[1..]);
     }
@@ -109,11 +113,43 @@ pub fn main() -> i32 {
     0
 }
 
+/// Runs a script without windows, like `node script.js args`.
+fn as_node(args: &[String]) -> i32 {
+    // Options are for V8 or the debugger.
+    let start = args.iter().skip(1).take_while(|a| a.starts_with('-') && !matches!(a.as_str(), "-e" | "-p" | "--eval" | "--print")).count() + 1;
+    let rest = &args[start..];
+    match rest.first() {
+        None => fail("ELECTRON_RUN_AS_NODE is set, which needs a script to run"),
+        Some(a) if a.starts_with('-') => evaluate(rest),
+        Some(script) => {
+            let script = PathBuf::from(script);
+            let argv = std::iter::once(program()).chain(rest.iter().cloned()).collect();
+            let run = move || {
+                let mut ctx = Context::new();
+                ctx.set_stack_size(56 << 20);
+                nw_node::install(&mut ctx, argv);
+                if std::env::var_os("NEWWW_UTILITY").is_some() {
+                    main_process::install_utility(&mut ctx);
+                }
+                nw_node::run_main(&mut ctx, &script);
+                nw_node::run(&mut ctx)
+            };
+            match std::thread::Builder::new().stack_size(64 << 20).spawn(run).map(std::thread::JoinHandle::join) {
+                Ok(Ok(code)) => code,
+                _ => fail("the script crashed"),
+            }
+        }
+    }
+}
+fn program() -> String {
+    std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned()
+}
+
 /// `-e code args` and `-p code args`.
 fn evaluate(args: &[String]) -> i32 {
     let Some(code) = args.get(1) else { return fail(format!("{} needs code", args[0])) };
     let mut ctx = Context::new();
-    let mut argv = vec![std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned()];
+    let mut argv = vec![program()];
     argv.extend_from_slice(&args[2..]);
     nw_node::install(&mut ctx, argv);
     let print = args[0].contains('p');
@@ -156,7 +192,7 @@ fn run(target: &Path, packaged: bool, o: &Options, args: &[String]) -> i32 {
     if o.headless {
         crate::clipboard::use_private();
     }
-    let mut argv = vec![std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned(), target.to_string_lossy().into_owned()];
+    let mut argv = vec![program(), target.to_string_lossy().into_owned()];
     argv.extend_from_slice(args);
     let (handle, ui) = ui::channel_pair();
     let (code_tx, code) = channel();

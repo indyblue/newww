@@ -1,15 +1,17 @@
 //! Geometry questions scripts and input handling ask: rects, scroll metrics, carets, hits.
 
 use crate::boxes::*;
+use crate::columns::columns_of;
 use crate::geometry::inset;
 use crate::inline::{Frag, FragKind, InlineContent};
 use crate::paint::{Hit, PaintOptions, Painter, Position, TextRange, caret_rect, selected_text, text_node};
-use crate::scene::{Geo, Scene};
+use crate::scene::{Geo, Scene, SvgShapes};
 use crate::{LayoutEngine, Resources};
 use nw_dom::values::*;
 use nw_dom::{Document, NodeId, StyleEngine};
-use nw_gfx::{DisplayList, Rect};
+use nw_gfx::{Affine, DisplayList, PageBreaks, Path, Rect};
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Used values for `getComputedStyle`, in CSS px.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -23,13 +25,80 @@ pub struct Used {
     pub padding: [f32; 4],
 }
 
+/// An element inside an inline `<svg>`.
+pub struct SvgBox {
+    /// In the element's own coordinates, without strokes.
+    pub bbox: Rect,
+    /// From there to CSS px of the `<svg>`'s content box, and to those of the viewport.
+    pub ctm: Affine,
+    pub screen: Affine,
+    /// In the viewport, with strokes.
+    pub rect: Rect,
+    /// Outline of basic shapes.
+    pub path: Option<Arc<Path>>,
+}
+
 impl LayoutEngine {
+    fn svg_content(&self, s: &Scene, id: BoxId) -> Rect {
+        let (b, g) = (&self.tree[id], &s.geo[id.ix()]);
+        inset(Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h }, &b.d.border.plus(&b.d.padding))
+    }
+    fn svg_shapes(&self, s: &Scene, doc: &Document, styles: &StyleEngine, id: BoxId) -> SvgShapes {
+        if let Some(v) = s.svg.borrow().get(&id) {
+            return v.clone();
+        }
+        let b = &self.tree[id];
+        let (svg, base, keys) = crate::svgdom::build(doc, styles, b.node, &b.style);
+        let shapes = svg.shapes(self.svg_content(s, id), &base, &self.fonts);
+        let v = Rc::new(shapes.into_iter().map(|x| (keys[x.key as usize - 1], x)).collect::<Vec<_>>());
+        s.svg.borrow_mut().insert(id, v.clone());
+        v
+    }
+
+    /// Geometry of an `<svg>` element or one inside it, if it is rendered.
+    pub fn svg_box(&self, doc: &Document, styles: &StyleEngine, node: NodeId) -> Option<SvgBox> {
+        let id = doc.flat_ancestors(node).find_map(|n| self.tree.by_node.get(&n))?;
+        if self.tree[*id].kind != Kind::Replaced(Replaced::Svg) {
+            return None;
+        }
+        let s = self.scene(doc);
+        let all = self.svg_shapes(&s, doc, styles, *id);
+        let shape = &all.iter().rev().find(|x| x.0 == node)?.1;
+        let content = self.svg_content(&s, *id);
+        let screen = s.to_view(s.geo[id.ix()].inner).then(&shape.ctm);
+        Some(SvgBox {
+            bbox: shape.bbox,
+            ctm: Affine::translate(-content.x, -content.y).then(&shape.ctm),
+            screen,
+            rect: screen.map_rect(&shape.stroke_box),
+            path: shape.path.clone(),
+        })
+    }
+
+    /// The shape at a point given in the coordinates around the `<svg>`'s content.
+    fn svg_hit(&self, s: &Scene, doc: &Document, styles: &StyleEngine, id: BoxId, (x, y): (f32, f32)) -> Option<NodeId> {
+        let all = self.svg_shapes(s, doc, styles, id);
+        let hit = all.iter().rev().find(|(n, shape)| {
+            use PointerEvents as P;
+            let p = styles.style_of(*n).map_or(P::Auto, |s| s.inherited.pointer_events);
+            let (fill, stroke) = match p {
+                P::None => return false,
+                P::Auto | P::VisiblePainted | P::Painted => (shape.filled, shape.stroke.is_some()),
+                P::VisibleFill | P::Fill => (true, false),
+                P::VisibleStroke | P::Stroke => (false, true),
+                P::Visible | P::All | P::BoundingBox => (true, true),
+            };
+            (shape.visible || matches!(p, P::Painted | P::Fill | P::Stroke | P::All)) && shape.hit(x, y, fill, stroke)
+        });
+        hit.map(|h| h.0)
+    }
+
     pub(crate) fn scene(&self, doc: &Document) -> Rc<Scene> {
         let mut c = self.scene.borrow_mut();
         match &*c {
             Some((v, s)) if *v == doc.scroll_version() => s.clone(),
             _ => {
-                let s = Rc::new(Scene::build(&self.tree, doc, self.viewport));
+                let s = Rc::new(Scene::build(&self.tree, doc, &self.fonts, self.viewport));
                 *c = Some((doc.scroll_version(), s.clone()));
                 s
             }
@@ -42,12 +111,62 @@ impl LayoutEngine {
         Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, self.viewport, self.scale, opts, &self.ink).paint()
     }
 
-    /// Paint all of the document, scrolled to the top, on a canvas of its size. For paper.
-    pub fn paint_whole(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> (DisplayList, (f32, f32)) {
+    /// Paint all of the document, scrolled to the top, on a canvas of its size, and tell where it
+    /// may be cut. For paper.
+    pub fn paint_whole(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> (DisplayList, (f32, f32), PageBreaks) {
         let d = &self.tree[BoxId::ROOT].d;
         let size = (self.viewport.0.max(d.scroll_w), self.viewport.1.max(d.scroll_h));
-        let s = Scene::build(&self.tree, doc, size);
-        (Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, size, self.scale, opts, &self.ink).paint(), (size.0, d.scroll_h))
+        let s = Scene::build(&self.tree, doc, &self.fonts, size);
+        let mut breaks = PageBreaks::default();
+        // Breaks before the first or after the last box of the document change nothing.
+        self.page_breaks(&s, BoxId::ROOT, &mut breaks);
+        (Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, size, self.scale, opts, &self.ink).paint(), (size.0, d.scroll_h), breaks)
+    }
+
+    /// Collect what `break-*` ask for below a box. Returns where a page has to start before its
+    /// first child and whether one ends after its last, which is up to the box around it.
+    fn page_breaks(&self, s: &Scene, id: BoxId, out: &mut PageBreaks) -> (Option<f32>, bool) {
+        let forced = |v| matches!(v, BreakValue::Page | BreakValue::Always | BreakValue::All | BreakValue::Left | BreakValue::Right);
+        let avoid = |v| matches!(v, BreakValue::Avoid | BreakValue::AvoidPage);
+        let place = |k: BoxId| {
+            let (g, d) = (&s.geo[k.ix()], &self.tree[k].d);
+            let r = s.to_view(g.own).map_rect(&Rect::new(g.x, g.y, d.w, d.h));
+            (r.y, r.bottom())
+        };
+        let mut before = None;
+        // The box above: its end, whether a page ends after it, and where the part to keep with
+        // the next one starts.
+        let mut last: Option<(f32, bool, Option<f32>)> = None;
+        for &k in &self.tree[id].children {
+            let b = &self.tree[k];
+            if b.is_text() {
+                continue;
+            }
+            let l = &b.style.layout;
+            let (top, bottom) = place(k);
+            if avoid(l.break_inside) && bottom > top {
+                out.whole.push((top, bottom));
+            }
+            let inside = if columns_of(b, b.d.w).is_some() { (None, false) } else { self.page_breaks(s, k, out) };
+            if !b.in_flow() || b.inline_level {
+                continue;
+            }
+            // A few lines of a neighbour are enough to be together with it.
+            let some = b.style.font.size * 2.5;
+            // Margins below a break stay, also those of a first child that stick out.
+            let edge = top - b.d.margin.top.max(0.0);
+            let start = inside.0.map(|y| y.min(edge)).or(forced(l.break_before).then_some(edge));
+            match last {
+                None => before = start,
+                Some((_, after, _)) if after || start.is_some() => out.forced.push(start.unwrap_or(edge)),
+                Some((end, _, keep)) if keep.is_some() || avoid(l.break_before) => {
+                    out.whole.push((keep.unwrap_or(end - some), bottom.min(top + some)));
+                }
+                _ => {}
+            }
+            last = Some((bottom, forced(l.break_after) || inside.1, avoid(l.break_after).then_some(top)));
+        }
+        (before, last.is_some_and(|l| l.1))
     }
 
     /// The topmost element at a viewport point, as mouse events see it.
@@ -69,13 +188,15 @@ impl LayoutEngine {
         let node = if doc.element(b.node).is_some() {
             b.node
         } else {
-            doc.parent_element(self.tree[id].node).or(doc.document_element())?
+            doc.flat_parent_element(self.tree[id].node).or(doc.document_element())?
         };
         if let Some(main) = self.tree.by_node.get(&node) {
             bx = *main;
         }
         let g = s.geo.get(bx.ix()).copied().unwrap_or_default();
         let (px, py) = unclipped(&s, g.own, x, y);
+        let svg = self.tree[bx].kind == Kind::Replaced(Replaced::Svg);
+        let node = svg.then_some(bx).and_then(|b| self.svg_hit(&s, doc, styles, b, unclipped(&s, g.inner, x, y))).unwrap_or(node);
         Some(Hit { node, x: px - g.x, y: py - g.y, text, scrollbar })
     }
 
@@ -155,7 +276,7 @@ impl LayoutEngine {
         if b.style.layout.position == PositionKind::Fixed || Some(node) == doc.body() || Some(node) == doc.document_element() {
             return None;
         }
-        let mut p = doc.parent_element(node);
+        let mut p = doc.flat_parent_element(node);
         while let Some(e) = p {
             if Some(e) == doc.body() {
                 return p;
@@ -167,7 +288,7 @@ impl LayoutEngine {
                     return p;
                 }
             }
-            p = doc.parent_element(e);
+            p = doc.flat_parent_element(e);
         }
         None
     }
@@ -238,7 +359,7 @@ impl LayoutEngine {
         let mut at = Some(node);
         let root = doc.document_element();
         while let Some(n) = at {
-            at = doc.parent_element(n);
+            at = doc.flat_parent_element(n);
             let is_root = Some(n) == root;
             let Some(id) = (if is_root { Some(BoxId::ROOT) } else { self.tree.by_node.get(&n).copied() }) else { continue };
             let b = &self.tree[id];
@@ -342,7 +463,7 @@ impl LayoutEngine {
     pub fn position_at(&self, doc: &Document, styles: &StyleEngine, x: f32, y: f32, within: Option<NodeId>) -> Option<Position> {
         let hit = self.hit_test(doc, styles, x, y);
         if let Some(p) = hit.as_ref().and_then(|h| h.text)
-            && within.is_none_or(|w| doc.contains(w, p.0) || w == p.0)
+            && within.is_none_or(|w| doc.composed_ancestors(p.0).any(|n| n == w))
         {
             return Some(p);
         }
@@ -357,7 +478,7 @@ impl LayoutEngine {
             if within.is_some() {
                 break;
             }
-            root = doc.parent_element(r);
+            root = doc.flat_parent_element(r);
         }
         None
     }

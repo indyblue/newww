@@ -381,7 +381,7 @@ fn report_intersections(s: &Rc<Shared>, ctx: &mut Context, o: &Object, i: &Inter
             let target = l.bounding_rect(doc, id);
             let inside = root.is_none_or(|r| doc.contains(r, id));
             let mut visible = if l.has_box(id) && inside { Some(target) } else { None };
-            for n in doc.ancestors_or_self(id).skip(1).take_while(|&n| Some(n) != root) {
+            for n in doc.flat_ancestors(id).skip(1).take_while(|&n| Some(n) != root) {
                 // Boxes that can scroll clip what is in them.
                 let (size, c) = (l.scroll_size(doc, n), l.client_box(doc, n));
                 if scrolls(n) && (l.scroll_range(doc, n) != (0.0, 0.0) || size.0 > c.w && size.1 > c.h) {

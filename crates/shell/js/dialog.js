@@ -29,7 +29,7 @@ const CSS = `
 function ask(parent, { title, width, height, body, script, data, resizable = false, handlers = {} }, fallback) {
   return new Promise((resolve) => {
     let result = fallback;
-    const win = new BrowserWindow({ title, width, height, resizable, parent, _internal: true, webPreferences: { nodeIntegration: true } });
+    const win = new BrowserWindow({ title, width, height, resizable, parent, modal: !!parent, _internal: true, webPreferences: { nodeIntegration: true } });
     win.webContents.ipc.on('done', (_e, value) => {
       result = value;
       win.destroy();

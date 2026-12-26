@@ -189,7 +189,8 @@ fn active_element(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     let found = {
         let doc = h.s.doc();
-        if h.id == doc.root() { doc.focused().or_else(|| doc.body()).or_else(|| doc.document_element()) } else { None }
+        let focused = crate::shadow::active_element(&h.s, h.id);
+        if h.id == doc.root() { focused.or_else(|| doc.body()).or_else(|| doc.document_element()) } else { None }
     };
     Ok(node_value(&h.s, found))
 }
@@ -210,7 +211,7 @@ fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
         None => h.s.doc().body().map(|b| (b, None)),
     };
     if let Some((parent, before)) = place {
-        let f = h.s.fragment(ctx, parent, &html);
+        let f = h.s.fragment(ctx, parent, &html, false);
         h.s.insert(ctx, parent, f, before)?;
     }
     Ok(U)
@@ -276,7 +277,7 @@ fn parse_from_string(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
             let context = s.doc_mut().create_element("body");
             let body = text.trim_start();
             let body = if body.starts_with("<?xml") { body.split_once("?>").map_or("", |b| b.1) } else { body };
-            let f = s.fragment(ctx, context, body);
+            let f = s.fragment(ctx, context, body, false);
             let root = s.doc().child_elements(f).next();
             if let Some(root) = root {
                 s.insert(ctx, id, root, None)?;
@@ -388,7 +389,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             }),
             ("styleSheets", |ctx, this, _| {
                 let h = this_document(ctx, this)?;
-                crate::cssom::sheets(ctx, &h.s)
+                crate::cssom::sheets(ctx, &h.s, h.id)
             }),
             ("forms", |ctx, this, _| live(ctx, this, |d, n| is("form")(d, n))),
             ("images", |ctx, this, _| live(ctx, this, |d, n| is("img")(d, n))),
@@ -452,20 +453,11 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
                 "adoptedStyleSheets",
                 |ctx, this, _| {
                     let h = this_document(ctx, this)?;
-                    let list = h.extra().style.clone();
-                    if let Some(l) = list {
-                        return Ok(l.into());
-                    }
-                    let empty = ctx.new_array(vec![]);
-                    h.extra().style = Some(empty.clone());
-                    Ok(empty.into())
+                    crate::shadow::adopted(ctx, h, this)
                 },
                 |ctx, this, args| {
                     let h = this_document(ctx, this)?;
-                    crate::cssom::adopt(ctx, &h.s, args.at(0))?;
-                    let list = ctx.iterate_to_vec(args.at(0))?;
-                    h.extra().style = Some(ctx.new_array(list));
-                    Ok(U)
+                    crate::shadow::set_adopted(ctx, h, args.at(0))
                 },
             ),
         ],

@@ -91,6 +91,7 @@ pub fn exit(ctx: &mut Context, code: i32) {
         Some(h) => h(ctx, code),
         None => {
             restore_terminal();
+            crate::cookies::flush();
             let _ = std::io::stdout().flush();
             std::process::exit(code)
         }

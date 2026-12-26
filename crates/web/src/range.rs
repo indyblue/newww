@@ -382,7 +382,14 @@ fn caret_step(s: &Shared, host: NodeId, at: Point, f: &dyn Fn(&str, u32) -> u32)
         Some(t) => {
             let len = utf16_len(t) as u32;
             // Deleting takes a character of the next node; moving goes to its near edge.
-            Some((n, if back { f(t, len) } else { f(t, 0) }))
+            // The gap between two blocks counts as a character itself.
+            let same = crate::rich::block_of(&doc, host, at.0) == crate::rich::block_of(&doc, host, n);
+            Some((n, match (same, back) {
+                (true, true) => f(t, len),
+                (true, false) => f(t, 0),
+                (false, true) => len,
+                (false, false) => 0,
+            }))
         }
         None => {
             let (p, i) = (doc.parent(n)?, doc.child_index(n) as u32);
@@ -668,7 +675,7 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
                     doc.ancestors_or_self(start).find(|&n| doc.node(n).is_element()).or_else(|| doc.body())
                 };
                 let context = context.unwrap_or(start);
-                let f = s.fragment(ctx, context, &html);
+                let f = s.fragment(ctx, context, &html, false);
                 Ok(s.wrap(f).into())
             }),
             ("getBoundingClientRect", 0, |ctx, this, _| {
@@ -783,6 +790,18 @@ fn selection_class(ctx: &mut Context, s: &Rc<Shared>) {
             ("empty", 0, clear),
             ("collapse", 1, collapse),
             ("setPosition", 1, collapse),
+            ("modify", 0, |ctx, _, args| {
+                let mut words = [String::new(), String::new(), String::new()];
+                for (i, w) in words.iter_mut().enumerate() {
+                    *w = string(ctx, args.at(i))?.to_ascii_lowercase();
+                }
+                let s = shared(ctx);
+                let [alter, to, unit] = words;
+                if matches!(&*alter, "move" | "extend") && matches!(&*to, "forward" | "backward" | "left" | "right") {
+                    crate::rich::modify(ctx, &s, alter == "extend", matches!(&*to, "backward" | "left"), &unit);
+                }
+                Ok(U)
+            }),
             ("collapseToStart", 0, |ctx, _, _| collapse_to(ctx, false)),
             ("collapseToEnd", 0, |ctx, _, _| collapse_to(ctx, true)),
             ("extend", 1, |ctx, _, args| {

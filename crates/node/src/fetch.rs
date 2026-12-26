@@ -20,6 +20,11 @@ impl Host for Transfer {
     }
 }
 
+/// Makes `fetch` in a context follow `exports` of this built-in module:
+/// `cookies(request)` tells whether a request takes part in the app's cookies, `userAgent` is for
+/// requests without one, and `hooks(request)` may return `{ before(sent), received(head), done(error) }`.
+pub struct Policy(pub &'static str);
+
 /// `TypeError: fetch failed` with the reason as its cause, as in Node.
 fn network_error(ctx: &mut Context, e: &io::Error, host: &str) -> Value {
     let cause = match e.to_string() {
@@ -40,7 +45,7 @@ fn network_error(ctx: &mut Context, e: &io::Error, host: &str) -> Value {
     err
 }
 
-/// `(method, url, [name, value, ...], body, redirect, callback(err, status, reason, headers, url, redirected))`
+/// `(method, url, [name, value, ...], body, redirect, cookies, callback(err, status, reason, headers, url, redirected))`
 fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     let (method, url) = (string_arg(ctx, args.at(0))?, string_arg(ctx, args.at(1))?);
     let Some(url) = Url::parse(&url, None) else { return Err(ctx.type_error("Invalid URL")) };
@@ -54,13 +59,14 @@ fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         "manual" => Redirect::Manual,
         _ => Redirect::Follow,
     };
-    let cb = args.at(5).clone();
+    let cookies = args.at(5).truthy();
+    let cb = args.at(6).clone();
     let t = Transfer::default();
     let (cancel, slot) = (t.cancel.clone(), t.body.clone());
     let host = url.host.clone().unwrap_or_default();
     EventLoop::of(ctx).spawn_blocking(
         move || {
-            http::send(Request { method, url, headers, body }, redirect, &cancel).map(|r| {
+            http::send(Request { method, url, headers, body, cookies }, redirect, &cancel).map(|r| {
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(r.body);
                 (r.head, r.url.href(), r.redirected)
             })
@@ -129,7 +135,8 @@ fn read(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
 
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
     Ok(functions(ctx, &[
-        ("start", 6, start),
+        ("start", 7, start),
+        ("policy", 0, |ctx, _, _| Ok(ctx.data::<Policy>().map_or(Value::Null, |p| p.0.into()))),
         ("read", 2, read),
         ("cancel", 1, |ctx, _, args| {
             transfer(ctx, args.at(0))?.cancel.cancel();

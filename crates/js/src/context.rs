@@ -179,6 +179,7 @@ pub struct Realm {
     intrinsics: RefCell<Vec<Option<Object>>>,
     pub(crate) lexicals: RefCell<Lexicals>,
     pub(crate) modules: RefCell<HashMap<JsStr, Rc<Module>>>,
+    pub(crate) waiting: RefCell<Vec<crate::module::Waiting>>,
     pub(crate) fn_shapes: [Rc<Shape>; 2],
     /// Last match, for `RegExp.$1` etc.
     pub(crate) regexp_statics: RefCell<crate::builtins::RegExpStatics>,
@@ -332,6 +333,7 @@ impl Context {
             intrinsics: RefCell::new(vec![None; I::Count as usize]),
             lexicals: RefCell::default(),
             modules: RefCell::new(HashMap::new()),
+            waiting: RefCell::default(),
             fn_shapes: [plain, ctor],
             regexp_statics: RefCell::default(),
             host: RefCell::new(None),
@@ -726,6 +728,7 @@ impl Drop for Context {
         self.debugging = None;
         self.data.clear();
         for r in self.realms.iter().filter_map(|r| r.upgrade()) {
+            drop(r.waiting.take());
             for m in r.modules.take().values() {
                 m.dispose();
             }

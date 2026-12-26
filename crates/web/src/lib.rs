@@ -1,6 +1,7 @@
 //! The DOM and other browser APIs for JavaScript. This is where the DOM tree, the JS engine and
 //! layout meet. A shell creates one [`Page`] per window.
 
+mod animate;
 mod bind;
 mod canvas;
 mod collection;
@@ -8,11 +9,14 @@ mod cssom;
 mod custom;
 mod desktop;
 mod document;
+mod drag;
 mod editing;
 mod element;
 mod events;
+mod find;
 mod forms;
 mod html;
+mod images;
 mod input;
 mod layout;
 mod loader;
@@ -24,16 +28,22 @@ mod popover;
 mod range;
 mod reflect;
 mod rich;
+mod script;
+mod scroll;
+mod shadow;
 mod shared;
 mod storage;
 mod style;
 mod url;
 mod view;
 mod window;
+mod worker;
 
 pub use desktop::{DragKind, FileRequest, Notification};
+pub use find::Found;
+pub use location::Position as HistoryPosition;
 pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};
-pub use page::{ConsoleLevel, Event, Navigation, Options, Page, SelectOption, Shell};
+pub use page::{ConsoleLevel, Event, MenuTarget, Navigation, Options, Page, SelectOption, Shell};
 
 use shared::Shared;
 use std::rc::Rc;
@@ -52,12 +62,14 @@ fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     let node = node::setup(ctx, s, (&target.0, &target.1));
     let element = element::setup(ctx, s, (&node.0, &node.1));
     html::setup(ctx, s, (&element.0, &element.1));
+    shadow::setup(ctx, s, &element.1);
     document::setup(ctx, s, (&node.0, &node.1));
     let proto = |name| s.proto(name);
     let protos = shared::Protos {
         text: proto("Text"),
         comment: proto("Comment"),
         fragment: proto("DocumentFragment"),
+        shadow: proto("ShadowRoot"),
         doctype: proto("DocumentType"),
         document: proto("Document"),
         element: element.1.clone(),
@@ -76,7 +88,9 @@ fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     let _ = custom::setup(ctx);
     window::setup(ctx, s, user_agent);
     loader::setup(ctx, s);
+    images::setup(ctx, s);
     desktop::setup(ctx, s);
     canvas::setup(ctx, s);
+    script::setup(ctx, s);
     nw_node::events::set_event_hooks(ctx, events::Hooks::new(s));
 }

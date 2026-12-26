@@ -4,11 +4,12 @@
 pub mod builtin;
 pub mod clone;
 mod child;
+pub mod cookies;
 mod crypto;
 pub mod encoding;
 pub mod event_loop;
 pub mod events;
-mod fetch;
+pub mod fetch;
 mod fs;
 mod http;
 mod keys;
@@ -25,6 +26,7 @@ mod runtime;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 pub mod tls;
+pub mod blob_urls;
 pub mod url;
 pub mod util;
 pub mod web_api;
@@ -32,15 +34,17 @@ mod vm;
 #[cfg(feature = "wasm")]
 mod wasm;
 mod websocket;
-mod worker;
+pub mod worker;
 mod zlib;
 
 pub use runtime::{eval, exit_code, install, install_node, require_from, run, run_main, run_preload};
 
 fn native_init(name: &str) -> Option<builtin::NativeInit> {
     Some(match name {
+        "blob_urls" => blob_urls::native,
         "child" => child::native,
         "console" => web_api::console_native,
+        "cookies" => cookies::native,
         "crypto" => crypto::native,
         "encoding" => encoding::native,
         "events" => web_api::events_native,

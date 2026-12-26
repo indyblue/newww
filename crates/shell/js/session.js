@@ -1,0 +1,181 @@
+// `session`: cookies, `webRequest` and other settings of what pages load. There is only one session.
+'use strict';
+
+const EventEmitter = require('events');
+const fs = require('fs');
+const path = require('path');
+const ui = native('ui');
+const main = () => require('newww');
+
+// ---------------------------------------------------------------- cookies
+
+const jar = native('cookies');
+const SAME_SITE = ['unspecified', 'no_restriction', 'lax', 'strict'];
+
+class Cookies extends EventEmitter {
+  constructor() {
+    super();
+    this.once('newListener', () => jar.onChange((cookie, cause, removed) => this.emit('changed', {}, cookie, cause, removed)));
+  }
+  async get({ url, domain, ...filter } = {}) {
+    if (domain) domain = domain.replace(/^\./, '').toLowerCase();
+    const inDomain = (c) => `.${c.domain}`.endsWith(`.${domain}`);
+    const wanted = ['name', 'path', 'secure', 'session', 'httpOnly'].filter((k) => filter[k] !== undefined);
+    return jar.list(url).filter((c) => (!domain || inDomain(c)) && wanted.every((k) => c[k] === filter[k]));
+  }
+  async set({ url, name = '', value = '', domain, path, secure = false, httpOnly = false, expirationDate, sameSite = 'lax' }) {
+    if (!SAME_SITE.includes(sameSite)) throw new TypeError(`Invalid sameSite value '${sameSite}'`);
+    if (sameSite === 'no_restriction' && !secure) throw new Error('Failed to set cookie: SameSite=None needs a secure cookie');
+    jar.set(url, name, value, domain, path, secure, httpOnly, expirationDate, sameSite);
+  }
+  async remove(url, name) {
+    jar.remove(url, name);
+  }
+  async flushStore() {
+    jar.flush();
+  }
+}
+
+// ---------------------------------------------------------------- webRequest
+
+const { EVENTS, policy } = require('newww/request');
+/** Those whose handlers answer through a callback. */
+const ASKING = ['onBeforeRequest', 'onBeforeSendHeaders', 'onHeadersReceived'];
+const handlers = new Map();
+
+/** A test for the URL patterns of filters, such as `https://*.example.com/*`. */
+function matcher(patterns) {
+  const escape = (s) => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+  const tests = patterns.map((p) => {
+    if (p === '<all_urls>') return /^/;
+    const m = /^(\*|[a-z][a-z0-9+.-]*):\/\/([^/]*)(\/.*)?$/i.exec(p);
+    if (!m) throw new TypeError(`Invalid url pattern ${p}: Missing scheme separator`);
+    const scheme = m[1] === '*' ? '(https?|wss?)' : escape(m[1]);
+    const [, sub, host, port] = /^(\*\.)?(.*?)(:(?:\d+|\*))?$/.exec(m[2]);
+    const hosts = host === '*' ? '[^/:]*' : `${sub ? '([^/:]*\\.)?' : ''}${escape(host).replace(/\*/g, '[^/:]*')}`;
+    return new RegExp(`^${scheme}://${hosts}${port && port !== ':*' ? port : '(:\\d+)?'}${escape(m[3] ?? '/').replace(/\*/g, '.*')}$`, 'i');
+  });
+  return (url) => tests.some((t) => t.test(url.replace(/#.*/, '')));
+}
+const webRequest = {};
+for (const event of EVENTS) {
+  webRequest[event] = (filter, listener) => {
+    if (typeof filter === 'function' || filter === null) [filter, listener] = [{}, filter];
+    if (listener === null || listener === undefined) handlers.delete(event);
+    else {
+      if (typeof listener !== 'function') throw new TypeError('Must pass null or a Function');
+      const [included, excluded] = [matcher(filter.urls?.length ? filter.urls : ['<all_urls>']), matcher(filter.excludeUrls ?? [])];
+      const types = filter.types?.length ? filter.types : null;
+      handlers.set(event, { listener, wants: ({ url, resourceType }) => included(url) && !excluded(url) && (!types || types.includes(resourceType)) });
+      serve();
+    }
+    ui.setRequestHandlers(EVENTS.reduce((bits, e, i) => bits | (handlers.has(e) << i), 0));
+  };
+}
+// Redirects are followed below all this.
+webRequest.onBeforeRedirect = () => {};
+
+async function ask(event, details) {
+  const handler = handlers.get(event);
+  if (!handler?.wants(details)) return undefined;
+  if (details.uploadData) for (const d of details.uploadData) d.bytes = Buffer.from(d.bytes);
+  if (!ASKING.includes(event)) return void handler.listener(details);
+  return new Promise((resolve) => handler.listener(details, (answer) => resolve(answer)));
+}
+/** Answers windows. */
+function serve() {
+  serve = () => {};
+  main().ipcMain.handle('newww:web-request', ({ sender }, event, details) => ask(event, { ...details, webContentsId: sender.id, webContents: sender }));
+}
+
+/** For `net`. */
+const requestPolicy = policy({
+  userAgent: ui.userAgent,
+  cookies: ({ credentials }) => credentials !== 'omit',
+  handlers: ui.requestHandlers,
+  ask,
+});
+
+// ---------------------------------------------------------------- the session
+
+const ignore = () => {};
+class Session extends EventEmitter {
+  cookies = new Cookies();
+  webRequest = webRequest;
+  get protocol() {
+    return main().protocol;
+  }
+  get storagePath() {
+    return main().app.getPath('sessionData');
+  }
+  fetch(input, options) {
+    return main().net.fetch(input, options);
+  }
+  getStoragePath() {
+    return this.storagePath;
+  }
+  isPersistent() {
+    return true;
+  }
+  getUserAgent() {
+    return ui.userAgent();
+  }
+  /** For windows opened from now on. */
+  setUserAgent(userAgent) {
+    ui.setUserAgent(userAgent);
+  }
+  flushStorageData() {
+    jar.flush();
+  }
+  /** There are cookies and `localStorage`, which is one for all pages. */
+  async clearStorageData({ origin, storages } = {}) {
+    const has = (name) => !storages?.length || storages.includes(name);
+    if (has('cookies')) {
+      jar.clear(origin);
+      jar.flush();
+    }
+    if (has('localstorage') && !origin) {
+      const { app, BrowserWindow } = main();
+      fs.rmSync(path.join(app.getPath('userData'), 'Local Storage', 'localStorage.json'), { force: true });
+      await Promise.all(BrowserWindow.getAllWindows().map((w) => w.webContents.executeJavaScript('localStorage.clear()').catch(ignore)));
+    }
+  }
+  clearData({ dataTypes, origins } = {}) {
+    const storages = dataTypes?.map((t) => ({ localStorage: 'localstorage' })[t] ?? t);
+    return Promise.all((origins ?? [undefined]).map((origin) => this.clearStorageData({ origin, storages }))).then(ignore);
+  }
+  // Nothing is cached.
+  async clearCache() {}
+  async clearCodeCaches() {}
+  async clearHostResolverCache() {}
+  async clearAuthCache() {}
+  async getCacheSize() {
+    return 0;
+  }
+  async setProxy({ mode, proxyRules, pacScript } = {}) {
+    if (proxyRules || pacScript || !['direct', 'system', undefined].includes(mode)) throw new Error('Proxies are not supported');
+  }
+  async resolveProxy() {
+    return 'DIRECT';
+  }
+  async closeAllConnections() {}
+  setDownloadPath(dir) {
+    this.downloadPath = dir;
+  }
+  downloadURL(url, options) {
+    require('newww/downloads').download(null, url, options);
+  }
+  // Pages have no permissions to ask for, and certificates are always checked.
+  setPermissionRequestHandler() {}
+  setPermissionCheckHandler() {}
+  setDevicePermissionHandler() {}
+  setDisplayMediaRequestHandler() {}
+  setCertificateVerifyProc() {}
+  setSpellCheckerEnabled() {}
+  setSpellCheckerLanguages() {}
+}
+
+const defaultSession = new Session();
+const session = { defaultSession, fromPartition: () => defaultSession, fromPath: () => defaultSession };
+
+module.exports = { session, requestPolicy };

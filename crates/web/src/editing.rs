@@ -30,6 +30,11 @@ pub struct History {
 }
 
 impl Shared {
+    /// Whether there are steps to undo and to redo.
+    pub fn edit_steps(&self, id: NodeId) -> (bool, bool) {
+        let h = self.history.borrow();
+        if h.id == Some(id) { (!h.undo.is_empty(), !h.redo.is_empty()) } else { (false, false) }
+    }
     /// A script replaced the value, so old steps no longer apply. Frameworks that write back
     /// what the user typed do not get here, because then the value does not change.
     pub fn forget_edits(&self, id: NodeId) {
@@ -49,7 +54,7 @@ fn is_multiline(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| e.is("textarea"))
 }
 /// Whether the user may change the control.
-fn is_mutable(doc: &Document, id: NodeId) -> bool {
+pub fn is_mutable(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| !e.has_attr("readonly")) && !doc.is_disabled(id)
 }
 
@@ -462,7 +467,8 @@ fn this_transfer<'a>(ctx: &mut Context, v: &'a Value) -> nw_js::JsResult<&'a Dat
 }
 
 /// What pages can see of the clipboard: every kind of text, and pictures as files.
-fn pasted(ctx: &mut Context, s: &Rc<Shared>) -> (Vec<(String, String)>, Vec<(String, Value)>) {
+type Pasted = (Vec<(String, String)>, Vec<(String, Value)>);
+fn pasted(ctx: &mut Context, s: &Rc<Shared>) -> Pasted {
     let shell = &s.hooks.shell;
     let (mut texts, mut files) = (Vec::new(), Vec::new());
     for f in shell.clipboard_formats() {
@@ -509,7 +515,7 @@ pub fn clipboard_native(ctx: &mut Context) -> nw_js::JsResult<Object> {
     Ok(o)
 }
 
-fn selected_text(s: &Rc<Shared>, id: NodeId) -> String {
+pub fn selected_text(s: &Rc<Shared>, id: NodeId) -> String {
     if s.doc().element(id).is_some_and(is_text_control) {
         if s.attr(id, "type").is_some_and(|t| t.eq_ignore_ascii_case("password")) {
             return String::new();
@@ -631,7 +637,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 this_transfer(ctx, this)?.items.borrow_mut().retain(|i| f.as_ref().is_some_and(|f| i.0 != *f));
                 Ok(U)
             }),
-            ("setDragImage", 3, |_, _, _| Ok(U)),
+            ("setDragImage", 3, crate::drag::set_drag_image),
         ],
     );
     getters(
@@ -665,7 +671,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                     let f = |ctx: &mut Context, _: &Value, args: &[Value], d: &[Value]| {
                         if let (Value::Object(f), false) = (args.at(0), d[0].is_null()) {
                             let (f, v) = (f.clone(), d[0].clone());
-                            nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| ctx.call(&Value::Object(f.clone()), &U, &[v.clone()]).map(drop));
+                            nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| ctx.call(&Value::Object(f.clone()), &U, std::slice::from_ref(&v)).map(drop));
                         }
                         Ok(U)
                     };

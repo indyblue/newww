@@ -112,6 +112,10 @@ pub struct Window {
     /// Without a frame, the page moves the window and we resize it.
     frame: bool,
     resizable: bool,
+    /// Where the main process thinks the page is.
+    history: nw_web::HistoryPosition,
+    /// Takes input: no modal window is open.
+    enabled: bool,
     /// Last press on a drag region, to find double clicks.
     pressed: Option<Instant>,
     /// Entry under the pointer while no menu is open.
@@ -125,7 +129,8 @@ pub struct Window {
     pub modifiers: Modifiers,
     /// An input method is composing text.
     pub composing: bool,
-    settling: Vec<Answer>,
+    /// Who waits for the page to have nothing left to do, and since when.
+    settling: Vec<(Instant, Answer)>,
 }
 
 impl Window {
@@ -216,6 +221,26 @@ impl Window {
                 self.page.remove_css(pair.0 as usize);
                 respond(answer, Ok(Data::Null));
             }
+            "go" => self.page.go(pair.0 as i64),
+            "clear-history" => self.page.clear_history(),
+            "edit-menu" => {
+                let (x, y) = self.pointer;
+                let can = |name: &str| a.at(0).get(name).bool() == Some(true);
+                let items = vec![
+                    Item::new("cut", "Cut", can("canCut")),
+                    Item::new("copy", "Copy", can("canCopy")),
+                    Item::new("paste", "Paste", can("canPaste")),
+                    Item { separator: true, ..Default::default() },
+                    Item::new("selectall", "Select All", true),
+                ];
+                self.open_menu(items, x, y, 0.0, None, Purpose::Edit);
+            }
+            "find" => {
+                let f = self.page.find(&text, a.at(1).bool() != Some(false), a.at(2).bool() == Some(true));
+                let area = [f.area.x, f.area.y, f.area.w, f.area.h].map(|v| (v.round() as f64).into());
+                respond(answer, Ok(Data::List(vec![(f.matches as f64).into(), (f.active as f64).into(), Data::List(area.into())])));
+            }
+            "stop-find" => self.page.stop_find(flag),
             "pdf" => {
                 let o = a.at(0);
                 let num = |k: &str| o.get(k).num().unwrap_or(1.0) as f32;
@@ -240,7 +265,7 @@ impl Window {
             "input" => self.synthetic_input(a.at(0)),
             "crash" => panic!("asked to crash"),
             "notification" => self.page.notification(pair.0 as u32, a.at(1).bool() == Some(true)),
-            "settle" => self.settling.extend(answer),
+            "settle" => self.settling.extend(answer.map(|a| (Instant::now(), a))),
             "capture" => {
                 self.frame(true);
                 let mut out = Canvas::new(self.canvas.w, self.full_height());
@@ -306,6 +331,7 @@ impl Window {
             "min-size" => self.host.min_size(pair.0, pair.1),
             "max-size" => self.host.max_size(pair.0, pair.1),
             "center" => self.host.center(),
+            "enabled" => self.enabled = flag,
             "resizable" => {
                 self.resizable = flag;
                 self.host.resizable(flag);
@@ -376,6 +402,12 @@ impl Window {
 
     pub fn mouse(&mut self, kind: MouseKind, x: f32, y: f32, button: MouseButton) {
         self.pointer = (x, y);
+        if !self.enabled {
+            if kind == MouseKind::Down {
+                self.emit("blocked", vec![]);
+            }
+            return;
+        }
         let bar_entry = if y < self.bar_height() { self.bar.as_ref().and_then(|b| b.index_at(x, y)) } else { None };
         if let Some((menu, purpose)) = &mut self.menu {
             if let Purpose::Bar(open) = purpose
@@ -456,7 +488,7 @@ impl Window {
     }
     /// Positive deltas scroll down and right.
     pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
-        if self.menu.is_some() || y < self.bar_height() {
+        if !self.enabled || self.menu.is_some() || y < self.bar_height() {
             return;
         }
         if self.modifiers.ctrl {
@@ -466,6 +498,9 @@ impl Window {
         self.after_page();
     }
     pub fn key(&mut self, down: bool, k: Key) {
+        if !self.enabled {
+            return;
+        }
         let alone = std::mem::replace(&mut self.alt_alone, down && k.key == "Alt");
         if alone && !down && k.key == "Alt" && self.bar_auto_hide {
             self.op("menu-shown", Data::List(vec![(!self.bar_shown).into(), true.into()]), None);
@@ -518,6 +553,9 @@ impl Window {
         self.after_page();
     }
     pub fn text(&mut self, s: &str) {
+        if !self.enabled {
+            return;
+        }
         self.page.text(s);
         self.after_page();
     }
@@ -593,6 +631,7 @@ impl Window {
                 PageEvent::Failed(url, why) => self.emit("load-failed", vec![url.into(), why.into()]),
                 PageEvent::Title(t) => self.emit("title", vec![t.into()]),
                 PageEvent::Console(level, text) => self.emit("console", vec![level.into(), text.into()]),
+                PageEvent::Download(url, name, content) => self.emit("download", vec![url.into(), name.into(), content]),
                 PageEvent::Navigate(url) => self.emit("navigate", vec![url.into()]),
                 PageEvent::Open(url, name) => self.emit("open", vec![url.into(), name.into()]),
                 PageEvent::Message(channel, m, call) => {
@@ -617,19 +656,38 @@ impl Window {
                     });
                     self.open_menu(items.collect(), r.x, r.y + r.h + 1.0, r.w, selected, Purpose::Select);
                 }
-                PageEvent::EditMenu { can_copy, can_edit } => {
-                    let (x, y) = self.pointer;
-                    let separator = Item { separator: true, ..Default::default() };
-                    let items = vec![
-                        Item::new("cut", "Cut", can_copy && can_edit),
-                        Item::new("copy", "Copy", can_copy),
-                        Item::new("paste", "Paste", can_edit),
-                        separator,
-                        Item::new("selectall", "Select All", true),
-                    ];
-                    self.open_menu(items, x, y, 0.0, None, Purpose::Edit);
+                PageEvent::ContextMenu(x, y, t) => {
+                    let (x, y) = ((x * self.zoom).round() as f64, (y * self.zoom + self.bar_height()).round() as f64);
+                    let edit = map([
+                        ("canUndo", t.can_undo.into()),
+                        ("canRedo", t.can_redo.into()),
+                        ("canCut", t.can_cut.into()),
+                        ("canCopy", t.can_copy.into()),
+                        ("canPaste", t.can_paste.into()),
+                        ("canDelete", t.can_cut.into()),
+                        ("canSelectAll", t.can_select_all.into()),
+                    ]);
+                    let params = map([
+                        ("x", x.into()),
+                        ("y", y.into()),
+                        ("linkURL", t.link_url.into()),
+                        ("linkText", t.link_text.into()),
+                        ("srcURL", t.src_url.into()),
+                        ("mediaType", t.media_type.into()),
+                        ("hasImageContents", (t.media_type == "image").into()),
+                        ("selectionText", t.selection_text.into()),
+                        ("isEditable", t.is_editable.into()),
+                        ("editFlags", edit),
+                    ]);
+                    self.emit("context-menu", vec![params]);
                 }
             }
+        }
+        let history = self.page.history();
+        if history != self.history {
+            let urls = Data::List(self.page.history_urls());
+            self.emit("history", vec![(history.index as f64).into(), urls, (history.document as f64).into()]);
+            self.history = history;
         }
     }
     fn to_window(&self, r: nw_gfx::Rect) -> nw_gfx::Rect {
@@ -662,8 +720,10 @@ impl Window {
             deadline = Some(deadline.map_or(due, |d| d.min(due)));
         }
         // With a menu open, the page may be waiting for the choice.
-        if !self.settling.is_empty() && !self.redraw && (self.menu.is_some() || self.page.is_settled()) {
-            self.settling.drain(..).for_each(|a| a.send(Ok(Data::Null)));
+        // Endless animations and polling do not count forever.
+        let waited = self.settling.first().is_some_and(|s| s.0.elapsed() > Duration::from_secs(2));
+        if !self.settling.is_empty() && !self.redraw && (self.menu.is_some() || self.page.is_settled() || waited && self.page.is_loaded()) {
+            self.settling.drain(..).for_each(|(_, a)| a.send(Ok(Data::Null)));
         }
         deadline
     }
@@ -873,6 +933,8 @@ impl Windows {
             before_input: false,
             frame,
             resizable: o.get("resizable").bool() != Some(false),
+            history: Default::default(),
+            enabled: true,
             pressed: None,
             id,
             main: self.main.clone(),

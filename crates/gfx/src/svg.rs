@@ -1,6 +1,7 @@
 //! SVG: a small element tree, built from `.svg` files here or from a DOM elsewhere, and its
 //! translation into display list commands.
 
+use crate::canvas::path_contains;
 use crate::display::{ClipShape, Cmd, DisplayList, Layer};
 use crate::font::{FontContext, FontDesc, FontStyle};
 use crate::geom::{Affine, Color, RRect, Radii, Rect, pt};
@@ -190,6 +191,8 @@ impl SvgStyle {
 /// An element of the tree. Text is an element with an empty tag.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SvgNode {
+    /// What `Svg::shapes` calls this element. Zero is nothing.
+    pub key: u32,
     pub tag: String,
     pub attrs: Vec<(String, String)>,
     pub text: String,
@@ -205,6 +208,42 @@ impl SvgNode {
     }
     fn len(&self, name: &str, basis: f32, em: f32) -> f32 {
         self.attr(name).and_then(|v| length(v, basis, em)).unwrap_or(0.0)
+    }
+}
+
+/// Where an element ended up, from `Svg::shapes`.
+#[derive(Clone, Debug)]
+pub struct SvgShape {
+    pub key: u32,
+    /// From the element's own coordinates to those `draw` paints in.
+    pub ctm: Affine,
+    /// In the element's own coordinates; the second one includes strokes.
+    pub bbox: Rect,
+    pub stroke_box: Rect,
+    /// Outline of basic shapes.
+    pub path: Option<Arc<Path>>,
+    /// Not a container.
+    pub leaf: bool,
+    pub visible: bool,
+    pub filled: bool,
+    pub rule: FillRule,
+    pub stroke: Option<Stroke>,
+    pub clips: Vec<(Affine, Arc<Path>, FillRule)>,
+}
+
+impl SvgShape {
+    /// Whether the fill or the stroke covers a point.
+    pub fn hit(&self, x: f32, y: f32, fill: bool, stroke: bool) -> bool {
+        let inside = |m: &Affine, p: &Path, rule| m.invert().map(|m| m.apply(x, y)).is_some_and(|q| path_contains(p, rule, q.x, q.y));
+        if !self.leaf || !self.clips.iter().all(|(m, p, rule)| inside(m, p, *rule)) {
+            return false;
+        }
+        let Some(p) = &self.path else {
+            return (fill || stroke) && self.ctm.invert().map(|m| m.apply(x, y)).is_some_and(|q| self.bbox.contains(q.x, q.y));
+        };
+        fill && inside(&self.ctm, p, self.rule)
+            || stroke
+                && self.stroke.as_ref().and_then(|s| p.stroke(s, self.ctm.mean_scale())).is_some_and(|p| inside(&self.ctm, &p, FillRule::NonZero))
     }
 }
 
@@ -711,6 +750,23 @@ impl Svg {
 
     /// Paint into `to`. `base` supplies what the root inherits from its surroundings.
     pub fn draw(&self, list: &mut DisplayList, to: Rect, base: &SvgStyle, fonts: &FontContext) {
+        self.run(list, to, base, fonts, None);
+    }
+
+    /// Geometry of the rendered elements that have a key, in painting order. An element comes
+    /// after its content; what `<use>` shows counts as its own.
+    pub fn shapes(&self, to: Rect, base: &SvgStyle, fonts: &FontContext) -> Vec<SvgShape> {
+        self.run(&mut DisplayList::new(), to, base, fonts, Some(Vec::new())).unwrap_or_default()
+    }
+
+    /// For a `<clipPath>` as the root: its outline for something of this size at the origin.
+    pub fn clip_path(&self, (w, h): (f32, f32), fonts: &FontContext) -> Option<(Arc<Path>, FillRule)> {
+        let mut list = DisplayList::default();
+        let d = Drawer::new(self.ids(), &mut list, fonts, (w, h), 0);
+        d.clip(&self.root, || Some(Rect { x: 0.0, y: 0.0, w, h }), false)
+    }
+
+    fn ids(&self) -> HashMap<&str, &SvgNode> {
         let mut ids = HashMap::new();
         fn collect<'a>(n: &'a SvgNode, ids: &mut HashMap<&'a str, &'a SvgNode>) {
             if let Some(i) = n.attr("id") {
@@ -723,7 +779,11 @@ impl Svg {
             ids.entry(k).or_insert(n);
             n.children.iter().for_each(|c| collect(c, &mut ids));
         }
-        let mut d = Drawer { ids, list, fonts, view: (to.w, to.h), depth: 0 };
+        ids
+    }
+
+    fn run(&self, list: &mut DisplayList, to: Rect, base: &SvgStyle, fonts: &FontContext, shapes: Option<Vec<SvgShape>>) -> Option<Vec<SvgShape>> {
+        let mut d = Drawer { shapes, ..Drawer::new(self.ids(), list, fonts, (to.w, to.h), 0) };
         let style = d.style(&self.root, base, false);
         let vb = self.view_box();
         let m = match vb {
@@ -731,9 +791,11 @@ impl Svg {
             None => Affine::translate(to.x, to.y),
         };
         d.view = vb.map_or((to.w, to.h), |v| (v.w, v.h));
-        d.list.push(Cmd::PushTransform(m));
-        d.group(&self.root, &style, false);
-        d.list.push(Cmd::PopTransform);
+        d.within(m, |d| {
+            d.group(&self.root, &style, false);
+            d.note(self.root.key, &style, false, None, d.boxes);
+        });
+        d.shapes
     }
 }
 
@@ -747,6 +809,14 @@ struct Drawer<'a, 'l> {
     /// What percentages refer to.
     view: (f32, f32),
     depth: u32,
+    /// Set to measure instead of painting. The rest is only kept up for this.
+    shapes: Option<Vec<SvgShape>>,
+    ctm: Affine,
+    /// Union of what was met so far in the current coordinates, without and with strokes.
+    boxes: Option<(Rect, Rect)>,
+    clips: Vec<(Affine, Arc<Path>, FillRule)>,
+    /// Key of the outermost `<use>` around.
+    used: u32,
 }
 
 fn bounds(p: &Path) -> Rect {
@@ -758,7 +828,49 @@ fn to_transform(m: &Affine) -> Transform {
     Transform::from_row(m.a, m.b, m.c, m.d, m.e, m.f)
 }
 
-impl<'a> Drawer<'a, '_> {
+impl<'a, 'l> Drawer<'a, 'l> {
+    fn new(ids: HashMap<&'a str, &'a SvgNode>, list: &'l mut DisplayList, fonts: &'l FontContext, view: (f32, f32), depth: u32) -> Self {
+        Self { ids, list, fonts, view, depth, shapes: None, ctm: Affine::IDENTITY, boxes: None, clips: vec![], used: 0 }
+    }
+    /// Draws in other coordinates.
+    fn within(&mut self, m: Affine, f: impl FnOnce(&mut Self)) {
+        let (ctm, outer) = (self.ctm, self.boxes.take());
+        self.ctm = ctm.then(&m);
+        self.list.push(Cmd::PushTransform(m));
+        f(self);
+        self.list.push(Cmd::PopTransform);
+        self.ctm = ctm;
+        let inner = self.boxes.take().map(|b| (m.map_rect(&b.0), m.map_rect(&b.1)));
+        self.boxes = outer;
+        self.cover(inner);
+    }
+    fn cover(&mut self, b: Option<(Rect, Rect)>) {
+        // Lines have no area but still count, unlike in `Rect::union`.
+        let join = |a: Rect, b: Rect| Rect::from_edges(a.x.min(b.x), a.y.min(b.y), a.right().max(b.right()), a.bottom().max(b.bottom()));
+        self.boxes = match (self.boxes, b) {
+            (Some(a), Some(b)) => Some((join(a.0, b.0), join(a.1, b.1))),
+            (a, b) => a.or(b),
+        };
+    }
+    fn note(&mut self, key: u32, s: &SvgStyle, leaf: bool, path: Option<Arc<Path>>, b: Option<(Rect, Rect)>) {
+        let key = if self.used > 0 { self.used } else { key };
+        let Some(all) = self.shapes.as_mut().filter(|_| key > 0) else { return };
+        let (bbox, stroke_box) = b.unwrap_or_default();
+        all.push(SvgShape {
+            key,
+            ctm: self.ctm,
+            bbox,
+            stroke_box,
+            path,
+            leaf,
+            visible: s.visible,
+            filled: s.fill != SvgPaint::None,
+            rule: s.fill_rule,
+            stroke: (s.stroke != SvgPaint::None && s.stroke_width > 0.0).then(|| stroke_of(s)),
+            clips: self.clips.clone(),
+        });
+    }
+
     /// `fresh` recomputes styles from attributes, for content reached through `<use>`.
     fn style(&self, n: &SvgNode, parent: &SvgStyle, fresh: bool) -> SvgStyle {
         if let Some(s) = n.style.as_ref().filter(|_| !fresh) {
@@ -799,10 +911,15 @@ impl<'a> Drawer<'a, '_> {
             return;
         }
         let s = self.style(n, parent, fresh);
-        if !s.display || s.opacity <= 0.0 {
+        if !s.display || s.opacity <= 0.0 && self.shapes.is_none() {
             return;
         }
         self.depth += 1;
+        if self.shapes.is_some() {
+            self.measure(n, &s, fresh);
+            self.depth -= 1;
+            return;
+        }
         let start = self.list.cmds.len();
         let mut pops: Vec<Cmd> = Vec::new();
         if !s.transform.is_identity() {
@@ -811,7 +928,7 @@ impl<'a> Drawer<'a, '_> {
         }
         for (id, is_mask) in [(&s.clip_path, false), (&s.mask, true)] {
             if let Some(c) = self.ids.get(id.as_str()).copied()
-                && let Some((p, rule)) = self.clip(c, n, &s, is_mask)
+                && let Some((p, rule)) = self.clip(c, || self.shape(n, s.font.size).map(|p| bounds(&p)), is_mask)
             {
                 self.list.push(Cmd::PushClip(ClipShape::Path(p, rule)));
                 pops.push(Cmd::PopClip);
@@ -831,6 +948,27 @@ impl<'a> Drawer<'a, '_> {
         self.depth -= 1;
     }
 
+    fn measure(&mut self, n: &'a SvgNode, s: &SvgStyle, fresh: bool) {
+        self.within(s.transform, |d| {
+            let clips = d.clips.len();
+            if let Some(c) = d.ids.get(s.clip_path.as_str()).copied()
+                && let Some((p, rule)) = d.clip(c, || d.shape(n, s.font.size).map(|p| bounds(&p)), false)
+            {
+                d.clips.push((d.ctm, p, rule));
+            }
+            let used = d.used;
+            if n.tag == "use" && used == 0 {
+                d.used = n.key;
+            }
+            d.content(n, s, fresh);
+            d.used = used;
+            if !fresh {
+                d.note(n.key, s, false, None, d.boxes);
+            }
+            d.clips.truncate(clips);
+        });
+    }
+
     fn content(&mut self, n: &'a SvgNode, s: &SvgStyle, fresh: bool) {
         let em = s.font.size;
         let (vw, vh) = self.view;
@@ -845,16 +983,16 @@ impl<'a> Drawer<'a, '_> {
                 let Some(id) = n.attr("href").or_else(|| n.attr("xlink:href")).and_then(|h| h.strip_prefix('#')) else { return };
                 let Some(t) = self.ids.get(id).copied() else { return };
                 let (x, y) = (n.len("x", vw, em), n.len("y", vh, em));
-                self.list.push(Cmd::PushTransform(Affine::translate(x, y)));
-                if t.tag == "symbol" || t.tag == "svg" {
-                    let ts = self.style(t, s, true);
-                    let w = n.attr("width").or(t.attr("width")).and_then(|v| length(v, vw, em)).unwrap_or(vw);
-                    let h = n.attr("height").or(t.attr("height")).and_then(|v| length(v, vh, em)).unwrap_or(vh);
-                    self.viewport(t, &ts, Rect { x: 0.0, y: 0.0, w, h }, true);
-                } else {
-                    self.node(t, s, true);
-                }
-                self.list.push(Cmd::PopTransform);
+                self.within(Affine::translate(x, y), |d| {
+                    if t.tag == "symbol" || t.tag == "svg" {
+                        let ts = d.style(t, s, true);
+                        let w = n.attr("width").or(t.attr("width")).and_then(|v| length(v, vw, em)).unwrap_or(vw);
+                        let h = n.attr("height").or(t.attr("height")).and_then(|v| length(v, vh, em)).unwrap_or(vh);
+                        d.viewport(t, &ts, Rect { x: 0.0, y: 0.0, w, h }, true);
+                    } else {
+                        d.node(t, s, true);
+                    }
+                });
             }
             "text" => self.text(n, s, fresh),
             "image" => {
@@ -866,10 +1004,21 @@ impl<'a> Drawer<'a, '_> {
                 let h = n.attr("height").and_then(|v| length(v, vh, em)).unwrap_or(ih);
                 let src = Rect { x: 0.0, y: 0.0, w: iw, h: ih };
                 let m = view_transform(src, Rect { x: n.len("x", vw, em), y: n.len("y", vh, em), w, h }, n.attr("preserveAspectRatio"));
-                self.list.push(Cmd::Image { image: img, src, dst: m.map_rect(&src), nearest: false });
+                let dst = m.map_rect(&src);
+                self.note(n.key, s, true, None, Some((dst, dst)));
+                self.cover(Some((dst, dst)));
+                self.list.push(Cmd::Image { image: img, src, dst, nearest: false });
             }
             _ => {
                 if let Some(p) = self.shape(n, em) {
+                    if self.shapes.is_some() {
+                        let b = bounds(&p);
+                        let w = if s.stroke == SvgPaint::None { 0.0 } else { s.stroke_width / 2.0 };
+                        let b = Some((b, Rect { x: b.x - w, y: b.y - w, w: b.w + 2.0 * w, h: b.h + 2.0 * w }));
+                        self.note(n.key, s, true, Some(p), b);
+                        self.cover(b);
+                        return;
+                    }
                     self.paint(&p, s, bounds(&p), true);
                     self.markers(&p, s);
                 }
@@ -887,11 +1036,9 @@ impl<'a> Drawer<'a, '_> {
         if clip {
             self.list.push(Cmd::PushClip(ClipShape::Rect(r)));
         }
-        self.list.push(Cmd::PushTransform(m));
         let old = std::mem::replace(&mut self.view, vb.map_or((r.w, r.h), |v| (v.w, v.h)));
-        self.group(n, s, fresh);
+        self.within(m, |d| d.group(n, s, fresh));
         self.view = old;
-        self.list.push(Cmd::PopTransform);
         if clip {
             self.list.push(Cmd::PopClip);
         }
@@ -1007,7 +1154,7 @@ impl<'a> Drawer<'a, '_> {
         let from = if g.children.iter().any(|c| !c.tag.is_empty()) { g } else { href.unwrap_or(g) };
         let mut base = s.inherit();
         (base.fill, base.stroke) = (SvgPaint::Color(Color::BLACK), SvgPaint::None);
-        let mut d = Drawer { ids: self.ids.clone(), list: &mut list, fonts: self.fonts, view, depth: self.depth + 10 };
+        let mut d = Drawer::new(self.ids.clone(), &mut list, self.fonts, view, self.depth + 10);
         let style = d.style(from, &base, true);
         d.group(from, &style, true);
         list.push(Cmd::PopLayer);
@@ -1086,14 +1233,14 @@ impl<'a> Drawer<'a, '_> {
     }
 
     /// Outline of a `<clipPath>`. Masks are approximated by the outline of their light shapes.
-    fn clip(&self, c: &SvgNode, target: &SvgNode, s: &SvgStyle, mask: bool) -> Option<(Arc<Path>, FillRule)> {
+    fn clip(&self, c: &SvgNode, target: impl Fn() -> Option<Rect>, mask: bool) -> Option<(Arc<Path>, FillRule)> {
         let base = SvgStyle::default();
         let mut b = PathBuilder::new();
         let mut rule = FillRule::NonZero;
         let mut m = Affine::IDENTITY;
         let units = c.attr(if mask { "maskContentUnits" } else { "clipPathUnits" });
         if units == Some("objectBoundingBox") {
-            let r = bounds(&*self.shape(target, s.font.size)?);
+            let r = target()?;
             m = Affine { a: r.w, b: 0.0, c: 0.0, d: r.h, e: r.x, f: r.y };
         }
         m = m.then(&c.attr("transform").map_or(Affine::IDENTITY, parse_transform));
@@ -1202,6 +1349,7 @@ impl<'a> Drawer<'a, '_> {
 
     fn text(&mut self, n: &'a SvgNode, s: &SvgStyle, fresh: bool) {
         struct Chunk {
+            key: u32,
             text: String,
             style: SvgStyle,
             x: Option<f32>,
@@ -1235,7 +1383,7 @@ impl<'a> Drawer<'a, '_> {
                 }
                 if !t.is_empty() {
                     let p = std::mem::take(&mut pos);
-                    out.push(Chunk { text: t, style: s.clone(), x: p.0, y: p.1, dx: p.2, dy: p.3 });
+                    out.push(Chunk { key: n.key, text: t, style: s.clone(), x: p.0, y: p.1, dx: p.2, dy: p.3 });
                 }
             }
         }
@@ -1280,7 +1428,10 @@ impl<'a> Drawer<'a, '_> {
                 _ => 0.0,
             };
             let bbox = Rect { x, y: y - m.ascent, w: *w, h: m.ascent + m.descent };
-            if c.style.visible {
+            if self.shapes.is_some() {
+                self.note(c.key, &c.style, true, None, Some((bbox, bbox)));
+                self.cover(Some((bbox, bbox)));
+            } else if c.style.visible {
                 if let Some(b) = self.brush(&c.style.fill, &c.style, c.style.fill_opacity, bbox) {
                     for r in runs {
                         self.list.text(r.clone(), x, y + shift, b.clone());
@@ -1388,6 +1539,26 @@ mod tests {
         assert_eq!(parse_color("rgb(1 2 3 / 50%)"), Some(Color::rgba(1, 2, 3, 128)));
         assert_eq!(data_url("data:text/plain;base64,SGk=").unwrap(), b"Hi");
         assert_eq!(data_url("data:,a%20b").unwrap(), b"a b");
+    }
+
+    #[test]
+    fn shapes() {
+        let mut s = Svg::parse(br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><defs><path id="p" d="M0 0h2v2z"/></defs>
+            <g transform="translate(1 1)"><circle r="1" cx="2" cy="2"/><line x1="4" x2="6" stroke="red"/></g><use href="#p" x="8"/></svg>"##).unwrap();
+        fn number(n: &mut SvgNode, k: &mut u32) {
+            *k += 1;
+            n.key = *k;
+            n.children.iter_mut().filter(|c| !c.tag.is_empty()).for_each(|c| number(c, k));
+        }
+        number(&mut s.root, &mut 0);
+        let all = s.shapes(Rect { x: 0.0, y: 0.0, w: 20.0, h: 20.0 }, &SvgStyle::default(), &FontContext::empty());
+        let of = |k: u32| all.iter().rev().find(|s| s.key == k).unwrap();
+        // 4 is the group, 5 the circle, 6 the line, 7 the use.
+        assert_eq!(of(4).bbox, Rect { x: 1.0, y: 0.0, w: 5.0, h: 3.0 });
+        assert_eq!(of(4).stroke_box, Rect { x: 1.0, y: -0.5, w: 5.5, h: 3.5 });
+        assert_eq!(of(5).ctm.map_rect(&of(5).bbox), Rect { x: 4.0, y: 4.0, w: 4.0, h: 4.0 });
+        let hit = |x, y| all.iter().rev().find(|s| s.hit(x, y, s.filled, s.stroke.is_some())).map(|s| s.key);
+        assert_eq!([hit(6.0, 6.0), hit(4.2, 4.2), hit(12.0, 2.5), hit(18.5, 1.0), hit(16.5, 3.0)], [Some(5), None, Some(6), Some(7), None]);
     }
 
     #[test]

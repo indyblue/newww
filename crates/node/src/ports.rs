@@ -1,4 +1,4 @@
-//! `MessagePort` and `MessageChannel`. A [`PortCore`] can move to another thread and be wrapped
+//! `MessagePort`, `MessageChannel` and `BroadcastChannel`. A [`PortCore`] can move to another thread and be wrapped
 //! there; messages are structured clones.
 
 use crate::clone::{self, Message};
@@ -7,7 +7,7 @@ use crate::events::{self, EventInit};
 use nw_js::{Args, CONFIG, Context, HIDDEN, Host, JsResult, Object, Sym, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 #[derive(Default)]
 struct Inbox {
@@ -54,29 +54,31 @@ impl PortCore {
     }
 }
 
+/// Also when a message that carries it gets lost.
+impl Drop for PortCore {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Payload of a JS `MessagePort`. The core is None once transferred or closed.
 struct Port {
     core: RefCell<Option<PortCore>>,
     started: Cell<Option<u64>>,
     refed: Cell<bool>,
+    /// Set for a `BroadcastChannel`.
+    group: Option<String>,
 }
 impl Host for Port {
     fn class_name(&self) -> &'static str {
         "MessagePort"
     }
 }
-impl Drop for Port {
-    fn drop(&mut self) {
-        if let Some(c) = self.core.take() {
-            c.close();
-        }
-    }
-}
 
 struct PortProto(Object);
 
 pub fn is_port(o: &Object) -> bool {
-    o.host::<Port>().is_some_and(|p| p.core.borrow().is_some())
+    o.host::<Port>().is_some_and(|p| p.group.is_none() && p.core.borrow().is_some())
 }
 /// Takes the core out for a transfer.
 pub(crate) fn take(o: &Object) -> Option<PortCore> {
@@ -93,7 +95,7 @@ pub(crate) fn poll(v: &Value) -> Option<Message> {
 /// JS object for a port.
 pub fn wrap(ctx: &mut Context, core: PortCore) -> Object {
     let proto = proto(ctx);
-    ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), refed: Cell::new(false) }, proto)
+    ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), refed: Cell::new(false), group: None }, proto)
 }
 
 fn set_ref(ctx: &mut Context, p: &Port, on: bool) {
@@ -249,4 +251,92 @@ pub(crate) fn install(ctx: &mut Context) {
         Ok(o.into())
     }, nw_js::I::ObjectP, None);
     ctx.def(&p, Sym::ToStringTag, "MessageChannel", CONFIG);
+    install_broadcast(ctx);
+}
+
+/// Open `BroadcastChannel`s of the process by group, which is the origin and the name.
+static CHANNELS: Mutex<Vec<(String, Weak<Mutex<Inbox>>)>> = Mutex::new(Vec::new());
+
+fn install_broadcast(ctx: &mut Context) {
+    fn this_channel<'a>(ctx: &mut Context, this: &'a Value) -> JsResult<(&'a Port, &'a str)> {
+        let (_, p) = this_port(ctx, this)?;
+        match &p.group {
+            Some(g) => Ok((p, g)),
+            None => Err(ctx.type_error("Illegal invocation: not a BroadcastChannel")),
+        }
+    }
+    let parent = events::event_target_proto(ctx);
+    let proto = ctx.new_object_with_proto(Some(parent));
+    let ctor = ctx.new_ctor("BroadcastChannel", 1, |ctx, args, nt| {
+        if args.is_empty() {
+            return Err(ctx.type_error("BroadcastChannel requires a name"));
+        }
+        let name = ctx.to_string(&args[0])?;
+        let proto = ctx.proto_from_ctor(nt, nw_js::I::ObjectP)?;
+        let g = ctx.global();
+        let origin = ctx.get(&g, "origin")?;
+        let origin = if origin.is_undefined() { String::new() } else { ctx.to_string(&origin)?.to_string() };
+        let group = format!("{origin}\n{name}");
+        let core = PortCore { mine: Side::default(), peer: Side::default() };
+        let mut all = CHANNELS.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|(_, side)| side.strong_count() > 0);
+        all.push((group.clone(), Arc::downgrade(&core.mine)));
+        drop(all);
+        let o = ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), refed: Cell::new(false), group: Some(group) }, proto);
+        if let Some(p) = o.host::<Port>() {
+            start(ctx, &o, p);
+        }
+        Ok(o.into())
+    });
+    ctx.link_class(&ctor, &proto);
+    ctx.def(&proto, Sym::ToStringTag, "BroadcastChannel", CONFIG);
+    ctx.def(&ctx.global(), "BroadcastChannel", &ctor, HIDDEN);
+    ctx.methods(&proto, &[
+        ("postMessage", 1, |ctx, this, args| {
+            let (p, group) = this_channel(ctx, this)?;
+            let Some(mine) = p.core.borrow().as_ref().map(|c| c.mine.clone()).filter(|m| !lock(m).closed) else {
+                return Err(crate::util::dom_exception(ctx, "InvalidStateError", "The channel is closed"));
+            };
+            let mut others: Vec<Side> = {
+                let all = CHANNELS.lock().unwrap_or_else(PoisonError::into_inner);
+                all.iter().filter(|(g, _)| g == group).filter_map(|(_, side)| side.upgrade()).collect()
+            };
+            others.retain(|o| !Arc::ptr_eq(o, &mine));
+            if others.is_empty() {
+                clone::serialize(ctx, args.at(0), &[])?;
+            }
+            for peer in others {
+                let m = clone::serialize(ctx, args.at(0), &[])?;
+                PortCore { mine: mine.clone(), peer }.post(m);
+            }
+            Ok(Value::Undefined)
+        }),
+        ("close", 0, |ctx, this, _| {
+            let (p, _) = this_channel(ctx, this)?;
+            stop(ctx, p);
+            if let Some(c) = &*p.core.borrow() {
+                let mut q = lock(&c.mine);
+                (q.closed, q.wake) = (true, None);
+            }
+            Ok(Value::Undefined)
+        }),
+        ("ref", 0, |ctx, this, _| {
+            let (p, _) = this_channel(ctx, this)?;
+            set_ref(ctx, p, p.started.get().is_some());
+            Ok(this.clone())
+        }),
+        ("unref", 0, |ctx, this, _| {
+            let (p, _) = this_channel(ctx, this)?;
+            set_ref(ctx, p, false);
+            Ok(this.clone())
+        }),
+    ]);
+    ctx.accessor(&proto, "name",
+        Some(|ctx, this, _| {
+            let (_, group) = this_channel(ctx, this)?;
+            let name = group.split_once('\n').map_or("", |g| g.1).to_owned();
+            Ok(nw_js::JsStr::from(&*name).into())
+        }),
+        None, CONFIG | nw_js::ENUMERABLE);
+    events::define_handlers(ctx, &proto, &["message", "messageerror"]);
 }

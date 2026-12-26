@@ -54,6 +54,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/performance",
     "internal/pipe",
     "internal/semver",
+    "internal/serialize",
     "internal/stack",
     "internal/stdio",
     "internal/url",

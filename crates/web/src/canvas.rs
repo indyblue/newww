@@ -270,8 +270,52 @@ fn with_state(ctx: &mut Context, this: &Value, f: impl FnOnce(&mut Canvas2d)) ->
     Ok(U)
 }
 
+/// An `ImageBitmap`; empty once closed.
+struct Bitmap(RefCell<Option<Arc<Image>>>);
+impl Host for Bitmap {}
+fn new_bitmap(ctx: &mut Context, image: Arc<Image>) -> Value {
+    let proto = shared(ctx).proto("ImageBitmap");
+    ctx.new_host(Bitmap(Some(image).into()), proto).into()
+}
+/// The native half of `js/bitmap.js`.
+pub const BITMAP: Methods = &[
+    ("bitmap", 1, |ctx, _, args| {
+        let found = picture(ctx, args.at(0))?;
+        Ok(found.map_or(Value::Null, |(image, ..)| new_bitmap(ctx, image)))
+    }),
+    // (ArrayBuffer, callback) calls back with an ImageBitmap or null.
+    ("decode", 2, |ctx, _, args| {
+        let bytes = nw_node::util::with_bytes(args.at(0), <[u8]>::to_vec).unwrap_or_default();
+        let done = args.at(1).clone();
+        nw_node::event_loop::EventLoop::of(ctx).spawn_blocking(
+            move || nw_gfx::image::decode(&bytes).ok(),
+            move |ctx, image| {
+                let v = image.map_or(Value::Null, |i| new_bitmap(ctx, Arc::new(i)));
+                if let Err(e) = ctx.call(&done, &U, &[v]) {
+                    nw_node::event_loop::report_uncaught(ctx, &e);
+                }
+            },
+        );
+        Ok(U)
+    }),
+];
+
 /// The pixels of something drawable: an image, or another canvas. None if it has none yet.
 fn picture(ctx: &mut Context, v: &Value) -> JsResult<Option<(Arc<Image>, f32, f32)>> {
+    if let Some(o) = v.as_object() {
+        if let Some(b) = o.host::<Bitmap>() {
+            let Some(i) = b.0.borrow().clone() else { return Err(exception(ctx, "InvalidStateError", "The image source is detached")) };
+            let (w, h) = (i.w as f32, i.h as f32);
+            return Ok(Some((i, w, h)));
+        }
+        if node_of(v).is_none() {
+            // An `OffscreenCanvas` has a real one inside.
+            let inner = ctx.get(o, "canvas")?;
+            if node_of(&inner).is_some() {
+                return picture(ctx, &inner);
+            }
+        }
+    }
     let Some(h) = node_of(v) else { return Err(ctx.type_error("The provided value is not of type 'CanvasImageSource'.")) };
     if let Some(o) = h.s.context_2d(h.id) {
         let image = o.host::<Context2d>().map(|c| c.c.borrow_mut().image());
@@ -735,12 +779,29 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             Ok(U)
         })],
     );
+    let bitmap = class(ctx, "ImageBitmap", None, 0, illegal);
+    fn side(ctx: &mut Context, this: &Value, f: fn(&Image) -> u32) -> R {
+        let Some(b) = this.as_object().and_then(|o| o.host::<Bitmap>()) else { return Err(ctx.type_error("Illegal invocation")) };
+        Ok(b.0.borrow().as_ref().map_or(0, |i| f(i)).into())
+    }
+    getters(ctx, &bitmap.1, &[("width", |ctx, this, _| side(ctx, this, |i| i.w)), ("height", |ctx, this, _| side(ctx, this, |i| i.h))]);
+    methods(
+        ctx,
+        &bitmap.1,
+        &[("close", 0, |_, this, _| {
+            if let Some(b) = this.as_object().and_then(|o| o.host::<Bitmap>()) {
+                b.0.take();
+            }
+            Ok(U)
+        })],
+    );
     let data = class(ctx, "ImageData", None, 2, new_image_data);
     {
         let mut classes = s.classes.borrow_mut();
         classes.insert("CanvasGradient", gradient.1);
         classes.insert("CanvasPattern", pattern.1);
         classes.insert("ImageData", data.1);
+        classes.insert("ImageBitmap", bitmap.1);
     }
 
     let canvas = s.proto("HTMLCanvasElement");

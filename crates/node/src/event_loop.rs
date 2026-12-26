@@ -54,6 +54,10 @@ impl LoopHandle {
             w();
         }
     }
+    /// Whether both belong to the same loop.
+    pub fn is_same(&self, other: &LoopHandle) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// Whether the loop no longer exists.
     pub fn is_closed(&self) -> bool {
         self.0.lock().closed
@@ -164,14 +168,19 @@ pub struct EventLoop {
     observer: RefCell<Option<UncaughtObserver>>,
 }
 
-impl Drop for EventLoop {
+/// Ends the loop together with its context. What waits in the loop may lead back to it, so it
+/// would not go away by itself.
+struct Owner(Rc<EventLoop>);
+impl Drop for Owner {
     fn drop(&mut self) {
-        let mut q = self.shared.lock();
+        let l = &self.0;
+        let mut q = l.shared.lock();
         q.closed = true;
         q.waker = None;
         let tasks = std::mem::take(&mut q.tasks);
         drop(q);
-        drop(tasks);
+        drop((tasks, l.timers.take(), l.immediates.take(), l.ticks.take()));
+        drop((l.handlers.take(), l.rejections.take(), l.context.take(), l.on_uncaught.take()));
     }
 }
 
@@ -201,6 +210,7 @@ impl EventLoop {
             context: RefCell::new(ctx.async_context.clone()),
         });
         ctx.set_data(l.clone());
+        ctx.set_data(Rc::new(Owner(l.clone())));
         ctx.on_rejection = Some(Rc::new(|ctx, p, v, ev| {
             let l = EventLoop::of(ctx);
             let mut list = l.rejections.borrow_mut();

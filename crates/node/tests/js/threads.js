@@ -109,6 +109,12 @@ test('fork', async () => {
     e.send('go');
     assert.deepEqual(await once(e, 'exit'), [5, null]);
   }
+  // With clones instead of JSON.
+  const f = fork('./child.js', { serialization: 'advanced' });
+  const n = new Map([[1n, new Uint8Array(200000).fill(7)]]);
+  f.send(n);
+  assert.deepStrictEqual((await once(f, 'message'))[0].got, n);
+  f.kill();
   // One that never opens the channel.
   assert.deepEqual(await once(spawn('true', { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }), 'exit'), [0, null]);
 });

@@ -7,11 +7,11 @@ use nw_gfx::{Affine, RRect, Radii, Rect};
 
 /// Row-major 4x4 matrix, enough to flatten 3D transforms.
 #[derive(Clone, Copy)]
-struct M4([[f32; 4]; 4]);
+pub(crate) struct M4([[f32; 4]; 4]);
 
 impl M4 {
-    const ID: M4 = M4([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
-    fn mul(&self, o: &M4) -> M4 {
+    pub const ID: M4 = M4([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
+    pub fn mul(&self, o: &M4) -> M4 {
         let mut r = [[0.0; 4]; 4];
         for (i, row) in r.iter_mut().enumerate() {
             for (j, v) in row.iter_mut().enumerate() {
@@ -50,13 +50,60 @@ impl M4 {
     }
 }
 
+impl M4 {
+    /// Seen from `d` in front of the point (x, y).
+    pub fn perspective(d: f32, x: f32, y: f32) -> M4 {
+        let mut m = Self::ID;
+        m.0[3][2] = -1.0 / d.max(1.0);
+        Self::translate(x, y, 0.0).mul(&m).mul(&Self::translate(-x, -y, 0.0))
+    }
+
+    /// What the plane z = 0 looks like. Planes at an angle are not narrower in the distance but
+    /// have the right place, size and tilt at (x, y).
+    pub fn flatten(&self, x: f32, y: f32) -> Affine {
+        let m = &self.0;
+        let w = m[3][0] * x + m[3][1] * y + m[3][3];
+        if w < 1e-3 {
+            // Behind the viewer.
+            return Affine { a: 0.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 };
+        }
+        if m[3][0] == 0.0 && m[3][1] == 0.0 {
+            return Affine { a: m[0][0] / w, b: m[1][0] / w, c: m[0][1] / w, d: m[1][1] / w, e: m[0][3] / w, f: m[1][3] / w };
+        }
+        let p = [0, 1].map(|i| (m[i][0] * x + m[i][1] * y + m[i][3]) / w);
+        let at = |i: usize, j: usize| (m[i][j] - p[i] * m[3][j]) / w;
+        let (a, b, c, d) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+        Affine { a, b, c, d, e: p[0] - a * x - c * y, f: p[1] - b * x - d * y }
+    }
+
+    /// Whether the plane z = 0 shows its back.
+    pub fn shows_back(&self) -> bool {
+        // The sign of the last but one diagonal element of the inverse.
+        let m = &self.0;
+        let minor = |r: [usize; 3], c: [usize; 3]| {
+            let v = |i: usize, j: usize| m[r[i]][c[j]];
+            v(0, 0) * (v(1, 1) * v(2, 2) - v(1, 2) * v(2, 1)) - v(0, 1) * (v(1, 0) * v(2, 2) - v(1, 2) * v(2, 0)) + v(0, 2) * (v(1, 0) * v(2, 1) - v(1, 1) * v(2, 0))
+        };
+        let rows = [1, 2, 3];
+        let det = m[0][0] * minor(rows, [1, 2, 3]) - m[0][1] * minor(rows, [0, 2, 3]) + m[0][2] * minor(rows, [0, 1, 3]) - m[0][3] * minor(rows, [0, 1, 2]);
+        det * minor([0, 1, 3], [0, 1, 3]) < 0.0
+    }
+
+    /// How close a point of the plane z = 0 is to the viewer.
+    pub fn depth(&self, x: f32, y: f32) -> f32 {
+        let m = &self.0[2];
+        m[0] * x + m[1] * y + m[3]
+    }
+}
+
 /// The transform of a box whose border box is at `at`, in the coordinate space it sits in.
-pub(crate) fn transform_of(b: &LBox, at: (f32, f32)) -> Affine {
+pub(crate) fn transform_of(b: &LBox, at: (f32, f32)) -> M4 {
     let e = &b.style.effects;
     let (w, h) = (b.d.w, b.d.h);
     let o = &e.transform_origin;
     let (ox, oy) = (at.0 + o.x.resolve(w), at.1 + o.y.resolve(h));
-    let mut m = M4::translate(ox, oy, 0.0);
+    let oz = o.z;
+    let mut m = M4::translate(ox, oy, oz);
     if let Some(t) = &e.translate {
         m = m.mul(&M4::translate(t.x.resolve(w), t.y.resolve(h), t.z));
     }
@@ -83,14 +130,11 @@ pub(crate) fn transform_of(b: &LBox, at: (f32, f32)) -> Affine {
             TransformOp::Rotate(d) => M4::rotate(0.0, 0.0, 1.0, *d),
             TransformOp::Rotate3d(x, y, z, d) => M4::rotate(*x, *y, *z, *d),
             TransformOp::Skew(x, y) => M4::affine(1.0, y.to_radians().tan(), x.to_radians().tan(), 1.0, 0.0, 0.0),
-            // Flattened right away, so perspective has no visible effect.
-            TransformOp::Perspective(_) => M4::ID,
+            TransformOp::Perspective(d) => d.map_or(M4::ID, |d| M4::perspective(d, 0.0, 0.0)),
         };
         m = m.mul(&t);
     }
-    let m = m.mul(&M4::translate(-ox, -oy, 0.0)).0;
-    let k = if m[3][3].abs() > 1e-6 { 1.0 / m[3][3] } else { 1.0 };
-    Affine { a: m[0][0] * k, b: m[1][0] * k, c: m[0][1] * k, d: m[1][1] * k, e: m[0][3] * k, f: m[1][3] * k }
+    m.mul(&M4::translate(-ox, -oy, -oz))
 }
 
 pub(crate) fn radii(style: &ComputedStyle, r: Rect) -> Radii {

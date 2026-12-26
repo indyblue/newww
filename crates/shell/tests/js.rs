@@ -11,24 +11,38 @@ fn run(script: &str, app: &str) {
         .env("TODO_QUIET", "1")
         // Tests must not show up on the desktop of whoever runs them.
         .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/bus")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{text}");
 }
 
+/// Runs `tests/js/<name>.js` with an app that does nothing.
+fn run_alone(name: &str) {
+    let empty = std::env::temp_dir().join(format!("newww-empty-{name}.js"));
+    std::fs::write(&empty, "").unwrap();
+    run(&format!("crates/shell/tests/js/{name}.js"), empty.to_str().unwrap());
+}
+
 #[test]
 fn shell() {
-    let empty = std::env::temp_dir().join("newww-empty.js");
-    std::fs::write(&empty, "").unwrap();
-    run("crates/shell/tests/js/shell.js", empty.to_str().unwrap());
+    run_alone("shell");
 }
 
 #[test]
 fn desktop() {
-    let empty = std::env::temp_dir().join("newww-empty-desktop.js");
-    std::fs::write(&empty, "").unwrap();
-    run("crates/shell/tests/js/desktop.js", empty.to_str().unwrap());
+    run_alone("desktop");
+}
+
+#[test]
+fn system() {
+    run_alone("system");
+}
+
+#[test]
+fn session() {
+    run_alone("session");
 }
 
 /// Debugs an app through the DevTools protocol.

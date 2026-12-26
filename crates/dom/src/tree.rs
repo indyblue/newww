@@ -63,6 +63,7 @@ pub enum NodeKind {
     Fragment {
         host: Option<NodeId>,
     },
+    Shadow(Box<crate::shadow::ShadowRoot>),
     Element(Box<Element>),
     Text(String),
     Comment(String),
@@ -96,6 +97,8 @@ bitflags! {
         const STYLE_ANIMATED = 128;
         /// Something without geometry that boxes copy has changed: colors, checkedness.
         const PAINT_DIRTY = 256;
+        /// Connected, but in a shadow tree.
+        const IN_SHADOW = 512;
     }
 
     /// State that selectors can match and that is not an attribute.
@@ -119,6 +122,8 @@ bitflags! {
         /// `<dialog>` shown with `showModal()`.
         const MODAL = 4096;
         const POPOVER_OPEN = 8192;
+        /// A custom element that takes part in forms.
+        const FORM_CONTROL = 16384;
     }
 }
 
@@ -159,6 +164,10 @@ pub struct Element {
     pub(crate) id: Option<Atom>,
     pub(crate) classes: Vec<Atom>,
     pub(crate) template_content: Option<NodeId>,
+    pub(crate) shadow: Option<NodeId>,
+    /// `:state()` names of a custom element.
+    #[allow(clippy::box_collection)] // rare, so elements stay small
+    pub(crate) custom_states: Option<Box<Vec<Atom>>>,
     pub(crate) state: ElementState,
     pub(crate) form: Option<Box<FormControl>>,
     pub(crate) scroll: (f32, f32),
@@ -289,6 +298,8 @@ pub struct Document {
     pub(crate) hovered: Option<NodeId>,
     pub(crate) active: Option<NodeId>,
     pub(crate) focused: Option<NodeId>,
+    /// Connected shadow roots.
+    pub(crate) shadows: rustc_hash::FxHashSet<NodeId>,
 }
 
 impl Default for Document {
@@ -320,6 +331,7 @@ impl Document {
             hovered: None,
             active: None,
             focused: None,
+            shadows: Default::default(),
         }
     }
 

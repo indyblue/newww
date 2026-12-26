@@ -1,18 +1,20 @@
 //! The real layout engine, and the images and fonts it draws.
 
-use crate::loader::fetch;
+use crate::loader::{fetch, is_remote, read_remote};
 use crate::page::Embedder;
 use crate::shared::Shared;
 use crate::url::Url;
 use crate::view::{Hit, Layout, Scrollbar, Used};
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};
-use nw_gfx::{DisplayList, FontContext, Image, Rect};
+use nw_gfx::image::Frames;
+use nw_gfx::{DisplayList, FontContext, Image, PageBreaks, Rect};
 use nw_layout::{LayoutEngine, PaintOptions, TextRange};
 use nw_node::event_loop::EventLoop;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub enum Picture {
@@ -36,26 +38,69 @@ impl Picture {
     }
 }
 
+/// An animated GIF or WebP. The clock starts when it is first looked at.
+struct Animation {
+    frames: Vec<(Arc<Image>, Duration)>,
+    loops: u32,
+    start: Instant,
+}
+impl Animation {
+    /// The frame to show, and when the next one is due.
+    fn at(&self, now: Instant) -> (&Arc<Image>, Option<Instant>) {
+        let total: Duration = self.frames.iter().map(|f| f.1).sum();
+        let passed = (now - self.start).as_nanos();
+        let round = passed / total.as_nanos().max(1);
+        let last = self.loops > 0 && round >= self.loops as u128;
+        let mut left = Duration::from_nanos((passed % total.as_nanos().max(1)) as u64);
+        for (image, time) in self.frames.iter().filter(|_| !last) {
+            if left < *time {
+                return (image, Some(now + (*time - left)));
+            }
+            left -= *time;
+        }
+        (&self.frames[self.frames.len() - 1].0, None)
+    }
+}
+
 /// Images by absolute URL, decoded on the thread pool, and fonts.
 pub struct Resources {
     hooks: Rc<Embedder>,
     pub fonts: FontContext,
     /// Owner of the canvases.
     pub page: OnceCell<Weak<Shared>>,
-    event_loop: Rc<EventLoop>,
+    pub event_loop: Rc<EventLoop>,
     base: RefCell<Option<Url>>,
     images: RefCell<FxHashMap<String, Picture>>,
+    animations: RefCell<FxHashMap<String, Animation>>,
+    /// When something in the last painted picture changes by itself.
+    pub next_frame: Cell<Option<Instant>>,
     bad_fonts: RefCell<FxHashSet<String>>,
+    /// Remote fonts that arrived and wait to be picked up.
+    remote_fonts: RefCell<FxHashMap<String, Vec<u8>>>,
 }
 impl Resources {
     pub fn new(hooks: Rc<Embedder>, fonts: FontContext, event_loop: Rc<EventLoop>) -> Resources {
-        Resources { hooks, fonts, page: OnceCell::new(), event_loop, base: RefCell::default(), images: RefCell::default(), bad_fonts: RefCell::default() }
+        Resources {
+            hooks,
+            fonts,
+            page: OnceCell::new(),
+            event_loop,
+            base: RefCell::default(),
+            images: RefCell::default(),
+            animations: RefCell::default(),
+            next_frame: Cell::default(),
+            bad_fonts: RefCell::default(),
+            remote_fonts: RefCell::default(),
+        }
     }
     pub fn set_base(&self, url: &str) {
         *self.base.borrow_mut() = Url::parse(url, None);
     }
     fn absolute(&self, url: &str) -> Option<String> {
         Url::parse(url, self.base.borrow().as_ref()).map(|u| u.href())
+    }
+    pub fn is_ready(&self, url: &str) -> bool {
+        matches!(self.images.borrow().get(url), Some(Picture::Ready(_)))
     }
     /// The image behind an absolute URL. Starts loading it if needed; `Shared::image_done` hears
     /// about the end.
@@ -64,13 +109,24 @@ impl Resources {
             return p.clone();
         }
         self.images.borrow_mut().insert(url.to_owned(), Picture::Loading);
-        let bytes = fetch(&self.hooks, url);
-        let url = url.to_owned();
+        let bytes = if is_remote(url) { None } else { Some(fetch(&self.hooks, url)) };
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let u = url.clone();
         self.event_loop.spawn_blocking(
-            move || bytes.and_then(|b| decode(&b)),
+            move || bytes.unwrap_or_else(|| read_remote(&u, &agent).map(|r| r.0)).and_then(|b| decode(&b)),
             move |ctx, r| {
                 let Some(s) = ctx.data::<Shared>() else { return };
-                let p = r.map_or_else(Picture::Failed, Picture::Ready);
+                let p = r.map_or_else(Picture::Failed, |(p, frames)| {
+                    if frames.frames.len() > 1 {
+                        let frames = Animation {
+                            frames: frames.frames.into_iter().map(|(i, ms)| (i, Duration::from_millis(ms.max(10) as u64))).collect(),
+                            loops: frames.loops,
+                            start: Instant::now(),
+                        };
+                        s.resources.animations.borrow_mut().insert(url.clone(), frames);
+                    }
+                    Picture::Ready(p)
+                });
                 s.resources.images.borrow_mut().insert(url.clone(), p.clone());
                 s.image_done(ctx, &url, &p);
             },
@@ -78,22 +134,40 @@ impl Resources {
         Picture::Loading
     }
 }
-fn decode(bytes: &[u8]) -> Result<nw_layout::Picture, String> {
+fn decode(bytes: &[u8]) -> Result<(nw_layout::Picture, Frames), String> {
     let start = bytes.iter().find(|b| !b.is_ascii_whitespace() && !matches!(b, 0xEF | 0xBB | 0xBF));
     if start == Some(&b'<') {
-        return nw_gfx::Svg::parse(bytes).map(|s| nw_layout::Picture::Svg(Arc::new(s)));
+        let none = Frames { frames: vec![], loops: 0 };
+        return nw_gfx::Svg::parse(bytes).map(|s| (nw_layout::Picture::Svg(Arc::new(s)), none));
     }
-    nw_gfx::image::decode(bytes).map(|i| nw_layout::Picture::Bitmap { image: Arc::new(i), density: 1.0 })
+    let f = nw_gfx::image::decode_frames(bytes)?;
+    let image = f.frames.first().ok_or("no frames")?.0.clone();
+    Ok((nw_layout::Picture::Bitmap { image, density: 1.0 }, f))
 }
 
 impl nw_layout::Resources for Resources {
     fn image(&self, url: &str) -> Option<nw_layout::Picture> {
         let known = self.images.borrow().get(url).cloned();
+        let mut absolute = None;
         let picture = match known {
             Some(p) => p,
-            None => self.picture(&self.absolute(url)?),
+            None => self.picture(absolute.insert(self.absolute(url)?)),
         };
-        if let Picture::Ready(p) = picture { Some(p) } else { None }
+        let Picture::Ready(mut p) = picture else { return None };
+        let animations = self.animations.borrow();
+        if let nw_layout::Picture::Bitmap { image, .. } = &mut p
+            && !animations.is_empty()
+            && let Some(a) = animations.get(absolute.as_deref().unwrap_or(url))
+        {
+            let (frame, next) = a.at(Instant::now());
+            *image = frame.clone();
+            self.next_frame.set(self.next_frame.get().into_iter().chain(next).min());
+        }
+        Some(p)
+    }
+    fn element_image(&self, doc: &Document, id: NodeId) -> Option<nw_layout::Picture> {
+        let source = self.page.get()?.upgrade()?.image_source(doc, id)?;
+        self.image(&source.url).map(|p| p.with_density(source.density))
     }
     fn node_image(&self, id: NodeId) -> Option<Arc<Image>> {
         let context = self.page.get()?.upgrade()?.context_2d(id)?;
@@ -103,10 +177,27 @@ impl nw_layout::Resources for Resources {
         if self.bad_fonts.borrow().contains(url) {
             return None;
         }
-        let bytes = self.absolute(url).and_then(|u| fetch(&self.hooks, &u).ok());
+        if let Some(b) = self.remote_fonts.borrow_mut().remove(url) {
+            return Some(b);
+        }
         // The engine asks again until it gets a font.
         self.bad_fonts.borrow_mut().insert(url.to_owned());
-        bytes
+        let absolute = self.absolute(url)?;
+        if !is_remote(&absolute) {
+            return fetch(&self.hooks, &absolute).ok();
+        }
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        self.event_loop.spawn_blocking(
+            move || read_remote(&absolute, &agent),
+            move |ctx, r| {
+                if let (Some(s), Ok((bytes, _))) = (ctx.data::<Shared>(), r) {
+                    s.resources.remote_fonts.borrow_mut().insert(url.clone(), bytes);
+                    s.resources.bad_fonts.borrow_mut().remove(&url);
+                    s.restyle_soon();
+                }
+            },
+        );
+        None
     }
 }
 
@@ -132,9 +223,11 @@ impl Layout for PageLayout {
         true
     }
     fn paint(&self, doc: &Document, styles: &StyleEngine, options: &PaintOptions) -> DisplayList {
+        // Only what is in view keeps the page busy.
+        self.resources.next_frame.set(None);
         self.engine.paint(doc, styles, &*self.resources, options)
     }
-    fn paint_whole(&self, doc: &Document, styles: &StyleEngine, options: &PaintOptions) -> (DisplayList, (f32, f32)) {
+    fn paint_whole(&self, doc: &Document, styles: &StyleEngine, options: &PaintOptions) -> (DisplayList, (f32, f32), PageBreaks) {
         self.engine.paint_whole(doc, styles, &*self.resources, options)
     }
     fn hit_test(&self, doc: &Document, styles: &StyleEngine, x: f32, y: f32) -> Option<Hit> {
@@ -150,6 +243,9 @@ impl Layout for PageLayout {
     }
     fn bounding_rect(&self, doc: &Document, node: NodeId) -> Rect {
         self.engine.bounding_rect(doc, node)
+    }
+    fn svg_box(&self, doc: &Document, styles: &StyleEngine, node: NodeId) -> Option<nw_layout::SvgBox> {
+        self.engine.svg_box(doc, styles, node)
     }
     fn offset_parent(&self, doc: &Document, node: NodeId) -> Option<NodeId> {
         self.engine.offset_parent(doc, node)
