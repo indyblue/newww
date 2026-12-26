@@ -410,6 +410,23 @@ fn first_letter_and_line() {
 }
 
 #[test]
+fn highlights() {
+    let p = Page::new("<p id=a style='margin:0'>some <b>text</b> here</p>");
+    let ends = |id: &str| p.doc.descendants(p.id(id)).filter(|n| p.doc.text(*n).is_some()).collect::<Vec<_>>();
+    let t = ends("a");
+    let (yellow, green) = (Color::rgb(255, 255, 0), Color::rgb(0, 200, 0));
+    let range = |start, end| TextRange { start, end };
+    let opts = PaintOptions { highlights: vec![(range((t[0], 2), (t[2], 3)), None, yellow), (range((t[1], 0), (t[1], 2)), Some(green), Color::BLACK)], ..Default::default() };
+    let c = p.draw(&opts);
+    let w = p.rect("a").2 / 400.0 * 9.6;
+    // At the top of the line there is only background.
+    let at = |i: f32| c.data[400 + (i * w) as usize];
+    let rgb = |c: Color| u32::from_le_bytes([c.r, c.g, c.b, 255]);
+    assert_eq!([0.5, 1.9, 2.5, 4.5, 5.5, 6.5, 7.5, 11.5, 13.5].map(at), [Color::WHITE, Color::WHITE, yellow, yellow, Color::BLACK, Color::BLACK, yellow, yellow, Color::WHITE].map(rgb));
+    assert!(c.data.contains(&rgb(green)) || c.data.iter().any(|p| p.to_le_bytes()[1] > 90 && p.to_le_bytes()[0] == 0));
+}
+
+#[test]
 fn partial_repaint_matches() {
     let p = Page::new(
         "<div style='box-shadow:0 0 20px 5px #0008;margin:40px;border-radius:12px;height:100px;background:linear-gradient(red,blue)'>some text <b style='filter:blur(2px)'>blurred</b>

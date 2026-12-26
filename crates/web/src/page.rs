@@ -333,6 +333,7 @@ impl Page {
         let o = &from.2;
         let paint = PaintOptions {
             selection: o.selection,
+            highlights: vec![],
             caret: o.caret,
             caret_visible: o.caret_visible,
             scrollbars: true,
