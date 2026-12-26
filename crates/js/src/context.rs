@@ -600,7 +600,7 @@ impl Context {
             }
         }
         if crate::heap::gc_due() {
-            crate::heap::collect();
+            crate::heap::collect_due();
         }
         first
     }
@@ -622,7 +622,7 @@ impl Context {
     pub(crate) fn poll_interrupt(&mut self) -> JsResult<()> {
         self.interrupt_count = 10_000;
         if crate::heap::gc_due() {
-            crate::heap::collect();
+            crate::heap::collect_due();
         }
         if self.interrupt.as_ref().is_some_and(|f| f()) {
             self.terminated = true;
