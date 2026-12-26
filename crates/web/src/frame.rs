@@ -186,6 +186,17 @@ impl Shared {
     pub fn frame_of(&self, id: NodeId) -> Option<Rc<Frame>> {
         self.frames.borrow().iter().find(|f| f.element == id).cloned()
     }
+    /// This document and those of all frames in it.
+    pub fn documents(self: &Rc<Self>) -> Vec<Rc<Shared>> {
+        let mut all = vec![self.clone()];
+        let mut i = 0;
+        while let Some(s) = all.get(i) {
+            let inner: Vec<_> = s.frames.borrow().iter().filter_map(|f| f.shared()).collect();
+            all.extend(inner);
+            i += 1;
+        }
+        all
+    }
     /// The frames as `window.frames` has them.
     fn frames_in_order(&self) -> Vec<Rc<Frame>> {
         let mut all = self.frames.borrow().clone();

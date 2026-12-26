@@ -77,9 +77,8 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
         "iframe" | "embed" | "object" => Kind::Replaced(Replaced::Frame),
         "textarea" => Kind::Control(Control::TextArea { rows: num("rows", 2), cols: num("cols", 20) }),
         "select" => {
-            let rows = num("size", if el.has_attr("multiple") { 4 } else { 1 });
-            if rows > 1 || el.has_attr("multiple") {
-                Kind::Control(Control::List { rows })
+            if is_list_box(el) {
+                Kind::Control(Control::List { rows: num("size", 4) })
             } else {
                 Kind::Control(Control::Select(doc.options(id).into_iter().map(|o| option_label(doc, o).into()).collect()))
             }
@@ -109,7 +108,16 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
     })
 }
 
-pub(crate) fn option_label(doc: &Document, o: NodeId) -> String {
+/// Whether a `<select>` shows its options all the time.
+pub fn is_list_box(select: &Element) -> bool {
+    select.has_attr("multiple") || select.attr("size").and_then(|v| v.trim().parse::<u32>().ok()).is_some_and(|v| v > 1)
+}
+/// What a text field shows while it is empty.
+pub fn placeholder(field: &Element) -> Option<String> {
+    let p = field.attr("placeholder")?;
+    Some(if field.is("textarea") { p.to_owned() } else { p.replace(['\n', '\r'], "") })
+}
+pub fn option_label(doc: &Document, o: NodeId) -> String {
     match doc.attr(o, "label") {
         Some(l) if !l.is_empty() => l.to_string(),
         _ => doc.text_content(o).split_whitespace().collect::<Vec<_>>().join(" "),
@@ -168,9 +176,9 @@ impl Builder<'_> {
                     v = date_text(ty, &v).0;
                 }
                 if v.is_empty()
-                    && let Some(p) = el.attr("placeholder")
+                    && let Some(p) = placeholder(el)
                 {
-                    v = p.replace(['\n', '\r'], "");
+                    v = p;
                     part = Part::Placeholder;
                 }
                 self.field(b, id, style, &v, part, false, kids);
@@ -179,9 +187,9 @@ impl Builder<'_> {
                 let mut v = self.doc.value(id);
                 let mut part = Part::Value;
                 if v.is_empty()
-                    && let Some(p) = el.attr("placeholder")
+                    && let Some(p) = placeholder(el)
                 {
-                    v = p.to_string();
+                    v = p;
                     part = Part::Placeholder;
                 }
                 self.field(b, id, style, &v, part, true, kids);

@@ -73,7 +73,7 @@ Main process and windows run on separate threads and talk through structured clo
 - Linux is the only system tried so far.
 - No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.
-- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. Find in page and the debugger do not look inside.
+- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools show their elements and requests, but the console and debugger do not look inside.
 - IndexedDB keeps a database in memory as a whole while it is open. File System Access handles stored in it do not survive a restart. `OffscreenCanvas` draws in 2D only.
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
 - `Intl` formats like `en-US`.
@@ -85,7 +85,7 @@ Main process and windows run on separate threads and talk through structured clo
 test262: 45,369 of 45,375 tests pass. 5,300 tests of `Intl`, `Temporal` and unfinished proposals are skipped.
 
 ```sh
-scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS
+scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS, web-platform-tests
 cargo run --release -p nw-test262 -- built-ins/Promise
 ```
 

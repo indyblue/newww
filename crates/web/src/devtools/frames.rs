@@ -27,15 +27,7 @@ pub struct Told {
 
 /// The document of a page and those of all frames in it, with what the client knows of each.
 pub fn documents(s: &Rc<Shared>) -> Vec<(Rc<Shared>, Rc<Devtools>)> {
-    let with = |s: Rc<Shared>| s.devtools.get().cloned().map(|d| (s, d));
-    let mut all: Vec<_> = with(s.clone()).into_iter().collect();
-    let mut i = 0;
-    while let Some((s, _)) = all.get(i) {
-        let inner: Vec<_> = s.frames.borrow().iter().filter_map(|f| with(f.shared()?)).collect();
-        all.extend(inner);
-        i += 1;
-    }
-    all
+    s.documents().into_iter().filter_map(|s| s.devtools.get().cloned().map(|d| (s, d))).collect()
 }
 
 impl Numbers {

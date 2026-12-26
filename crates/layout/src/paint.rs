@@ -128,8 +128,8 @@ pub(crate) struct Painter<'a> {
 /// Text selected per node between two positions.
 pub(crate) fn selected_text(doc: &Document, r: &TextRange) -> FxHashMap<NodeId, (u32, u32)> {
     let mut out = FxHashMap::default();
-    // Within the value of a control.
-    if r.start.0 == r.end.0 && doc.element(r.start.0).is_some_and(|e| e.is("input") || e.is("textarea")) {
+    // Within the text of a control or an entry of a list box.
+    if r.start.0 == r.end.0 && doc.element(r.start.0).is_some_and(|e| e.is("input") || e.is("textarea") || e.is("option")) {
         out.insert(r.start.0, (r.start.1, r.end.1));
         return out;
     }

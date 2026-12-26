@@ -943,6 +943,22 @@ fn finds_text() {
     page.eval("i.value = 'abc'; i.focus()").ok().unwrap();
     assert_eq!(page.find("ab", true, false).matches, 4);
     assert_eq!(page.find("abc", true, false).matches, 3);
+
+    // What fields show while they are empty, lists, and then frames.
+    page.load_html(
+        "<p>abc</p><input placeholder=abc><input placeholder=abc value=x><select size=2><option>one<option>abc</select><div style='height:900px'></div>
+         <iframe style='border:0;width:200px;height:100px' srcdoc=\"<div style='height:500px'></div>abc\"></iframe>",
+        "file:///find.html",
+    );
+    settle(&mut page);
+    let all: Vec<_> = (0..5).map(|_| page.find("abc", true, false)).collect();
+    assert_eq!(all.iter().map(|f| f.active).collect::<Vec<_>>(), [1, 2, 3, 4, 1]);
+    assert_eq!((all[0].matches, page.find("abc", false, false).active), (4, 4));
+    let area = all[3].area;
+    assert!(area.w > 10.0 && area.y > 0.0 && area.bottom() < 300.0, "both scrolled there: {area:?}");
+    page.frame(&mut canvas, true);
+    assert_eq!(at(&canvas, area), 0x3296FF);
+    page.stop_find(true);
 }
 
 #[test]
