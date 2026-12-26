@@ -613,6 +613,7 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         }),
     ]);
     ctx.methods(&o, crate::keys::FUNCTIONS);
+    ctx.methods(&o, crate::agree::FUNCTIONS);
     Ok(o)
 }
 

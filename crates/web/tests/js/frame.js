@@ -1,0 +1,165 @@
+const loaded = f => new Promise(r => f.addEventListener('load', r, { once: true }));
+const message = () => new Promise(r => addEventListener('message', r, { once: true }));
+const open = async attrs => {
+  const f = document.createElement('iframe');
+  Object.assign(f, attrs);
+  const done = loaded(f);
+  mount().append(f);
+  await done;
+  return f;
+};
+
+test('an empty frame is there at once', async () => {
+  const f = document.createElement('iframe');
+  eq([f.contentWindow, f.contentDocument], [null, null]);
+  mount().append(f);
+  const w = f.contentWindow, d = f.contentDocument;
+  d.body.innerHTML = '<p id=p>text</p>';
+  await loaded(f);
+  eq([f.contentWindow === w, d.body.textContent, d.URL, d.readyState], [true, 'text', 'about:blank', 'complete']);
+  eq([w.parent === window, w.top === window, w.frameElement === f, w.self === w, w.document === d, d.defaultView === w], Array(6).fill(true));
+  eq([length, window[0] === w, frames[0] === w], [1, true, true]);
+  // Its classes are its own.
+  eq([w.Array === Array, d.body instanceof HTMLElement, d.body instanceof w.HTMLElement], [false, false, true]);
+  eq([...w.eval('[1, 2]')].length, 2);
+  eq(getComputedStyle(d.querySelector('p')).display, 'block');
+  f.remove();
+  eq([f.contentWindow, length], [null, 0]);
+  await sleep(1);
+  eq(w.eval('[3, 4]').map(x => x + 1).join(), '4,5', 'what was taken out of it still works');
+});
+test('srcdoc', async () => {
+  window.seen = [];
+  const f = await open({ srcdoc: `<base><title>t</title><script>parent.seen.push(document.readyState, location.href, origin === parent.origin)</` + `script><b id=b>x</b>` });
+  eq(seen, ['loading', 'about:srcdoc', true]);
+  eq([f.contentDocument.title, f.contentWindow.b.textContent], ['t', 'x']);
+  eq(f.contentWindow.document.baseURI, document.baseURI);
+  // Once more, with timers and promises of its own.
+  const next = loaded(f);
+  f.srcdoc = `<script>setTimeout(async () => { await null; parent.seen.push('timer', window === globalThis, this === window) }, 1)</` + `script>`;
+  await next;
+  await sleep(20);
+  eq(seen.slice(3), ['timer', true, true]);
+});
+test('src, messages and the page', async () => {
+  const f = await open({ src: 'pages/inner.html', name: 'inner' });
+  const w = f.contentWindow;
+  eq([w.location.href, f.src], [new URL('pages/inner.html', document.baseURI).href, w.location.href]);
+  eq([w.name_, frames.inner === w, w.document.title], ['inner', true, 'Inner']);
+  let m = message();
+  w.postMessage({ a: [1] }, '*');
+  m = await m;
+  eq(JSON.stringify(m.data), JSON.stringify({ echo: { a: [1] }, origin: origin, same: true }));
+  ok(m.source === w);
+  // Links go where their target says.
+  const next = loaded(f);
+  document.getElementById('root').insertAdjacentHTML('beforeend', '<a id=a target=inner href="pages/inner.html?2">x</a>');
+  a.click();
+  await next;
+  eq(f.contentWindow.location.search, '?2');
+  const again = loaded(f);
+  f.contentWindow.location.search = '?3';
+  await again;
+  eq([f.contentWindow.location.search, f.contentWindow.history.length], ['?3', 3]);
+});
+test('sandbox and other sites', async () => {
+  const f = document.createElement('iframe');
+  f.setAttribute('sandbox', '');
+  f.srcdoc = '<script>parent.postMessage("ran", "*")</' + 'script><p onclick="x()">x';
+  let ran = false;
+  const hear = () => ran = true;
+  addEventListener('message', hear);
+  const done = loaded(f);
+  mount().append(f);
+  await done;
+  await sleep(5);
+  removeEventListener('message', hear);
+  eq([ran, f.contentDocument], [false, null]);
+
+  const m = message();
+  const g = await open({ src: `data:text/html,<script>
+    let reach; try { reach = String(parent.document) } catch (e) { reach = e.name }
+    addEventListener('message', e => parent.postMessage({ reach, got: e.data, from: e.origin, own: origin }, '*'));
+    parent.postMessage('ready', '*');</` + 'script>' });
+  eq((await m).data, 'ready');
+  eq([g.contentDocument, g.contentWindow.document], [null, undefined]);
+  const n = message();
+  g.contentWindow.postMessage('hi', '*');
+  const e = await n;
+  eq([e.data.reach, e.data.got, e.data.own, e.origin, e.source === g.contentWindow], ['undefined', 'hi', 'null', 'null', true]);
+});
+test('load waits for frames, document.write', async () => {
+  window.order = [];
+  const f = await open({ srcdoc: `<iframe srcdoc="<script>top.order.push('in')</` + `script>" onload="top.order.push('frame')"></iframe><script>onload = () => top.order.push('load')</` + `script>` });
+  eq(order, ['in', 'frame', 'load']);
+  eq(f.contentWindow[0].parent === f.contentWindow, true);
+  const g = await open({});
+  const d = g.contentDocument;
+  d.open();
+  d.write('<title>w</title><p>one');
+  d.write(' two</p><script>window.ran = 1</' + 'script>');
+  d.close();
+  eq([d.title, d.body.textContent.slice(0, 7), g.contentWindow.ran], ['w', 'one two', 1]);
+});
+test('a page does not contain itself, nodes of other windows', async () => {
+  const f = await open({ src: location.href + '#x' });
+  eq(f.contentWindow.location.href, 'about:blank');
+  const s = document.createElement('style');
+  s.textContent = 'body { color: rgb(1, 2, 3) }';
+  f.contentDocument.head.append(s);
+  eq(f.contentWindow.getComputedStyle(f.contentDocument.body).color, 'rgb(1, 2, 3)');
+  throws(() => new ResizeObserver(() => {}).observe(f.contentDocument.body), 'TypeError');
+});
+test('size, mouse, wheel and keyboard', async () => {
+  const f = document.createElement('iframe');
+  f.src = 'pages/inner.html';
+  f.style.cssText = 'position: absolute; left: 100px; top: 50px; width: 200px; height: 150px; border: 5px solid';
+  const done = loaded(f);
+  const root = mount('<input id=before><input id=after style="margin-left: 300px">');
+  root.querySelector('#after').before(f);
+  await done;
+  await frame();
+  const w = f.contentWindow;
+  await new Promise(r => w.requestAnimationFrame(r));
+  eq([w.innerWidth, w.innerHeight, w.document.documentElement.clientHeight], [200, 150, 150]);
+  let resized = 0;
+  w.onresize = () => resized++;
+  f.style.width = '250px';
+  await frame(), await frame();
+  eq([w.innerWidth, resized], [250, 1]);
+
+  const m = message();
+  await input.mouse('move', 120, 80);
+  await input.mouse('down', 120, 80);
+  await input.mouse('up', 120, 80);
+  const at = (await m).data;
+  eq([at.x, at.y, w.clicks], [15, 25, 1]);
+  eq([document.activeElement === f, w.document.hasFocus(), w.document.activeElement.id], [true, true, 'b']);
+  await input.mouse('down', 125, 125);
+  await input.mouse('up', 125, 125);
+  await input.type('hey');
+  eq(w.i.value, 'hey');
+  await input.edit('selectAll');
+  await input.edit('copy');
+  eq(await navigator.clipboard.readText(), 'hey');
+
+  await input.wheel(200, 100, 0, 100);
+  eq(w.scrollY, 100);
+  eq(scrollY, 0);
+
+  // Tab leads in and out.
+  before.focus();
+  await input.key('Tab');
+  eq([document.activeElement === f, w.document.activeElement.id], [true, 'b']);
+  await input.key('Tab');
+  await input.key('Tab');
+  eq(document.activeElement.id, 'after');
+  await input.key('Shift+Tab');
+  eq([document.activeElement === f, w.document.activeElement.id], [true, 'i']);
+  before.focus();
+  await sleep(1);
+  eq(w.document.hasFocus(), false);
+  w.i.focus();
+  await sleep(1);
+  eq([document.activeElement === f, w.document.hasFocus()], [true, true]);
+});

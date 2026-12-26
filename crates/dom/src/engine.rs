@@ -617,6 +617,12 @@ impl StyleEngine {
         self.animations.running()
     }
 
+    /// What the next `update` starts, starts at `now`. Without this it starts at the last `tick`,
+    /// which may be long ago.
+    pub fn set_now(&mut self, now: f64) {
+        self.animations.set_now(now);
+    }
+
     /// Lets keyframes with offsets in `0..=1` act on an element, as `Element.animate` does.
     /// Later ids win. They do nothing until [`Self::set_effect_progress`].
     pub fn set_effect(&mut self, doc: &mut Document, target: AnimationTarget, id: u32, frames: Vec<(f32, String)>, easing: &str) {

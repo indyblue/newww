@@ -38,6 +38,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "https",
     "inspector",
     "internal/abort",
+    "internal/addons",
     "internal/blob",
     "internal/console",
     "internal/deep_equal",

@@ -267,12 +267,17 @@ class CssAnimation extends EventTarget {
     this.ready = Promise.resolve(this);
     this.#finished.promise.catch(() => {});
     this.#end = performance.now() + left;
-    if (left < 1e8) this.#timer = setTimeout(() => this.finish(), left + 1);
+    // The frame after the end has set the final style.
+    if (left < 1e8) this.#timer = setTimeout(() => requestAnimationFrame(() => { if (this.playState === 'running') this.finish(); }), left + 1);
   }
   playState = 'running'; playbackRate = 1;
   get finished() { return this.#finished.promise; }
   finish() { clearTimeout(this.#timer); this.playState = 'finished'; this.#finished.resolve(this); this.onfinish?.({ target: this }); }
   cancel() { clearTimeout(this.#timer); this.playState = 'idle'; this.#finished.reject(abort()); }
+  /** No longer in the engine's list. */
+  _gone() {
+    if (this.playState === 'running') performance.now() < this.#end ? this.cancel() : this.finish();
+  }
   play() {} pause() {} persist() {} commitStyles() {}
 }
 class CSSTransition extends CssAnimation { constructor(t, left, name) { super(t, left); this.transitionProperty = name; } }
@@ -285,8 +290,7 @@ function running(e) {
     const key = `${transition} ${name}`, a = old.get(key);
     next.set(key, a?.playState === 'running' ? a : new (transition ? CSSTransition : CSSAnimation)(e, left * 1000, name));
   }
-  // The transition ended early.
-  for (const [key, a] of old) if (!next.has(key) && a.playState === 'running') a.cancel();
+  for (const [key, a] of old) if (!next.has(key)) a._gone();
   cssOn.set(e, next);
   return [...next.values()];
 }

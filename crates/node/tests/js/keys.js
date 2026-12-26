@@ -112,3 +112,74 @@ test('subtle key pairs', async () => {
   await assert.rejects(subtle.importKey('jwk', ES256, { name: 'ECDSA', namedCurve: 'P-256' }, true, ['verify']), { name: 'SyntaxError' });
   await assert.rejects(subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-521' }, true, ['sign']), { name: 'NotSupportedError' });
 });
+
+test('shared secrets', async () => {
+  // RFC 5903, 8.1
+  const [i, r] = ['c88f01f510d9ac3f70a292daa2316de544e9aab8afe84049c62a9c57862d1433', 'c6ef9c5d78ae012a011164acb397ce2088685d8f06bf9be0b283ab46476bee53'].map((k) => {
+    const e = crypto.createECDH('prime256v1');
+    e.setPrivateKey(k, 'hex');
+    return e;
+  });
+  const secret = 'd6840f6b42f6edafd13116e0e12565202fef8e9ece7dce03812464d04b9442de';
+  assert.strictEqual(i.computeSecret(r.getPublicKey(), null, 'hex'), secret);
+  const compressed = i.getPublicKey('hex', 'compressed');
+  assert.strictEqual(compressed.slice(2), 'dad0b65394221cf9b051e1feca5787d098dfe637fc90b9ef945d0c3772581180');
+  assert.strictEqual(r.computeSecret(compressed, 'hex', 'hex'), secret);
+  assert.strictEqual(crypto.ECDH.convertKey(compressed, 'P-256', 'hex', 'hex'), i.getPublicKey('hex'));
+  assert.throws(() => i.computeSecret(Buffer.alloc(65, 4)), { code: 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY' });
+  assert.throws(() => crypto.createECDH('secp384r1').setPrivateKey(Buffer.alloc(48)), { code: 'ERR_CRYPTO_INVALID_KEYTYPE' });
+
+  for (const [type, options, alg] of [['ec', { namedCurve: 'P-384' }, { name: 'ECDH', namedCurve: 'P-384' }], ['x25519', {}, { name: 'X25519' }]]) {
+    const [a, b] = [1, 2].map(() => crypto.generateKeyPairSync(type, options));
+    const shared = crypto.diffieHellman({ privateKey: a.privateKey, publicKey: b.publicKey });
+    assert.deepStrictEqual(crypto.diffieHellman({ privateKey: b.privateKey, publicKey: a.publicKey }), shared);
+    const own = await subtle.importKey('pkcs8', a.privateKey.export({ type: 'pkcs8', format: 'der' }), alg, false, ['deriveBits', 'deriveKey']);
+    const other = await subtle.importKey('spki', b.publicKey.export({ type: 'spki', format: 'der' }), alg, true, []);
+    assert.deepStrictEqual(Buffer.from(await subtle.deriveBits({ ...alg, public: other }, own, null)), shared);
+    const key = await subtle.deriveKey({ ...alg, public: other }, own, { name: 'AES-GCM', length: 256 }, true, ['encrypt']);
+    assert.deepStrictEqual(Buffer.from(await subtle.exportKey('raw', key)), shared.subarray(0, 32));
+    // HKDF from the secret, as protocols do it.
+    const hkdf = await subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
+    const [salt, info] = [Buffer.from('salt'), Buffer.from('info')];
+    assert.deepStrictEqual(await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, hkdf, 128), crypto.hkdfSync('sha256', shared, salt, info, 16));
+  }
+  const pair = await subtle.generateKey({ name: 'X25519' }, false, ['deriveBits']);
+  assert.deepStrictEqual([pair.privateKey.usages, pair.publicKey.usages], [['deriveBits'], []]);
+  await assert.rejects(subtle.importKey('raw', new Uint8Array(32), 'X25519', true, []).then((zero) => subtle.deriveBits({ name: 'X25519', public: zero }, pair.privateKey, 256)), { name: 'OperationError' });
+});
+test('RSA encryption', async () => {
+  const pem = `-----BEGIN PRIVATE KEY-----
+MIICdQIBADANBgkqhkiG9w0BAQEFAASCAl8wggJbAgEAAoGBAM++FvT2MSCTxVP9
+Y2FXLHHkkE1Uws7qyYmFpZB4pF+fo5tr4ui4GBLlQEN81RlZfbCC9B6YDydlbHVR
+slAGBahrF+oI3nEQ6RRiiHIfQsM+C6tVl5Ngfi92Fo/43fFBALtvoQwn5Ju+l5NS
+ua64GdGx6EVo53Y8ZdjCPrmRKl0tAgMBAAECgYAzNxz3xV41NtkWLMj8bX5ikcPV
+nMjuNEn9Ynp/1I5JmNS/82gckY410lj2imcK+doX0yEWDczmnIWRotOAEQwBmFiD
+AYpBGmO09cCOhYAmUV/CGRuERaCzFXlgMQm7ecsQ+LlcHXuQm75g3CnWCxpjGjug
+L4yQudO04nIOxU6coQJBAPoQbx4IuiwAiKYxPPmBoE3ghNZ80rXgVqd6MQiyFBfd
+IIYWQ3Mol3a1ptT0dmNk0Xx6Doc8PsOXCelYim9A6MkCQQDUrHq+Aaw8iBg82PAw
+8iV/JfpCvjLfHCXvex5VXxzhCbP7THA3gR8FfoFz85wKnHhhLnsnHottAz36dXJn
+DSdFAkAzXajVjIlhfIKVUMvrnJrnJFVlEaLexURHhqwH0zyZYkzJ/kzAnPfv5IRu
+fgDLjewSG6hcUx25Y48fpZZaIAUxAkAYj+cJJMZQo2MxO9jZvk2oVqmFpdPYQrb6
+5pxFPdvm/ajkwBpBvs7nYonu61a9Pv8EMksU5IkzyOkSkRfqYPGFAkBU9DGIAeKl
+V9jY7p8MHz2ou2RgHJeEaCy1w7aiDHYgyeToLFq/JKpC1bMrW9mOkqLHtlkc4oke
+fLRwJKna4Wzi
+-----END PRIVATE KEY-----
+`;
+  const key = { key: pem, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256', oaepLabel: Buffer.from('label') };
+  const known = Buffer.from('Y4M4gDGOZoxrWhmZrmXJ0S2JT/nWXV2zBCxf4fg407ATG56s5n3eT+X+SPvPtTa//77BvifAsnJkVOj12SmrJvGoEngRHYRpOL5hf+5yfhoNtGmp0DmGz6iYRQ73MK2b9InlfF4T58SIza0PyuYHkCNWYFEh/GAfkceLpSTOCzg=', 'base64');
+  assert.strictEqual(crypto.privateDecrypt(key, known).toString(), 'secret');
+  for (const wrong of [{ ...key, oaepLabel: undefined }, { ...key, oaepHash: 'sha1' }]) assert.throws(() => crypto.privateDecrypt(wrong, known), { code: 'ERR_OSSL_RSA_OAEP_DECODING_ERROR' });
+  assert.strictEqual(crypto.privateDecrypt(pem, crypto.publicEncrypt(pem, Buffer.from(''))).length, 0);
+  assert.throws(() => crypto.publicEncrypt(key, Buffer.alloc(63)), { code: 'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE' });
+  assert.strictEqual(crypto.publicDecrypt(pem, crypto.privateEncrypt(pem, Buffer.from('signed'))).toString(), 'signed');
+
+  const alg = { name: 'RSA-OAEP', hash: 'SHA-256' };
+  const jwk = crypto.createPrivateKey(pem).export({ format: 'jwk' });
+  const priv = await subtle.importKey('jwk', jwk, alg, false, ['decrypt', 'unwrapKey']);
+  const pub = await subtle.importKey('jwk', { kty: 'RSA', n: jwk.n, e: jwk.e }, alg, true, ['encrypt', 'wrapKey']);
+  assert.strictEqual(Buffer.from(await subtle.decrypt({ ...alg, label: Buffer.from('label') }, priv, known)).toString(), 'secret');
+  const aes = await subtle.generateKey({ name: 'AES-GCM', length: 128 }, true, ['encrypt']);
+  const back = await subtle.unwrapKey('raw', await subtle.wrapKey('raw', aes, pub, alg), priv, alg, 'AES-GCM', true, ['encrypt']);
+  assert.deepStrictEqual(await subtle.exportKey('jwk', back), await subtle.exportKey('jwk', aes));
+  await assert.rejects(subtle.decrypt(alg, priv, new Uint8Array(128)), { name: 'OperationError' });
+});

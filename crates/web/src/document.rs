@@ -201,6 +201,10 @@ fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     for a in args {
         html.push_str(&string(ctx, a)?);
     }
+    if h.s.hooks.outer.is_some() && h.id == h.s.doc().root() && (h.s.loading.is_loaded() || h.s.loading.written.borrow().is_some()) {
+        crate::frame::write(&h.s, &html);
+        return Ok(U);
+    }
     // While loading, text goes where the running script is; the parser is already done.
     let current = h.s.loading.current_script.get().filter(|&c| h.s.doc().is_connected(c));
     let place = match current {
@@ -217,12 +221,24 @@ fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 
-/// Commands of `execCommand` that clipboard libraries use.
 fn exec_command(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     let cmd = str_arg(ctx, args, 0)?.to_ascii_lowercase();
     let value = if args.at(2).is_nullish() { String::new() } else { string(ctx, &args[2])? };
-    Ok(crate::editing::command(ctx, &h.s, &cmd, &value).into())
+    // A listener of the events it causes does not run another one, as in Chromium.
+    if h.s.input.commanding.replace(true) {
+        return Ok(false.into());
+    }
+    let done = crate::editing::command(ctx, &h.s, &cmd, &value);
+    h.s.input.commanding.set(false);
+    Ok(done.into())
+}
+fn command_arg(ctx: &mut Context, args: &[Value]) -> JsResult<String> {
+    Ok(str_arg(ctx, args, 0)?.to_ascii_lowercase())
+}
+fn query_command(ctx: &mut Context, this: &Value, args: &[Value], value: bool) -> R {
+    let (h, cmd) = (this_document(ctx, this)?, command_arg(ctx, args)?);
+    crate::rich::query(ctx, &h.s, &cmd, value)
 }
 
 /// Parses a whole page into a new document node.
@@ -482,13 +498,27 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("hasFocus", 0, |ctx, this, _| Ok(this_document(ctx, this)?.s.view.focused.get().into())),
             ("write", 0, write),
             ("writeln", 0, write),
-            ("open", 0, |_, this, _| Ok(this.clone())),
-            ("close", 0, |_, _, _| Ok(U)),
+            ("open", 0, |ctx, this, _| {
+                let s = this_document(ctx, this)?.s.clone();
+                if s.hooks.outer.is_some() && s.loading.is_loaded() {
+                    crate::frame::write(&s, "");
+                }
+                Ok(this.clone())
+            }),
+            ("close", 0, |ctx, this, _| {
+                let s = this_document(ctx, this)?.s.clone();
+                crate::frame::close(ctx, &s);
+                Ok(U)
+            }),
             ("execCommand", 1, exec_command),
             ("queryCommandSupported", 1, |ctx, _, args| {
-                let cmd = str_arg(ctx, args, 0)?.to_ascii_lowercase();
-                Ok(crate::editing::COMMANDS.contains(&cmd.as_str()).into())
+                let cmd = command_arg(ctx, args)?;
+                Ok([crate::editing::COMMANDS, crate::rich::FORMATS].iter().any(|l| l.contains(&cmd.as_str())).into())
             }),
+            ("queryCommandEnabled", 1, |ctx, this, args| Ok(crate::rich::is_enabled(&this_document(ctx, this)?.s, &command_arg(ctx, args)?).into())),
+            ("queryCommandState", 1, |ctx, this, args| Ok(query_command(ctx, this, args, false)?.truthy().into())),
+            ("queryCommandIndeterm", 1, |ctx, this, args| Ok(query_command(ctx, this, args, false)?.is_null().into())),
+            ("queryCommandValue", 1, |ctx, this, args| query_command(ctx, this, args, true)),
             ("exitFullscreen", 0, |ctx, _, _| {
                 let p = ctx.new_promise();
                 ctx.resolve_promise(&p, U);

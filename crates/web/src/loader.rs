@@ -100,6 +100,18 @@ pub struct State {
     inline: RefCell<FxHashMap<NodeId, String>>,
     proceeding: Cell<bool>,
     loaded: Cell<bool>,
+    /// Text from `document.write()` for a document in a frame.
+    pub written: RefCell<Option<String>>,
+}
+impl State {
+    pub fn is_loaded(&self) -> bool {
+        self.loaded.get()
+    }
+    /// The document is about to be replaced by another in the same window.
+    pub fn restart(&self) {
+        self.loaded.set(false);
+        self.ready_state.set("loading");
+    }
 }
 impl Default for State {
     fn default() -> Self {
@@ -121,6 +133,7 @@ impl Default for State {
             inline: RefCell::default(),
             proceeding: Cell::new(false),
             loaded: Cell::new(false),
+            written: RefCell::default(),
         }
     }
 }
@@ -176,6 +189,13 @@ impl Shared {
             Ok(())
         });
         self.set_location_base();
+        let frames: Vec<_> = {
+            let doc = self.doc();
+            doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("iframe"))).collect()
+        };
+        for id in frames {
+            self.frame_inserted(ctx, id);
+        }
         let scripts: Vec<_> = {
             let doc = self.doc();
             doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script"))).collect()
@@ -299,7 +319,7 @@ impl Shared {
     /// Fires `load` once no image of the page is left to wait for.
     pub fn finish_load(self: &Rc<Self>, ctx: &mut Context) {
         let l = &self.loading;
-        if l.loaded.get() || !l.steps.borrow().is_empty() || !l.waiting.borrow().is_empty() || !l.sheets.borrow().is_empty() {
+        if l.loaded.get() || !l.steps.borrow().is_empty() || !l.waiting.borrow().is_empty() || !l.sheets.borrow().is_empty() || self.frames_loading() {
             return;
         }
         self.loading.loaded.set(true);
@@ -471,6 +491,10 @@ impl Shared {
     }
 
     /// Runs a script unless it ran before. External scripts are loaded first.
+    /// Whether scripts are allowed; a `sandbox` may forbid them.
+    pub fn runs_scripts(&self) -> bool {
+        self.hooks.outer.as_ref().is_none_or(|o| o.allows("allow-scripts"))
+    }
     fn run_script(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
         let (kind, src, text) = {
             let doc = self.doc();
@@ -478,7 +502,7 @@ impl Shared {
             let Some(kind) = script_kind(e.attr("type")) else { return };
             (kind, e.attr("src").map(str::to_owned), doc.text_content(id))
         };
-        if src.is_none() && text.is_empty() || !self.loading.started.borrow_mut().insert(id) {
+        if !self.runs_scripts() || src.is_none() && text.is_empty() || !self.loading.started.borrow_mut().insert(id) {
             return;
         }
         let page = self.location.href();
@@ -544,6 +568,7 @@ impl Shared {
         };
         match tag.as_str() {
             "img" => self.image_inserted(ctx, id),
+            "iframe" => self.frame_inserted(ctx, id),
             "script" if connected => match script {
                 // Inline classic scripts run right away, like in browsers.
                 Some(false) => self.run_script(ctx, id),
@@ -634,7 +659,8 @@ fn is_asset(path: &str) -> bool {
 impl Modules {
     fn page(&self, ctx: &mut Context) -> JsResult<Option<Rc<Shared>>> {
         match &self.page {
-            Some(s) => s.upgrade().map(Some).ok_or_else(|| ctx.type_error("The page is gone")),
+            // In a call between frames it is the one of the running function.
+            Some(s) => ctx.data::<Shared>().or_else(|| s.upgrade()).map(Some).ok_or_else(|| ctx.type_error("The page is gone")),
             None => Ok(None),
         }
     }

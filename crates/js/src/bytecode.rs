@@ -84,6 +84,11 @@ pub(crate) enum Op {
     StrictNeR(u16, u16, u16),
     NotR(u16, u16),
     TypeIsR(u16, u16, JsType),
+    /// Destination, operand and the constant it is compared with
+    IsR(u16, u16, Is),
+    /// Destination, operand, string constant: `===` and `==`
+    StrictEqStr(u16, u16, u16),
+    EqStr(u16, u16, u16),
     IncR(u16, u16),
     DecR(u16, u16),
     /// Old value as a number, new value, operand
@@ -108,6 +113,14 @@ pub(crate) enum Op {
     JumpNotGeK(u16, i16, i16),
     JumpNotStrictEqK(u16, i16, i16),
     JumpNotStrictNeK(u16, i16, i16),
+    // Tests against a constant that branch when the outcome is the given one.
+    JumpType(u16, JsType, bool, i16),
+    JumpIs(u16, Is, bool, i16),
+    // The same with a string; branches when equal or when not equal.
+    JumpStrictEqStr(u16, u16, i16),
+    JumpStrictNeStr(u16, u16, i16),
+    JumpEqStr(u16, u16, i16),
+    JumpNeStr(u16, u16, i16),
     ReturnR(u16),
 
     // ---------------------------------------- stack code
@@ -481,6 +494,15 @@ pub(crate) enum Op {
     /// Marks the end of module instantiation
     ModuleBody,
 
+}
+
+/// A test against such a constant
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Is {
+    /// `===`
+    Prim(Prim),
+    /// `== null`
+    Nullish,
 }
 
 /// Constants without payload

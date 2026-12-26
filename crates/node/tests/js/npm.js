@@ -107,3 +107,24 @@ test('refuses bad packages and leaves nothing behind', () => registry({
   }
   assert.equal(fs.existsSync('evil'), false);
 }));
+
+test('native addons', () => registry({
+  'better-sqlite3': { '1.0.0': { dependencies: { bindings: '1' }, files: { 'package/index.js': "module.exports = () => require('bindings')('better_sqlite3.node');" } } },
+  bindings: { '1.0.0': {} },
+  addon: { '1.0.0': { dependencies: { 'node-gyp-build': '1' }, files: { 'package/index.js': "module.exports = () => require('node-gyp-build')(__dirname);" } } },
+  'node-gyp-build': { '1.0.0': {} },
+  '@s/fast': { '1.0.0': { optionalDependencies: { '@s/fast-linux-x64-gnu': '1' }, files: { 'package/index.js': "exports.missing = () => require('./fast.node'); exports.there = () => require('@s/fast-linux-x64-gnu');" } } },
+  '@s/fast-linux-x64-gnu': { '1.0.0': { main: 'fast.node', files: { 'package/fast.node': 'ELF' } } },
+}, async ({ dir, add }) => {
+  const { stdout } = await add('better-sqlite3', 'addon', '@s/fast');
+  assert.match(stdout, /warning: better-sqlite3 needs a native addon, .* Use node:sqlite/);
+  assert.match(stdout, /warning: addon needs a native addon, .* Look for/);
+  assert.equal(stdout.match(/warning: @s\/fast needs/g).length, 1);
+  assert.doesNotMatch(stdout, /warning: (bindings|node-gyp-build)/);
+  const load = require('node:module').createRequire(path.join(dir, 'main.js'));
+  assert.throws(load('better-sqlite3'), { code: 'ERR_DLOPEN_FAILED', message: /^better-sqlite3 needs .* Use node:sqlite/ });
+  assert.throws(load('addon'), { message: /^addon needs/ });
+  assert.throws(load('@s/fast').missing, { code: 'MODULE_NOT_FOUND', message: /^@s\/fast needs .*fast\.node/ });
+  assert.throws(load('@s/fast').there, { code: 'ERR_DLOPEN_FAILED', message: /^@s\/fast needs/ });
+  assert.throws(() => load('./nothing'), { code: 'MODULE_NOT_FOUND', message: /^Cannot find module/ });
+}));

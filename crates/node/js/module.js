@@ -47,7 +47,12 @@ Module._resolveFilename = function (request, parent, isMain, options) {
     }
     throw error;
   }
-  return strip(m.resolve(request, parent?.filename ?? path.join(m.cwd(), 'noop.js'), false));
+  const from = parent?.filename ?? path.join(m.cwd(), 'noop.js');
+  try { return strip(m.resolve(request, from, false)); } catch (e) {
+    if (e.code !== 'MODULE_NOT_FOUND' || !request.endsWith('.node')) throw e;
+    const { addonError } = require('internal/addons');
+    throw Object.assign(addonError(/^[./]/.test(request) ? path.resolve(path.dirname(from), request) : request, e.code), { requireStack: e.requireStack });
+  }
 };
 // `node:` stays only where it was asked for or is required.
 const strip = (name) => { const plain = name.replace(/^node:/, ''); return Module.isBuiltin(plain) ? plain : name; };
@@ -118,6 +123,7 @@ Module.prototype._compile = function (content, filename) {
 Module._extensions = {
   __proto__: null,
   '.js'(module, filename) {
+    if (LOADER_FILE.test(filename)) { module.exports = require('internal/addons').loader(module); return; }
     const src = m.readFile(filename);
     if (m.isEsm(filename, src)) module.exports = m.importSync(filename);
     else module._compile(src, filename);
@@ -125,8 +131,9 @@ Module._extensions = {
   '.json'(module, filename) {
     try { module.exports = JSON.parse(m.readFile(filename)); } catch (e) { e.message = `${filename}: ${e.message}`; throw e; }
   },
-  '.node'(_, filename) { throw codedError(Error, 'ERR_DLOPEN_FAILED', `Native addons are not supported: ${filename}`); },
+  '.node'(_, filename) { throw require('internal/addons').addonError(filename); },
 };
+const LOADER_FILE = /[\\/]node_modules[\\/](bindings|node-gyp-build(-optional-packages)?)[\\/]/;
 // An ES module that default-exports for CommonJS users says so with this export.
 const importSync = m.importSync;
 m.importSync = (f) => { const ns = importSync(f); return Object.hasOwn(ns, 'module.exports') ? ns['module.exports'] : ns; };

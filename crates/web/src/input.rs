@@ -64,6 +64,10 @@ const PLAIN: EventInit = EventInit { bubbles: false, cancelable: false, composed
 pub struct State {
     pub pos: Cell<(f64, f64)>,
     buttons: Cell<u32>,
+    /// The pointer is over the page, at `pos`.
+    pub inside: Cell<bool>,
+    /// Layout and document version for which `hover` is right.
+    hovered_at: Cell<(u64, u64)>,
     modifiers: Cell<Modifiers>,
     /// Where the button went down.
     pressed: Cell<Option<NodeId>>,
@@ -84,6 +88,10 @@ pub struct State {
     pub composing: Cell<bool>,
     /// Length of the unfinished text before the caret.
     pub composed: Cell<u32>,
+    /// A `beforeinput` event is under way.
+    pub announcing: Cell<bool>,
+    /// `execCommand` is running.
+    pub commanding: Cell<bool>,
     /// Elements whose `click()` is running.
     clicking: RefCell<Vec<NodeId>>,
     /// Pressed with the space key.
@@ -137,6 +145,9 @@ impl Shared {
 
     /// Moves focus with all its events: `change`, `blur`, `focusout`, `focus`, `focusin`.
     pub fn set_focus(self: &Rc<Self>, ctx: &mut Context, target: Option<NodeId>, visible: bool) {
+        if target.is_some() && self.hooks.outer.is_some() {
+            self.hooks.wants_focus.set(true);
+        }
         let old = self.doc().focused();
         if old == target {
             return;
@@ -213,10 +224,17 @@ impl Shared {
     pub fn move_focus(self: &Rc<Self>, ctx: &mut Context, back: bool) {
         self.update_layout();
         let order = self.tab_order();
+        let current = self.doc().focused().and_then(|f| order.iter().position(|&n| n == f));
+        // From the end of a frame on to what follows it.
+        let edge = if back { Some(0) } else { order.len().checked_sub(1) };
+        if self.hooks.outer.is_some() && (order.is_empty() || current.is_some() && current == edge) {
+            self.set_focus(ctx, None, false);
+            self.hooks.tab_out.set(Some(back));
+            return;
+        }
         if order.is_empty() {
             return;
         }
-        let current = self.doc().focused().and_then(|f| order.iter().position(|&n| n == f));
         let next = match current {
             Some(i) if back => (i + order.len() - 1) % order.len(),
             Some(i) => (i + 1) % order.len(),
@@ -232,6 +250,9 @@ impl Shared {
                 self.selection_changed(ctx, Some(id));
             }
             self.scroll_to_node(id, crate::view::Align::Nearest, None);
+            if let Some(f) = self.frame_of(id) {
+                f.enter.set(Some(back));
+            }
         }
     }
 }
@@ -316,6 +337,23 @@ fn mouse_target(s: &Shared, hit: Option<NodeId>) -> Option<NodeId> {
     if outside { doc.document_element() } else { Some(id) }
 }
 
+/// The page changed or scrolled under a pointer that did not move.
+pub fn rehover(ctx: &mut Context, s: &Rc<Shared>) {
+    // Scrolling changes only the version.
+    let now = (s.view.epoch.get(), s.doc().version());
+    if s.input.hovered_at.replace(now) == now || !s.input.inside.get() {
+        return;
+    }
+    if s.input.buttons.get() != 0 || s.input.capture.get().is_some() || s.is_dragging() {
+        return;
+    }
+    let (x, y) = s.input.pos.get();
+    let hit = s.hit_test(x, y);
+    s.input.over_text.set(hit.as_ref().is_some_and(|h| h.text.is_some()));
+    let target = mouse_target(s, hit.map(|h| h.node));
+    hover(ctx, s, target);
+}
+
 /// Whether a drag inside the page used the event.
 fn dragged(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, hit: Option<NodeId>) -> bool {
     let running = s.is_dragging();
@@ -354,6 +392,7 @@ pub fn mouse_at(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f
     if s.devtools.get().is_some_and(|d| d.mouse(ctx, s, kind, x, y)) {
         return;
     }
+    s.input.inside.set(kind != MouseKind::Leave);
     let hit = if kind == MouseKind::Leave { None } else { s.hit_test(x, y) };
     mouse(ctx, s, kind, x, y, button, modifiers, hit);
 }
@@ -620,16 +659,17 @@ fn scrollbar(s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButto
 
 /// Scroll wheel input; positive deltas scroll down and right.
 #[allow(clippy::too_many_arguments)]
-pub fn wheel(ctx: &mut Context, s: &Rc<Shared>, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers, hit: Option<NodeId>) {
+pub fn wheel(ctx: &mut Context, s: &Rc<Shared>, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers, hit: Option<NodeId>) -> bool {
     s.input.pos.set((x, y));
     s.input.modifiers.set(modifiers);
-    let Some(id) = mouse_target(s, hit).or_else(|| s.doc().document_element()) else { return };
+    let Some(id) = mouse_target(s, hit).or_else(|| s.doc().document_element()) else { return false };
     let mut f = mouse_fields(ctx, s, 0, 0);
     f.extend([("deltaX", dx.into()), ("deltaY", dy.into())]);
-    if fire(ctx, &s.wrap(id), "WheelEvent", "wheel", COMPOSED, &f) && s.doc().get(id).is_some() {
-        let (dx, dy) = if modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
-        s.scroll_chain(id, dx as f32, dy as f32);
+    if !fire(ctx, &s.wrap(id), "WheelEvent", "wheel", COMPOSED, &f) {
+        return true;
     }
+    let (dx, dy) = if modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
+    s.doc().get(id).is_some() && s.scroll_chain(id, dx as f32, dy as f32)
 }
 
 // ---------------------------------------------------------------------------------------------

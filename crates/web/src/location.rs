@@ -117,10 +117,13 @@ impl Shared {
     pub fn base_url(&self) -> String {
         let url = self.location.url.borrow();
         let doc = self.doc();
+        // Documents without an address of their own use the one around them.
+        let around = self.hooks.outer.as_ref().filter(|_| url.scheme == "about").and_then(|o| o.s.upgrade()).and_then(|s| Url::parse(&s.base_url(), None));
+        let url = around.as_ref().unwrap_or(&url);
         let base = doc.head().and_then(|h| {
             doc.child_elements(h).find_map(|n| doc.element(n).filter(|e| e.is("base")).and_then(|e| e.attr("href")).map(str::to_owned))
         });
-        base.and_then(|b| Url::parse(&b, Some(&url))).map_or_else(|| url.href(), |u| u.href())
+        base.and_then(|b| Url::parse(&b, Some(url))).map_or_else(|| url.href(), |u| u.href())
     }
     /// Absolute form of a URL in the document; unchanged when it is invalid.
     pub fn resolve_url(&self, url: &str) -> String {
@@ -134,6 +137,9 @@ impl Shared {
         let Some(new) = Url::parse(&absolute, None) else {
             return Err(exception(ctx, "SyntaxError", &format!("'{url}' is not a valid URL.")));
         };
+        if new.scheme == "javascript" && !self.runs_scripts() {
+            return Ok(());
+        }
         if new.scheme == "javascript" {
             let code = crate::url::percent_decode(&absolute["javascript:".len()..]);
             nw_node::event_loop::enter(ctx, |ctx| ctx.eval(&code, "javascript:").map(drop));
@@ -150,7 +156,7 @@ impl Shared {
             return Ok(());
         }
         self.hooks.session.replacing.replace(replace.then(|| absolute.clone()));
-        self.hooks.navigate(&crate::Navigation { url: absolute, target: String::new(), post_body: None });
+        self.navigate(&crate::Navigation { url: absolute, target: String::new(), post_body: None });
         Ok(())
     }
 

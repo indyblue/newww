@@ -1,6 +1,6 @@
 'use strict';
 // Asymmetric keys: their encodings (PEM, DER, JWK) and signatures.
-// Inside, a key is { kind, curve?, pub, priv? }: PKCS#1 for RSA, point and scalar for EC, 32 bytes each for Ed25519.
+// Inside, a key is { kind, curve?, pub, priv? }: PKCS#1 for RSA, point and scalar for EC, 32 bytes each for Ed25519 and X25519.
 const n = native('crypto');
 const { Buffer } = require('buffer');
 const { codedError, invalidArgType, invalidArgValue } = require('internal/errors');
@@ -50,7 +50,7 @@ class Reader {
 
 // ---------------------------------------------------------------- encodings
 
-const RSA = '2a864886f70d010101', EC = '2a8648ce3d0201', ED25519 = '2b6570';
+const RSA = '2a864886f70d010101', EC = '2a8648ce3d0201', EDWARDS = { '2b6570': 'ed25519', '2b656e': 'x25519' };
 const CURVES = { 'P-256': { oid: '2a8648ce3d030107', name: 'prime256v1', size: 32 }, 'P-384': { oid: '2b81040022', name: 'secp384r1', size: 48 } };
 const PBES2 = '2a864886f70d01050d', PBKDF2 = '2a864886f70d01050c';
 const PRFS = { '2a864886f70d0207': 'sha1', '2a864886f70d0209': 'sha256', '2a864886f70d020a': 'sha384', '2a864886f70d020b': 'sha512' };
@@ -72,11 +72,13 @@ const rsaPublic = ({ n: modulus, e }) => seq(int(modulus), int(e));
 const rsaKey = (priv) => { const p = rsaParts(priv); return { kind: 'rsa', pub: rsaPublic(p), priv: rsaPrivate(p) }; };
 function ecKey(curve, priv, pub) {
   const { size } = CURVES[curve];
-  if (!pub) throw unsupported('An EC private key without its public key');
-  if (pub[0] !== 4 || pub.length !== size * 2 + 1) throw unsupported('A compressed EC public key');
-  return { kind: 'ec', curve, pub, priv: priv && pad(trim(priv), size) };
+  priv &&= pad(trim(priv), size);
+  // Also takes compressed points.
+  pub = pub ? n.ecPoint(curve, pub) : n.ecPublic(curve, priv);
+  if (!pub) throw undecodable('invalid key');
+  return { kind: 'ec', curve, pub: view(pub), priv };
 }
-const edKey = (seed) => { if (seed.length !== 32) throw undecodable(); return { kind: 'ed25519', pub: view(n.ed25519Public(seed)), priv: seed }; };
+const edKey = (seed, kind) => { if (seed.length !== 32) throw undecodable(); return { kind, pub: view(kind === 'x25519' ? n.ecPublic('X25519', seed) : n.ed25519Public(seed)), priv: seed }; };
 
 const decoders = {
   pkcs1: (b) => rsaKey(b),
@@ -100,14 +102,14 @@ const decoders = {
     const alg = r.in(SEQ), kind = alg.oid(), key = r.read(OCTETS);
     if (kind === RSA) return rsaKey(key);
     if (kind === EC) return decoders.sec1(key, curveOf(alg.oid()));
-    if (kind === ED25519) return edKey(new Reader(key).read(OCTETS));
+    if (EDWARDS[kind]) return edKey(new Reader(key).read(OCTETS), EDWARDS[kind]);
     throw unsupported('This kind of key');
   },
   spki(b) {
     const r = new Reader(b).in(SEQ), alg = r.in(SEQ), kind = alg.oid(), key = r.bits();
     if (kind === RSA) return decoders.pkcs1Public(key);
     if (kind === EC) return ecKey(curveOf(alg.oid()), undefined, key);
-    if (kind === ED25519 && key.length === 32) return { kind: 'ed25519', pub: key };
+    if (EDWARDS[kind] && key.length === 32) return { kind: EDWARDS[kind], pub: key };
     throw unsupported('This kind of key');
   },
   pkcs1Public(b) {
@@ -123,7 +125,7 @@ const decoders = {
     return decoders.spki(r.b.subarray(start, r.at));
   },
 };
-const algorithm = (key) => (key.kind === 'rsa' ? seq(oid(RSA), tlv(NULL)) : key.kind === 'ec' ? seq(oid(EC), oid(CURVES[key.curve].oid)) : seq(oid(ED25519)));
+const algorithm = (key) => (key.kind === 'rsa' ? seq(oid(RSA), tlv(NULL)) : key.kind === 'ec' ? seq(oid(EC), oid(CURVES[key.curve].oid)) : seq(oid(Object.keys(EDWARDS).find((id) => EDWARDS[id] === key.kind))));
 const encoders = {
   pkcs1: (key) => key.priv,
   pkcs1Public: (key) => key.pub,
@@ -182,10 +184,11 @@ function fromJwk(k) {
     const curve = curveOf(k.crv), { size } = CURVES[curve];
     return ecKey(curve, k.d === undefined ? undefined : fromUrl(k.d), Buffer.concat([Buffer.from([4]), pad(fromUrl(k.x), size), pad(fromUrl(k.y), size)]));
   }
-  if (k.kty === 'OKP' && k.crv === 'Ed25519') {
-    if (k.d !== undefined) return edKey(fromUrl(k.d));
+  if (k.kty === 'OKP' && (k.crv === 'Ed25519' || k.crv === 'X25519')) {
+    const kind = k.crv.toLowerCase();
+    if (k.d !== undefined) return edKey(fromUrl(k.d), kind);
     const pub = fromUrl(k.x);
-    if (pub.length === 32) return { kind: 'ed25519', pub };
+    if (pub.length === 32) return { kind, pub };
   }
   throw codedError(Error, 'ERR_CRYPTO_INVALID_JWK', 'Invalid JWK data');
 }
@@ -197,7 +200,7 @@ function toJwk({ kind, curve, pub, priv }) {
     return { kty: 'RSA', n: url(r.int()), e: url(r.int()) };
   }
   const d = priv ? { d: url(priv) } : {};
-  if (kind === 'ed25519') return { kty: 'OKP', crv: 'Ed25519', x: url(pub), ...d };
+  if (kind !== 'ec') return { kty: 'OKP', crv: kind === 'x25519' ? 'X25519' : 'Ed25519', x: url(pub), ...d };
   const { size } = CURVES[curve];
   return { kty: 'EC', crv: curve, x: url(pub.subarray(1, 1 + size)), y: url(pub.subarray(1 + size)), ...d };
 }
@@ -293,6 +296,7 @@ const PSS = 6;
 /** Name of the method for the binding. */
 function method(k, digest, { padding, saltLength } = {}) {
   if (k.kind === 'ed25519') return 'ed25519';
+  if (k.kind === 'x25519') throw unsupported('Signing with an X25519 key');
   if (!digest) throw unsupported('Signing without a digest');
   if (k.kind === 'ec') return `ecdsa-${k.curve}-${digest}`;
   if (padding !== PSS) return `rsa-pkcs1-${digest}`;
@@ -320,12 +324,81 @@ function verify(k, digest, data, sig, options) {
   return ok;
 }
 
+// ---------------------------------------------------------------- shared secrets and encryption
+
+/** What the owners of both keys can calculate. */
+function agree(own, other) {
+  if (own.kind !== other.kind || own.curve !== other.curve || !['ec', 'x25519'].includes(own.kind)) throw codedError(Error, 'ERR_CRYPTO_INCOMPATIBLE_KEY', 'Incompatible keys for a shared secret');
+  const secret = n.agree(own.curve ?? 'X25519', own.priv, other.pub);
+  if (!secret) throw codedError(Error, 'ERR_CRYPTO_OPERATION_FAILED', 'Failed to derive a shared secret');
+  return view(secret);
+}
+
+const PKCS1 = 1, OAEP = 4;
+const badPadding = () => codedError(Error, 'ERR_OSSL_RSA_OAEP_DECODING_ERROR', 'error:02000079:rsa routines::oaep decoding error');
+const digest = (hash, ...parts) => { const h = require('crypto').createHash(hash); for (const p of parts) h.update(p); return h.digest(); };
+/** `data` mixed with a stream made from `seed` (MGF1). */
+function mask(hash, seed, data) {
+  const out = Buffer.from(data);
+  for (let at = 0, i = 0; at < out.length; i++) for (const b of digest(hash, seed, Buffer.from([i >> 24, i >> 16, i >> 8, i]))) if (at < out.length) out[at++] ^= b;
+  return out;
+}
+function rsaPower(k, block, isPrivate) {
+  const { n: modulus, e, d } = isPrivate ? rsaParts(k.priv) : (([r]) => ({ n: r.int(), e: r.int() }))([new Reader(k.pub).in(SEQ)]);
+  const out = n.rsaPower(block, modulus, e, d);
+  if (!out) throw codedError(Error, 'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_MODULUS', 'error:02000084:rsa routines::data too large for modulus');
+  return view(out);
+}
+function rsaSize(k) {
+  if (k.kind !== 'rsa') throw unsupported(`Encryption with a key of type ${k.kind}`);
+  return new Reader(k.pub).in(SEQ).int().length;
+}
+function rsaBlock(type, data, size) {
+  const fill = size - 3 - data.length;
+  if (fill < 8) throw codedError(Error, 'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE', 'error:0200006E:rsa routines::data too large for key size');
+  const random = view(n.randomFill(new Uint8Array(fill)));
+  return Buffer.concat([Buffer.from([0, type]), type === 1 ? Buffer.alloc(fill, 255) : random.map((b) => b || 1), Buffer.from([0]), data]);
+}
+/** With `isPrivate`, what only the owner of the private key can make and all can read. */
+function rsaEncrypt(k, data, { padding = OAEP, hash = 'sha1', label = Buffer.alloc(0) } = {}, isPrivate = false) {
+  const size = rsaSize(k);
+  if (padding === PKCS1 || isPrivate) return rsaPower(k, rsaBlock(isPrivate ? 1 : 2, data, size), isPrivate);
+  if (padding !== OAEP) throw unsupported(`RSA padding ${padding}`);
+  const lHash = digest(hash, label), fill = size - data.length - 2 * lHash.length - 2;
+  if (fill < 0) throw codedError(Error, 'ERR_OSSL_RSA_DATA_TOO_LARGE_FOR_KEY_SIZE', 'error:0200006E:rsa routines::data too large for key size');
+  const seed = view(n.randomFill(new Uint8Array(lHash.length)));
+  const db = mask(hash, seed, Buffer.concat([lHash, Buffer.alloc(fill), Buffer.from([1]), data]));
+  return rsaPower(k, Buffer.concat([Buffer.from([0]), mask(hash, db, seed), db]), false);
+}
+function rsaDecrypt(k, data, { padding = OAEP, hash = 'sha1', label = Buffer.alloc(0) } = {}, isPrivate = true) {
+  if (data.length !== rsaSize(k)) throw codedError(Error, 'ERR_OSSL_RSA_DATA_LEN_NOT_EQUAL_TO_MOD_LEN', 'error:0200006C:rsa routines::data greater than mod len');
+  const block = rsaPower(k, data, isPrivate);
+  if (!isPrivate) {
+    const end = block.indexOf(0, 2);
+    if (block[0] !== 0 || block[1] !== 1 || end < 10 || block.subarray(2, end).some((b) => b !== 255)) throw codedError(Error, 'ERR_OSSL_RSA_PADDING_CHECK_FAILED', 'error:02000072:rsa routines::padding check failed');
+    return block.subarray(end + 1);
+  }
+  // Answers to it tell attackers too much (Bleichenbacher), so Node dropped it for a time too.
+  if (padding !== OAEP) throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', 'RSA_PKCS1_PADDING is not supported for private decryption');
+  const lHash = digest(hash, label), size = lHash.length, masked = block.subarray(1 + size);
+  if (block.length < 2 * size + 2) throw badPadding();
+  const db = mask(hash, mask(hash, masked, block.subarray(1, 1 + size)), masked);
+  // One error for everything, found after looking at all of it.
+  let bad = block[0] | !n.timingSafeEqual(db.subarray(0, size), lHash), start = 0;
+  for (let i = size, found = 0; i < db.length; i++) {
+    bad |= !found & (db[i] > 1);
+    if (db[i] === 1 && !found) { found = 1; start = i + 1; }
+  }
+  if (bad || !start) throw badPadding();
+  return db.subarray(start);
+}
+
 // ---------------------------------------------------------------- new keys
 
 /** `then` gets the key later; without it the result comes back at once. */
 function generate(kind, { curve, bits: size = 2048, exponent = 65537 }, then) {
   const give = (k) => (then ? process.nextTick(then, k) : k);
-  if (kind === 'ed25519') return give(edKey(view(n.randomFill(new Uint8Array(32)))));
+  if (kind === 'ed25519' || kind === 'x25519') return give(edKey(view(n.randomFill(new Uint8Array(32))), kind));
   if (kind === 'ec') return give(decoders.pkcs8(view(n.generateEc(curve))));
   if (size < 2048 || size > 8192 || size % 16) throw unsupported(`An RSA key of ${size} bits`);
   if (exponent < 65537 || exponent > 0xFFFFFFFF || exponent % 2 === 0) throw unsupported(`The public exponent ${exponent}`);
@@ -337,6 +410,6 @@ function generate(kind, { curve, bits: size = 2048, exponent = 65537 }, then) {
 const keyPair = (k) => ({ publicKey: new KeyObject(make, 'public', { ...k, priv: undefined }), privateKey: new KeyObject(make, 'private', k) });
 
 module.exports = {
-  KeyObject, createSecretKey, createPrivateKey, createPublicKey, parse, privateMaterial, encode, keyPair, generate, sign, verify,
+  KeyObject, createSecretKey, createPrivateKey, createPublicKey, parse, privateMaterial, encode, keyPair, generate, sign, verify, agree, rsaEncrypt, rsaDecrypt,
   decoders, encoders, fromJwk, toJwk, curveOf, ecKey, material: (o) => material(o),
 };

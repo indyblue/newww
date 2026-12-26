@@ -497,7 +497,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &[
             ("observe", 1, |ctx, v, args| {
                 let r: &Sizes = this(ctx, v)?;
-                let h = this_element(ctx, args.at(0))?;
+                let h = own_element(ctx, args.at(0))?;
                 let kind = opt(ctx, args.at(1), "box")?;
                 let border = kind.as_str().is_some_and(|k| k.eq_str("border-box"));
                 let mut targets = r.targets.borrow_mut();
@@ -545,7 +545,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &[
             ("observe", 1, |ctx, v, args| {
                 let i: &Intersections = this(ctx, v)?;
-                let h = this_element(ctx, args.at(0))?;
+                let h = own_element(ctx, args.at(0))?;
                 let node = args[0].as_object().unwrap();
                 let mut targets = i.targets.borrow_mut();
                 if !targets.iter().any(|t| t.0 == *node) {

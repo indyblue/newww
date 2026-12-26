@@ -16,6 +16,7 @@ mod element;
 mod events;
 mod find;
 mod forms;
+mod frame;
 mod html;
 mod images;
 mod input;

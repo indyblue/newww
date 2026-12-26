@@ -195,7 +195,7 @@ fn run_file(file: &Path, part: usize, parts: usize) -> Vec<String> {
     let d = driver.clone();
     let options = Options {
         shell: Rc::new(TestShell::default()),
-        headless: !["layout.js", "images.js", "scroll.js", "drag.js"].iter().any(|f| file.ends_with(f)),
+        headless: !["layout.js", "images.js", "scroll.js", "drag.js", "frame.js"].iter().any(|f| file.ends_with(f)),
         preload: Some(Rc::new(move |ctx: &mut Context| install(ctx, &d))),
         ..Default::default()
     };
@@ -836,4 +836,70 @@ fn finds_text() {
     page.stop_find(true);
     let v = page.eval("getSelection() + '|' + (scrollY > 1000)").ok().unwrap();
     assert_eq!(page.context().to_string(&v).ok().unwrap().to_string(), "sh😀|true");
+}
+
+#[test]
+fn frames() {
+    let base = serve(&[
+        ("/", "<title>in</title><body style='margin:0;background:blue'><script>try { r = typeof parent.document } catch (e) { r = e.name } parent.postMessage(r + ' ' + origin, '*'); onclick = () => top.location = 'taken'</script><p>x"),
+        ("/taken", "<title>taken</title>"),
+    ]);
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 300.0, height: 300.0, ..Default::default() }, ..Default::default() });
+    let html = "<body style='margin:0'><script>log = []; onmessage = e => log.push(e.data, e.origin); onload = () => log.push('load')</script>
+        <iframe id=a style='position:absolute;left:100px;top:0;width:100px;height:100px;border:0' src='BASE/'></iframe>
+        <iframe id=b style='position:absolute;left:10px;top:150px;width:200px;height:100px;border:2px solid red;padding:3px'
+          srcdoc=\"<body style='margin:0;background:lime;cursor:help;height:100px'><input id=i style='position:absolute;top:40px;left:0;border:0;padding:0'><select id=s style='position:absolute;top:70px;left:0;width:60px;height:20px'><option>1<option>2</select>\"></iframe>";
+    page.load_html(&html.replace("BASE", &base), "file:///frames.html");
+    let mut canvas = nw_gfx::Canvas::new(300, 300);
+    let mut show = |page: &mut Page| {
+        for _ in 0..5 {
+            settle(page);
+            page.frame(&mut canvas, false);
+        }
+        let at = |x: usize, y: usize| canvas.data[y * 300 + x] & 0xffffff;
+        [at(150, 50), at(200, 160), at(11, 200), at(250, 50)]
+    };
+    let start = Instant::now();
+    let mut events = Vec::new();
+    while !events.iter().any(|e| matches!(e, Event::Loaded { .. })) {
+        assert!(start.elapsed() < Duration::from_secs(10), "{events:?}");
+        events.extend(settle(&mut page));
+    }
+    assert_eq!(string(&mut page, "log.join()"), format!("undefined {base},{base},load"));
+    assert!(!events.iter().any(|e| matches!(e, Event::Title(t) if t == "in")));
+    let [blue, lime, red, white] = show(&mut page);
+    assert_eq!([lime, white], [0x00ff00, 0xffffff]);
+    assert!(blue != red && blue != lime && red != lime && blue != white, "{blue:x} {red:x}");
+    // Only what changed is painted again.
+    page.eval("b.contentDocument.body.style.background = 'white'").ok().unwrap();
+    assert_eq!(show(&mut page)[1], 0xffffff);
+
+    let click = |page: &mut Page, x: f64, y: f64| {
+        for kind in [MouseKind::Move, MouseKind::Down, MouseKind::Up] {
+            page.mouse(kind, x, y, MouseButton::Left, Modifiers::default());
+        }
+        settle(page)
+    };
+    let events = click(&mut page, 20.0, 200.0);
+    assert!(events.contains(&Event::Cursor("text".into())), "{events:?}");
+    let caret = events.iter().find_map(|e| if let Event::Caret(Some(r)) = e { Some(*r) } else { None }).expect("a caret");
+    assert!((caret.x - 15.0).abs() < 2.0 && caret.y > 190.0 && caret.y < 220.0, "{caret:?}");
+    page.mouse(MouseKind::Move, 200.0, 230.0, MouseButton::Left, Modifiers::default());
+    assert!(settle(&mut page).contains(&Event::Cursor("help".into())));
+    let events = click(&mut page, 20.0, 232.0);
+    let Some(Event::Select { select, rect, options, .. }) = events.iter().find(|e| matches!(e, Event::Select { .. })) else { panic!("{events:?}") };
+    assert_eq!((rect.x, rect.y, options.len()), (15.0, 225.0, 2));
+    page.select(*select, Some(1));
+    assert_eq!(string(&mut page, "b.contentDocument.getElementById('s').selectedIndex"), "1");
+
+    // A frame of another site may take over the page only after a click.
+    let events = click(&mut page, 150.0, 50.0);
+    assert!(events.iter().any(|e| matches!(e, Event::Navigate(n) if n.url.ends_with("/taken"))), "{events:?}");
+    // One that removes itself, and one that is gone with the page.
+    page.eval("b.contentWindow.eval('frameElement.remove()'); c = document.createElement('iframe'); document.body.append(c); c.contentWindow.setTimeout(() => c.contentWindow.frameElement.remove())").ok().unwrap();
+    settle(&mut page);
+    assert_eq!(string(&mut page, "length + ' ' + c.contentWindow"), "1 null");
+    page.load_html("<title>next</title>", "file:///next.html");
+    settle(&mut page);
+    assert_eq!(page.title(), "next");
 }

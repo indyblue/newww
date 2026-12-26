@@ -1245,7 +1245,8 @@ impl Compiler<'_> {
                 *l = map[f.labels[*l as usize] as usize];
             }
         }
-        let Some(lowered) = crate::lower::lower(&out, nvars, &f.literals) else {
+        let strings: Vec<bool> = f.consts.iter().map(Value::is_string).collect();
+        let Some(lowered) = crate::lower::lower(&out, nvars, &f.literals, &strings) else {
             return Err("too many variables in a function".into());
         };
         let fix = |c: &mut Capture| {

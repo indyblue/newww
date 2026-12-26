@@ -346,7 +346,7 @@ impl Shared {
         // On <body>, some handlers belong to the window.
         let is_body = self.doc().element(id).is_some_and(|e| e.is("body"));
         let for_window = is_body && (matches!(ty, "load" | "error" | "blur" | "focus" | "resize" | "scroll") || crate::window::HANDLERS.contains(&ty));
-        if !for_window && !HANDLERS.contains(&ty) {
+        if !for_window && !HANDLERS.contains(&ty) || !self.runs_scripts() {
             return;
         }
         let target = if for_window { ctx.global() } else { self.wrap(id) };
@@ -917,8 +917,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
         &s.proto("HTMLIFrameElement"),
         &[
             ("sandbox", |ctx, this, _| crate::element::token_list(ctx, this, "sandbox")),
-            ("contentWindow", |_, _, _| Ok(Value::Null)),
-            ("contentDocument", |_, _, _| Ok(Value::Null)),
+            ("contentWindow", crate::frame::content_window),
+            ("contentDocument", crate::frame::content_document),
         ],
     );
     let dialog = s.proto("HTMLDialogElement");

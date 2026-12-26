@@ -2,12 +2,23 @@
 //! `webRequest` there are.
 
 use nw_js::{Args, Context, JsResult, Value};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 static USER_AGENT: Mutex<Option<String>> = Mutex::new(None);
 /// One bit for each of the events in `js/request.js`, so that windows need not ask without need.
 static HANDLERS: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the app has a handler for `file:` URLs.
+static FILES: AtomicBool = AtomicBool::new(false);
+
+pub fn asks_for_files() -> bool {
+    FILES.load(Ordering::Relaxed)
+}
+pub fn set_asks_for_files(_: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
+    FILES.store(args.at(0).truthy(), Ordering::Relaxed);
+    Ok(Value::Undefined)
+}
 
 /// For new windows and `net`.
 pub fn user_agent() -> String {

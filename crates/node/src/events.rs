@@ -208,6 +208,10 @@ pub fn event_target_proto(ctx: &mut Context) -> Object {
 pub fn now(ctx: &mut Context) -> f64 {
     state(ctx).start.elapsed().as_nanos() as f64 / 1e6
 }
+/// When [`now`] was zero.
+pub fn time_origin(ctx: &mut Context) -> Instant {
+    state(ctx).start
+}
 
 // ---------------------------------------------------------------- targets and listeners
 

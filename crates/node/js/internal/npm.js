@@ -281,6 +281,9 @@ class Installer {
     fs.writeFileSync(path.join(this.dir, LOCK), `${JSON.stringify({ lockfileVersion: 1, packages }, null, 2)}\n`);
     const scripts = todo.filter(([, e]) => e.hasInstallScript).map(([, e]) => e.name);
     if (scripts.length) this.log(`note: install scripts were not run for ${scripts.join(', ')}`);
+    const { needsAddon, packageOf, advice } = require('internal/addons');
+    const native = todo.filter(([p, e]) => needsAddon(e, path.join(this.dir, p))).map(([p]) => packageOf(`/${p}`));
+    for (const name of new Set(native)) this.log(`warning: ${advice(name)}`);
     return { installed: todo.map(([p, e]) => ({ path: p, name: e.name, version: e.version })), total: this.tree.size };
   }
 }

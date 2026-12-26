@@ -28,6 +28,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] events, stream, buffer, util, url, assert
 - [x] net, dns, http, https, fetch, WebSocket
 - [x] crypto, zlib
+- [x] dgram; ECDH, X25519, RSA-OAEP; hints for packages with native addons
 - [x] Built-in JS loads from disk in dev mode, embedded in release
 - [x] `add` command: download npm packages, never run install scripts
 
@@ -49,11 +50,17 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] requestAnimationFrame, localStorage, observers, history
 - [x] Preact works
 - [x] React works
+- [x] Shadow DOM, custom elements in forms, web animations
+- [x] Workers, BroadcastChannel, dragging, lazy images and `srcset`
+- [x] Rich text commands (`document.execCommand`)
+- [x] `<iframe>` with `src`, `srcdoc`, `sandbox` and messages
+- [x] 22 groups of npm packages checked in throwaway apps: Vue, Svelte, SolidJS, Lit, Alpine, htmx, Radix UI, Headless UI, CodeMirror, ProseMirror, TipTap, Monaco, Chart.js, D3 and more
 
 ## 5. App shell
 - [x] Windows, input, resize, HiDPI
 - [x] `app`, `BrowserWindow`, `ipcMain`, `ipcRenderer`, preload, `contextBridge`
 - [x] Menus and dialogs
+- [x] `session`, `utilityProcess`, message ports, `safeStorage`, `powerMonitor`, `powerSaveBlocker`
 - [x] Type definitions (`.d.ts`) for our own APIs
 - [x] Package an app into one distributable
 

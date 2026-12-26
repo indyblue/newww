@@ -86,6 +86,9 @@ impl Devtools {
         }
     }
 
+    pub fn is_picking(&self) -> bool {
+        self.overlay.borrow().picking.is_some()
+    }
     /// Takes the mouse while the user is picking an element. Returns whether it did.
     pub fn mouse(&self, ctx: &Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64) -> bool {
         let Some(config) = self.overlay.borrow().picking.clone() else { return false };
