@@ -461,6 +461,13 @@ impl Layouter<'_> {
         let kind = self.t[id].kind.clone();
 
         if let Kind::Replaced(_) = kind {
+            // For the smallest size of its container, a picture with a width in percent can shrink
+            // away. Grids do not know yet what such widths refer to.
+            let soft = [&l.width, &l.max_width].into_iter().any(|v| v.length().is_some_and(|v| v.has_percent()));
+            let open = cb_w.is_none() || self.t[self.t[id].parent].kind == Kind::Grid;
+            if soft && open && !perform && i.known_dimensions.width.is_none() && i.available_space.width == AvailableSpace::MinContent {
+                return LayoutOutput::from_outer_size(taffy::Size { width: pbw, height: i.known_dimensions.height.unwrap_or(0.0) });
+            }
             let (mut w, mut h) = self.replaced_size(id, cb_w, cb_h, definite(i.available_space.width));
             let r = convert::ratio(&self.t[id]);
             match (i.known_dimensions.width, i.known_dimensions.height) {
@@ -872,13 +879,14 @@ impl Layouter<'_> {
         let (_, w) = self.min_max(m);
         let out = self.sized(m, w, None, (w, None), true);
         let base = self.t[id].d.baseline.unwrap_or_else(|| self.t[id].d.border.top + self.t[id].d.padding.top + out.baselines.first.unwrap_or(0.0));
-        let gap = match self.t[self.t[m].children[0]].kind {
+        // `content: ""` leaves an empty marker.
+        let gap = match self.t[m].children.first().map(|&c| &self.t[c].kind) {
             // As Chrome: the bullet keeps a fixed distance to the text.
-            Kind::Bullet(_) => {
+            Some(Kind::Bullet(_)) => {
                 let a = self.font(&style).metrics.ascent.round();
                 ((a * 2.0 / 3.0).floor() + 7.0 - w).max(4.0)
             }
-            Kind::Replaced(_) => 7.0,
+            Some(Kind::Replaced(_)) => 7.0,
             _ => 0.0,
         };
         let li = &self.t[id].d;

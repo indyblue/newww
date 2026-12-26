@@ -219,6 +219,23 @@ fn scrolling_and_sticky() {
 }
 
 #[test]
+fn smallest_sizes() {
+    let p = Page::new(
+        "<div style='display:flex;white-space:pre'><span id=a>ab </span><span id=b style='white-space:pre-wrap'>ab  </span><span id=c style='white-space:normal'>ab </span></div>
+        <div style='display:grid;grid-template-columns:1fr 1fr;width:200px'><canvas id=d width=300 height=30 style='max-width:100%'></canvas><div id=e style='display:flex;flex-direction:column'><canvas width=300 height=30 style='width:100%'></canvas></div></div>",
+    );
+    let c = p.rect("c").2 / 2.0;
+    assert_eq!(["a", "b"].map(|i| (p.rect(i).2 / c).round()), [3.0, 4.0]);
+    assert_eq!(["d", "e"].map(|i| p.rect(i).2), [100.0, 100.0]);
+}
+
+#[test]
+fn empty_markers() {
+    let p = Page::new("<style>li::marker{content:''}</style><ul style='margin:0'><li id=a>x");
+    assert_eq!(p.rect("a").3, 20.0);
+}
+
+#[test]
 fn text_positions() {
     let p = Page::new("<div id=t style='width:200px'>Hello <b>big</b> world, this wraps over lines</div>");
     let e = p.engine.borrow();
