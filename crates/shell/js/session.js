@@ -5,6 +5,7 @@ const EventEmitter = require('events');
 const fs = require('fs');
 const path = require('path');
 const ui = native('ui');
+const { preloads } = require('newww/net');
 const main = () => require('newww');
 
 // ---------------------------------------------------------------- cookies
@@ -126,6 +127,28 @@ class Session extends EventEmitter {
   }
   flushStorageData() {
     jar.flush();
+  }
+  /** They run in windows opened from now on, before the window's own. Those for service workers never do. */
+  registerPreloadScript({ type, id = require('crypto').randomUUID(), filePath }) {
+    if (!path.isAbsolute(filePath)) throw new Error(`Preload script must have absolute path: ${filePath}`);
+    if (preloads.some((p) => p.id === id)) throw new Error(`Cannot register preload script with existing ID '${id}'`);
+    if (type === 'frame') preloads.push({ id, type, filePath });
+    return id;
+  }
+  unregisterPreloadScript(id) {
+    const i = preloads.findIndex((p) => p.id === id);
+    if (i < 0) throw new Error(`Cannot unregister preload script with non-existing ID '${id}'`);
+    preloads.splice(i, 1);
+  }
+  getPreloadScripts() {
+    return preloads.map((p) => ({ ...p }));
+  }
+  setPreloads(files) {
+    preloads.length = 0;
+    for (const filePath of files) this.registerPreloadScript({ type: 'frame', filePath });
+  }
+  getPreloads() {
+    return preloads.map((p) => p.filePath);
   }
   /** There are cookies and `localStorage`, which is one for all pages. */
   async clearStorageData({ origin, storages } = {}) {

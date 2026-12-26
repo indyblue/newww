@@ -459,6 +459,10 @@ declare module 'newww' {
     setProxy(config: { mode?: string; proxyRules?: string; pacScript?: string }): Promise<void>;
     resolveProxy(url: string): Promise<string>;
     flushStorageData(): void;
+    /** For windows opened from now on; they run before the window's own. */
+    registerPreloadScript(script: { type: 'frame' | 'service-worker'; id?: string; filePath: string }): string;
+    unregisterPreloadScript(id: string): void;
+    getPreloadScripts(): { type: 'frame'; id: string; filePath: string }[];
     isPersistent(): boolean;
   }
   /** There is only one session. */
@@ -771,5 +775,14 @@ declare module 'newww' {
 }
 
 declare module 'electron' {
+  export * from 'newww';
+}
+declare module 'electron/main' {
+  export * from 'newww';
+}
+declare module 'electron/renderer' {
+  export * from 'newww';
+}
+declare module 'electron/common' {
   export * from 'newww';
 }

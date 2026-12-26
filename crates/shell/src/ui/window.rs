@@ -900,7 +900,7 @@ impl Windows {
         let handle = self.handle.clone();
         let main = self.main.clone();
         let page = Page::new(PageOptions {
-            preload: o.get("preload").str().map(Into::into),
+            preloads: o.get("preloads").list().iter().filter_map(|p| p.str().map(Into::into)).collect(),
             node: o.get("nodeIntegration").bool() == Some(true),
             storage: o.get("storage").str().map(Into::into),
             background: o.get("backgroundColor").str().map_or(Color::WHITE, color),

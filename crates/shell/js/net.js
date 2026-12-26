@@ -101,4 +101,7 @@ async function load(url) {
   }
 }
 
-module.exports = { protocol, net, load };
+/** Preload scripts of the session, for new windows: `{ id, type, filePath }`. */
+const preloads = [];
+
+module.exports = { protocol, net, load, preloads };

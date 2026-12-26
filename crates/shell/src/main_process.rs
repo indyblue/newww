@@ -78,6 +78,10 @@ impl MainHandle {
     }
 }
 
+pub const ELECTRON: &str = "module.exports = require('newww');";
+/// Utility processes have only this, which here is Node's.
+const UTILITY: &str = "exports.net = { fetch: (...args) => fetch(...args), isOnline: () => Object.values(require('os').networkInterfaces()).flat().some((a) => !a.internal) };";
+
 /// Makes `require('newww')` available; the UI starts when it is first used.
 pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
     ctx.set_data(Rc::new(Bridge {
@@ -92,7 +96,9 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
     }));
     for (name, source) in [
         ("newww", include_str!("../js/main.js")),
-        ("electron", "module.exports = require('newww');"),
+        ("electron", ELECTRON),
+        ("electron/main", ELECTRON),
+        ("electron/common", ELECTRON),
         ("newww/net", include_str!("../js/net.js")),
         ("newww/remote", include_str!("../js/remote.js")),
         // Always on here.
@@ -128,6 +134,9 @@ pub fn install_utility(ctx: &mut Context) {
         ("newww/ports", include_str!("../js/ports.js")),
         ("newww/port-bridge", include_str!("../js/port_bridge.js")),
         ("newww/utility-child", include_str!("../js/utility_child.js")),
+        ("electron", UTILITY),
+        ("electron/utility", UTILITY),
+        ("electron/common", UTILITY),
     ] {
         nw_node::builtin::register_module(ctx, name, source);
     }

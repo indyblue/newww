@@ -18,7 +18,8 @@ EventEmitter.call(self);
 Object.defineProperty(self, '_become', {
   value(type) {
     self.type = type;
-    self.versions = Object.freeze({ ...versions, electron: '33.0.0', chrome: '130.0.0.0' });
+    self.resourcesPath = require('path').join(p.execPath(), '../resources');
+    self.versions = Object.freeze({ ...versions, electron: '37.0.0', chrome: '138.0.7204.35' });
   },
 });
 

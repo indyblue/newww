@@ -6,7 +6,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const ui = native('ui');
-const { protocol, net, load } = require('newww/net');
+const { protocol, net, load, preloads } = require('newww/net');
 process._become('browser');
 
 // ---------------------------------------------------------------- app
@@ -569,7 +569,7 @@ class BrowserWindow extends EventEmitter {
       parent: options.parent?.id,
       frame,
       icon: imageFile(options.icon),
-      preload: web.preload && path.resolve(info.path, web.preload),
+      preloads: [...preloads.map((p) => p.filePath), ...(web.preload ? [path.resolve(info.path, web.preload)] : [])],
       nodeIntegration: !!web.nodeIntegration,
       zoomFactor: web.zoomFactor,
       storage: path.join(app.getPath('userData'), 'Local Storage'),

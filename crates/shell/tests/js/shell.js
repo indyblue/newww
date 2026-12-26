@@ -113,6 +113,7 @@ const tests = {
   },
   async 'utility processes'() {
     const script = write('helper.js', `
+      require('electron').net.isOnline();
       const { parentPort } = process;
       parentPort.on('message', ({ data, ports: [port] }) => {
         if (data === 'leave') process.exit(3);
@@ -157,6 +158,10 @@ const tests = {
     assert.strictEqual(await js('return remote.app.getPath("userData")'), app.getPath('userData'));
     assert.deepStrictEqual(await js('const s = remote.getGlobal("shared"); return [s.list, await s.later(4)]'), [[1, 2], 8]);
     await assert.rejects(js('remote.getGlobal("shared").fail()'), /RangeError: no|no/);
+    // Such a module contains itself.
+    assert.strictEqual(await js('return remote.require("path").posix.posix.join("a", "b")'), 'a/b');
+    assert.deepStrictEqual(await js('remote.getGlobal("shared").more = 1; return Object.keys({ ...remote.getGlobal("shared") })'), ['list', 'later', 'fail', 'more']);
+    assert.strictEqual(globalThis.shared.more, 1);
     await js(`window.sizes = []; const w = remote.getCurrentWindow(); w.on('resize', () => sizes.push(w.getSize()[0])); w.setSize(500, 300)`);
     await sleep(50);
     assert.deepStrictEqual(await win.js('sizes'), [500]);

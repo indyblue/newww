@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub struct PageOptions {
-    pub preload: Option<PathBuf>,
+    /// Scripts that run before those of the page.
+    pub preloads: Vec<PathBuf>,
     /// `nodeIntegration`
     pub node: bool,
     /// Folder for `localStorage`.
@@ -162,7 +163,7 @@ impl Page {
             calls: Cell::new(0),
             zoom: Cell::new(1.0),
         });
-        let (b, preload, node, wake, production) = (bridge.clone(), o.preload, o.node, o.wake, o.production);
+        let (b, preloads, node, wake, production) = (bridge.clone(), o.preloads, o.node, o.wake, o.production);
         let debug = o.debug.map(Rc::new);
         let target = debug.clone();
         let options = nw_web::Options {
@@ -186,7 +187,9 @@ impl Page {
                 nw_node::builtin::register_module(ctx, "newww", include_str!("../../js/renderer.js"));
                 nw_node::builtin::register_module(ctx, "newww/remote", include_str!("../../js/remote.js"));
                 nw_node::builtin::register_module(ctx, "@electron/remote", "module.exports = require('newww').remote;");
-                nw_node::builtin::register_module(ctx, "electron", "module.exports = require('newww');");
+                for name in ["electron", "electron/renderer", "electron/common"] {
+                    nw_node::builtin::register_module(ctx, name, crate::main_process::ELECTRON);
+                }
                 nw_node::builtin::register_module(ctx, "newww/request", include_str!("../../js/request.js"));
                 nw_node::builtin::register_module(ctx, "newww/page-request", include_str!("../../js/page_request.js"));
                 ctx.set_data(Rc::new(nw_node::fetch::Policy("newww/page-request")));
@@ -200,14 +203,14 @@ impl Page {
                     let file = file_of_page(ctx);
                     nw_node::install_node(ctx, argv(), &file);
                 }
-                match &preload {
-                    Some(p) if node => {
-                        if let Err(e) = nw_node::require_from(ctx, p) {
-                            nw_node::event_loop::report_uncaught(ctx, &e);
-                        }
+                if !node {
+                    nw_node::run_preload(ctx, argv(), &preloads);
+                    return;
+                }
+                for p in &preloads {
+                    if let Err(e) = nw_node::require_from(ctx, p) {
+                        nw_node::event_loop::report_uncaught(ctx, &e);
                     }
-                    Some(p) => nw_node::run_preload(ctx, argv(), p),
-                    None => {}
                 }
             })),
             ..Default::default()
