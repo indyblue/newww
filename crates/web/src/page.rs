@@ -6,6 +6,7 @@ use crate::desktop::{DragKind, FileRequest, Notification};
 use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 use crate::frame::{Frame, Outer, Routing};
 use crate::landing::{ABORTED, Reply};
+use crate::loader::Remote;
 use crate::shared::*;
 use crate::storage::Store;
 use crate::url::Url;
@@ -150,6 +151,8 @@ pub struct Embedder {
     pub tab_out: Cell<Option<bool>>,
     /// A document that arrived from the network.
     landed: RefCell<Option<Landing>>,
+    /// If the page may be debugged.
+    pub network: Option<crate::devtools::Network>,
 }
 struct Landing {
     /// To notice that the page was sent somewhere else meanwhile.
@@ -174,6 +177,16 @@ impl Embedder {
             wants_focus: Cell::default(),
             tab_out: Cell::default(),
             landed: RefCell::default(),
+            network: options.inspect.then(Default::default),
+        }
+    }
+    /// A request starts, which a debugger may want to know about.
+    pub fn request_begins(&self, url: &str, kind: &'static str) -> Option<crate::devtools::Request> {
+        self.network.as_ref()?.begin(url, kind)
+    }
+    pub fn request_ends(&self, r: Option<crate::devtools::Request>, answer: Result<&Remote, &String>) {
+        if let Some(n) = &self.network {
+            n.end(r, answer);
         }
     }
     pub fn emit(&self, e: Event) {
@@ -423,18 +436,28 @@ impl Page {
         self.ticket += 1;
         let ticket = self.ticket;
         let landing = move |url: String, result| Landing { ticket, url, entry, result };
+        let request = self.hooks.request_begins(url, "Document");
         if crate::loader::is_remote(url) {
             let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent.clone(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
                 move || Reply::remote(&u, &agent),
                 move |_, r| {
+                    let r = r.map(|(reply, head)| {
+                        if request.is_some() {
+                            hooks.request_ends(request, Ok(&Remote { head, url: reply.url.clone(), body: reply.body.clone() }));
+                        }
+                        reply
+                    });
                     hooks.landed.replace(Some(landing(url, r)));
                 },
             );
             return;
         }
         let body = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
+        if let (Some(_), Ok(b)) = (&request, &body) {
+            self.hooks.request_ends(request, Ok(&Remote::local(url, b)));
+        }
         self.land(landing(url.to_owned(), body.map(|b| Reply::local(url, b))));
     }
     fn land(&mut self, l: Landing) {

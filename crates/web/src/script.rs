@@ -25,6 +25,8 @@ const PARTS: &[(&str, &str, &str)] = &[
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
     ("platform", include_str!("js/platform.js"), "ViewTransition PermissionStatus TextTrack TextTrackList TimeRanges"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
+    // Only for pages that are debugged.
+    ("socket", include_str!("js/socket.js"), "WebSocket"),
     ("svg", include_str!("js/svg.js"), "SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGAnimatedTransformList SVGLength SVGTransform SVGTransformList"),
     ("worker", include_str!("js/worker.js"), "Worker"),
     ("worker_scope", include_str!("js/worker_scope.js"), ""),
@@ -217,6 +219,11 @@ fn request(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     Ok(ctx.new_array(vec![(status as i32).into(), js_str(&text), headers, js_str(&url), bytes]).into())
 }
 
+fn network<R>(ctx: &mut Context, f: impl FnOnce(&crate::devtools::Network, &mut Context) -> R) -> Option<R> {
+    let s = ctx.data::<Shared>()?;
+    s.hooks.network.as_ref().map(|n| f(n, ctx))
+}
+
 const NATIVE: Methods = &[
     // An internal module of nw-node.
     ("require", 1, |ctx, _, args| {
@@ -227,6 +234,26 @@ const NATIVE: Methods = &[
         let url = str_arg(ctx, args, 0)?;
         let bytes = crate::loader::read(ctx, &url).map_err(|e| ctx.error(&e))?;
         Ok(nw_node::util::uint8_array(ctx, bytes))
+    }),
+    // For a debugger, see devtools/network.rs: an id for a request if somebody wants to know, what
+    // happened to it, and its content.
+    ("requestId", 0, |ctx, _, _| {
+        let id = network(ctx, |n, _| n.script_begins()).flatten();
+        Ok(id.map_or(U, |id| js_str(&id)))
+    }),
+    ("tell", 2, |ctx, _, args| {
+        let (method, params) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?);
+        if let Ok(params) = params.parse() {
+            network(ctx, |n, ctx| n.script_tells(ctx, &method, params));
+        }
+        Ok(U)
+    }),
+    ("keep", 2, |ctx, _, args| {
+        let id = str_arg(ctx, args, 0)?;
+        if let Some(bytes) = nw_node::util::with_bytes(args.at(1), <[u8]>::to_vec) {
+            network(ctx, |n, _| n.script_keeps(id, bytes));
+        }
+        Ok(U)
     }),
     ("request", 5, request),
     ("startWorker", 4, crate::worker::start),
@@ -281,7 +308,7 @@ const NATIVE: Methods = &[
 ];
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
-    globals(ctx, &[]);
+    globals(ctx, if s.hooks.network.is_some() { &[] } else { &["socket"] });
     members(ctx, &s.proto("Document"), "xpath", "createExpression createNSResolver evaluate", "");
     members(ctx, &s.proto("Document"), "animate", "getAnimations", "timeline");
     members(ctx, &s.proto("Document"), "platform", "startViewTransition", "");

@@ -57,14 +57,21 @@ impl Store {
     fn get(&self, key: &str) -> Option<String> {
         lock(&self.map).get(key).cloned()
     }
-    fn set(self: &Arc<Self>, ctx: &mut Context, key: String, value: String) {
+    pub fn entries(&self) -> BTreeMap<String, String> {
+        lock(&self.map).clone()
+    }
+    /// Whether these are the entries.
+    pub fn is(&self, entries: &BTreeMap<String, String>) -> bool {
+        *lock(&self.map) == *entries
+    }
+    pub fn set(self: &Arc<Self>, ctx: &mut Context, key: String, value: String) {
         let old = lock(&self.map).insert(key.clone(), value.clone());
         if old.as_ref() != Some(&value) {
             self.changed(ctx, Some(key), old, Some(value));
         }
     }
     /// Returns whether the key was there.
-    fn remove(self: &Arc<Self>, ctx: &mut Context, key: &str) -> bool {
+    pub fn remove(self: &Arc<Self>, ctx: &mut Context, key: &str) -> bool {
         let old = lock(&self.map).remove(key);
         let found = old.is_some();
         if found {
@@ -72,7 +79,7 @@ impl Store {
         }
         found
     }
-    fn clear(self: &Arc<Self>, ctx: &mut Context) {
+    pub fn clear(self: &Arc<Self>, ctx: &mut Context) {
         if !std::mem::take(&mut *lock(&self.map)).is_empty() {
             self.changed(ctx, None, None, None);
         }

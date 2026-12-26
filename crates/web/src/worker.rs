@@ -80,7 +80,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         if let Some(fallback) = ctx.loader.take() {
             ctx.loader = Some(Rc::new(Modules { page: None, base: url.clone(), fallback }));
         }
-        crate::script::globals(ctx, &["animate", "bitmap", "platform", "shadow", "svg", "xpath"]);
+        crate::script::globals(ctx, &["animate", "bitmap", "platform", "shadow", "socket", "svg", "xpath"]);
         enter(ctx, |ctx| {
             let port = message.deserialize(ctx)?.0;
             let scope = crate::script::part(ctx, "worker_scope")?;

@@ -18,6 +18,8 @@ pub struct Search {
     match_case: bool,
     matches: Vec<TextRange>,
     active: usize,
+    /// The field of the page the text is typed in, which is no match.
+    field: Option<NodeId>,
     /// DOM version and layout the matches belong to.
     of: (u64, u64),
 }
@@ -77,7 +79,7 @@ impl Run {
     }
 }
 
-fn matches(doc: &Document, styles: &StyleEngine, needle: &[char], match_case: bool) -> Vec<TextRange> {
+fn matches(doc: &Document, styles: &StyleEngine, needle: &[char], match_case: bool, field: Option<NodeId>) -> Vec<TextRange> {
     let (mut out, mut run) = (Vec::new(), Run::default());
     let Some(root) = doc.document_element().filter(|_| !needle.is_empty()) else { return out };
     // Elements to enter, and the ends of blocks as `None`.
@@ -101,7 +103,7 @@ fn matches(doc: &Document, styles: &StyleEngine, needle: &[char], match_case: bo
         }
         if e.is("input") || e.is("textarea") || e.is("select") {
             run.search(needle, &mut out);
-            if crate::forms::shows_value(e) && style.inherited.visibility == Visibility::Visible {
+            if Some(id) != field && crate::forms::shows_value(e) && style.inherited.visibility == Visibility::Visible {
                 run.push(id, &doc.value(id), match_case);
                 run.search(needle, &mut out);
             }
@@ -128,7 +130,7 @@ impl Shared {
         let now = (doc.version(), self.view.epoch.get());
         if f.of != now {
             let old = f.matches.get(f.active).map(|m| m.start).filter(|m| doc.get(m.0).is_some());
-            f.matches = matches(&doc, &self.styles.borrow(), &f.needle, f.match_case);
+            f.matches = matches(&doc, &self.styles.borrow(), &f.needle, f.match_case, f.field);
             f.of = now;
             f.active = old.map_or(0, |old| f.matches.iter().position(|m| compare(&doc, m.start, old) != Some(Ordering::Less)).unwrap_or(0));
         }
@@ -152,14 +154,18 @@ impl Page {
             // While typing, the active match stays if it still is one.
             let from = s.search.borrow().as_ref().and_then(|f| f.matches.get(f.active)).map(|m| m.start).or_else(|| s.selected_range().map(|r| r.0));
             let (doc, styles) = (s.doc(), s.styles.borrow());
-            let matches = matches(&doc, &styles, &run.text, match_case);
+            // Typing may be ahead of the search.
+            let typed = |f: NodeId| { let v = doc.value(f); v.starts_with(text) || !v.is_empty() && text.starts_with(&*v) };
+            let field = doc.focused().filter(|&f| doc.element(f).is_some_and(crate::forms::is_text_control) && typed(f));
+            let field = field.or(s.search.borrow().as_ref().and_then(|f| f.field));
+            let matches = matches(&doc, &styles, &run.text, match_case, field);
             let layout = s.view.layout.borrow();
             let first = matches.iter().position(|m| match from.filter(|f| doc.get(f.0).is_some()) {
                 Some(from) => compare(&doc, m.start, from) != Some(Ordering::Less),
                 None => layout.range_rects(&doc, m.start, m.end).first().is_some_and(|r| r.y >= 0.0),
             });
             let of = (doc.version(), s.view.epoch.get());
-            *s.search.borrow_mut() = Some(Search { needle: run.text, match_case, active: first.unwrap_or(0), matches, of });
+            *s.search.borrow_mut() = Some(Search { needle: run.text, match_case, active: first.unwrap_or(0), matches, field, of });
         } else {
             s.found_text();
             if let Some(f) = &mut *s.search.borrow_mut() {

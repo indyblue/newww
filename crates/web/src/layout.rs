@@ -1,6 +1,6 @@
 //! The real layout engine, and the images and fonts it draws.
 
-use crate::loader::{fetch, is_remote, read_remote};
+use crate::loader::{fetch_as, is_remote, read_remote};
 use crate::page::Embedder;
 use crate::shared::Shared;
 use crate::url::Url;
@@ -109,13 +109,24 @@ impl Resources {
             return p.clone();
         }
         self.images.borrow_mut().insert(url.to_owned(), Picture::Loading);
-        let bytes = if is_remote(url) { None } else { Some(fetch(&self.hooks, url)) };
+        let bytes = if is_remote(url) { None } else { Some(fetch_as("Image", &self.hooks, url)) };
+        let request = if bytes.is_none() { self.hooks.request_begins(url, "Image") } else { None };
         let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
         let u = url.clone();
         self.event_loop.spawn_blocking(
-            move || bytes.unwrap_or_else(|| read_remote(&u, &agent).map(|r| r.0)).and_then(|b| decode(&b)),
-            move |ctx, r| {
+            move || match bytes {
+                Some(b) => (None, b.and_then(|b| decode(&b))),
+                None => {
+                    let r = read_remote(&u, &agent);
+                    let picture = r.as_ref().map_err(String::clone).and_then(|r| decode(r.content()?));
+                    (Some(r), picture)
+                }
+            },
+            move |ctx, (answer, r)| {
                 let Some(s) = ctx.data::<Shared>() else { return };
+                if let Some(a) = answer {
+                    s.hooks.request_ends(request, a.as_ref());
+                }
                 let p = r.map_or_else(Picture::Failed, |(p, frames)| {
                     if frames.frames.len() > 1 {
                         let frames = Animation {
@@ -187,13 +198,16 @@ impl nw_layout::Resources for Resources {
         self.bad_fonts.borrow_mut().insert(url.to_owned());
         let absolute = self.absolute(url)?;
         if !is_remote(&absolute) {
-            return fetch(&self.hooks, &absolute).ok();
+            return fetch_as("Font", &self.hooks, &absolute).ok();
         }
+        let request = self.hooks.request_begins(&absolute, "Font");
         let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
         self.event_loop.spawn_blocking(
             move || read_remote(&absolute, &agent),
             move |ctx, r| {
-                if let (Some(s), Ok((bytes, _))) = (ctx.data::<Shared>(), r) {
+                let Some(s) = ctx.data::<Shared>() else { return };
+                s.hooks.request_ends(request, r.as_ref());
+                if let Ok(bytes) = r.and_then(crate::loader::Remote::into_content) {
                     s.resources.remote_fonts.borrow_mut().insert(url.clone(), bytes);
                     s.resources.bad_fonts.borrow_mut().remove(&url);
                     s.restyle_soon();

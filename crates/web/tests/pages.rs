@@ -860,6 +860,10 @@ fn finds_text() {
     page.stop_find(true);
     let v = page.eval("document.activeElement.id + t.selectionStart + '-' + t.selectionEnd").ok().unwrap();
     assert_eq!(page.context().to_string(&v).ok().unwrap().to_string(), "t13-16");
+    // The field a page has for this itself does not count.
+    page.eval("i.value = 'abc'; i.focus()").ok().unwrap();
+    assert_eq!(page.find("ab", true, false).matches, 4);
+    assert_eq!(page.find("abc", true, false).matches, 3);
 }
 
 #[test]

@@ -136,6 +136,7 @@ fn put_idle(key: PoolKey, c: Conn) {
     idle.get_or_insert_default().entry(key).or_default().push((c, Instant::now()));
 }
 
+#[derive(Clone)]
 pub struct Head {
     pub status: u16,
     pub reason: String,

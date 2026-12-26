@@ -2,8 +2,12 @@
 
 mod css;
 mod input;
+mod network;
 mod nodes;
 mod overlay;
+mod storage;
+
+pub use network::{Network, Request};
 
 use crate::shared::*;
 use nw_dom::{MediaContext, MutationRecord, NodeId};
@@ -21,6 +25,7 @@ pub struct Devtools {
     nodes: RefCell<nodes::Known>,
     sheets: RefCell<css::Sheets>,
     overlay: RefCell<overlay::Overlay>,
+    stored: RefCell<Option<storage::Known>>,
     cast: RefCell<Option<Cast>>,
     /// The HTML of the page.
     source: RefCell<Rc<str>>,
@@ -46,6 +51,7 @@ pub fn install(ctx: &mut Context, s: &Rc<Shared>) {
         nodes: RefCell::default(),
         sheets: RefCell::default(),
         overlay: RefCell::default(),
+        stored: RefCell::default(),
         cast: RefCell::default(),
         source: RefCell::new("".into()),
         drawn: Cell::new(0),
@@ -68,11 +74,17 @@ impl Handler for Devtools {
         let (domain, name) = method.split_once('.')?;
         // Requests build on what the ones before them did.
         self.flush_nodes(&s, c);
+        self.flush_network(&s, c);
         match domain {
             "DOM" => self.dom(ctx, &s, c, name, p),
             "CSS" => self.css(ctx, &s, c, name, p),
             "Overlay" => self.overlay(ctx, &s, c, name, p),
             "Input" => self.input(ctx, &s, name, p),
+            "Network" => self.network(&s, name, p),
+            "IO" => self.io(&s, name, p),
+            "DOMStorage" => self.storage(ctx, &s, name, p),
+            "Storage" if matches!(name, "getStorageKey" | "getStorageKeyForFrame") => Some(Ok(self.storage_key(&s))),
+            "DOMDebugger" if name == "getEventListeners" => Some(listeners(ctx, c, p)),
             "Page" => self.cast(&s, c, name, p).or_else(|| page(ctx, &s, c, name, p)),
             _ => None,
         }
@@ -83,6 +95,8 @@ impl Handler for Devtools {
         self.sheets.take();
         self.overlay.take();
         self.cast.take();
+        self.stored.take();
+        self.stop_network(&s);
         self.redraw(&s);
     }
     fn describe_node(&self, o: &Object) -> Option<String> {
@@ -105,12 +119,17 @@ impl Devtools {
         if c.enabled("CSS") {
             self.sync_sheets(s, &c);
         }
+        self.flush_network(s, &c);
+        if c.enabled("DOMStorage") {
+            self.flush_storage(s, &c);
+        }
         self.send_picture(s, &c);
     }
     /// A new page starts where another one was.
     pub fn started(&self, ctx: &Context, s: &Rc<Shared>, html: &str) {
         self.source.replace(html.into());
         let Some(c) = Client::of(ctx) else { return };
+        self.network_started(s, &c);
         if c.enabled("Page") {
             c.event("Page.frameStartedLoading", json!({ "frameId": c.frame() }));
             c.event("Page.frameNavigated", json!({ "frame": frame(s, &c), "type": "Navigation" }));
@@ -127,9 +146,9 @@ impl Devtools {
             c.event("DOM.documentUpdated", json!({}));
         }
         if c.enabled("Page") {
-            let time = s.view.epoch.get() as f64;
+            self.flush_network(s, &c);
             let name = if loaded { "Page.loadEventFired" } else { "Page.domContentEventFired" };
-            c.event(name, json!({ "timestamp": time }));
+            c.event(name, json!({ "timestamp": network::now() }));
             if loaded {
                 c.event("Page.frameStoppedLoading", json!({ "frameId": c.frame() }));
             }
@@ -179,6 +198,24 @@ impl Devtools {
         self.drawn.set(self.drawn.get() + 1);
         s.hooks.request_frame();
     }
+}
+
+fn listeners(ctx: &mut Context, c: &Client, p: &Json) -> Answer {
+    let target = c.value(ctx, text(p, "objectId")?)?;
+    let Some(target) = target.as_object() else { return Ok(json!({ "listeners": [] })) };
+    let mut out = Vec::new();
+    for l in nw_node::events::listeners(ctx, target) {
+        // Listeners of our own have no place in a script.
+        let Some(mut place) = l.callback.as_object().and_then(|f| c.function_place(f)) else { continue };
+        place["type"] = l.ty.to_string().into();
+        place["useCapture"] = l.options.capture.into();
+        place["passive"] = l.options.passive.into();
+        place["once"] = l.options.once.into();
+        place["handler"] = c.remote(ctx, &l.callback, "");
+        place["originalHandler"] = place["handler"].clone();
+        out.push(place);
+    }
+    Ok(json!({ "listeners": out }))
 }
 
 // ---------------------------------------------------------------------------------------------

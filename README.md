@@ -39,7 +39,7 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents` (fi
 
 ## Debugging
 
-`newww --inspect app` listens on port 9229; `--inspect=port` picks another, and `--inspect-brk` waits for a debugger before the app starts. In Chrome, open `chrome://inspect`: the main process and every window are separate targets. The Elements panel works on windows: the tree, styles and their editing, forced states, highlighting, and picking an element in the window. In VS Code, use a launch configuration with `"type": "node", "request": "attach", "port": 9229` for the main process, or with `"websocketAddress"` from `http://127.0.0.1:9229/json` for a window.
+`newww --inspect app` listens on port 9229; `--inspect=port` picks another, and `--inspect-brk` waits for a debugger before the app starts. In Chrome, open `chrome://inspect`: the main process and every window are separate targets. The Elements panel works on windows: the tree, styles and their editing, forced states, highlighting, and picking an element in the window. So do Network, with `fetch`, `XMLHttpRequest`, WebSocket messages and everything the page loads, Event Listeners, and local and session storage under Application. In VS Code, use a launch configuration with `"type": "node", "request": "attach", "port": 9229` for the main process, or with `"websocketAddress"` from `http://127.0.0.1:9229/json` for a window.
 
 Breakpoints, stepping, exceptions, variables and the console work. Elements, styles and a live view that takes input work too. Network and the other panels stay empty. All windows share one thread, so they all stand still while one is paused.
 
