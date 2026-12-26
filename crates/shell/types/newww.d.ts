@@ -331,16 +331,19 @@ declare module 'newww' {
   };
 
   export const protocol: {
-    /** Answers all requests of pages for `scheme://...`. */
+    /** Answers all requests of pages for `scheme://...`. Also `file`, where `net.fetch` with `bypassCustomProtocolHandlers` reads the file. */
     handle(scheme: string, handler: (request: Request) => Response | Promise<Response>): void;
     unhandle(scheme: string): void;
     isProtocolHandled(scheme: string): boolean;
+    /** Older forms of `handle`; `intercept...` is the same. There are also String, Buffer, Stream and Http. */
+    registerFileProtocol(scheme: string, handler: (request: { url: string; method: string }, callback: (answer: string | { path: string }) => void) => void): boolean;
+    unregisterProtocol(scheme: string): boolean;
     /** Does nothing: all schemes have the same rights. */
     registerSchemesAsPrivileged(schemes: object[]): void;
   };
   export const net: {
     /** `fetch` that also knows `file:` and handled schemes. */
-    fetch(input: string | URL | Request, options?: RequestInit): Promise<Response>;
+    fetch(input: string | URL | Request, options?: RequestInit & { bypassCustomProtocolHandlers?: boolean }): Promise<Response>;
     /** Older form of `fetch`. Without `credentials` or `useSessionCookies` it knows no cookies. */
     request(options: string | ClientRequestOptions, listener?: (response: IncomingMessage) => void): ClientRequest;
     isOnline(): boolean;

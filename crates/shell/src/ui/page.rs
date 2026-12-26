@@ -87,7 +87,9 @@ impl Shell {
 }
 impl nw_web::Shell for Shell {
     fn load(&self, url: &str) -> Result<Vec<u8>, String> {
-        if let Some(path) = nw_node::url::file_url_to_path(url) {
+        if !crate::session::asks_for_files()
+            && let Some(path) = nw_node::url::file_url_to_path(url)
+        {
             return std::fs::read(path).map_err(|e| e.to_string());
         }
         // The app may have a `protocol.handle` for it.

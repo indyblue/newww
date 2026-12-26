@@ -234,7 +234,7 @@ function pairOptions(type, o = {}) {
     return { bits: o.modulusLength, exponent: o.publicExponent };
   }
   if (type === 'ec') { checkString(o.namedCurve, 'options.namedCurve'); return { curve: keys.curveOf(o.namedCurve) }; }
-  if (type !== 'ed25519') unsupported(`A key pair of type '${type}'`);
+  if (type !== 'ed25519' && type !== 'x25519') unsupported(`A key pair of type '${type}'`);
   return {};
 }
 function encodePair(k, { publicKeyEncoding: pub, privateKeyEncoding: priv } = {}) {
@@ -264,6 +264,48 @@ function generateKey(type, options, cb) {
   process.nextTick(cb, null, k);
 }
 
+// ---------------------------------------------------------------- shared secrets and encryption
+
+const bufferOr = (v, enc) => (typeof v === 'string' ? Buffer.from(v, enc) : adoptAny(toBytes(v, 'key')));
+/** A point in the form with one coordinate, or with both. */
+function encodePoint(pub, format = 'uncompressed') {
+  if (format === 'compressed') return Buffer.concat([Buffer.from([2 + (pub.at(-1) & 1)]), pub.subarray(1, (pub.length + 1) / 2)]);
+  if (format !== 'uncompressed') throw codedError(TypeError, 'ERR_CRYPTO_ECDH_INVALID_FORMAT', `Invalid ECDH format: ${format}`);
+  return Buffer.from(pub);
+}
+class ECDH {
+  #curve; #key = null;
+  constructor(curve) {
+    checkString(curve, 'curve');
+    this.#curve = keys.curveOf(curve);
+  }
+  generateKeys(enc, format) { this.#key = keys.generate('ec', { curve: this.#curve }); return this.getPublicKey(enc, format); }
+  #own() { if (!this.#key) throw codedError(Error, 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY', 'Failed to get ECDH key: there is none yet'); return this.#key; }
+  getPublicKey(enc, format) { return encode(encodePoint(this.#own().pub, format ?? undefined), enc); }
+  getPrivateKey(enc) { return encode(Buffer.from(this.#own().priv), enc); }
+  setPrivateKey(key, enc) {
+    try { this.#key = keys.ecKey(this.#curve, bufferOr(key, enc)); } catch { throw codedError(Error, 'ERR_CRYPTO_INVALID_KEYTYPE', 'Private key is not valid for specified curve.'); }
+  }
+  computeSecret(other, enc, outEnc) {
+    let k;
+    try { k = keys.ecKey(this.#curve, undefined, bufferOr(other, enc)); } catch { throw codedError(Error, 'ERR_CRYPTO_ECDH_INVALID_PUBLIC_KEY', 'Public key is not valid for specified curve'); }
+    return encode(keys.agree(this.#own(), k), outEnc);
+  }
+  static convertKey(key, curve, enc, outEnc, format) { return encode(encodePoint(keys.ecKey(keys.curveOf(curve), undefined, bufferOr(key, enc)).pub, format), outEnc); }
+}
+const createECDH = (curve) => new ECDH(curve);
+function diffieHellman({ privateKey, publicKey } = {}, cb) {
+  const secret = keys.agree(keys.privateMaterial(privateKey), keys.parse(publicKey, false));
+  if (!cb) return secret;
+  process.nextTick(cb, null, secret);
+  return undefined;
+}
+const rsaOptions = (key) => ({ padding: key?.padding, hash: key?.oaepHash && digestName(key.oaepHash), label: key?.oaepLabel && adoptAny(toBytes(key.oaepLabel)) });
+const publicEncrypt = (key, data) => keys.rsaEncrypt(keys.parse(key, false), adoptAny(toBytes(data, 'buffer')), rsaOptions(key));
+const privateDecrypt = (key, data) => Buffer.from(keys.rsaDecrypt(keys.privateMaterial(key), adoptAny(toBytes(data, 'buffer')), rsaOptions(key)));
+const privateEncrypt = (key, data) => keys.rsaEncrypt(keys.privateMaterial(key), adoptAny(toBytes(data, 'buffer')), {}, true);
+const publicDecrypt = (key, data) => Buffer.from(keys.rsaDecrypt(keys.parse(key, false), adoptAny(toBytes(data, 'buffer')), {}, false));
+
 const web = globalThis.crypto;
 module.exports = {
   Hash, Hmac, Cipheriv, Decipheriv, KeyObject, createHash, createHmac, hash, getHashes: () => HASHES.slice(), getCiphers: () => CIPHERS.slice(),
@@ -274,8 +316,9 @@ module.exports = {
   Sign, Verify, createSign: (alg, options) => new Sign(alg, options), createVerify: (alg, options) => new Verify(alg, options), sign, verify,
   createPrivateKey: keys.createPrivateKey, createPublicKey: keys.createPublicKey, generateKeyPair, generateKeyPairSync, generateKey, generateKeySync,
   getCurves: () => ['prime256v1', 'secp384r1'],
-  constants: { RSA_PKCS1_PADDING: 1, RSA_PKCS1_PSS_PADDING: 6, RSA_PSS_SALTLEN_DIGEST: -1, RSA_PSS_SALTLEN_MAX_SIGN: -2, RSA_PSS_SALTLEN_AUTO: -2 },
+  ECDH, createECDH, diffieHellman, publicEncrypt, privateDecrypt, privateEncrypt, publicDecrypt,
+  constants: { RSA_PKCS1_PADDING: 1, RSA_NO_PADDING: 3, RSA_PKCS1_OAEP_PADDING: 4, RSA_PKCS1_PSS_PADDING: 6, RSA_PSS_SALTLEN_DIGEST: -1, RSA_PSS_SALTLEN_MAX_SIGN: -2, RSA_PSS_SALTLEN_AUTO: -2 },
 };
-for (const name of ['publicEncrypt', 'privateDecrypt', 'createDiffieHellman', 'createECDH', 'diffieHellman']) {
+for (const name of ['createDiffieHellman', 'getDiffieHellman']) {
   module.exports[name] = () => unsupported(`crypto.${name}()`);
 }

@@ -1,11 +1,13 @@
 //! Node-style runtime on top of `nw-js`: the event loop, web-platform APIs shared by all
 //! contexts, and Node-compatible modules.
 
+mod agree;
 pub mod builtin;
 pub mod clone;
 mod child;
 pub mod cookies;
 mod crypto;
+mod dgram;
 pub mod encoding;
 pub mod event_loop;
 pub mod events;
@@ -46,6 +48,7 @@ fn native_init(name: &str) -> Option<builtin::NativeInit> {
         "console" => web_api::console_native,
         "cookies" => cookies::native,
         "crypto" => crypto::native,
+        "dgram" => dgram::native,
         "encoding" => encoding::native,
         "events" => web_api::events_native,
         "fetch" => fetch::native,

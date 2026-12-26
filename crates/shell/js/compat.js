@@ -133,6 +133,10 @@ module.exports = ({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeIm
     set fullScreen(on) {
       this.setFullScreen(on);
     },
+    // Electron keeps these older names of its `webContents`.
+    ...Object.fromEntries(['openDevTools', 'closeDevTools', 'toggleDevTools', 'isDevToolsOpened', 'inspectElement'].map((n) => [n, function (...args) {
+      return this.webContents[n](...args);
+    }])),
     get accessibleTitle() {
       return this.getTitle();
     },

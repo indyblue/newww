@@ -89,6 +89,28 @@ const tests = {
     win.destroy();
     await closed;
   },
+  async 'handlers for files, and older forms'() {
+    write('real.html', '<title>real</title><script src="more.js"></script>');
+    write('more.js', 'document.title += "?"');
+    protocol.handle('file', async (request) => {
+      const text = await (await net.fetch(request.url, { bypassCustomProtocolHandlers: true })).text();
+      return new Response(text.replace('?', '!'));
+    });
+    const win = new BrowserWindow({ show: false });
+    await win.loadFile(path.join(dir, 'real.html'));
+    assert.strictEqual(await win.webContents.executeJavaScript('document.title'), 'real!');
+    protocol.unhandle('file');
+    await win.loadFile(path.join(dir, 'real.html'));
+    assert.strictEqual(await win.webContents.executeJavaScript('document.title'), 'real?');
+
+    protocol.interceptStringProtocol('file', (request, done) => done({ mimeType: 'text/html', data: `<title>${path.basename(request.url)}</title>` }));
+    await win.loadFile(path.join(dir, 'none.html'));
+    assert.strictEqual(await win.webContents.executeJavaScript('document.title'), 'none.html');
+    assert.ok(protocol.isProtocolIntercepted('file') && protocol.uninterceptProtocol('file'));
+    protocol.registerBufferProtocol('old', (request, done) => done(Buffer.from(request.url)));
+    assert.strictEqual(await (await net.fetch('old://x/y')).text(), 'old://x/y');
+    protocol.unregisterProtocol('old');
+  },
   async 'utility processes'() {
     const script = write('helper.js', `
       const { parentPort } = process;

@@ -66,7 +66,8 @@ Main process and windows run on separate threads and talk through structured clo
 - No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows or `BrowserView`.
 - `Intl` formats like `en-US`.
-- Node modules without an implementation: `http2`, `dgram`, `cluster`, `inspector`. No brotli compression. Public-key crypto signs and verifies, but does not encrypt or agree on keys.
+- Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
+- Node modules without an implementation: `http2`, `cluster`, `inspector`. No brotli compression. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
 
 ## Conformance
 

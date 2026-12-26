@@ -251,6 +251,7 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 }
                 Ok(Value::Undefined)
             }),
+            ("askForFiles", 1, crate::session::set_asks_for_files),
             ("userAgent", 0, crate::session::get_user_agent),
             ("setUserAgent", 1, crate::session::set_user_agent),
             ("requestHandlers", 0, crate::session::get_handlers),
