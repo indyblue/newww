@@ -1031,7 +1031,7 @@ pub(crate) fn path_length(p: &Path) -> f32 {
 }
 
 /// The area belonging to the chosen border sides, split along the corner diagonals.
-fn side_region(outer: &RRect, w: &[f32; 4], sides: [bool; 4]) -> Path {
+pub(crate) fn side_region(outer: &RRect, w: &[f32; 4], sides: [bool; 4]) -> Path {
     let r = &outer.rect;
     let rad = &outer.radii.0;
     let corners = [pt(r.x, r.y), pt(r.right(), r.y), pt(r.right(), r.bottom()), pt(r.x, r.bottom())];

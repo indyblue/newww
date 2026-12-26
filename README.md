@@ -32,6 +32,7 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents`, `i
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
 - `node:sqlite` is there in builds with `--features sqlite`, which need a C compiler.
 - `WebAssembly` is there in builds with `--features wasm`, in the main process and in pages. It is interpreted, and has no SIMD or threads.
+- `webContents.printToPDF` writes vector PDFs with selectable text and working links; `print()` and `window.print()` ask for a printer (through CUPS) or a file.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
 
 ## Parts

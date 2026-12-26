@@ -240,7 +240,10 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
             }),
             ("focus", 0, |_, _, _| Ok(U)),
             ("blur", 0, |_, _, _| Ok(U)),
-            ("print", 0, |_, _, _| Ok(U)),
+            ("print", 0, |ctx, _, _| {
+                shared(ctx).hooks.emit(Event::Print);
+                Ok(U)
+            }),
             ("stop", 0, |_, _, _| Ok(U)),
         ],
     );

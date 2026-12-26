@@ -1404,6 +1404,7 @@ dependencies = [
  "gif",
  "harfrust",
  "image-webp",
+ "miniz_oxide 0.8.9",
  "png",
  "roxmltree",
  "skrifa",

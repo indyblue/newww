@@ -200,6 +200,17 @@ impl Font {
         self.face.charmap().map_unicode(c as u32).map(|g| g.to_u32()).filter(|&g| g != 0)
     }
 
+    /// A character for each glyph that has one, to get text back from a PDF.
+    pub(crate) fn unicode_of_glyphs(&self) -> HashMap<u32, char> {
+        let mut map = HashMap::new();
+        for (c, g) in self.font_ref().charmap().mappings() {
+            if let Some(c) = char::from_u32(c) {
+                map.entry(g.to_u32()).or_insert(c);
+            }
+        }
+        map
+    }
+
     pub fn is_color(&self) -> bool {
         self.has_color
     }
@@ -275,7 +286,7 @@ impl Font {
     }
 
     /// Extra stem width for synthetic bold.
-    fn embolden(&self, ppem: f32) -> f32 {
+    pub(crate) fn embolden(&self, ppem: f32) -> f32 {
         if self.synth_bold { ppem * (1.0 / 24.0 - (ppem.clamp(9.0, 36.0) - 9.0) / 27.0 * (1.0 / 24.0 - 1.0 / 32.0)) } else { 0.0 }
     }
 

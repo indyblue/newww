@@ -174,6 +174,17 @@ async function run(win) {
   await step('shared', async () => assert.strictEqual((await texts())[0], 'From the phone'));
 
   // The window without a frame.
+  // Printing asks where to. The first choice saves a PDF, through the file dialog.
+  const pdf = path.join(dir, 'list.pdf');
+  const question = await appears('dialog-created', () => key('p', 'control'));
+  const save = await appears('dialog-created', () => question.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' }));
+  await save.webContents.executeJavaScript(`document.querySelector('#name').select()`);
+  await save.webContents.insertText(pdf);
+  save.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+  for (let i = 0; i < 100 && !fs.existsSync(pdf); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  await step('printed', async () => assert.match(fs.readFileSync(pdf, 'latin1'), /^%PDF-[^]*%%EOF\s*$/));
+  if (process.env.SHOTS) fs.copyFileSync(pdf, path.join(process.env.SHOTS, 'list.pdf'));
+
   const mini = await appears('browser-window-created', () => key('M', 'control'));
   await mini.webContents.settle();
   if (process.env.SHOTS) fs.writeFileSync(path.join(process.env.SHOTS, 'mini.png'), (await mini.capturePage()).toPNG());
