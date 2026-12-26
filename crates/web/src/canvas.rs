@@ -713,16 +713,20 @@ fn get_context(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     h.extra().context = Some(o.clone());
     Ok(o.into())
 }
-/// PNG is the only format, so other requests get that too, as the standard allows.
-fn png(ctx: &mut Context, this: &Value) -> JsResult<Option<Vec<u8>>> {
+/// The canvas as a file, and its type: PNG unless JPEG is asked for. None if it is empty.
+fn encode(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Option<(Vec<u8>, &'static str)>> {
+    let jpeg = matches!(args.at(0), Value::String(t) if t.to_string().eq_ignore_ascii_case("image/jpeg"));
+    let quality = if args.at(1).is_number() { ctx.to_number(args.at(1))? as f32 } else { 0.92 };
+    let quality = if (0.0..=1.0).contains(&quality) { quality } else { 0.92 };
+    let write = |c: &nw_gfx::Canvas| if jpeg { (c.to_jpeg(quality), "image/jpeg") } else { (c.to_png(), "image/png") };
     let h = this_element(ctx, this)?;
     let (w, height) = size(&h.s, Some(h.id));
     if w == 0 || height == 0 {
         return Ok(None);
     }
     Ok(Some(match h.s.context_2d(h.id).as_ref().and_then(|o| o.host::<Context2d>()) {
-        Some(c) => c.c.borrow_mut().to_png(),
-        None => nw_gfx::Canvas::new(w, height).to_png(),
+        Some(c) => write(c.c.borrow_mut().finished()),
+        None => write(&nw_gfx::Canvas::new(w, height)),
     }))
 }
 
@@ -810,22 +814,22 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &canvas,
         &[
             ("getContext", 1, get_context),
-            ("toDataURL", 0, |ctx, this, _| {
-                let png = png(ctx, this)?;
-                Ok(js_str(&png.map_or("data:,".into(), |b| format!("data:image/png;base64,{}", nw_node::encoding::base64_encode(&b, false)))))
+            ("toDataURL", 0, |ctx, this, args| {
+                let file = encode(ctx, this, args)?;
+                Ok(js_str(&file.map_or("data:,".into(), |(b, ty)| format!("data:{ty};base64,{}", nw_node::encoding::base64_encode(&b, false)))))
             }),
             ("toBlob", 1, |ctx, this, args| {
                 let f = args.at(0).clone();
                 if !f.is_callable() {
                     return Err(ctx.type_error("The callback provided as parameter 1 is not a function."));
                 }
-                let blob = match png(ctx, this)? {
-                    Some(bytes) => {
+                let blob = match encode(ctx, this, args.get(1..).unwrap_or_default())? {
+                    Some((bytes, ty)) => {
                         let g = ctx.global();
                         let class = ctx.get(&g, "Blob")?;
                         let Some(class) = class.as_object() else { return Ok(U) };
                         let options = ctx.new_object();
-                        ctx.def(&options, "type", js_str("image/png"), nw_js::ALL);
+                        ctx.def(&options, "type", js_str(ty), nw_js::ALL);
                         let part = ctx.new_array_buffer(bytes);
                         let parts = ctx.new_array(vec![part.into()]);
                         ctx.construct(class, &[parts.into(), options.into()], None)?

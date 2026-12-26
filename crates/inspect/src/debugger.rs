@@ -1,6 +1,6 @@
 //! The `Debugger` domain: scripts, breakpoints, stepping and call frames.
 
-use crate::agent::{Agent, Reply, unknown};
+use crate::agent::{Agent, CONSOLE, Reply, unknown};
 use crate::remote::{Fail, Held, Style, fail, function_name};
 use nw_js::debug::{CallFrame, Debugger, FrameScope, Go, PauseOn, Stop, Variable};
 use nw_js::{Context, JsStr, ScopeKind, Source, Value};
@@ -59,8 +59,8 @@ const PAUSE_GROUP: &str = "backtrace";
 
 impl Scripts {
     pub fn by_url(&self, url: &str) -> Option<u64> {
-        let url = url_of(url);
-        self.list.iter().rev().find(|s| s.url == url).map(|s| s.id)
+        let known = url_of(url);
+        self.list.iter().rev().find(|s| s.url == known || s.source.name == url).map(|s| s.id)
     }
     fn by_id(&self, id: &Json) -> Result<&Script, Fail> {
         let id = id.as_str().and_then(|i| i.parse::<u64>().ok());
@@ -149,7 +149,7 @@ impl Script {
 
 impl Debugger for Agent {
     fn wants(&self, name: &str) -> bool {
-        !(name.starts_with("node:") || name.starts_with("newww") || name.starts_with(['<', '[']))
+        name == CONSOLE || !(name.starts_with("node:") || name.starts_with("newww") || name.starts_with(['<', '[']))
     }
 
     fn compiled(&self, ctx: &mut Context, source: &Rc<Source>) {
@@ -162,6 +162,7 @@ impl Debugger for Agent {
             url: match (own_url.is_empty(), source.is_eval) {
                 (false, _) => own_url,
                 (_, true) => String::new(),
+                _ if source.name == CONSOLE => String::new(),
                 _ => url_of(&source.name),
             },
             source_map: magic_comment(text, "sourceMappingURL"),

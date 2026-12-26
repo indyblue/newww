@@ -148,6 +148,10 @@ self.on('removeListener', (name) => {
 });
 
 // Started by `fork`. Children of this process must not find it.
+if (env.NEWWW_TEST_CHILD) {
+  Object.defineProperty(self, '_test', { value: env.NEWWW_TEST_CHILD });
+  delete env.NEWWW_TEST_CHILD;
+}
 if (env.NEWWW_IPC) {
   const file = env.NEWWW_IPC;
   delete env.NEWWW_IPC;

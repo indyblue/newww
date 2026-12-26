@@ -39,7 +39,7 @@ mod websocket;
 pub mod worker;
 mod zlib;
 
-pub use runtime::{eval, exit_code, install, install_node, require_from, run, run_main, run_preload};
+pub use runtime::{eval, exit_code, install, install_node, require_from, run, run_main, run_preload, run_tests};
 
 fn native_init(name: &str) -> Option<builtin::NativeInit> {
     Some(match name {

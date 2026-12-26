@@ -74,7 +74,7 @@ pub(crate) struct TargetState {
 /// What a client asked for. Applies to every context of the target.
 #[derive(Default)]
 pub(crate) struct Session {
-    pub client: Option<(u64, std::sync::mpsc::Sender<Out>)>,
+    pub client: Option<(u64, server::Send)>,
     /// Those that got `enable`
     pub domains: BTreeSet<String>,
     pub runtime: bool,
@@ -95,7 +95,29 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// A connection to a target from within the process. Dropping it ends the session.
+pub struct Connection {
+    id: u64,
+    target: Arc<Shared>,
+}
+
+impl Connection {
+    /// Sends a request, as JSON.
+    pub fn send(&self, message: String) {
+        self.target.push(In::Message(self.id, message));
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.target.push(In::Disconnect(self.id));
+    }
+}
+
 impl Inspector {
+    /// Without a server: only [`Target::connect`] leads to its targets.
+    pub fn private() -> Inspector {
+        Inspector(Arc::default())
+    }
     /// Listens on this machine only. Port 0 picks a free one.
     pub fn listen(port: u16) -> io::Result<Inspector> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
@@ -192,7 +214,7 @@ impl Drop for TargetState {
     fn drop(&mut self) {
         lock(&self.registry.targets).retain(|t| t.id != self.shared.id);
         if let Some((_, out)) = &self.session.get_mut().client {
-            let _ = out.send(Out::Close);
+            out(Out::Close);
         }
     }
 }
@@ -201,6 +223,18 @@ impl Target {
     /// Where to connect
     pub fn address(&self) -> String {
         format!("ws://127.0.0.1:{}/{}", self.0.registry.port, self.0.shared.id)
+    }
+    /// Debugs from within the process, in place of any other client. `receive` gets the answers
+    /// and events as JSON, and None when another client takes over or the target is gone.
+    pub fn connect(&self, receive: impl Fn(Option<String>) + Send + Sync + 'static) -> Connection {
+        let client = Connection { id: self.0.registry.next_client(), target: self.0.shared.clone() };
+        let out = move |o| match o {
+            Out::Text(t) => receive(Some(t)),
+            Out::Close => receive(None),
+            Out::Pong(_) => {}
+        };
+        client.target.push(In::Connect(client.id, Arc::new(out)));
+        client
     }
     /// Shown in lists of targets
     pub fn describe(&self, title: &str, url: &str) {

@@ -39,6 +39,8 @@ impl Host for SharedLayer {
 pub struct Slot {
     pub id: u32,
     pub rect: Rect,
+    /// Of the corners.
+    radius: f32,
     color: Option<Color>,
     layer: Option<SharedLayer>,
 }
@@ -54,23 +56,44 @@ impl Slot {
         let at = self.area(scale, bar);
         let (x0, x1) = (at.x0.max(0), at.x1.min(width as i32));
         let layer = self.layer.as_ref().map(|l| l.borrow());
+        let radius = (self.radius * scale).min((at.x1 - at.x0) as f32 / 2.0).min((at.y1 - at.y0) as f32 / 2.0);
         for y in at.y0.max(0)..at.y1.min(height as i32) {
             let start = y as usize * width;
             if x0 >= x1 {
                 return;
             }
             let row = &mut out[start + x0 as usize..start + x1 as usize];
+            // How far the middle of this row is beyond the centers of the corners.
+            let beyond = (radius - (y - at.y0) as f32 - 0.5).max(radius - (at.y1 - y) as f32 + 0.5);
+            let below = if beyond > 0.0 { row.to_vec() } else { Vec::new() };
             if let Some(c) = self.color.filter(|c| c.a > 0) {
                 row.fill((c.r as u32) << 16 | (c.g as u32) << 8 | c.b as u32);
             }
-            let Some(l) = &layer else { continue };
-            let from = (y - at.y0) as usize * l.size.0 as usize + (x0 - at.x0) as usize;
-            let len = row.len().min((l.size.0 as i32 - (x0 - at.x0)).max(0) as usize);
-            if let Some(pixels) = l.pixels.get(from..from + len) {
-                row[..len].copy_from_slice(pixels);
+            if let Some(l) = &layer {
+                let from = (y - at.y0) as usize * l.size.0 as usize + (x0 - at.x0) as usize;
+                let len = row.len().min((l.size.0 as i32 - (x0 - at.x0)).max(0) as usize);
+                if let Some(pixels) = l.pixels.get(from..from + len) {
+                    row[..len].copy_from_slice(pixels);
+                }
+            }
+            for (i, old) in below.into_iter().enumerate() {
+                let x = x0 + i as i32;
+                let side = (radius - (x - at.x0) as f32 - 0.5).max(radius - (at.x1 - x) as f32 + 0.5);
+                if side > 0.0 {
+                    row[i] = mix(old, row[i], (radius - side.hypot(beyond) + 0.5).clamp(0.0, 1.0));
+                }
             }
         }
     }
+}
+
+/// `part` of the second color over the first, both `0RGB`.
+fn mix(a: u32, b: u32, part: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (a, b) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
+        ((a + (b - a) * part).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
 }
 
 impl Windows {
@@ -82,7 +105,7 @@ impl Windows {
             let view = num("id") as u32;
             let layer = self.layers.get(&view).cloned();
             let color = v.get("color").str().map(super::window::color);
-            slots.push(Slot { id: view, rect: Rect::new(num("x") as f32, num("y") as f32, num("width") as f32, num("height") as f32), color, layer });
+            slots.push(Slot { id: view, radius: num("radius") as f32, rect: Rect::new(num("x") as f32, num("y") as f32, num("width") as f32, num("height") as f32), color, layer });
         }
         let old = self.with(id, |w| w.set_views(slots)).unwrap_or_default();
         // What is not shown anymore stops drawing.

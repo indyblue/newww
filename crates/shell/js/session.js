@@ -194,8 +194,59 @@ class Session extends EventEmitter {
   setDevicePermissionHandler() {}
   setDisplayMediaRequestHandler() {}
   setCertificateVerifyProc() {}
+  setBluetoothPairingHandler() {}
+  setUSBProtectedClassesHandler() {}
+  setSSLConfig() {}
+  allowNTLMCredentialsForDomains() {}
+  // There is no spelling checker.
   setSpellCheckerEnabled() {}
   setSpellCheckerLanguages() {}
+  setSpellCheckerDictionaryDownloadURL() {}
+  isSpellCheckerEnabled() {
+    return false;
+  }
+  getSpellCheckerLanguages() {
+    return [];
+  }
+  spellCheckerEnabled = false;
+  availableSpellCheckerLanguages = [];
+  addWordToSpellCheckerDictionary() {
+    return false;
+  }
+  removeWordFromSpellCheckerDictionary() {
+    return false;
+  }
+  async listWordsInSpellCheckerDictionary() {
+    return [];
+  }
+  setCodeCachePath() {}
+  async clearSharedDictionaryCache() {}
+  async forceReloadProxyConfig() {}
+  preconnect() {}
+  resolveHost(host) {
+    return main().net.resolveHost(host);
+  }
+  // Extensions are not supported: there never are any.
+  extensions = Object.assign(new EventEmitter(), {
+    getAllExtensions: () => [],
+    getExtension: () => null,
+    removeExtension() {},
+    loadExtension: () => Promise.reject(new Error('Extensions are not supported by newww')),
+  });
+  getAllExtensions() {
+    return [];
+  }
+  getExtension() {
+    return null;
+  }
+  removeExtension() {}
+  loadExtension() {
+    return this.extensions.loadExtension();
+  }
+  serviceWorkers = Object.assign(new EventEmitter(), { getAllRunning: () => ({}), getInfoFromVersionID: () => undefined });
+  get netLog() {
+    return main().netLog;
+  }
 }
 
 const defaultSession = new Session();

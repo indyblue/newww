@@ -33,28 +33,58 @@ pub fn request(url: &str, user_agent: &str) -> Result<nw_node::http_client::Resp
     };
     send(request, Redirect::Follow, &Cancel::default()).map_err(|e| e.to_string())
 }
-/// Reads over HTTP. Returns the final URL too. Blocks as well.
-pub fn read_remote(url: &str, user_agent: &str) -> Result<(Vec<u8>, String), String> {
-    let mut r = request(url, user_agent)?;
-    if !(200..300).contains(&r.head.status) {
-        return Err(format!("{} {}", r.head.status, r.head.reason));
+/// A whole answer
+#[derive(Clone)]
+pub struct Remote {
+    pub head: nw_node::http_client::Head,
+    /// After redirects
+    pub url: String,
+    pub body: Vec<u8>,
+}
+impl Remote {
+    /// What a debugger sees of a file.
+    pub fn local(url: &str, body: &[u8]) -> Remote {
+        let path = url.split(['?', '#']).next().unwrap_or(url);
+        let headers = vec![("Content-Type".into(), crate::desktop::mime(path.as_ref()).into())];
+        Remote { head: nw_node::http_client::Head { status: 200, reason: "OK".into(), headers, http11: true }, url: url.into(), body: body.into() }
     }
+    /// The content, unless the server had none.
+    pub fn content(&self) -> Result<&[u8], String> {
+        if (200..300).contains(&self.head.status) { Ok(&self.body) } else { Err(format!("{} {}", self.head.status, self.head.reason)) }
+    }
+    pub fn into_content(self) -> Result<Vec<u8>, String> {
+        self.content().map(drop)?;
+        Ok(self.body)
+    }
+}
+/// Reads over HTTP. Blocks as well.
+pub fn read_remote(url: &str, user_agent: &str) -> Result<Remote, String> {
+    let mut r = request(url, user_agent)?;
     let mut body = Vec::new();
     std::io::Read::read_to_end(&mut r.body, &mut body).map_err(|e| e.to_string())?;
-    Ok((body, r.url.href()))
+    Ok(Remote { head: r.head, url: r.url.href(), body })
 }
 /// Reads what needs no embedder. `None` for other schemes.
 pub fn fetch_here(url: &str, user_agent: &str) -> Option<Result<Vec<u8>, String>> {
     Some(match url.split(':').next()? {
         "data" => decode_data_url(url).map(|d| d.1).ok_or_else(|| "invalid data URL".to_owned()),
         "blob" => nw_node::blob_urls::get(url).map(|b| b.0.to_vec()).ok_or_else(|| "unknown blob URL".to_owned()),
-        "http" | "https" => read_remote(url, user_agent).map(|r| r.0),
+        "http" | "https" => read_remote(url, user_agent).and_then(Remote::into_content),
         _ => return None,
     })
 }
 /// Reads a resource right away: from its URL, over HTTP, or through the embedder.
 pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
-    fetch_here(url, &hooks.user_agent).unwrap_or_else(|| hooks.shell.load(url))
+    fetch_here(url, &hooks.user_agent()).unwrap_or_else(|| hooks.shell.load(url))
+}
+/// [`fetch`] for something in the page, which a debugger may want to know about.
+pub fn fetch_as(kind: &'static str, hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
+    let request = hooks.request_begins(url, kind);
+    let r = fetch(hooks, url);
+    if request.is_some() {
+        hooks.request_ends(request, r.as_ref().map(|b| Remote::local(url, b)).as_ref().map_err(|e| *e));
+    }
+    r
 }
 /// [`fetch`] for the current context, a page or a worker.
 pub struct Reader(pub Box<dyn Fn(&str) -> Loaded>);
@@ -369,7 +399,7 @@ impl Shared {
             return r.is_some();
         }
         self.loading.remote.borrow_mut().insert(url.to_owned(), None);
-        self.read_later(url, |s, _, url, r| {
+        self.read_later("Script", url, |s, _, url, r| {
             s.loading.remote.borrow_mut().insert(url.to_owned(), Some(r));
         });
         false
@@ -378,18 +408,19 @@ impl Shared {
     fn take(&self, url: &str) -> Result<Vec<u8>, String> {
         match self.loading.remote.borrow_mut().remove(url).flatten() {
             Some(r) => r,
-            None => fetch(&self.hooks, url),
+            None => fetch_as("Script", &self.hooks, url),
         }
     }
     /// Reads on the thread pool. Everything that waits continues afterwards.
-    fn read_later(&self, url: &str, done: impl FnOnce(&Rc<Shared>, &mut Context, &str, Result<Vec<u8>, String>) + 'static) {
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
-        let u = url.clone();
+    fn read_later(&self, kind: &'static str, url: &str, done: impl FnOnce(&Rc<Shared>, &mut Context, &str, Result<Vec<u8>, String>) + 'static) {
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
+        let (u, request) = (url.clone(), self.hooks.request_begins(&url, kind));
         self.resources.event_loop.spawn_blocking(
-            move || read_remote(&u, &agent).map(|r| r.0),
+            move || read_remote(&u, &agent),
             move |ctx, r| {
                 let Some(s) = ctx.data::<Shared>() else { return };
-                done(&s, ctx, &url, r);
+                s.hooks.request_ends(request, r.as_ref());
+                done(&s, ctx, &url, r.and_then(Remote::into_content));
                 // Once for all that arrives together.
                 if !s.loading.proceeding.replace(true) {
                     EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
@@ -407,7 +438,7 @@ impl Shared {
         let missing = self.styles.borrow_mut().take_missing_sheets();
         for url in missing.into_iter().filter(|u| is_remote(u)) {
             self.loading.sheets.borrow_mut().insert(url.clone());
-            self.read_later(&url, |s, ctx, url, r| {
+            self.read_later("Stylesheet", &url, |s, ctx, url, r| {
                 s.loading.sheets.borrow_mut().remove(url);
                 let ty = if r.is_ok() { "load" } else { "error" };
                 match r {
@@ -662,6 +693,14 @@ pub struct Modules {
     pub fallback: Rc<dyn ModuleLoader>,
 }
 /// Whether a file belongs to an installed package.
+/// Tells a debugger about a module that did not come from [`fetch_as`].
+fn noted(s: Option<&Shared>, url: &str, src: &[u8]) {
+    let Some(s) = s else { return };
+    let request = s.hooks.request_begins(url, "Script");
+    if request.is_some() {
+        s.hooks.request_ends(request, Ok(&Remote { head: Remote::local(".js", b"").head, ..Remote::local(url, src) }));
+    }
+}
 fn in_package(url: &str) -> bool {
     url.starts_with("file:") && url.contains("/node_modules/")
 }
@@ -728,6 +767,9 @@ impl ModuleLoader for Modules {
         let path = file_url_to_path(name);
         if let Some(path) = path.as_ref().filter(|p| in_package(name) && !is_asset(p)) {
             let m = self.fallback.load(ctx, path, attributes)?;
+            if let ModuleSource::Js(src) | ModuleSource::Json(src) = &m {
+                noted(s.as_deref(), name, src);
+            }
             let g = ctx.global();
             return Ok(match m {
                 // As bundlers do.
@@ -742,7 +784,11 @@ impl ModuleLoader for Modules {
         if let Some(path) = path.filter(|_| ty.is_none()) {
             let ext = path.rsplit_once('.').map_or("", |p| p.1);
             match ext {
-                "ts" | "tsx" | "jsx" | "mts" => return nw_node::modules::read_source(ctx, &path).map(ModuleSource::Js),
+                "ts" | "tsx" | "jsx" | "mts" => {
+                    let src = nw_node::modules::read_source(ctx, &path)?;
+                    noted(s.as_deref(), name, &src);
+                    return Ok(ModuleSource::Js(src));
+                }
                 // Also from the habits of bundlers: importing a style sheet applies it, importing
                 // a picture gives its URL.
                 "css" => {
@@ -778,7 +824,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let hooks = s.hooks.clone();
     ctx.set_data(Rc::new(Reader(Box::new(move |url| fetch(&hooks, url)))));
     let hooks = s.hooks.clone();
-    s.styles.borrow_mut().set_loader(Box::new(move |url| if is_remote(url) { None } else { fetch(&hooks, url).ok().map(|b| decode(&b)) }));
+    s.styles.borrow_mut().set_loader(Box::new(move |url| if is_remote(url) { None } else { fetch_as("Stylesheet", &hooks, url).ok().map(|b| decode(&b)) }));
     let fallback = ctx.loader.take().unwrap_or_else(nw_node::modules::loader);
     nw_node::modules::modules(ctx).conditions.borrow_mut().push("browser".into());
     ctx.loader = Some(Rc::new(Modules { page: Some(Rc::downgrade(s)), base: String::new(), fallback }));

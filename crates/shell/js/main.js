@@ -278,6 +278,8 @@ class WebContents extends EventEmitter {
   }
   #load(op, ...args) {
     this.#op(op, ...args);
+    const url = op === 'load' ? args[0] : args[1];
+    this.emit('did-start-navigation', { url, isSameDocument: false, isMainFrame: true }, url, false, true);
     this.emit('did-start-loading', {});
     return new Promise((resolve, reject) => this.#loads.push({ resolve, reject }));
   }
@@ -365,11 +367,11 @@ class WebContents extends EventEmitter {
     return rect ? image.crop(rect) : image;
   }
   setZoomFactor(factor) {
-    this.zoomFactor = +factor;
+    this._zoom = +factor;
     this.#op('zoom', +factor);
   }
   getZoomFactor() {
-    return this.zoomFactor ?? 1;
+    return this._zoom ?? 1;
   }
   setZoomLevel(level) {
     this.setZoomFactor(1.2 ** level);
@@ -448,8 +450,10 @@ class WebContents extends EventEmitter {
       case 'loaded': {
         this.#url = args[0];
         const loads = this.#loads.splice(0);
+        this.emit('did-frame-navigate', {}, args[0], args[1], require('http').STATUS_CODES[args[1]] ?? '', true, this.id, 1);
         this.emit('did-navigate', {}, args[0], args[1], require('http').STATUS_CODES[args[1]] ?? '');
         this.emit('dom-ready', {});
+        this.emit('did-frame-finish-load', {}, true, this.id, 1);
         this.emit('did-finish-load', {});
         this.emit('did-stop-loading', {});
         for (const l of loads) l.resolve();
@@ -533,6 +537,9 @@ class WebContents extends EventEmitter {
         n.show();
         break;
       }
+      case 'debugger':
+        this.debugger._receive(...args);
+        break;
       case 'close-notification':
         this.#notifications.get(args[0])?.close();
         break;
@@ -543,7 +550,12 @@ class WebContents extends EventEmitter {
         const answer = this.#openHandler?.({ url: args[0], frameName: args[1] }) ?? { action: 'allow' };
         if (answer.action !== 'allow') break;
         if (/^(https?|mailto):/.test(args[0])) shell.openExternal(args[0]);
-        else new BrowserWindow(answer.overrideBrowserWindowOptions ?? {}).loadURL(args[0]).catch(() => {});
+        else {
+          const options = answer.overrideBrowserWindowOptions ?? {};
+          const win = new BrowserWindow(options);
+          this.emit('did-create-window', win, { url: args[0], frameName: args[1], options, disposition: 'new-window' });
+          win.loadURL(args[0]).catch(() => {});
+        }
         break;
       }
     }
@@ -854,8 +866,10 @@ class BrowserWindow extends EventEmitter {
     this.#op('resizable', !!on);
   }
   setAlwaysOnTop(on) {
+    const changed = this.#fixed.alwaysOnTop !== !!on;
     this.#fixed.alwaysOnTop = !!on;
     this.#op('on-top', !!on);
+    if (changed) this.emit('always-on-top-changed', {}, !!on);
   }
   getBackgroundColor() {
     return this.#background;
@@ -983,6 +997,7 @@ function onIpcSync(win, channel, args, call) {
   const event = {
     sender,
     senderId: sender.id,
+    senderFrame: sender.mainFrame,
     reply: (c, ...a) => sender.send(c, ...a),
     get returnValue() {},
     set returnValue(value) {
@@ -992,6 +1007,7 @@ function onIpcSync(win, channel, args, call) {
     },
   };
   try {
+    sender.emit('ipc-message-sync', event, channel, ...args);
     const heard = [sender.ipc, ipcMain].filter((ipc) => ipc.emit(channel, event, ...args));
     if (!heard.length) event.returnValue = null;
   } catch (e) {
@@ -1004,8 +1020,9 @@ function onIpc(win, channel, data, call) {
   let ports = [];
   const args = ui.unpack(data, ports);
   if (ports.length) ports = ports.map(require('newww/ports').wrap);
-  const event = { sender, senderId: sender.id, ports, reply: (c, ...a) => sender.send(c, ...a) };
+  const event = { sender, senderId: sender.id, senderFrame: sender.mainFrame, ports, reply: (c, ...a) => sender.send(c, ...a) };
   if (call == null) {
+    sender.emit('ipc-message', event, channel, ...args);
     sender.ipc.emit(channel, event, ...args);
     ipcMain.emit(channel, event, ...args);
     return;
@@ -1135,10 +1152,13 @@ class MenuItem {
     this.visible = options.visible !== false;
     this.checked = !!options.checked;
     this.click = options.click;
+    Object.assign(this, { sublabel: '', toolTip: '', icon: undefined, registerAccelerator: true, userAccelerator: null, commandId: ++lastCommand });
+    for (const name of ['sublabel', 'toolTip', 'icon', 'registerAccelerator']) if (options[name] !== undefined) this[name] = options[name];
   }
 }
+let lastCommand = 0;
 
-class Menu {
+class Menu extends EventEmitter {
   items = [];
   static buildFromTemplate(template) {
     const menu = new Menu();
@@ -1153,9 +1173,10 @@ class Menu {
     return applicationMenu;
   }
   append(item) {
-    this.items.push(item);
+    this.insert(this.items.length, item);
   }
   insert(index, item) {
+    item.menu = this;
     this.items.splice(index, 0, item);
   }
   getMenuItemById(id) {
@@ -1168,10 +1189,16 @@ class Menu {
   popup(options = {}) {
     const win = options.window ?? focused ?? BrowserWindow.getAllWindows()[0];
     if (!win) return;
+    this._popup = win;
+    this.emit('menu-will-show', {});
     ui.ask(win.id, 'popup', this._describe(win), options.x ?? null, options.y ?? null).then((picked) => {
       if (picked != null) this._click(picked, win);
       options.callback?.();
+      this.emit('menu-will-close', {});
     });
+  }
+  closePopup(win = this._popup) {
+    if (win && !win.isDestroyed()) ui.op(win.id, 'close-popup');
   }
   /** Plain data for the window; positions in the tree serve as ids. */
   _describe(win, prefix = '') {
@@ -1383,7 +1410,10 @@ for (const name of ['showMessageBox', 'showOpenDialog', 'showSaveDialog', 'showE
   dialog[name] = (...args) => require('newww/dialog')[name](...args);
 }
 
-require('newww/compat')({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeImage });
+// Tests of an app end it, whatever windows are still open.
+if (process._test) process.on('newww:tests-done', () => app.exit(process.exitCode ?? 0));
+
+require('newww/compat')({ app, BrowserWindow, WebContents, Menu, NativeImage, nativeImage, screen, net, Notification });
 
 module.exports = {
   app,
@@ -1403,6 +1433,7 @@ module.exports = {
   screen,
   nativeTheme,
   Notification,
+  webFrameMain: { fromId: (id) => WebContents.fromId(id)?.mainFrame, fromFrameToken: (id) => WebContents.fromId(id)?.mainFrame ?? null },
   get Tray() {
     return require('newww/tray').Tray;
   },

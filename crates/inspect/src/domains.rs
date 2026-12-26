@@ -53,6 +53,15 @@ impl Client {
     pub fn value(&self, ctx: &mut Context, object_id: &str) -> Result<Value, String> {
         self.0.value(ctx, Some(object_id)).map_err(|e| e.1)
     }
+    /// A `StackTrace` of the code that is running
+    pub fn stack(&self, ctx: &mut Context) -> Json {
+        self.0.stack(ctx)
+    }
+    /// The `Location` of a function in a script that is debugged
+    pub fn function_place(&self, f: &Object) -> Option<Json> {
+        let (source, pos) = nw_js::debug::function_place(f)?;
+        self.0.location(&source, pos)
+    }
     /// A `RemoteObject`
     pub fn remote(&self, ctx: &mut Context, v: &Value, group: &str) -> Json {
         self.0.remote(ctx, v, &Style::group(group)).unwrap_or_default()

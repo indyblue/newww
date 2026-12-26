@@ -13,6 +13,8 @@ newww - desktop apps from HTML, CSS and JavaScript
 
   newww [options] <app>       run an app folder (package.json with \"main\"), a script or a page
   newww -e <code>             run a line of JavaScript; -p also prints its value
+  newww --test [files]        run tests written with node:test, also those that open windows;
+                              more with newww --test --help
   newww add [packages]        install npm packages into ./node_modules (no scripts are run);
                               --prod leaves out devDependencies
   newww package <app> [dir]   make a folder that runs without newww installed
@@ -98,6 +100,7 @@ pub fn main() -> i32 {
             }
             "--ask" => return ask(&args[i + 2..]),
             "-e" | "-p" | "--eval" | "--print" => return evaluate(&args[i + 1..]),
+            "--test" => return test(&args[i + 2..]),
             "add" => return add(&args[i + 2..]),
             "package" => return crate::package::package(&args[i + 2..]),
             "types" => return write_types(args.get(i + 2).map_or(".", String::as_str)),
@@ -154,6 +157,14 @@ fn evaluate(args: &[String]) -> i32 {
     nw_node::install(&mut ctx, argv);
     let print = args[0].contains('p');
     nw_node::eval(&mut ctx, &if print { format!("console.log((0, eval)({code:?}))") } else { code.clone() });
+    nw_node::run(&mut ctx)
+}
+
+/// Test files are apps of their own, without windows on screen.
+fn test(args: &[String]) -> i32 {
+    let mut ctx = Context::new();
+    nw_node::install(&mut ctx, vec![program()]);
+    nw_node::run_tests(&mut ctx, args, &["--headless"]);
     nw_node::run(&mut ctx)
 }
 

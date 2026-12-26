@@ -1,7 +1,7 @@
 //! What a navigation ends at: a page, another kind of file that a page can show, or a download.
 
 use crate::loader::decode;
-use nw_node::http_client::header;
+use nw_node::http_client::{Head, header};
 
 pub struct Reply {
     /// After redirects.
@@ -11,7 +11,7 @@ pub struct Reply {
     mime: String,
     charset: String,
     download: bool,
-    body: Vec<u8>,
+    pub body: Vec<u8>,
 }
 
 /// Why a page did not load when its address is that of a download, or the old page wants to stay.
@@ -28,7 +28,7 @@ fn is_text(mime: &str) -> bool {
 
 impl Reply {
     /// Asks a server. Blocks, so this is for pool threads.
-    pub fn remote(url: &str, user_agent: &str) -> Result<Reply, String> {
+    pub fn remote(url: &str, user_agent: &str) -> Result<(Reply, Head), String> {
         let mut r = crate::loader::request(url, user_agent)?;
         let head = |name: &str| header(&r.head.headers, name).unwrap_or("").to_ascii_lowercase();
         let ty = head("content-type");
@@ -45,7 +45,7 @@ impl Reply {
         if !ok && body.is_empty() {
             return Err(format!("{status} {}", r.head.reason));
         }
-        Ok(Reply { url: r.url.href(), status, mime, charset, download, body })
+        Ok((Reply { url: r.url.href(), status, mime, charset, download, body }, r.head))
     }
     pub fn local(url: &str, body: Vec<u8>) -> Reply {
         let path = nw_node::url::file_url_to_path(url).unwrap_or_default();

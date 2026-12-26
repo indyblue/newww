@@ -1,5 +1,5 @@
 // The shell's own features, each as one test. Run by tests/js.rs.
-const { app, BrowserWindow, ipcMain, dialog, Menu, nativeTheme, protocol, net, nativeImage, globalShortcut, shell, MessageChannelMain, MessagePortMain, utilityProcess } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Menu, webFrameMain, nativeTheme, protocol, net, nativeImage, globalShortcut, shell, MessageChannelMain, MessagePortMain, utilityProcess } = require('electron');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const assert = require('assert');
@@ -334,9 +334,12 @@ const tests = {
     assert.strictEqual(all.streams.filter((s) => s.includes('0 0 1 rg')).length, 2);
     assert.strictEqual(all.streams.join().match(/<0057>/g).length, 1, 'W can be found as text');
     assert.strictEqual(read(await win.webContents.printToPDF({ pageSize: 'A4', pageRanges: '2' })).pages, 1);
+    await win.js(`document.head.insertAdjacentHTML('beforeend', '<style>@page { size: 100px 200px; margin: 0 }</style>')`);
+    const small = await win.webContents.printToPDF({ preferCSSPageSize: true });
+    assert.match(small.toString('latin1'), /MediaBox\[0 0 75\.0+ 150\.0+\]/);
     await assert.rejects(win.webContents.printToPDF({ pageSize: 'B9' }), /pageSize/);
     await win.webContents.settle();
-    assert.deepStrictEqual(await win.js('told'), ['before', 'after', 'before', 'after']);
+    assert.deepStrictEqual(await win.js('told'), ['before', 'after', 'before', 'after', 'before', 'after']);
     assert.strictEqual(await win.js(`getComputedStyle(document.querySelector('p')).display + getComputedStyle(document.querySelector('p:last-of-type')).color`), 'blockrgb(0, 0, 0)');
     const key = await win.webContents.insertCSS('p { color: red }');
     assert.strictEqual(await win.js(`getComputedStyle(document.querySelector('p')).color`), 'rgb(255, 0, 0)');
@@ -516,6 +519,10 @@ const tests = {
     await view.webContents.settle();
     await sleep(40);
     assert.deepStrictEqual([await pixel(10, 10), await pixel(110, 60), await pixel(299, 149), await pixel(301, 149)], ['0,0,255', '255,0,0', '255,0,0', '0,0,255']);
+    view.setBorderRadius(20);
+    await sleep(40);
+    assert.deepStrictEqual([await pixel(101, 51), await pixel(298, 148), await pixel(120, 51), await pixel(108, 58)], ['0,0,255', '0,0,255', '255,0,0', '255,0,0']);
+    view.setBorderRadius(0);
     const cover = new View();
     cover.setBackgroundColor('#00ff00');
     cover.setBounds({ x: 0, y: 0, width: 150, height: 300 });
@@ -605,6 +612,12 @@ const tests = {
     assert.match(win.title, /^t$/i);
     const dot = nativeImage.createFromBitmap(Buffer.from([255, 0, 0, 255, 0, 0, 255, 255]), { width: 2, height: 1 });
     assert.deepStrictEqual([dot.getSize(), dot.isEmpty()], [{ width: 2, height: 1 }, false]);
+    assert.deepStrictEqual([...dot.toBitmap()], [255, 0, 0, 255, 0, 0, 255, 255]);
+    assert.deepStrictEqual(nativeImage.createFromBuffer(dot.toJPEG(90)).getSize(), { width: 2, height: 1 });
+    win.resizable = false;
+    assert.deepStrictEqual([win.resizable, win.isResizable(), win.kiosk], [false, false, false]);
+    assert.strictEqual(webFrameMain.fromId(page.mainFrame.processId, page.mainFrame.routingId), page.mainFrame);
+    assert.deepStrictEqual((await net.resolveHost('127.0.0.1')).endpoints, [{ address: '127.0.0.1', family: 'ipv4' }]);
     assert.strictEqual(win.isNormal(), true);
     assert.strictEqual(page.mainFrame.url, page.getURL());
     assert.match(page.getUserAgent(), /Electron\//);
@@ -612,6 +625,10 @@ const tests = {
     assert.deepStrictEqual(app.getRecentDocuments(), []);
     win.setThumbarButtons([]);
     page.setAudioMuted(true);
+    const made = new Promise((resolve) => app.once('web-contents-created', (_e, contents) => resolve(contents)));
+    const child = new Promise((resolve) => page.once('did-create-window', (w, { url }) => resolve([w.webContents, url])));
+    await win.js(`open('about:blank#child', 'name')`).catch(() => {});
+    assert.deepStrictEqual(await child, [await made, 'about:blank#child']);
     page.zoomLevel = 1;
     assert.strictEqual(page.zoomLevel, 1);
     await page.savePage(path.join(dir, 'saved.html'));

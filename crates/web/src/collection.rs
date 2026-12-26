@@ -102,6 +102,10 @@ impl Host for Collection {
     fn exotic(&self) -> Option<&dyn Exotic> {
         Some(self)
     }
+    // Debuggers know lists by this name.
+    fn class_name(&self) -> &'static str {
+        "Collection"
+    }
 }
 
 impl Collection {

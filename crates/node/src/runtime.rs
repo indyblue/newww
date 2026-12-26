@@ -95,6 +95,17 @@ pub fn exit_code(ctx: &mut Context) -> i32 {
     process::process(ctx).exit_code.get()
 }
 
+/// Runs test files as `node --test args` does, each with this program and `options`.
+pub fn run_tests(ctx: &mut Context, args: &[String], options: &[&str]) {
+    enter(ctx, |ctx| {
+        let main = builtin::require_member(ctx, "internal/test_files", "main")?;
+        let args = args.iter().map(|a| a.as_str().into()).collect();
+        let options = options.iter().map(|a| (*a).into()).collect();
+        let args = [ctx.new_array(args).into(), ctx.new_array(options).into()];
+        ctx.call(&main, &Value::Undefined, &args)
+    });
+}
+
 /// `require(file)` from Rust: runs a file, such as a preload script, and returns its exports.
 pub fn require_from(ctx: &mut Context, file: &Path) -> JsResult<Value> {
     let load = builtin::require_member(ctx, "module", "_loadFile")?;

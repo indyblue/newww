@@ -14,8 +14,10 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-/// Name of code that comes from the client, which is not debugged itself.
+/// Name of what the user runs in the console
 pub(crate) const CONSOLE: &str = "<console>";
+/// Name of other code that comes from the client, which is not debugged.
+pub(crate) const CLIENT: &str = "<client>";
 
 /// None: the answer follows later.
 pub(crate) type Reply = Result<Option<Json>, Fail>;
@@ -92,8 +94,7 @@ impl Agent {
     }
     fn send_raw(&self, s: &Session, m: Json) {
         if let Some((_, out)) = &s.client {
-            // Fails when the client is gone, of which a message will tell.
-            let _ = out.send(Out::Text(m.to_string()));
+            out(Out::Text(m.to_string()));
         }
     }
     pub fn respond(&self, id: &Json, r: Result<Json, Fail>) {
@@ -109,7 +110,6 @@ impl Agent {
         match m {
             In::Connect(id, out) => {
                 self.end_session(ctx);
-                eprintln!("Debugger attached.");
                 self.target.session.borrow_mut().client = Some((id, out));
             }
             In::Disconnect(id) if current == Some(id) => self.end_session(ctx),
@@ -130,7 +130,7 @@ impl Agent {
         }
         let old = self.target.session.take();
         if let Some((_, out)) = old.client {
-            let _ = out.send(Out::Close);
+            out(Out::Close);
         }
         self.held.take();
         self.apply();
@@ -222,7 +222,7 @@ impl Agent {
                     "resources": [],
                 } })))
             }
-            ("Page", "reload") => match ctx.eval(b"location.reload()", CONSOLE) {
+            ("Page", "reload") => match ctx.eval(b"location.reload()", CLIENT) {
                 Ok(_) => empty(),
                 Err(e) => Err(fail(ctx.describe_error(&e))),
             },
@@ -295,7 +295,7 @@ impl Agent {
             args.push(self.argument(ctx, a)?);
         }
         let r = self.quietly(p, || {
-            let f = ctx.eval(format!("({source}\n)").as_bytes(), CONSOLE)?;
+            let f = ctx.eval(format!("({source}\n)").as_bytes(), CLIENT)?;
             ctx.call(&f, &this, &args)
         });
         self.finish(ctx, id, r, &style, p["awaitPromise"] == true)

@@ -7,8 +7,52 @@ const base = () => globalThis.document?.baseURI ?? location.href;
 const TYPES = { html: 'text/html', js: 'text/javascript', mjs: 'text/javascript', css: 'text/css', json: 'application/json', svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', wasm: 'application/wasm', txt: 'text/plain' };
 const typeOf = url => TYPES[/\.(\w+)(?:[?#]|$)/.exec(url)?.[1]?.toLowerCase()] ?? 'application/octet-stream';
 const failed = cause => new TypeError('Failed to fetch', { cause });
-async function fetch(input, init) {
+// Tells a debugger about a request, if there is one that wants to know.
+function watch(type, url, method, headers, hasPostData) {
+  const id = native.requestId();
+  if (!id) return;
+  const tell = (event, params) => native.tell(event, JSON.stringify({ requestId: id, type, ...params }));
+  tell('requestWillBeSent', { request: { url, method, headers: Object.fromEntries(headers), hasPostData } });
+  let size = 0;
+  return {
+    sent: bytes => native.keep(`${id} sent`, bytes),
+    answered: r => tell('responseReceived', { response: { url: r.url, status: r.status, statusText: r.statusText, headers: Object.fromEntries(r.headers), mimeType: (r.headers.get('content-type') ?? '').split(';')[0], charset: '' } }),
+    data(n) { size += n; tell('dataReceived', { dataLength: n, encodedDataLength: n }); },
+    done(bytes) { if (bytes) native.keep(id, bytes); tell('loadingFinished', { encodedDataLength: size }); },
+    failed(e, canceled = false) {
+      while (e?.cause) e = e.cause;
+      tell('loadingFailed', { errorText: canceled ? 'net::ERR_ABORTED' : String(e?.message ?? e), canceled });
+    },
+  };
+}
+const MAX_KEPT = 16 << 20;
+async function follow(w, r, signal) {
+  let parts = [], size = 0;
+  try {
+    if (r.body) for await (const part of r.body) {
+      w.data(part.length);
+      size += part.length;
+      if (size > MAX_KEPT) parts = null;
+      parts?.push(part);
+    }
+    w.done(parts && bytesOf(new Blob(parts)));
+  } catch (e) { w.failed(e, signal.aborted); }
+}
+async function watched(w, req) {
+  if (req.body) req.clone().arrayBuffer().then(b => w.sent(new Uint8Array(b)), () => {});
+  let r;
+  try { r = await transfer(req); } catch (e) { w.failed(e, req.signal.aborted); throw e; }
+  w.answered(r);
+  follow(w, r.clone(), req.signal);
+  return r;
+}
+async function load(type, input, init) {
   const req = new Request(input instanceof Request ? input : new URL(input, base()), init);
+  const w = /^(data|blob):/.test(req.url) ? undefined : watch(type, req.url, req.method, req.headers, !!req.body);
+  return w ? watched(w, req) : transfer(req);
+}
+async function fetch(input, init) { return load('Fetch', input, init); }
+async function transfer(req) {
   if (/^https?:/.test(req.url)) {
     if (!req.headers.has('user-agent')) req.headers.set('user-agent', navigator.userAgent);
     try { return await node.fetch(req); } catch (e) { throw req.signal.aborted ? req.signal.reason : failed(e); }
@@ -76,13 +120,16 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     this.#run(body, this.#id, body !== null);
   }
   #sync(body) {
+    const w = watch('XHR', this.#url, this.#method, this.#headers, body !== null);
     const [status, statusText, headers, url, bytes] = native.request(this.#method, this.#url, [...this.#headers].flat(), body === null ? null : bytesOf(new Blob([body])), this.withCredentials || new URL(this.#url).origin === location.origin) ?? [];
+    if (status === undefined) w?.failed('net::ERR_FAILED');
     if (status === undefined) { this.#error = true; this.#state = 4; throw new DOMException(`Failed to load '${this.#url}'.`, 'NetworkError'); }
     const h = new Headers();
     for (let i = 0; i < headers.length; i += 2) h.append(headers[i], headers[i + 1]);
     if (!h.has('content-type')) h.set('content-type', typeOf(url));
     this.#response = { status, statusText, headers: h, url };
     this.#bytes = bytes;
+    if (w) { w.answered(this.#response); w.data(bytes.length); w.done(bytes); }
     this.#set(4); this.#progress(this, 'load', bytes.length, bytes.length); this.#progress(this, 'loadend', bytes.length, bytes.length);
   }
   async #run(body, id, upload) {
@@ -93,7 +140,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
     this.#progress(this, 'loadstart');
     if (upload) this.#progress(this.upload, 'loadstart');
     try {
-      const r = await fetch(this.#url, { method: this.#method, headers: this.#headers, body, signal: abort.signal, credentials: this.withCredentials ? 'include' : 'same-origin' });
+      const r = await load('XHR', this.#url, { method: this.#method, headers: this.#headers, body, signal: abort.signal, credentials: this.withCredentials ? 'include' : 'same-origin' });
       if (!live()) return;
       if (upload) for (const e of ['progress', 'load', 'loadend']) this.#progress(this.upload, e, 1, 1);
       this.#response = r;

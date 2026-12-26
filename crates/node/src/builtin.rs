@@ -51,6 +51,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/ipc",
     "internal/keys",
     "internal/mime",
+    "internal/mock",
     "internal/npm",
     "internal/performance",
     "internal/pipe",
@@ -58,6 +59,9 @@ static SOURCES: &[(&str, &str)] = sources![
     "internal/serialize",
     "internal/stack",
     "internal/stdio",
+    "internal/test_files",
+    "internal/test_reporters",
+    "internal/test_runner",
     "internal/url",
     "internal/wasm",
     "internal/web_streams",
@@ -75,6 +79,7 @@ static SOURCES: &[(&str, &str)] = sources![
     "querystring",
     "readline",
     "readline/promises",
+    "sea",
     "sqlite",
     "stream",
     "stream/consumers",
@@ -82,6 +87,8 @@ static SOURCES: &[(&str, &str)] = sources![
     "stream/web",
     "string_decoder",
     "sys",
+    "test",
+    "test/reporters",
     "timers",
     "timers/promises",
     "tls",
@@ -128,14 +135,17 @@ pub fn register_native(ctx: &mut Context, name: &'static str, init: NativeInit) 
     builtins(ctx).native_inits.borrow_mut().insert(name, init);
 }
 
-/// Loads only as `node:sqlite`, and only in builds with the feature.
+/// Only in builds with the feature.
 const SQLITE: &str = "sqlite";
+/// Load only with `node:` in front, as there are packages with these names.
+const PREFIXED: [&str; 4] = [SQLITE, "sea", "test", "test/reporters"];
 
 /// Whether `name` is a module users may load, with or without `node:`.
 pub fn is_builtin(ctx: &mut Context, name: &str) -> bool {
     let plain = name.strip_prefix("node:");
     let name = match plain.unwrap_or(name) {
-        SQLITE if plain.is_none() || !cfg!(feature = "sqlite") => return false,
+        SQLITE if !cfg!(feature = "sqlite") => return false,
+        name if plain.is_none() && PREFIXED.contains(&name) => return false,
         name => name,
     };
     !name.starts_with("internal/")
@@ -236,10 +246,10 @@ pub fn lazy_property(ctx: &mut Context, o: &Object, name: &str, module: &str, wh
 
 /// Names of all public modules.
 pub fn names(ctx: &mut Context) -> Vec<&'static str> {
-    let sqlite = cfg!(feature = "sqlite").then_some("node:sqlite");
     let own: Vec<_> = builtins(ctx).sources.borrow().keys().copied().collect();
-    let all = SOURCES.iter().map(|s| s.0).chain(own).filter(|n| !n.starts_with("internal/") && *n != SQLITE);
-    let mut all: Vec<_> = all.chain(sqlite).collect();
+    let all = SOURCES.iter().map(|s| s.0).chain(own).filter(|n| !n.starts_with("internal/") && !PREFIXED.contains(n));
+    let sqlite = cfg!(feature = "sqlite").then_some("node:sqlite");
+    let mut all: Vec<_> = all.chain(sqlite).chain(["node:sea", "node:test", "node:test/reporters"]).collect();
     all.sort_unstable();
     all
 }

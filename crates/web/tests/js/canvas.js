@@ -101,6 +101,8 @@ test('pixels', async () => {
   ok(el.toDataURL().startsWith('data:image/png;base64,iVBOR'));
   const blob = await new Promise(r => el.toBlob(r));
   eq([blob.type, blob.size > 60], ['image/png', true]);
+  ok(el.toDataURL('image/jpeg', 0.5).startsWith('data:image/jpeg;base64,/9j/'));
+  eq((await new Promise(r => el.toBlob(r, 'image/jpeg'))).type, 'image/jpeg');
   const i = new Image();
   i.src = el.toDataURL();
   await i.decode();

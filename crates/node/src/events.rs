@@ -243,6 +243,20 @@ pub fn has_listeners(ctx: &mut Context, o: &Object, ty: &str) -> bool {
     storage(&state(ctx), o).is_some_and(|s| with_listeners(&s, |l| l.iter().any(|l| l.ty.eq_str(ty))) == Some(true))
 }
 
+/// A listener or handler, for debuggers.
+pub struct ListenerInfo {
+    pub ty: JsStr,
+    pub callback: Value,
+    pub options: ListenerOptions,
+}
+pub fn listeners(ctx: &mut Context, o: &Object) -> Vec<ListenerInfo> {
+    let info = |l: &Rc<Listener>| {
+        let options = ListenerOptions { capture: l.capture, once: l.once, passive: l.passive };
+        ListenerInfo { ty: l.ty.clone(), callback: l.callback.clone(), options }
+    };
+    storage(&state(ctx), o).and_then(|s| with_listeners(&s, |l| l.iter().map(info).collect())).unwrap_or_default()
+}
+
 /// Options of [`add_listener`].
 #[derive(Clone, Copy, Default, Debug)]
 pub struct ListenerOptions {

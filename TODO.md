@@ -68,11 +68,13 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Preact todo app: add, edit, complete, filter, delete, saved to disk
 - [x] Automated run with synthetic input and screenshots
 - [x] Running in a real window on the virtual desktop
+- [x] Notes in the todo app: rich text, find, saved when the window closes
+- [x] `examples/browser`: tabs with real websites, history, find, downloads
 
 ## 7. Checkpoint
-- [ ] Clean dev build in 60s or less
-- [ ] Default crate downloads 25 MB or less
-- [ ] Offline build works after `cargo fetch`
+- [ ] Clean dev build in 60s or less (105s next to two other builds; time it on an idle machine)
+- [x] Default crate downloads 25 MB or less (21.7 MB)
+- [x] Offline build works after `cargo fetch`
 - [x] README: how to run, limits, test262 results, `unsafe` list, crate list
 
 ## Later
@@ -80,6 +82,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] SQLite, behind an off-by-default feature
 - [x] Debugger: Chrome DevTools and VS Code attach through `--inspect`
 - [x] Elements panel (`DOM` and `CSS` domains), highlighting and picking elements, screenshots and screencast
+- [x] Network panel (requests, bodies, WebSocket messages), event listeners, local and session storage
 - [ ] Type checking (`check` command)
 - [ ] macOS and Windows testing
 

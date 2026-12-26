@@ -192,6 +192,18 @@ pub struct Realm {
 type Data = Rc<RefCell<HashMap<TypeId, Rc<dyn Any>>>>;
 
 impl Realm {
+    /// Makes `o`, which may have behaviour of its own, the global object. It gets the properties
+    /// of the old one.
+    pub fn set_global(&self, o: Object) {
+        let old = self.global();
+        for k in old.raw_keys() {
+            if let Some(p) = old.raw_get(&k) {
+                let this = matches!(&p.slot, Slot::Value(Value::Object(v)) if *v == old);
+                o.raw_put(&k, if this { Slot::Value(o.clone().into()) } else { p.slot }, p.flags);
+            }
+        }
+        self.global.replace(Some(o));
+    }
     /// Panics if the intrinsic has not been created; only possible during startup.
     pub fn intr(&self, i: I) -> Object {
         match &self.intrinsics.borrow()[i as usize] {

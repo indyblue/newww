@@ -12,7 +12,7 @@ const SIZES = {
 
 /** What the page needs, in CSS pixels. */
 function layout(options = {}) {
-  const { pageSize = 'Letter', landscape = false, margins = {}, scale = 1, printBackground = false, pageRanges = '' } = options;
+  const { pageSize = 'Letter', landscape = false, margins = {}, scale = 1, printBackground = false, preferCSSPageSize = false, pageRanges = '' } = options;
   let [width, height] = typeof pageSize === 'string' ? (SIZES[pageSize.toUpperCase()] ?? []) : [pageSize.width, pageSize.height];
   if (!(width > 0 && height > 0)) throw new TypeError(`Unknown pageSize ${JSON.stringify(pageSize)}`);
   if (!(scale >= 0.1 && scale <= 2)) throw new RangeError('scale must be between 0.1 and 2');
@@ -29,7 +29,7 @@ function layout(options = {}) {
     if (!m || !(m[1] || m[3])) throw new TypeError(`Bad page range ${r}`);
     return [+m[1] || 1, m[2] ? +m[3] || 1e6 : +m[1]];
   });
-  return { width: width * 96, height: height * 96, margins: edges, scale, printBackground, pages };
+  return { width: width * 96, height: height * 96, margins: edges, scale, printBackground, pages, css: !!preferCSSPageSize };
 }
 
 /** Hands a PDF to the print service. */

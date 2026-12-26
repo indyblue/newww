@@ -47,6 +47,7 @@ declare module 'newww' {
     on(event: 'before-quit' | 'will-quit', listener: (event: Preventable) => void): this;
     on(event: 'quit', listener: (event: object, exitCode: number) => void): this;
     /** Not in Electron: message boxes and file dialogs are windows too, so tests can drive them. */
+    on(event: 'web-contents-created', listener: (event: object, contents: WebContents) => void): this;
     on(event: 'dialog-created', listener: (event: object, window: BrowserWindow) => void): this;
     on(
       event: 'browser-window-created' | 'browser-window-focus' | 'browser-window-blur',
@@ -97,6 +98,8 @@ declare module 'newww' {
 
     readonly id: number;
     readonly webContents: WebContents;
+    /** Holds the views of the window. They are above its own page. */
+    contentView: View;
 
     /** Resolve when the page has loaded. */
     loadFile(path: string, options?: { query?: Record<string, string>; search?: string; hash?: string }): Promise<void>;
@@ -173,6 +176,53 @@ declare module 'newww' {
     | { type: 'mouseWheel'; x: number; y: number; deltaX?: number; deltaY?: number }
     | { type: 'keyDown' | 'keyUp' | 'char'; keyCode: string }
   );
+  /** A rectangle in a window that can have others inside. Views added later are on top. */
+  export class View extends EventEmitter {
+    readonly children: View[];
+    addChildView(view: View, index?: number): void;
+    removeChildView(view: View): void;
+    /** In the parent view. */
+    setBounds(bounds: Partial<Rectangle>): void;
+    getBounds(): Rectangle;
+    setBackgroundColor(color: string): void;
+    setBorderRadius(radius: number): void;
+    setVisible(on: boolean): void;
+    getVisible(): boolean;
+    on(event: 'bounds-changed', listener: () => void): this;
+  }
+  /** A page of its own inside of a window. It stays when the view is taken out; `webContents.close()` ends it. */
+  export class WebContentsView extends View {
+    constructor(options?: { webPreferences?: WebPreferences; webContents?: WebContents });
+    readonly webContents: WebContents;
+  }
+  /** The older way to have a second page in a window. */
+  export class BrowserView {
+    constructor(options?: { webPreferences?: WebPreferences });
+    readonly webContents: WebContents;
+    setBounds(bounds: Partial<Rectangle>): void;
+    getBounds(): Rectangle;
+    setBackgroundColor(color: string): void;
+    setAutoResize(options: { width?: boolean; height?: boolean }): void;
+  }
+  /** A window without a page of its own, for views. */
+  export class BaseWindow extends EventEmitter {
+    constructor(options?: BrowserWindowOptions);
+    readonly id: number;
+    contentView: View;
+    static getAllWindows(): BaseWindow[];
+    close(): void;
+    destroy(): void;
+    show(): void;
+    hide(): void;
+    focus(): void;
+    setTitle(title: string): void;
+    getBounds(): Rectangle;
+    setBounds(bounds: Partial<Rectangle>): void;
+    getContentSize(): [number, number];
+    on(event: 'close', listener: (event: Preventable) => void): this;
+    on(event: 'closed' | 'resize' | 'focus' | 'blur', listener: () => void): this;
+  }
+
   export interface KeyInput {
     type: 'keyDown' | 'keyUp';
     key: string;
@@ -191,6 +241,8 @@ declare module 'newww' {
     scale?: number;
     /** Letter by default; a size is in inches. */
     pageSize?: 'A0' | 'A1' | 'A2' | 'A3' | 'A4' | 'A5' | 'A6' | 'Legal' | 'Letter' | 'Tabloid' | 'Ledger' | { width: number; height: number };
+    /** Lets the size in an `@page` rule win over `pageSize`. */
+    preferCSSPageSize?: boolean;
     /** In inches; 0.4 by default. */
     margins?: { top?: number; right?: number; bottom?: number; left?: number };
     /** Such as `1-3, 5`. */
@@ -250,6 +302,12 @@ declare module 'newww' {
     delete(): void;
     selectAll(): void;
     readonly session: Session;
+    /** The DevTools protocol without `--inspect`. */
+    readonly debugger: Debugger;
+    readonly mainFrame: WebFrameMain;
+    /** For requests from now on and the next page. Pages start with `app.userAgentFallback`. */
+    setUserAgent(userAgent: string): void;
+    getUserAgent(): string;
     /** Closes the window as a bug in newww would, to test for that. */
     forcefullyCrashRenderer(): void;
     getURL(): string;
@@ -271,11 +329,38 @@ declare module 'newww' {
     on(event: 'context-menu', listener: (event: object, params: ContextMenuParams) => void): this;
     /** The address changed without another document, by `history.pushState()` or a fragment. */
     on(event: 'did-navigate-in-page', listener: (event: object, url: string, isMainFrame: boolean) => void): this;
+    on(event: 'did-start-navigation', listener: (event: { url: string }, url: string) => void): this;
+    on(event: 'did-create-window', listener: (window: BrowserWindow, details: { url: string; frameName: string }) => void): this;
+    on(event: 'ipc-message' | 'ipc-message-sync', listener: (event: IpcMainEvent, channel: string, ...args: any[]) => void): this;
     on(event: 'did-navigate', listener: (event: object, url: string) => void): this;
     on(event: 'will-navigate', listener: (event: Preventable, url: string) => void): this;
     on(event: 'console-message', listener: (event: { level: string; message: string }) => void): this;
     on(event: 'destroyed', listener: () => void): this;
   }
+  /** `Runtime`, `Debugger`, screenshots, PDF and input. Scripts from before `attach` can only be debugged after a reload. */
+  export interface Debugger extends EventEmitter {
+    attach(protocolVersion?: string): void;
+    detach(): void;
+    isAttached(): boolean;
+    sendCommand(method: string, params?: object): Promise<any>;
+    on(event: 'message', listener: (event: object, method: string, params: any, sessionId: string) => void): this;
+    on(event: 'detach', listener: (event: object, reason: string) => void): this;
+  }
+  /** The page itself; the frames in it are not listed. */
+  export interface WebFrameMain {
+    readonly url: string;
+    readonly origin: string;
+    readonly processId: number;
+    readonly routingId: number;
+    readonly ipc: IpcMain;
+    readonly top: WebFrameMain;
+    executeJavaScript(code: string): Promise<any>;
+    send(channel: string, ...args: any[]): void;
+    postMessage(channel: string, message: any, transfer?: MessagePortMain[]): void;
+    reload(): boolean;
+    isDestroyed(): boolean;
+  }
+  export const webFrameMain: { fromId(processId: number, routingId: number): WebFrameMain | undefined };
   export interface NavigationHistory {
     canGoBack(): boolean;
     canGoForward(): boolean;
@@ -313,6 +398,10 @@ declare module 'newww' {
   }
   export interface NativeImage {
     toPNG(): Buffer;
+    /** `quality` goes from 0 to 100. */
+    toJPEG(quality: number): Buffer;
+    /** Rows of BGRA pixels. */
+    toBitmap(): Buffer;
     toDataURL(): string;
     getSize(): { width: number; height: number };
     isEmpty(): boolean;
@@ -504,6 +593,7 @@ declare module 'newww' {
   export interface IpcMainEvent {
     readonly sender: WebContents;
     readonly senderId: number;
+    readonly senderFrame: WebFrameMain;
     /** From `ipcRenderer.postMessage`. */
     readonly ports: MessagePortMain[];
     reply(channel: string, ...args: any[]): void;
