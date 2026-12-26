@@ -1,6 +1,7 @@
 //! Dedicated workers: a context on a thread of its own, without a document.
 
 use crate::bind::*;
+use crate::client::Client;
 use crate::loader::{Modules, Reader, is_file, not_allowed};
 use crate::page::{ConsoleLevel, WorkerPreload};
 use crate::shared::Shared;
@@ -30,7 +31,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     });
     let page = l.handle();
     let own = match ctx.data::<Shared>() {
-        Some(s) => Inherited { agent: s.hooks.user_agent(), preload: s.hooks.worker_preload, local: s.local },
+        Some(s) => Inherited { client: s.hooks.client(), preload: s.hooks.worker_preload, local: s.local },
         None => ctx.data::<Inherited>().map(|i| (*i).clone()).unwrap_or_default(),
     };
     let databases = ctx.data::<crate::indexeddb::Place>().and_then(|p| p.0.clone());
@@ -61,14 +62,14 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
             let (file, line, col) = web_api::position(&text);
             errors.send((format!("Uncaught {}", text.lines().next().unwrap_or_default()), file.to_owned(), line, col));
         });
-        let Inherited { agent, preload, local } = own.clone();
-        let (to, ua) = (page.clone(), agent.clone());
+        let Inherited { client, preload, local } = own.clone();
+        let (to, agent) = (page.clone(), client.user_agent.clone());
         let own = url.clone();
         ctx.set_data(Rc::new(Reader(Box::new(move |url| {
             if let Some(b) = blob.as_ref().filter(|_| url == own) {
                 return Ok(b.0.to_vec());
             }
-            if let Some(r) = crate::loader::fetch_here(url, &ua) {
+            if let Some(r) = crate::loader::fetch_here(url, &client) {
                 return r;
             }
             if !local && is_file(url) {
@@ -112,12 +113,18 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 /// What workers have from their page, also those that a worker starts.
 #[derive(Clone, Default)]
 struct Inherited {
-    /// `navigator.userAgent`
-    agent: String,
+    client: Client,
     /// [`crate::Options::worker_preload`]
     preload: Option<WorkerPreload>,
     /// See [`Shared::may_load`].
     local: bool,
+}
+/// Who requests of scripts are from.
+pub fn client(ctx: &Context) -> Client {
+    match ctx.data::<Shared>() {
+        Some(s) => s.hooks.client(),
+        None => ctx.data::<Inherited>().map(|i| i.client.clone()).unwrap_or_default(),
+    }
 }
 pub fn is_local(ctx: &Context) -> bool {
     ctx.data::<Inherited>().is_some_and(|i| i.local)

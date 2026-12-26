@@ -1,6 +1,7 @@
 //! Loading pages: scripts, modules, stylesheets and images.
 
 use crate::bind::*;
+use crate::client::Client;
 use crate::images::Source;
 use crate::page::{Embedder, Event};
 use crate::shared::*;
@@ -23,9 +24,10 @@ pub fn is_remote(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 /// Sends a request, following redirects. Blocks, so this is for pool threads.
-pub fn request(url: &str, user_agent: &str, accept: &str, post: Option<crate::Post>) -> Result<nw_node::http_client::Response, String> {
+pub fn request(url: &str, client: &Client, accept: &str, post: Option<crate::Post>) -> Result<nw_node::http_client::Response, String> {
     use nw_node::http_client::{Cancel, Redirect, Request, send};
-    let mut headers = vec![("user-agent".into(), user_agent.into()), ("accept".into(), accept.into())];
+    let mut headers = client.headers(url, "", post.is_some());
+    headers.push(("accept".into(), accept.into()));
     headers.extend(post.as_ref().map(|p| ("content-type".into(), p.content_type.clone())));
     let request = Request {
         method: if post.is_some() { "POST" } else { "GET" }.into(),
@@ -61,18 +63,18 @@ impl Remote {
     }
 }
 /// Reads over HTTP. Blocks as well.
-pub fn read_remote(url: &str, user_agent: &str) -> Result<Remote, String> {
-    let mut r = request(url, user_agent, "*/*", None)?;
+pub fn read_remote(url: &str, client: &Client) -> Result<Remote, String> {
+    let mut r = request(url, client, "*/*", None)?;
     let mut body = Vec::new();
     std::io::Read::read_to_end(&mut r.body, &mut body).map_err(|e| e.to_string())?;
     Ok(Remote { head: r.head, url: r.url.href(), body })
 }
 /// Reads what needs no embedder. `None` for other schemes.
-pub fn fetch_here(url: &str, user_agent: &str) -> Option<Result<Vec<u8>, String>> {
+pub fn fetch_here(url: &str, client: &Client) -> Option<Result<Vec<u8>, String>> {
     Some(match url.split(':').next()? {
         "data" => decode_data_url(url).map(|d| d.1).ok_or_else(|| "invalid data URL".to_owned()),
         "blob" => nw_node::blob_urls::get(url).map(|b| b.0.to_vec()).ok_or_else(|| "unknown blob URL".to_owned()),
-        "http" | "https" => read_remote(url, user_agent).and_then(Remote::into_content),
+        "http" | "https" => read_remote(url, client).and_then(Remote::into_content),
         _ => return None,
     })
 }
@@ -84,7 +86,7 @@ pub fn not_allowed(url: &str) -> String {
 }
 /// Reads right away: from the URL, over HTTP, or through the embedder.
 pub fn open(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
-    fetch_here(url, &hooks.user_agent()).unwrap_or_else(|| hooks.shell.load(url))
+    fetch_here(url, &hooks.client()).unwrap_or_else(|| hooks.shell.load(url))
 }
 /// [`open`] for the document, which may not have everything.
 pub fn fetch(hooks: &Embedder, url: &str) -> Result<Vec<u8>, String> {
@@ -123,8 +125,10 @@ struct ImportMap {
 pub struct State {
     pub current_script: Cell<Option<NodeId>>,
     pub ready_state: Cell<&'static str>,
-    /// Scripts that ran or must not run.
-    started: RefCell<FxHashSet<NodeId>>,
+    /// `document.referrer`
+    pub referrer: RefCell<String>,
+    /// From a header or `<meta name=referrer>`
+    pub referrer_policy: RefCell<String>,
     import_map: RefCell<ImportMap>,
     modules: Cell<u32>,
     /// `<img>` elements whose `load` or `error` is still to come, and their URLs.
@@ -169,7 +173,8 @@ impl Default for State {
         State {
             current_script: Cell::new(None),
             ready_state: Cell::new("loading"),
-            started: RefCell::default(),
+            referrer: RefCell::default(),
+            referrer_policy: RefCell::default(),
             import_map: RefCell::default(),
             modules: Cell::new(0),
             waiting: RefCell::default(),
@@ -248,6 +253,10 @@ impl Shared {
         self.set_location_base();
         let frames: Vec<_> = {
             let doc = self.doc();
+            let policy = doc.descendants(root).filter_map(|n| doc.element(n)).filter(|e| e.is("meta") && e.attr("name") == Some("referrer"));
+            if let Some(p) = policy.last().and_then(|e| e.attr("content")) {
+                self.loading.referrer_policy.replace(p.trim().to_ascii_lowercase());
+            }
             doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("iframe"))).collect()
         };
         for id in frames {
@@ -432,10 +441,10 @@ impl Shared {
     }
     /// Reads on the thread pool. Everything that waits continues afterwards.
     fn read_later(&self, kind: &'static str, url: &str, done: impl FnOnce(&Rc<Shared>, &mut Context, &str, Result<Vec<u8>, String>) + 'static) {
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
+        let (url, client) = (url.to_owned(), self.hooks.client());
         let (u, request) = (url.clone(), self.hooks.request_begins(&url, kind));
         self.resources.event_loop.spawn_blocking(
-            move || read_remote(&u, &agent),
+            move || read_remote(&u, &client),
             move |ctx, r| {
                 let Some(s) = ctx.data::<Shared>() else { return };
                 s.hooks.request_ends(request, r.as_ref());
@@ -505,7 +514,7 @@ impl Shared {
     }
     /// Whether all code of a script is here.
     fn script_ready(self: &Rc<Self>, ctx: &mut Context, id: NodeId) -> Ready {
-        if self.loading.started.borrow().contains(&id) {
+        if self.doc().script_started(id) {
             return Ready::Yes;
         }
         if let Some(url) = self.classic_url(id) {
@@ -547,7 +556,7 @@ impl Shared {
             Ready::Yes => self.run_script(ctx, id),
             Ready::No => return false,
             Ready::Failed(e) => {
-                self.loading.started.borrow_mut().insert(id);
+                self.doc_mut().set_script_started(id, true);
                 enter(ctx, |_| Err::<(), _>(e));
                 fire_later(ctx, self, id, "error");
             }
@@ -564,12 +573,15 @@ impl Shared {
     /// Prepares nodes made by an HTML fragment parser: their scripts never run, and handler
     /// attributes need compiling.
     pub fn parsed(self: &Rc<Self>, ctx: &mut Context, root: NodeId) {
-        {
-            let doc = self.doc();
-            let scripts = doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script")));
-            self.loading.started.borrow_mut().extend(scripts);
-        }
+        self.set_scripts_started(root, true);
         self.parsed_handlers(ctx, root);
+    }
+    /// Whether the scripts below a node are done; the others run once they are in the document.
+    pub fn set_scripts_started(&self, root: NodeId, started: bool) {
+        let scripts = self.doc().scripts(root);
+        for n in scripts {
+            self.doc_mut().set_script_started(n, started);
+        }
     }
 
     /// Whether scripts are allowed; a `sandbox` may forbid them.
@@ -584,7 +596,7 @@ impl Shared {
             let Some(kind) = script_kind(e.attr("type")) else { return };
             (kind, e.attr("src").map(str::to_owned), doc.text_content(id))
         };
-        if !self.runs_scripts() || src.is_none() && text.is_empty() || !self.loading.started.borrow_mut().insert(id) {
+        if !self.runs_scripts() || src.is_none() && text.is_empty() || self.doc_mut().set_script_started(id, true) {
             return;
         }
         if src.as_ref().is_some_and(|s| s.trim().is_empty()) {

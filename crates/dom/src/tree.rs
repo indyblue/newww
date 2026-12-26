@@ -175,6 +175,8 @@ pub struct Element {
     pub(crate) state: ElementState,
     pub(crate) form: Option<Box<FormControl>>,
     pub(crate) scroll: (f32, f32),
+    /// A script that ran, or never may. Copies are the same.
+    pub(crate) script_started: bool,
     pub(crate) inline_style: Option<Box<crate::stylesheet::DeclarationBlock>>,
     /// `ElementSelectorFlags` bits noted while matching: which selectors looked at children.
     pub(crate) selector_flags: std::cell::Cell<u32>,

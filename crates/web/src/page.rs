@@ -2,6 +2,7 @@
 
 use crate::location::Session;
 use crate::bind::*;
+use crate::client::Client;
 use crate::desktop::{DragKind, FileRequest, Notification};
 use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 use crate::frame::{Frame, Outer, Routing};
@@ -159,6 +160,8 @@ pub struct Embedder {
     pub tab_out: Cell<Option<bool>>,
     /// A document that arrived from the network.
     landed: RefCell<Option<Landing>>,
+    /// Where the page asked to go, to know it again if the embedder agrees.
+    leaving: RefCell<String>,
     /// If the page may be debugged.
     pub network: OnceCell<crate::devtools::Network>,
 }
@@ -167,11 +170,23 @@ struct Landing {
     ticket: u32,
     url: String,
     entry: Option<usize>,
+    referrer: String,
     result: Result<Reply, String>,
 }
 impl Embedder {
     pub fn user_agent(&self) -> String {
         self.user_agent.borrow().clone()
+    }
+    /// Who the requests of the page are from.
+    pub fn client(&self) -> Client {
+        Client::new(self.user_agent(), self.shown.borrow().upgrade().as_deref())
+    }
+    /// Who asks for the next page: this one if it wanted to go there, the one around a frame, or just the user.
+    fn client_leaving(&self, url: &str) -> Client {
+        if self.leaving.take() == url {
+            return self.client();
+        }
+        Client::new(self.user_agent(), self.outer.as_ref().and_then(|o| o.s.upgrade()).as_deref())
     }
     fn new(options: &Options, outer: Option<(Outer, &Embedder)>) -> Embedder {
         Embedder {
@@ -191,6 +206,7 @@ impl Embedder {
             wants_focus: Cell::default(),
             tab_out: Cell::default(),
             landed: RefCell::default(),
+            leaving: RefCell::default(),
             network: OnceCell::new(),
         }
     }
@@ -210,6 +226,7 @@ impl Embedder {
         self.frame.set(true);
     }
     pub fn navigate(&self, n: &Navigation) {
+        self.leaving.replace(n.url.clone());
         self.emit(match n.target.as_str() {
             "" | "_self" | "_top" | "_parent" => Event::Navigate(n.clone()),
             t => Event::Open { url: n.url.clone(), target: t.to_owned(), features: String::new(), post: n.post.clone() },
@@ -498,13 +515,15 @@ impl Page {
         }
         self.ticket += 1;
         let ticket = self.ticket;
-        let landing = move |url: String, result| Landing { ticket, url, entry, result };
+        let client = self.hooks.client_leaving(url);
+        let referrer = client.referrer(url, "").unwrap_or_default();
+        let landing = move |url: String, result| Landing { ticket, url, entry, referrer, result };
         let request = self.hooks.request_begins(url, "Document");
         if crate::loader::is_remote(url) {
-            let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent(), self.hooks.clone());
+            let (url, hooks) = (url.to_owned(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
-                move || Reply::remote(&u, &agent, post),
+                move || Reply::remote(&u, &client, post),
                 move |_, r| {
                     let r = r.map(|(reply, head)| {
                         if request.is_some() {
@@ -528,7 +547,7 @@ impl Page {
             _ if l.ticket != self.ticket => {}
             Ok(reply) => match reply.html() {
                 Some(html) => {
-                    self.show(&html, reply.is_xhtml(), &reply.url, l.entry);
+                    self.show(&html, reply.is_xhtml(), &reply.url, l.entry, l.referrer, reply.referrer_policy);
                     self.status = reply.status;
                 }
                 None => {
@@ -545,9 +564,9 @@ impl Page {
             return self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: ABORTED.into() });
         }
         self.ticket += 1;
-        self.show(html, false, base_url, None);
+        self.show(html, false, base_url, None, String::new(), String::new());
     }
-    fn show(&mut self, html: &str, is_xhtml: bool, base_url: &str, entry: Option<usize>) {
+    fn show(&mut self, html: &str, is_xhtml: bool, base_url: &str, entry: Option<usize>, referrer: String, referrer_policy: String) {
         let Some(url) = Url::parse(base_url, None) else {
             self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: "invalid URL".into() });
             return;
@@ -559,6 +578,8 @@ impl Page {
         let ctx = if self.hooks.outer.is_some() { self.ctx.sibling() } else { Context::new() };
         let (ctx, s) = new_window(ctx, &self.options, &self.hooks, url, self.media());
         let old = std::mem::replace(&mut self.ctx, ctx);
+        s.loading.referrer.replace(referrer);
+        s.loading.referrer_policy.replace(referrer_policy);
         self.s = s;
         if self.hooks.reached.get() {
             if self.retired.len() == MAX_RETIRED {

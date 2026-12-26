@@ -11,6 +11,8 @@ pub struct Reply {
     mime: String,
     charset: String,
     download: bool,
+    /// `Referrer-Policy`
+    pub referrer_policy: String,
     pub body: Vec<u8>,
 }
 
@@ -28,8 +30,8 @@ fn is_text(mime: &str) -> bool {
 
 impl Reply {
     /// Asks a server. Blocks, so this is for pool threads.
-    pub fn remote(url: &str, user_agent: &str, post: Option<crate::Post>) -> Result<(Reply, Head), String> {
-        let mut r = crate::loader::request(url, user_agent, "text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8", post)?;
+    pub fn remote(url: &str, client: &crate::client::Client, post: Option<crate::Post>) -> Result<(Reply, Head), String> {
+        let mut r = crate::loader::request(url, client, "text/html,application/xhtml+xml,application/xml;q=0.9,image/*,*/*;q=0.8", post)?;
         let head = |name: &str| header(&r.head.headers, name).unwrap_or("").to_ascii_lowercase();
         let ty = head("content-type");
         let (mime, options) = ty.split_once(';').unwrap_or((&ty, ""));
@@ -37,6 +39,8 @@ impl Reply {
         let mime = mime.trim().to_owned();
         let (status, ok) = (r.head.status, (200..300).contains(&r.head.status));
         let download = ok && (head("content-disposition").trim_start().starts_with("attachment") || !is_shown(&mime));
+        // The last one of a list counts.
+        let referrer_policy = head("referrer-policy").rsplit(',').next().unwrap_or_default().trim().to_owned();
         let mut body = Vec::new();
         if !download {
             std::io::Read::read_to_end(&mut r.body, &mut body).map_err(|e| e.to_string())?;
@@ -45,13 +49,13 @@ impl Reply {
         if !ok && body.is_empty() {
             return Err(format!("{status} {}", r.head.reason));
         }
-        Ok((Reply { url: r.url.href(), status, mime, charset, download, body }, r.head))
+        Ok((Reply { url: r.url.href(), status, mime, charset, download, referrer_policy, body }, r.head))
     }
     pub fn local(url: &str, body: Vec<u8>) -> Reply {
         let path = nw_node::url::file_url_to_path(url).unwrap_or_default();
         let mime = crate::desktop::mime(path.as_ref()).to_owned();
         let mime = if is_shown(&mime) { mime } else { String::new() };
-        Reply { url: url.to_owned(), status: 200, mime, charset: String::new(), download: false, body }
+        Reply { url: url.to_owned(), status: 200, mime, charset: String::new(), download: false, referrer_policy: String::new(), body }
     }
 
     /// Whether [`Self::html`] is to be parsed as XML.

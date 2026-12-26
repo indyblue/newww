@@ -103,6 +103,7 @@ impl Document {
             state: ElementState::empty(),
             form: None,
             scroll: (0.0, 0.0),
+            script_started: false,
             inline_style: None,
             selector_flags: Default::default(),
         })));
@@ -587,8 +588,10 @@ impl Document {
                 let (name, attrs, form, content) = (e.name.clone(), e.attrs.clone(), e.form.clone(), e.template_content);
                 let shadow = e.shadow.and_then(|r| Some((r, self.as_shadow(r)?.options))).filter(|s| s.1.clonable);
                 let state = e.state & (ElementState::CHECKED | ElementState::CHECKED_DIRTY | ElementState::INDETERMINATE);
+                let started = e.script_started;
                 let copy = self.create_element_with(name, attrs);
                 let el = self.element_mut(copy);
+                el.script_started = started;
                 el.form = form;
                 el.state = state;
                 if let (true, Some(from), Some(to)) = (deep, content, self.element(copy).unwrap().template_content) {
@@ -616,6 +619,19 @@ impl Document {
         }
     }
 
+    /// Whether a script may not run (again).
+    pub fn script_started(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|e| e.script_started)
+    }
+    /// Returns what it was.
+    pub fn set_script_started(&mut self, id: NodeId, started: bool) -> bool {
+        self.try_element_mut(id).is_some_and(|e| std::mem::replace(&mut e.script_started, started))
+    }
+    /// Scripts at and below a node, those in shadow trees included.
+    pub fn scripts(&self, id: NodeId) -> Vec<NodeId> {
+        std::iter::once(id).chain(self.composed_descendants(id)).filter(|&n| self.element(n).is_some_and(|e| e.is("script"))).collect()
+    }
+
     /// `document.adoptNode` / `importNode` from a node of another arena: deep copy into this one.
     pub fn import_from(&mut self, other: &Document, id: NodeId) -> NodeId {
         let copy = match &other.node(id).kind {
@@ -623,6 +639,7 @@ impl Document {
                 let copy = self.create_element_with(e.name.clone(), e.attrs.clone());
                 let el = self.element_mut(copy);
                 el.form = e.form.clone();
+                el.script_started = e.script_started;
                 if let (Some(from), Some(to)) = (e.template_content, el.template_content) {
                     for c in other.children(from) {
                         let c = self.import_from(other, c);

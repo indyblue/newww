@@ -445,7 +445,11 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("URL", document_url),
             ("documentURI", document_url),
             ("domain", |ctx, this, _| Ok(js_str(this_document(ctx, this)?.s.location.url.borrow().host.as_deref().unwrap_or("")))),
-            ("referrer", |_, _, _| Ok(js_str(""))),
+            ("referrer", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                let referrer = h.s.loading.referrer.borrow();
+                Ok(js_str(if h.id == h.s.doc().root() { &referrer } else { "" }))
+            }),
             ("compatMode", |ctx, this, _| {
                 let h = this_document(ctx, this)?;
                 Ok(js_str(if h.s.info(h.id).quirks { "BackCompat" } else { "CSS1Compat" }))

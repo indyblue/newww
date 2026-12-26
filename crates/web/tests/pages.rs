@@ -493,6 +493,11 @@ fn serve(files: &'static [(&'static str, &'static str)]) -> String {
                         continue;
                     }
                     let (status, text) = match files.iter().find(|f| f.0 == path) {
+                        _ if path == "/who" => {
+                            let head = |name: &str| lines.iter().find_map(|l| Some(l.split_once(':').filter(|l| l.0.eq_ignore_ascii_case(name))?.1.trim())).unwrap_or("-");
+                            let own = format!("http://{}", head("host"));
+                            ("200 OK", format!("{} {}", head("referer").replace(&own, ""), head("origin").replace(&own, "own")))
+                        }
                         _ if path == "/echo" => ("200 OK", format!("{} {}", lines[0], String::from_utf8_lossy(&body))),
                         Some(f) => ("200 OK", f.1.to_owned()),
                         None => ("404 Not Found", "nothing".to_owned()),
@@ -551,6 +556,35 @@ document.fonts.ready.then(f => log.push('ready ' + width('a') + ' ' + width('b')
     string(&mut page, "log.length = 0; fetch('x.ttf').then(r => r.arrayBuffer()).then(b => { const f = new FontFace('Bytes', b); log.push(f.status, new FontFace('Bad', new ArrayBuffer(8)).status) }); 0");
     wait_for(&mut page, "log.length > 1");
     assert_eq!(string(&mut page, "log.join()"), "loaded,error");
+}
+
+#[test]
+fn servers_hear_who_asks() {
+    let base = serve(&[
+        ("/", "<!DOCTYPE html><iframe src=/inner></iframe><script>window.log = []; const get = (...a) => fetch(...a).then(r => r.text()).then(t => log.push(t));</script>"),
+        ("/inner", "<p>frame"),
+        ("/quiet", "<meta name=referrer content=no-referrer><script>window.log = []; fetch('/who').then(r => r.text()).then(t => log.push(document.referrer, t))</script>"),
+    ]);
+    let mut page = Page::new(Options::default());
+    page.load(&format!("{base}/?a#b"));
+    wait_for(&mut page, "document.readyState === 'complete' && !!frames[0].document.body");
+    assert_eq!(string(&mut page, "document.referrer + ' ' + frames[0].document.referrer.replace(location.origin, '')"), " /?a");
+    let ask = "(async () => { await get('/who'); await get('/who', { method: 'POST' }); await get('/who', { referrerPolicy: 'origin' });
+        const x = new XMLHttpRequest(); x.open('GET', '/who', false); x.send(); log.push(x.responseText); })(); 0";
+    string(&mut page, ask);
+    wait_for(&mut page, "log.length > 3");
+    assert_eq!(string(&mut page, "log.join()"), "/?a -,/?a own,/ -,/?a -");
+    // Another server only hears where we are from.
+    let other = serve(&[]);
+    string(&mut page, &format!("log.length = 0; get('{other}/who'); 0"));
+    wait_for(&mut page, "log.length > 0");
+    assert_eq!(string(&mut page, "log.join()"), format!("{base}/ {base}"));
+
+    string(&mut page, "location.href = '/quiet'; 0");
+    let to = page.take_events().into_iter().find_map(|e| if let nw_web::Event::Navigate(n) = e { Some(n.url) } else { None });
+    page.load(&to.unwrap());
+    wait_for(&mut page, "location.pathname === '/quiet' && log.length > 1");
+    assert_eq!(string(&mut page, "log.join()"), format!("{base}/?a,- -"));
 }
 
 #[test]

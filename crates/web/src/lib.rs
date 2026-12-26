@@ -21,6 +21,7 @@ mod forms;
 mod frame;
 mod html;
 mod images;
+mod client;
 mod indexeddb;
 mod input;
 mod landing;
