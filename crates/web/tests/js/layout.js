@@ -99,6 +99,14 @@ test('transitions and animations', async () => {
   eq(log.sort(), ['animationendk', 'animationstartk', 'transitionendwidth', 'transitionrunwidth', 'transitionstartwidth']);
   eq(a.offsetWidth, 50);
 });
+test('content from an attribute that changes', async () => {
+  mount('<style>span::after{content:attr(data-c)}</style><span id=a></span>');
+  eq(a.offsetWidth, 0);
+  a.dataset.c = 'hello';
+  ok(a.offsetWidth > 10, 'shown');
+  delete a.dataset.c;
+  eq(a.offsetWidth, 0);
+});
 test('mouse position', async () => {
   mount('<div style="height:30px"></div><button id=b style="width:100px;height:40px;padding:0;border:0">x</button>');
   let e;
