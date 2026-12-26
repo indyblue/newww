@@ -6,6 +6,7 @@ use crate::node::parent_node_mixin;
 use crate::shared::*;
 use nw_dom::{Doctype, Document, LocalName, NodeId, QualName, ns};
 use nw_js::{Args, Context, JsResult, Object, Value};
+use nw_node::events::{self, EventInit};
 use std::rc::Rc;
 
 fn this_document<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
@@ -82,11 +83,11 @@ fn create_event(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         "dragevent" => "DragEvent",
         _ => return Err(exception(ctx, "NotSupportedError", &format!("The provided event type ('{name}') is invalid."))),
     };
-    let g = ctx.global();
-    match ctx.get(&g, class)? {
-        Value::Object(c) => ctx.construct(&c, &[js_str("")], None),
-        _ => Ok(U),
+    let e = events::new_event(ctx, class, "", EventInit::default(), &[]);
+    if let Some(e) = e.host::<events::Event>() {
+        e.blank.set(true);
     }
+    Ok(e.into())
 }
 
 fn import_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {

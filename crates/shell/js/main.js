@@ -155,6 +155,8 @@ class App extends EventEmitter {
   setAppUserModelId() {}
 }
 
+/** Options for `loadURL` from what a form sends, if there is something. */
+const posted = (type, bytes) => type && { extraHeaders: `Content-Type: ${type}`, postData: [{ type: 'rawData', bytes }] };
 function emitCancelable(target, name, ...args) {
   const event = {
     defaultPrevented: false,
@@ -548,19 +550,23 @@ class WebContents extends EventEmitter {
         break;
       case 'navigate':
         if (emitCancelable(this, 'will-navigate', args[0])) {
-          const [url, type, bytes] = args;
-          this.loadURL(url, type && { extraHeaders: `Content-Type: ${type}`, postData: [{ type: 'rawData', bytes }] }).catch(() => {});
+          const [url, ...post] = args;
+          this.loadURL(url, posted(...post)).catch(() => {});
         }
         break;
       case 'open': {
-        const answer = this.#openHandler?.({ url: args[0], frameName: args[1] }) ?? { action: 'allow' };
+        const [url, frameName, ...post] = args;
+        const load = posted(...post);
+        const postBody = load && { contentType: post[0], data: load.postData };
+        const answer = this.#openHandler?.({ url, frameName, postBody }) ?? { action: 'allow' };
         if (answer.action !== 'allow') break;
-        if (/^(https?|mailto):/.test(args[0])) shell.openExternal(args[0]);
+        // The browser of the system cannot take what a form sends.
+        if (/^(https?|mailto):/.test(url) && !load) shell.openExternal(url);
         else {
           const options = answer.overrideBrowserWindowOptions ?? {};
           const win = new BrowserWindow(options);
-          this.emit('did-create-window', win, { url: args[0], frameName: args[1], options, disposition: 'new-window' });
-          win.loadURL(args[0]).catch(() => {});
+          this.emit('did-create-window', win, { url, frameName, options, postBody, disposition: 'new-window' });
+          win.loadURL(url, load).catch(() => {});
         }
         break;
       }

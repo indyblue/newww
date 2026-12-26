@@ -6,7 +6,7 @@ use html5ever::interface::{ElemName, ElementFlags, NodeOrText, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
 use html5ever::{LocalName, Namespace, ParseOpts, QualName, local_name, ns};
 use std::borrow::Cow;
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 
 struct Sink<'a> {
     doc: RefCell<&'a mut Document>,
@@ -16,6 +16,7 @@ struct Sink<'a> {
     shadows: bool,
     /// Templates that stand for a shadow root while parsing.
     templates: RefCell<Vec<NodeId>>,
+    quirks: Cell<QuirksMode>,
 }
 
 #[derive(Debug)]
@@ -59,18 +60,22 @@ impl Sink<'_> {
 
 impl TreeSink for Sink<'_> {
     type Handle = NodeId;
-    type Output = ();
+    type Output = QuirksMode;
     type ElemName<'b>
         = Name<'b>
     where
         Self: 'b;
 
-    fn finish(self) {
+    fn finish(self) -> QuirksMode {
         let doc = self.doc.into_inner();
+        if self.root == doc.root {
+            doc.quirks = self.quirks.get();
+        }
         for t in self.templates.into_inner() {
             doc.element_mut(t).template_content = None;
             doc.track.garbage.push(t);
         }
+        self.quirks.get()
     }
     fn parse_error(&self, _msg: Cow<'static, str>) {}
     fn get_document(&self) -> NodeId {
@@ -135,14 +140,11 @@ impl TreeSink for Sink<'_> {
         x == y
     }
     fn set_quirks_mode(&self, mode: html5ever::interface::QuirksMode) {
-        let mut doc = self.doc.borrow_mut();
-        if self.root == doc.root {
-            doc.quirks = match mode {
-                html5ever::interface::QuirksMode::Quirks => QuirksMode::Quirks,
-                html5ever::interface::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
-                html5ever::interface::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
-            };
-        }
+        self.quirks.set(match mode {
+            html5ever::interface::QuirksMode::Quirks => QuirksMode::Quirks,
+            html5ever::interface::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
+            html5ever::interface::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
+        });
     }
     fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
         let parent = self.doc.borrow().parent(*sibling).expect("sibling has a parent");
@@ -203,10 +205,10 @@ impl Document {
     }
 
     /// Parse a page into an empty document node, such as one from `create_document`.
-    pub fn parse_into(&mut self, document: NodeId, html: &str, scripting: bool) {
+    pub fn parse_into(&mut self, document: NodeId, html: &str, scripting: bool) -> QuirksMode {
         let shadows = document == self.root;
-        let sink = Sink { doc: RefCell::new(self), root: document, shadows, templates: RefCell::default() };
-        html5ever::parse_document(sink, options(scripting)).one(StrTendril::from(html));
+        let sink = Sink { doc: RefCell::new(self), root: document, shadows, templates: RefCell::default(), quirks: Cell::new(QuirksMode::NoQuirks) };
+        html5ever::parse_document(sink, options(scripting)).one(StrTendril::from(html))
     }
 
     /// Parse `html` as the content of `context` and return a new fragment with the result.
@@ -225,7 +227,7 @@ impl Document {
         let element = self.create_element_with(name, attrs);
         // Give the parser the form ancestor so nested `<form>` tags are ignored as specified.
         let form = self.ancestors_or_self(context).find(|&n| self.element(n).is_some_and(|e| e.is("form")));
-        let sink = Sink { doc: RefCell::new(self), root: scratch, shadows, templates: RefCell::default() };
+        let sink = Sink { doc: RefCell::new(self), root: scratch, shadows, templates: RefCell::default(), quirks: Cell::new(QuirksMode::NoQuirks) };
         html5ever::driver::parse_fragment_for_element(sink, options(scripting), element, scripting, form).one(StrTendril::from(html));
         let fragment = self.create_fragment();
         // html5ever puts the result inside a synthetic <html> root.
@@ -285,6 +287,13 @@ impl Document {
                 out.push_str(t);
                 out.push_str("-->");
             }
+            NodeKind::Instruction(target, data) => {
+                out.push_str("<?");
+                out.push_str(target);
+                out.push(' ');
+                out.push_str(data);
+                out.push('>');
+            }
             NodeKind::Text(t) => {
                 let raw = self.parent_element(id).is_some_and(|p| {
                     let e = self.element(p).unwrap();
@@ -302,7 +311,7 @@ impl Document {
                 out.push_str(&name);
                 for a in &e.attrs {
                     out.push(' ');
-                    out.push_str(&qualified(&a.name));
+                    out.push_str(&serialized(&a.name));
                     out.push_str("=\"");
                     escape(&a.value, true, out);
                     out.push('"');
@@ -320,16 +329,21 @@ impl Document {
     }
 }
 
-/// `prefix:local`, using the conventional prefixes for the well-known attribute namespaces.
+/// `prefix:local`
 pub fn qualified(name: &QualName) -> String {
-    let prefix = match name.ns {
-        ns!(xlink) => "xlink",
-        ns!(xml) => "xml",
-        ns!(xmlns) if name.local == local_name!("xmlns") => "",
-        ns!(xmlns) => "xmlns",
-        _ => name.prefix.as_deref().unwrap_or(""),
-    };
-    if prefix.is_empty() { name.local.to_string() } else { format!("{prefix}:{}", name.local) }
+    match name.prefix.as_deref() {
+        Some(p) if !p.is_empty() => format!("{p}:{}", name.local),
+        _ => name.local.to_string(),
+    }
+}
+/// The name of an attribute in HTML text, with the conventional prefixes for the well-known namespaces.
+fn serialized(name: &QualName) -> String {
+    match name.ns {
+        ns!(xlink) => format!("xlink:{}", name.local),
+        ns!(xml) => format!("xml:{}", name.local),
+        ns!(xmlns) if name.local != local_name!("xmlns") => format!("xmlns:{}", name.local),
+        _ => qualified(name),
+    }
 }
 
 /// Elements serialized without content or an end tag.

@@ -3,8 +3,9 @@
 use crate::bind::*;
 use crate::node::node_type;
 use crate::shared::*;
-use nw_dom::{Document, MutationRecord, NodeId, NodeKind};
+use nw_dom::{Document, MutationRecord, NodeId, NodeKind, PseudoElement};
 use nw_js::heap::Tracer;
+use nw_layout::{Mark, TextRange};
 use nw_js::{Args, Context, Host, JsResult, Object, Value};
 use nw_node::events::{EventInit, fire};
 use std::cell::{Cell, RefCell};
@@ -30,6 +31,9 @@ impl Data {
     fn set(&self, s: &Rc<Shared>, start: Point, end: Point) {
         let old = (self.start.replace((s.wrap(start.0), start.1)), self.end.replace((s.wrap(end.0), end.1)));
         drop(old);
+        if !s.selection.highlights.borrow().is_empty() {
+            s.hooks.request_frame();
+        }
     }
 }
 struct RangeHost(Rc<Data>);
@@ -50,11 +54,41 @@ pub struct State {
     scheduled: Cell<bool>,
     /// A formatting command without selected text waits for what is typed next.
     pub styled: Cell<bool>,
+    /// The ranges in `CSS.highlights` by the names there, those of higher priority last.
+    highlights: RefCell<Vec<(PseudoElement, Vec<Object>)>>,
 }
 impl State {
     pub fn clear(&self) {
         self.selected.take();
         self.object.take();
+        self.highlights.take();
+    }
+}
+/// For `js/highlight.js`: [[name, …ranges], …]
+pub fn set_highlights(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let mut all = Vec::new();
+    for l in ctx.iterate_to_vec(args.at(0))? {
+        let mut l = ctx.iterate_to_vec(&l)?.into_iter();
+        let name = string(ctx, &l.next().unwrap_or_default())?;
+        let ranges = l.filter_map(|r| r.as_object().filter(|o| o.host::<RangeHost>().is_some()).cloned()).collect();
+        all.push((PseudoElement::highlight(&name), ranges));
+    }
+    let s = shared(ctx);
+    let old = s.selection.highlights.replace(all);
+    drop(old);
+    s.hooks.request_frame();
+    Ok(U)
+}
+impl Shared {
+    pub fn highlighted_text(&self) -> Vec<(TextRange, Mark)> {
+        let doc = self.doc();
+        let mut out = Vec::new();
+        for (which, ranges) in &*self.selection.highlights.borrow() {
+            let points = ranges.iter().filter_map(|r| Some(r.host::<RangeHost>()?.0.points()));
+            let shown = points.filter(|(a, b)| a != b && doc.is_connected(a.0));
+            out.extend(shown.map(|(start, end)| (TextRange { start, end }, Mark::Styled(*which))));
+        }
+        out
     }
 }
 

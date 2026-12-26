@@ -116,7 +116,28 @@ runAll({
     assert.strictEqual(await win.webContents.executeJavaScript(remote), 'GET /framed');
     assert.strictEqual(last().headers.extra, '2');
     assert.match(last().headers.cookie, /keep=2/);
+    // So are workers, and those they start.
+    const worker = `(() => {
+      const code = 'fetch("${url}/worked", { credentials: "include" }).then((r) => r.text(), String).then((t) => postMessage(t))';
+      const outer = 'const w = new Worker(URL.createObjectURL(new Blob([' + JSON.stringify(code) + ']))); w.onmessage = (e) => postMessage(e.data)';
+      const run = (code) => new Promise((resolve) => (new Worker(URL.createObjectURL(new Blob([code]))).onmessage = (e) => resolve(e.data)));
+      return run(code).then(async (first) => [first, await run(outer)]);
+    })()`;
+    assert.deepStrictEqual(await win.webContents.executeJavaScript(worker), ['GET /worked', 'GET /worked']);
+    assert.strictEqual(last().headers.extra, '2');
+    assert.match(last().headers.cookie, /keep=2/);
+    webRequest.onBeforeRequest((d, done) => done({ cancel: true }));
+    assert.deepStrictEqual(await win.webContents.executeJavaScript(worker), ['TypeError: Failed to fetch', 'TypeError: Failed to fetch']);
+    webRequest.onBeforeRequest(null);
     webRequest.onBeforeSendHeaders(null);
+    // A form can send something to a new window.
+    const [, opened] = await Promise.all([
+      win.webContents.executeJavaScript(`document.body.innerHTML = '<form method=post target=_blank action="${url}/form"><input name=a value=1></form>'; document.forms[0].submit()`),
+      new Promise((resolve) => win.webContents.once('did-create-window', (w, details) => w.webContents.once('did-finish-load', () => resolve([w, details])))),
+    ]);
+    assert.strictEqual(opened[1].postBody.contentType, 'application/x-www-form-urlencoded');
+    assert.strictEqual(await opened[0].webContents.executeJavaScript('document.body.textContent'), 'a=1POST /form');
+    opened[0].destroy();
     await net.fetch(`${url}/login`).then((r) => r.text());
     await win.loadURL(`${url}/a`);
     assert.strictEqual(await win.webContents.executeJavaScript('document.cookie = "mine=3"; document.cookie = "sid=9"; document.cookie'), 'old=1; keep=2; mine=3');

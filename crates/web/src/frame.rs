@@ -10,7 +10,7 @@ use crate::shared::*;
 use crate::url::Url;
 use nw_dom::{MediaContext, NodeId};
 use nw_gfx::{DisplayList, Rect};
-use nw_js::{ALL, Context, Host, JsResult, Value};
+use nw_js::{ALL, Context, Host, JsResult, Object, Value};
 use nw_node::event_loop::enter;
 use nw_node::events::{EventInit, fire};
 use std::cell::{Cell, RefCell};
@@ -94,14 +94,24 @@ pub fn identity(url: &Url, outer: Option<&Outer>) -> (String, String) {
     }
 }
 
-/// The window of another page as scripts of `from` see it.
+/// The window of another page as scripts of `from` see it. For pages of other sites that is an object with little on it, made
+/// for `from` alone: one shared by several would lead them to each other's functions.
 pub fn window_of(ctx: &mut Context, from: &Shared, target: &Rc<Shared>) -> Value {
     if from.site == target.site {
         return target.window.borrow().as_ref().map_or(Value::Null, Into::into);
     }
-    if let Some(o) = &*target.remote.borrow() {
+    let is_target = |o: &&Object| o.host::<RemoteWindow>().is_some_and(|w| w.0.ptr_eq(&Rc::downgrade(target)));
+    if let Some(o) = from.remotes.borrow().iter().find(is_target) {
         return o.into();
     }
+    let Some(realm) = from.realm.borrow().upgrade() else { return Value::Null };
+    let o = ctx.with_realm(&realm, |ctx| remote_window(ctx, target));
+    let mut remotes = from.remotes.borrow_mut();
+    remotes.retain(|o| o.host::<RemoteWindow>().is_some_and(|w| w.0.strong_count() > 0));
+    remotes.push(o.clone());
+    o.into()
+}
+fn remote_window(ctx: &mut Context, target: &Rc<Shared>) -> Object {
     let o = ctx.new_object();
     let o = ctx.new_host(RemoteWindow(Rc::downgrade(target)), o);
     let own: Value = (&o).into();
@@ -117,8 +127,7 @@ pub fn window_of(ctx: &mut Context, from: &Shared, target: &Rc<Shared>) -> Value
     ctx.accessor(&place, "href", None, Some(send_to), ALL);
     let get: nw_js::function::NativeDataFn = |_, _, _, d| Ok(d[0].clone());
     data_accessor(ctx, &o, "location", get, Some(|ctx, this, args, _| send_to(ctx, this, args)), vec![place.into()]);
-    target.remote.replace(Some(o.clone()));
-    o.into()
+    o
 }
 /// Navigates another window, if it is around the caller or inside.
 fn send_to(ctx: &mut Context, this: &Value, args: &[Value]) -> R {

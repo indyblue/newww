@@ -317,9 +317,20 @@ pub fn after_layout(s: &Rc<Shared>, ctx: &mut Context, now: f64) {
     }
 }
 
+/// Whether an observed element is in this window. Each window reports its own ones.
+fn lives_in(s: &Rc<Shared>, o: &Object) -> bool {
+    o.host::<NodeHost>().is_some_and(|h| Rc::ptr_eq(&h.s, s))
+}
+/// The windows of the observed elements forget the observer.
+fn retire(observer: &Value, targets: Vec<Object>) {
+    for h in targets.iter().filter_map(|t| t.host::<NodeHost>()) {
+        h.s.observers.geometry.borrow_mut().retain(|o| Some(o) != observer.as_object());
+    }
+}
+
 fn report_sizes(s: &Rc<Shared>, ctx: &mut Context, o: &Object, r: &Sizes) -> bool {
     let mut entries = Vec::new();
-    let targets: Vec<_> = r.targets.borrow().iter().map(|t| (t.0.clone(), t.1, t.2)).collect();
+    let targets: Vec<_> = r.targets.borrow().iter().filter(|t| lives_in(s, &t.0)).map(|t| (t.0.clone(), t.1, t.2)).collect();
     for (node, border, last) in targets {
         let id = node_of(&(&node).into()).unwrap().id;
         let u = s.with_layout(|l, _| l.used(id)).unwrap_or_default();
@@ -369,8 +380,8 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 }
 
 fn report_intersections(s: &Rc<Shared>, ctx: &mut Context, o: &Object, i: &Intersections, now: f64) {
-    let targets: Vec<_> = i.targets.borrow().iter().map(|t| (t.0.clone(), t.1)).collect();
-    let root = i.root.as_ref().and_then(|r| r.host::<NodeHost>()).map(|h| h.id);
+    let targets: Vec<_> = i.targets.borrow().iter().filter(|t| lives_in(s, &t.0)).map(|t| (t.0.clone(), t.1)).collect();
+    let root = i.root.as_ref().filter(|r| lives_in(s, r)).and_then(|r| r.host::<NodeHost>()).map(|h| h.id);
     let media = s.view.media.get();
     for (node, last) in targets {
         let id = node_of(&(&node).into()).unwrap().id;
@@ -500,7 +511,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &[
             ("observe", 1, |ctx, v, args| {
                 let r: &Sizes = this(ctx, v)?;
-                let h = own_element(ctx, args.at(0))?;
+                let h = this_element(ctx, args.at(0))?;
                 let kind = opt(ctx, args.at(1), "box")?;
                 let border = kind.as_str().is_some_and(|k| k.eq_str("border-box"));
                 let mut targets = r.targets.borrow_mut();
@@ -515,8 +526,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 Ok(U)
             }),
             ("disconnect", 0, |ctx, v, _| {
-                this::<Sizes>(ctx, v)?.clear();
-                shared(ctx).observers.geometry.borrow_mut().retain(|o| Some(o) != v.as_object());
+                let targets = this::<Sizes>(ctx, v)?.targets.take();
+                retire(v, targets.into_iter().map(|t| t.0).collect());
                 Ok(U)
             }),
         ],
@@ -548,7 +559,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         &[
             ("observe", 1, |ctx, v, args| {
                 let i: &Intersections = this(ctx, v)?;
-                let h = own_element(ctx, args.at(0))?;
+                let h = this_element(ctx, args.at(0))?;
                 let node = args[0].as_object().unwrap();
                 let mut targets = i.targets.borrow_mut();
                 if !targets.iter().any(|t| t.0 == *node) {
@@ -563,8 +574,9 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
                 Ok(U)
             }),
             ("disconnect", 0, |ctx, v, _| {
-                this::<Intersections>(ctx, v)?.clear();
-                shared(ctx).observers.geometry.borrow_mut().retain(|o| Some(o) != v.as_object());
+                let i: &Intersections = this(ctx, v)?;
+                drop(i.queue.take());
+                retire(v, i.targets.take().into_iter().map(|t| t.0).collect());
                 Ok(U)
             }),
             ("takeRecords", 0, |ctx, v, _| {

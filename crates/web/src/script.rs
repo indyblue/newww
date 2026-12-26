@@ -28,6 +28,7 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/geometry.js"),
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
+    ("highlight", include_str!("js/highlight.js"), "Highlight HighlightRegistry"),
     (
         "indexeddb",
         include_str!("js/indexeddb.js"),
@@ -71,6 +72,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
         "files" => methods(ctx, &native, crate::files::NATIVE),
         "fonts" => methods(ctx, &native, crate::fonts::NATIVE),
         "format" => methods(ctx, &native, crate::rich::NATIVE),
+        "highlight" => methods(ctx, &native, &[("set", 1, crate::range::set_highlights)]),
         "indexeddb" => methods(ctx, &native, crate::indexeddb::NATIVE),
         "shadow" => methods(ctx, &native, crate::shadow::NATIVE),
         "transition" => methods(ctx, &native, crate::transition::NATIVE),

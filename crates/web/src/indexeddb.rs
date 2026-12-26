@@ -344,11 +344,17 @@ impl File {
         }
         (File { path, size: bytes.len(), whole, broken: bytes.is_empty() || !rest.is_empty() }, c)
     }
-    fn save(&mut self, ops: &[Op], all: &Contents, new: bool) -> std::io::Result<()> {
+    /// Appends what a transaction did, or writes everything if it is time to. With `strict` it is
+    /// on the disk afterwards, whatever happens to the system.
+    fn save(&mut self, ops: &[Op], all: &Contents, new: bool, strict: bool) -> std::io::Result<()> {
         if !new && !self.broken && self.size < 2 * self.whole + (1 << 20) {
             let bytes = frame(ops);
             self.broken = true;
-            std::fs::OpenOptions::new().append(true).open(&self.path)?.write_all(&bytes)?;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&self.path)?;
+            file.write_all(&bytes)?;
+            if strict {
+                file.sync_data()?;
+            }
             self.size += bytes.len();
             self.broken = false;
             return Ok(());
@@ -358,19 +364,26 @@ impl File {
             std::fs::create_dir_all(dir)?;
         }
         let temporary = self.path.with_extension("tmp");
-        std::fs::write(&temporary, &bytes)?;
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(&bytes)?;
+        // It must be there before it takes the place of the old one.
+        file.sync_all()?;
         std::fs::rename(&temporary, &self.path)?;
         (self.size, self.whole, self.broken) = (bytes.len(), bytes.len(), false);
         Ok(())
     }
 }
-/// Names can be anything; files cannot.
+/// Names can be anything; files cannot, and may not tell capital letters from small ones.
 fn file_name(name: &str) -> String {
     let mut out = String::new();
     for b in name.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_ ".contains(&b) { out.push(b as char) } else { out += &format!("%{b:02X}") }
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_ ".contains(&b) { out.push(b as char) } else { out += &format!("%{b:02X}") }
     }
-    out.truncate(200);
+    if out.len() > 200 {
+        // Nothing leads back from this to the name, so `databases()` only has it while it is open.
+        out.truncate(180);
+        out += &format!("~{:08x}", checksum(name.as_bytes()));
+    }
     out + ".db"
 }
 fn name_of(file: &str) -> Option<String> {
@@ -692,6 +705,9 @@ fn put_record(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 fn place(ctx: &mut Context) -> Option<String> {
     ctx.data::<Place>()?.0.clone()
 }
+pub fn folder(ctx: &mut Context) -> Option<PathBuf> {
+    place(ctx).map(PathBuf::from).filter(|p| p.is_absolute())
+}
 
 pub const NATIVE: Methods = &[
     // Whether there can be databases here. The function gets (what happened, id, …).
@@ -817,7 +833,8 @@ pub const NATIVE: Methods = &[
         }
         Ok(ctx.new_array(out).into())
     }),
-    // (name, stores | undefined for all, write). Says "start" when it can begin.
+    // (name, stores | undefined for all, write). Says "idle" once the current task is over, and
+    // "start" when it can begin.
     ("begin", 3, |ctx, _, args| {
         let (name, c, id) = (str_arg(ctx, args, 0)?, client(ctx)?, new_id());
         let stores = if args.at(1).is_undefined() {
@@ -830,6 +847,7 @@ pub const NATIVE: Methods = &[
         let db = Database::find(&mut all, &c.place, &name);
         let tx = Tx { id, party: c.party.clone(), stores, write: args.at(2).truthy(), started: false, done: vec![], undo: vec![], before: None };
         db.transactions.push(tx);
+        c.party.tell("idle", id, [0.0; 2]);
         db.schedule();
         number(id)
     }),
@@ -838,9 +856,14 @@ pub const NATIVE: Methods = &[
         client(ctx)?.party.tell("step", id_arg(args, 0), [0.0; 2]);
         Ok(U)
     }),
-    // (transaction, whether to keep what it did) -> why that failed
-    ("end", 2, |_, _, args| {
-        let (id, keep) = (id_arg(args, 0), args.at(1).truthy());
+    // Whether a listener of the event ended with an error.
+    ("failed", 1, |_, _, args| {
+        let event = args.at(0).as_object();
+        Ok(event.and_then(|e| e.host::<nw_node::events::Event>()).is_some_and(|e| e.failed.get()).into())
+    }),
+    // (transaction, whether to keep what it did, whether to wait for the disk) -> why that failed
+    ("end", 3, |_, _, args| {
+        let (id, keep, strict) = (id_arg(args, 0), args.at(1).truthy(), args.at(2).truthy());
         for db in all().iter_mut() {
             let Some(i) = db.transactions.iter().position(|t| t.id == id) else { continue };
             let t = db.transactions.remove(i);
@@ -848,7 +871,7 @@ pub const NATIVE: Methods = &[
             if !keep {
                 db.roll_back(t);
             } else if let Some(f) = db.file.as_mut().filter(|_| t.stores.is_none() || !t.done.is_empty())
-                && let Err(e) = f.save(&t.done, &db.contents, t.stores.is_none())
+                && let Err(e) = f.save(&t.done, &db.contents, t.stores.is_none(), strict)
             {
                 failed = js_str(&e.to_string());
                 db.roll_back(t);

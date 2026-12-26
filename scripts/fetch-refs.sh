@@ -23,7 +23,7 @@ git -C $node config remote.origin.promisor true
 git -C $node config remote.origin.partialclonefilter blob:none
 fetch node origin a10efa1a5ece922aa7b7601fb61c56805098adf7
 
-# Only the folders that crates/wpt runs, about 35 MB of download.
+# Only the folders that crates/wpt runs, about 65 MB of download.
 wpt=refs/wpt
 [ -d $wpt/.git ] || git init -q $wpt
 git -C $wpt config remote.origin.url https://github.com/web-platform-tests/wpt.git
@@ -69,6 +69,39 @@ git -C $wpt sparse-checkout set --no-cone --stdin <<'E'
 /common/blank.html
 /common/reftest-wait.js
 /common/rendering-utils.js
+/dom/
+/domparsing/
+/html/dom/
+!/html/dom/render-blocking/
+!/html/dom/partial-updates/
+/html/semantics/forms/
+/html/semantics/scripting-1/
+!/html/semantics/scripting-1/the-template-element/template-for/
+/html/semantics/interactive-elements/
+/html/webappapis/
+/html/resources/
+/url/
+/encoding/
+!/encoding/legacy-mb-*/
+/FileAPI/
+/IndexedDB/
+/webstorage/
+/custom-elements/
+/shadow-dom/
+!/shadow-dom/focus-navigation/reading-flow/
+!/shadow-dom/reference-target/
+/uievents/
+/pointerevents/
+/web-animations/
+/xhr/
+/fetch/api/
+/common/*.js
+/common/dummy*
+/selection/
+/css/css-highlight-api/
 /LICENSE.md
+!**/tentative/
+!*.tentative.*
+!**/WEB_FEATURES.yml
 E
 fetch wpt origin 632168c802cb34916c0400998424dbe0e4f65a9e

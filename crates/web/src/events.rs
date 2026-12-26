@@ -99,7 +99,7 @@ pub fn define(ctx: &mut Context) {
     methods(ctx, &input, &[("getTargetRanges", 0, |ctx, _, _| Ok(ctx.new_array(vec![]).into()))]);
     let init: nw_js::function::NativeFn = |ctx, this, args| {
         ctx.invoke(this, "initEvent", args)?;
-        if let Some(e) = this.as_object().and_then(|o| o.host::<Event>()) {
+        if let Some(e) = this.as_object().and_then(|o| o.host::<Event>()).filter(|e| !e.is_dispatching()) {
             for (i, name) in ["view", "detail", "screenX", "screenY", "clientX", "clientY", "ctrlKey", "altKey", "shiftKey", "metaKey", "button"]
                 .iter()
                 .enumerate()
@@ -207,6 +207,17 @@ impl EventHooks for Hooks {
         });
         Some(seen.collect())
     }
+    /// Scrolling should not have to wait for listeners on the whole page.
+    fn is_passive(&self, target: &Object, ty: &str) -> bool {
+        matches!(ty, "touchstart" | "touchmove" | "wheel" | "mousewheel")
+            && self.s.upgrade().is_some_and(|s| match target.host::<NodeHost>() {
+                Some(h) => {
+                    let doc = h.s.doc();
+                    [Some(doc.root()), doc.document_element(), doc.body()].contains(&Some(h.id))
+                }
+                None => s.window.borrow().as_ref() == Some(target),
+            })
+    }
     fn is_visible(&self, item: &Object, from: &Object) -> bool {
         let Some(h) = item.host::<NodeHost>() else { return true };
         let doc = h.s.doc();
@@ -228,9 +239,7 @@ impl EventHooks for Hooks {
         let ty = s.doc().element(target).filter(|e| e.is("input")).map(control_type);
         let is_checked = |n: NodeId| s.doc().element(n).unwrap().state().contains(ElementState::CHECKED);
         let mut undo = None;
-        if let Some("checkbox" | "radio") = ty
-            && !s.doc().is_disabled(target)
-        {
+        if let Some("checkbox" | "radio") = ty {
             let old = is_checked(target);
             let indeterminate = s.doc().element(target).unwrap().state().contains(ElementState::INDETERMINATE);
             let other = if ty == Some("radio") { s.doc().radio_group(target).into_iter().find(|&r| r != target && is_checked(r)) } else { None };
