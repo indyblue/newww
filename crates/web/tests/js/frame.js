@@ -28,6 +28,18 @@ test('an empty frame is there at once', async () => {
   await sleep(1);
   eq(w.eval('[3, 4]').map(x => x + 1).join(), '4,5', 'what was taken out of it still works');
 });
+test('methods of one window on nodes of another', () => {
+  const f = document.createElement('iframe');
+  mount().append(f);
+  const d = f.contentDocument, proto = Node.prototype, before = document.documentElement.outerHTML.length;
+  for (let i = 0; i < 40; i++) proto.appendChild.call(d.body, d.createElement('i'));
+  eq(d.body.childNodes.length, 40);
+  for (const n of [...d.body.childNodes, d.head, d.body, ...d.childNodes]) {
+    eq(proto.contains.call(d, n), true);
+    proto.removeChild.call(n.parentNode, n);
+  }
+  eq([d.childNodes.length, document.documentElement.outerHTML.length], [0, before]);
+});
 test('srcdoc', async () => {
   window.seen = [];
   const f = await open({ srcdoc: `<base><title>t</title><script>parent.seen.push(document.readyState, location.href, origin === parent.origin)</` + `script><b id=b>x</b>` });

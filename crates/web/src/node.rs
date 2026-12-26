@@ -227,12 +227,18 @@ impl Shared {
 }
 
 pub fn append_child(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, append_child) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let child = node_arg(ctx, args, 0)?;
     h.s.insert(ctx, h.id, child, None)?;
     Ok(args[0].clone())
 }
 fn insert_before(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, insert_before) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     need(ctx, args, 2)?;
     let child = node_arg(ctx, args, 0)?;
@@ -241,6 +247,9 @@ fn insert_before(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(args[0].clone())
 }
 fn remove_child(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, remove_child) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let child = node_arg(ctx, args, 0)?;
     if h.s.doc().parent(child) != Some(h.id) {
@@ -250,6 +259,9 @@ fn remove_child(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(args[0].clone())
 }
 fn replace_child(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, replace_child) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let (new, old) = (node_arg(ctx, args, 0)?, node_arg(ctx, args, 1)?);
     if h.s.doc().parent(old) != Some(h.id) {
@@ -278,6 +290,9 @@ impl Shared {
 }
 
 fn contains(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, contains) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let other = opt_node_arg(ctx, args, 0)?;
     Ok(other.is_some_and(|o| h.s.doc().contains(h.id, o)).into())
@@ -291,6 +306,9 @@ fn is_connected(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(h.s.doc().is_connected(h.id).into())
 }
 fn compare_position(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, compare_position) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let other = node_arg(ctx, args, 0)?;
     let doc = h.s.doc();
@@ -330,6 +348,9 @@ pub fn equal(doc: &Document, a: NodeId, b: NodeId) -> bool {
     same && doc.children(a).count() == doc.children(b).count() && doc.children(a).zip(doc.children(b)).all(|(x, y)| equal(doc, x, y))
 }
 fn is_equal(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, is_equal) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let other = opt_node_arg(ctx, args, 0)?;
     Ok(other.is_some_and(|o| equal(&h.s.doc(), h.id, o)).into())
@@ -359,12 +380,18 @@ fn base_uri(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 // ParentNode and ChildNode
 
 fn append(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, append) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let n = h.s.node_from_args(ctx, args)?;
     h.s.insert(ctx, h.id, n, None)?;
     Ok(U)
 }
 fn prepend(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, prepend) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let n = h.s.node_from_args(ctx, args)?;
     let first = h.s.doc().node(h.id).first_child();
@@ -372,6 +399,9 @@ fn prepend(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 fn replace_children(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, replace_children) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let n = h.s.node_from_args(ctx, args)?;
     if h.s.doc().contains(n, h.id) {
@@ -398,6 +428,9 @@ fn viable_sibling(h: &NodeHost, args: &[Value], next: bool) -> Option<NodeId> {
     n
 }
 fn before(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, before) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let Some(parent) = h.s.doc().parent(h.id) else { return Ok(U) };
     let prev = viable_sibling(h, args, false);
@@ -410,6 +443,9 @@ fn before(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 fn after(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, after) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let Some(parent) = h.s.doc().parent(h.id) else { return Ok(U) };
     let next = viable_sibling(h, args, true);
@@ -418,6 +454,9 @@ fn after(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 fn replace_with(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, replace_with) {
+        return r;
+    }
     let h = this_node(ctx, this)?;
     let Some(parent) = h.s.doc().parent(h.id) else { return Ok(U) };
     let next = viable_sibling(h, args, true);

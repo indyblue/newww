@@ -4,10 +4,10 @@ use crate::bind::*;
 use crate::page::Embedder;
 use nw_dom::{Document, LocalName, NodeId, NodeKind, StyleEngine, ns};
 use nw_js::heap::{HostRoots, Tracer};
-use nw_js::{Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
+use nw_js::{Context, Exotic, Host, JsResult, Object, Prop, PropKey, Realm, Value};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 /// Payload of every node wrapper.
@@ -126,6 +126,7 @@ pub struct Shared {
     /// The global object, and what pages of other sites get instead.
     pub window: RefCell<Option<Object>>,
     pub remote: RefCell<Option<Object>>,
+    pub realm: RefCell<Weak<Realm>>,
     pub frames: RefCell<Vec<Rc<crate::frame::Frame>>>,
     /// Frames that left the document, and those whose objects scripts may still use.
     pub closing: RefCell<Vec<Rc<crate::frame::Frame>>>,
@@ -186,6 +187,7 @@ impl Shared {
             site: setup.site,
             window: RefCell::default(),
             remote: RefCell::default(),
+            realm: RefCell::default(),
             frames: RefCell::default(),
             closing: RefCell::default(),
             retired: RefCell::default(),
@@ -381,6 +383,17 @@ pub fn this_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHos
         _ => Err(ctx.type_error("Illegal invocation")),
     }
 }
+/// Calls `f` in the window of `this` if that is another one, because its arguments are for the document there:
+/// `Node.prototype.appendChild.call(nodeOfAFrame, child)`.
+pub fn elsewhere(ctx: &mut Context, this: &Value, args: &[Value], f: fn(&mut Context, &Value, &[Value]) -> R) -> Option<R> {
+    let h = node_of(this)?;
+    if Rc::ptr_eq(&h.s, &shared(ctx)) {
+        return None;
+    }
+    let realm = h.s.realm.borrow().upgrade()?;
+    Some(ctx.with_realm(&realm, |ctx| f(ctx, this, args)))
+}
+
 /// The node behind an argument, for the window of `ctx`.
 pub fn own_node(ctx: &mut Context, h: &NodeHost) -> NodeId {
     let s = shared(ctx);

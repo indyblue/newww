@@ -90,6 +90,9 @@ fn create_event(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 }
 
 fn import_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, import_node) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
     let id = node_arg(ctx, args, 0)?;
     if matches!(h.s.doc().node(id).kind, nw_dom::NodeKind::Document) {
@@ -100,6 +103,9 @@ fn import_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(h.s.wrap(copy).into())
 }
 fn adopt_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, adopt_node) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
     let id = node_arg(ctx, args, 0)?;
     h.s.remove(ctx, id);
@@ -138,6 +144,9 @@ fn part(ctx: &mut Context, this: &Value, tags: &[&str]) -> R {
     Ok(node_value(&h.s, found))
 }
 fn set_body(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, set_body) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
     let new = node_arg(ctx, args, 0)?;
     let old = part(ctx, this, &["body", "frameset"])?;
