@@ -91,7 +91,6 @@ Object.assign(IncomingMessage.prototype, {
     this.complete = true;
     this.rawTrailers = trailers;
     if (!this._readableState.ended) this.push(null);
-    if (this.readableFlowing !== false && this.readableLength === 0) this.read(0);
   },
   _destroy(e, cb) {
     if (!this.readableEnded || !this.complete) {
