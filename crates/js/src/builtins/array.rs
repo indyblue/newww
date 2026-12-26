@@ -743,7 +743,6 @@ fn join_elems(
             }
             match elem(ctx, o, k)? {
                 Value::Undefined | Value::Null => {}
-                Value::String(s) if out.len() + s.len() <= MAX_LEN => out.push(&s),
                 v => {
                     let s = convert(ctx, &v)?;
                     if out.len() + s.len() > MAX_LEN {

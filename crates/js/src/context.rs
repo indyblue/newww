@@ -206,9 +206,17 @@ pub(crate) type Job = Box<dyn FnOnce(&mut Context) -> JsResult<()>>;
 
 /// One active call, for stack traces.
 pub(crate) struct Activation {
-    pub code: Rc<FunctionCode>,
+    pub func: Object,
     /// `Context::pc` before the call
     pub caller_pc: u32,
+}
+impl Activation {
+    pub(crate) fn code(&self) -> &Rc<FunctionCode> {
+        match self.func.kind() {
+            Kind::Function(c) => &c.code,
+            _ => unreachable!("active calls are of closures"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -354,7 +362,7 @@ impl Context {
         let mut pc = self.pc;
         self.activations.iter().rev().map(move |a| {
             let at = std::mem::replace(&mut pc, a.caller_pc);
-            (&a.code, at.saturating_sub(1) as usize)
+            (a.code(), at.saturating_sub(1) as usize)
         })
     }
 

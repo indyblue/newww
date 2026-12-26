@@ -102,7 +102,8 @@ fn to_locale_string(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult
 }
 
 /// Number::toString for radixes other than 10. The fraction gets as many digits as needed to
-/// tell the number from its neighbours, as in V8.
+/// tell the number from its neighbours. V8 does the same with rounded arithmetic, so that the
+/// last digits can differ.
 pub(super) fn to_radix(n: f64, radix: u32) -> String {
     if !n.is_finite() {
         return number_to_string(n);
@@ -110,18 +111,27 @@ pub(super) fn to_radix(n: f64, radix: u32) -> String {
     let digit = |d: u32| char::from_digit(d, radix).unwrap_or('0');
     let v = n.abs();
     let mut int = v.trunc();
-    let mut frac = v - int;
     let r = radix as f64;
     let mut tail: Vec<u32> = Vec::new();
-    let mut delta = (0.5 * (v.next_up() - v)).max(f64::from_bits(1));
-    if frac >= delta {
-        loop {
-            frac *= r;
-            delta *= r;
-            let d = frac as u32;
+    if v > int {
+        // The fraction and half the distance to the next double, in units of `2^-bits`.
+        let exponent = ((v.to_bits() >> 52) as u32).max(1);
+        let bits = 1076 - exponent;
+        let m = v.to_bits() & ((1 << 52) - 1);
+        let m = if v < f64::MIN_POSITIVE { m } else { m | 1 << 52 };
+        let one = BigUint::from(1u32) << bits;
+        let mask = &one - 1u32;
+        // `v` is a multiple of `2^(1 - bits)`.
+        let mut frac = (BigUint::from(m) << 1u32) & &mask;
+        let mut delta = BigUint::from(1u32);
+        while frac >= delta {
+            frac *= radix;
+            delta *= radix;
+            let d = (&frac >> bits).to_u32().unwrap_or(0);
             tail.push(d);
-            frac -= d as f64;
-            if (frac > 0.5 || (frac == 0.5 && d & 1 == 1)) && frac + delta > 1.0 {
+            frac &= &mask;
+            let twice = &frac << 1u32;
+            if (twice > one || (twice == one && d & 1 == 1)) && &frac + &delta > one {
                 // Round up, carrying as far as needed.
                 loop {
                     match tail.pop() {
@@ -136,9 +146,6 @@ pub(super) fn to_radix(n: f64, radix: u32) -> String {
                         Some(_) => {}
                     }
                 }
-                break;
-            }
-            if frac < delta {
                 break;
             }
         }
@@ -315,6 +322,9 @@ mod tests {
         assert_eq!(to_radix(-255.0, 16), "-ff");
         // Within half an ulp of 0.1, so no more digits are needed.
         assert_eq!(to_radix(0.1, 3), "0.0022002200220022002200220022002201");
+        assert_eq!(to_radix(1.3, 7), "1.2046204620462046205");
+        assert_eq!(to_radix(1.3, 35), "1.ahhhhhhhhhm");
+        assert_eq!(to_radix(5e-324, 2).len(), 1076);
         assert_eq!(to_radix(1e21, 16), "3635c9adc5dea00000");
     }
 }

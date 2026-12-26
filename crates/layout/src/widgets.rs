@@ -38,10 +38,14 @@ fn path(points: &[(f32, f32)], close: bool) -> Option<Arc<Path>> {
 /// Does the control still have the border that the user agent stylesheet gives it?
 pub(crate) fn untouched(b: &LBox, button: bool) -> bool {
     let s = &b.style;
-    if s.misc.appearance == Appearance::None || b.part != Part::Main && !button {
+    if s.misc.appearance == Appearance::None || b.part != Part::Main && !button || b.part == Part::Main && s.border.radius != Default::default() {
         return false;
     }
-    let all = |w: f32, st: BorderStyle| s.border.width == Sides::all(w) && s.border.style == Sides::all(st);
+    // Widths are rounded down to device pixels.
+    let all = |w: f32, st: BorderStyle| {
+        let top = s.border.width.top;
+        s.border.width == Sides::all(top) && top <= w && top > w / 2.0 && s.border.style == Sides::all(st)
+    };
     let grey = || {
         let c = convert::color(s, s.border.color.top);
         c.r == c.g && c.g == c.b && (100..=140).contains(&c.r)
@@ -142,7 +146,7 @@ impl Painter<'_> {
                 let cx = content.x + thumb / 2.0 + (content.w - thumb).max(0.0) * f;
                 let cy = content.y + content.h / 2.0;
                 if native {
-                    let bar = Rect { x: content.x, y: cy - 4.0, w: content.w, h: 8.0 };
+                    let bar = Rect { x: content.x + 1.0, y: cy - 4.0, w: content.w - 2.0, h: 8.0 };
                     self.list.fill_rrect(RRect::uniform(bar, 4.0), th.track);
                     self.frame_line(RRect::uniform(bar, 4.0), 1.0, th.track_line);
                     let fill = if b.style.text.direction == Direction::Rtl { Rect { x: cx, w: bar.right() - cx, ..bar } } else { Rect { w: cx - bar.x, ..bar } };
@@ -199,9 +203,9 @@ impl Painter<'_> {
                 let c = convert::abs_color(c);
                 let rtl = b.style.text.direction == Direction::Rtl;
                 let pad = inset(r, &b.d.border);
-                let x = if rtl { pad.x + 9.0 } else { pad.right() - 9.0 };
+                let x = if rtl { pad.x + 8.5 } else { pad.right() - 8.5 };
                 let y = pad.y + pad.h / 2.0;
-                self.stroke(&[(x - 3.5, y - 1.6), (x, y + 1.9), (x + 3.5, y - 1.6)], 1.5, c, false);
+                self.stroke(&[(x - 3.5, y - 1.9), (x, y + 1.6), (x + 3.5, y - 1.9)], 2.0, c, false);
             }
             Control::Text { icon: Some(i), .. } if native => {
                 let c = convert::abs_color(b.style.color());

@@ -238,7 +238,7 @@ impl Context {
     #[inline(always)]
     fn run_frame(&mut self, o: &Object, c: &Closure, regs: &mut [Value], state: &mut State) -> End {
         let code = &*c.code;
-        self.activations.push(Activation { code: c.code.clone(), caller_pc: self.pc });
+        self.activations.push(Activation { func: o.clone(), caller_pc: self.pc });
         let r = self.run_loop(&Callee { func: o, closure: c, code }, regs, state);
         if let Some(a) = self.activations.pop() {
             self.pc = a.caller_pc;
@@ -533,7 +533,7 @@ impl Context {
         }
         let Kind::Function(c) = func.kind() else { return Err(Value::Undefined) };
         self.in_realm(&c.realm, |ctx| {
-            ctx.activations.push(Activation { code: code.clone(), caller_pc: ctx.pc });
+            ctx.activations.push(Activation { func: func.clone(), caller_pc: ctx.pc });
             let r = ctx.run_loop(&Callee { func, closure: c, code: &c.code }, regs, state);
             if let Some(a) = ctx.activations.pop() {
                 ctx.pc = a.caller_pc;

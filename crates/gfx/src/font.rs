@@ -72,6 +72,9 @@ pub struct Metrics {
     /// Advance of `0`, the CSS `ch` unit.
     pub zero_width: f32,
     pub space_width: f32,
+    /// Average advance and widest glyph according to the font's tables.
+    pub average_width: f32,
+    pub max_width: f32,
 }
 
 impl Metrics {
@@ -230,6 +233,8 @@ impl Font {
             strike_thickness: thick(st.thickness),
             zero_width: adv('0').unwrap_or(size * 0.5),
             space_width: adv(' ').unwrap_or(size * 0.25),
+            average_width: m.average_width.filter(|v| *v > 0.0).or_else(|| adv('x')).unwrap_or(size * 0.5),
+            max_width: m.bounds.map_or(0.0, |b| b.x_max - b.x_min),
         }
     }
 
@@ -737,11 +742,12 @@ const METRIC_ALIASES: &[(&str, &[&str])] = &[
     ("cambria", &["caladea"]),
 ];
 
+/// Chrome knows the `ui-` families only on macOS and skips them elsewhere.
 fn is_generic(name: &str) -> Option<&'static str> {
     Some(match name {
-        "sans-serif" | "ui-sans-serif" | "ui-rounded" => "sans-serif",
-        "serif" | "ui-serif" | "math" | "fangsong" => "serif",
-        "monospace" | "ui-monospace" => "monospace",
+        "sans-serif" => "sans-serif",
+        "serif" | "math" | "fangsong" => "serif",
+        "monospace" => "monospace",
         "system-ui" => "system-ui",
         "cursive" => "cursive",
         "fantasy" => "fantasy",
@@ -832,7 +838,7 @@ impl FontContext {
             s.push_family(f, desc, &mut fonts);
         }
         if !fonts.iter().any(|f| f.1.is_none()) {
-            for f in ["sans-serif", "serif", "monospace"] {
+            for f in ["serif", "sans-serif", "monospace"] {
                 s.push_family(f, desc, &mut fonts);
             }
         }
@@ -942,8 +948,23 @@ impl State {
         }
     }
 
+    /// An installed family of that (lowercase) name, or one with the same metrics.
+    fn installed(&self, name: &str) -> Option<String> {
+        let subst = METRIC_ALIASES.iter().find(|a| a.0 == name).map_or(&[][..], |a| a.1);
+        std::iter::once(&name).chain(subst).find(|s| self.families.contains_key(**s)).map(|s| s.to_string())
+    }
+
     /// Resolves a generic family the way fontconfig does: first installed preference wins.
+    /// Except that browsers have their own idea of the most common two.
     fn generic(&self, g: &str) -> Option<String> {
+        let browser = match g {
+            "serif" => self.installed("times new roman"),
+            "sans-serif" => self.installed("arial"),
+            _ => None,
+        };
+        if browser.is_some() {
+            return browser;
+        }
         let list = |f: fn(&fontconfig_parser::Alias) -> &Vec<String>| {
             self.aliases
                 .iter()
@@ -959,7 +980,8 @@ impl State {
         }
         list(|a| &a.prefer).or_else(|| list(|a| &a.accept)).or_else(|| list(|a| &a.default)).or_else(builtin).or_else(
             || match g {
-                "system-ui" | "cursive" | "fantasy" => self.generic("sans-serif"),
+                "system-ui" => self.generic("sans-serif"),
+                "cursive" | "fantasy" => self.generic("serif"),
                 "monospace" => {
                     let db = self.db.as_ref()?;
                     db.faces().find(|f| f.monospaced).map(|f| f.families[0].0.to_lowercase())
@@ -1033,15 +1055,7 @@ impl State {
             }
             return;
         }
-        let key = if self.families.contains_key(&lower) {
-            Some(lower.clone())
-        } else if let Some(g) = is_generic(&lower) {
-            self.generic(g)
-        } else {
-            let subst = METRIC_ALIASES.iter().find(|a| a.0 == lower).map_or(&[][..], |a| a.1);
-            subst.iter().map(|s| s.to_string()).find(|s| self.families.contains_key(s))
-        };
-        let Some(key) = key else { return };
+        let Some(key) = is_generic(&lower).map_or_else(|| self.installed(&lower), |g| self.generic(g)) else { return };
         let ids = self.families.get(&key).cloned().unwrap_or_default();
         let cands: Vec<Candidate> = ids.into_iter().filter_map(|id| self.candidate(id)).collect();
         if let Some(best) = best_match(&cands, desc).cloned()
