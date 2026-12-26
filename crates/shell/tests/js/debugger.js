@@ -53,6 +53,13 @@ runAll({
     const { nodeId } = await dbg.sendCommand('DOM.querySelector', { nodeId: root.nodeId, selector: 'input' });
     assert.match((await dbg.sendCommand('DOM.getOuterHTML', { nodeId })).outerHTML, /^<input autofocus/);
   },
+  async 'network'() {
+    await dbg.sendCommand('Network.enable');
+    const text = await evaluate(`fetch(location.href).then((r) => r.text())`, { awaitPromise: true });
+    const { requestId } = await message('Network.loadingFinished');
+    assert.strictEqual((await dbg.sendCommand('Network.getResponseBody', { requestId })).body, text);
+    await dbg.sendCommand('Network.disable');
+  },
   async 'stopping'() {
     await dbg.sendCommand('Runtime.enable');
     await dbg.sendCommand('Debugger.enable');

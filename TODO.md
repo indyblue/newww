@@ -83,6 +83,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] `node:test` with `newww --test`, and a console (`newww` without arguments)
 - [x] Debugger: Chrome DevTools and VS Code attach through `--inspect`
 - [x] Elements panel (`DOM` and `CSS` domains), highlighting and picking elements, screenshots and screencast
+- [x] Network panel (requests, bodies, WebSocket messages), event listeners, local and session storage
 - [ ] Type checking (`check` command)
 - [ ] macOS and Windows testing
 

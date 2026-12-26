@@ -50,7 +50,7 @@ impl Context {
         self.source_compiled(&code.source);
         self.declare_globals(&code.globals)?;
         let code = Rc::new(code);
-        let f = self.make_closure(&code, cells, None);
+        let f = self.make_closure(&code, cells);
         let this = Value::Object(self.global());
         self.call(&f.into(), &this, &[])
     }

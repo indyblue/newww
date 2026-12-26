@@ -14,8 +14,10 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-/// Name of code that comes from the client, which is not debugged itself.
+/// Name of what the user runs in the console
 pub(crate) const CONSOLE: &str = "<console>";
+/// Name of other code that comes from the client, which is not debugged.
+pub(crate) const CLIENT: &str = "<client>";
 
 /// None: the answer follows later.
 pub(crate) type Reply = Result<Option<Json>, Fail>;
@@ -220,7 +222,7 @@ impl Agent {
                     "resources": [],
                 } })))
             }
-            ("Page", "reload") => match ctx.eval(b"location.reload()", CONSOLE) {
+            ("Page", "reload") => match ctx.eval(b"location.reload()", CLIENT) {
                 Ok(_) => empty(),
                 Err(e) => Err(fail(ctx.describe_error(&e))),
             },
@@ -293,7 +295,7 @@ impl Agent {
             args.push(self.argument(ctx, a)?);
         }
         let r = self.quietly(p, || {
-            let f = ctx.eval(format!("({source}\n)").as_bytes(), CONSOLE)?;
+            let f = ctx.eval(format!("({source}\n)").as_bytes(), CLIENT)?;
             ctx.call(&f, &this, &args)
         });
         self.finish(ctx, id, r, &style, p["awaitPromise"] == true)

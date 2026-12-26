@@ -135,6 +135,7 @@ const lazy = (name, make) => Object.defineProperty(self, name, {
 lazy('stdout', () => { const s = require('internal/stdio').output(1); p.setStdio(1, s); return s; });
 lazy('stderr', () => { const s = require('internal/stdio').output(2); p.setStdio(2, s); return s; });
 lazy('stdin', () => require('internal/stdio').input());
+lazy('mainModule', () => require('module')._main());
 
 // Signals are only intercepted while someone listens.
 const watched = new Map();

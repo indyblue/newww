@@ -117,6 +117,17 @@ async function mainProcess(url) {
   assert.match(thrown.exceptionDetails.exception.description, /^TypeError: on purpose\n\s+at .*main\.js:17:/);
   assert.equal(thrown.exceptionDetails.lineNumber, 16);
 
+  // Code from the console can pause too, also later.
+  await c.value('setTimeout(function t() { const here = 1; debugger; }, 1); 0');
+  p = await c.event('Debugger.paused');
+  assert.equal(place(p), 't:1');
+  assert.deepEqual(await scope(c, p.callFrames[0], 'local'), { here: 1 });
+  const { scriptSource: typed } = await c.send('Debugger.getScriptSource', { scriptId: p.callFrames[0].location.scriptId });
+  assert.match(typed, /^setTimeout/);
+  await c.send('Debugger.resume');
+  const { result: typedArray } = await c.send('Runtime.evaluate', { expression: 'new Uint8Array([1, 2])', generatePreview: true });
+  assert.deepEqual([typedArray.subtype, typedArray.description, typedArray.preview.properties.length], ['typedarray', 'Uint8Array(2)', 2]);
+
   // `pause` interrupts code that never ends.
   await c.value('globalThis.stop = false');
   result = c.value('spin()');

@@ -177,6 +177,86 @@ async function overlay(c, { box }) {
   await assert.rejects(c.send('Overlay.nothing'), (e) => e.code === -32601);
 }
 
+async function lists(c) {
+  const { result } = await c.send('Runtime.evaluate', { expression: 'document.querySelectorAll("li")', generatePreview: true });
+  assert.deepEqual([result.subtype, result.description, result.className], ['array', 'NodeList(2)', 'NodeList']);
+  assert.deepEqual(result.preview.properties.map((p) => [p.name, p.subtype]), [['0', 'node'], ['1', 'node']]);
+  await c.send('Debugger.enable');
+  const { result: list } = await c.send('Runtime.evaluate', { expression: 'list.addEventListener("click", function clicked() {}, { passive: true }); list.onfocus = () => {}; list' });
+  const { listeners } = await c.send('DOMDebugger.getEventListeners', { objectId: list.objectId });
+  assert.deepEqual(listeners.map((l) => [l.type, l.passive, l.handler.className]), [['click', true, 'Function'], ['focus', false, 'Function']]);
+  assert.ok(listeners[0].scriptId && listeners[0].lineNumber === 0);
+}
+
+async function storage(c) {
+  const { root } = await c.send('DOM.getDocument');
+  const { storageKey } = await c.send('Storage.getStorageKey', { frameId: root.frameId });
+  await c.send('DOMStorage.enable');
+  const storageId = { storageKey, isLocalStorage: false };
+  await c.value('sessionStorage.setItem("a", "1")');
+  assert.deepEqual((await c.event('DOMStorage.domStorageItemAdded')).newValue, '1');
+  await c.send('DOMStorage.setDOMStorageItem', { storageId, key: 'a', value: '2' });
+  assert.deepEqual((await c.send('DOMStorage.getDOMStorageItems', { storageId })).entries, [['a', '2']]);
+  await c.send('DOMStorage.removeDOMStorageItem', { storageId, key: 'a' });
+  assert.equal(await c.value('sessionStorage.length'), 0);
+}
+
+async function network(c) {
+  const server = require('node:http').createServer((req, res) => {
+    if (req.url === '/missing.png') res.statusCode = 404;
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    req.on('data', () => {}).on('end', () => res.end(JSON.stringify({ path: req.url })));
+  });
+  server.on('upgrade', (req, socket) => {
+    const accept = require('node:crypto').createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    socket.write(Buffer.from([0x81, 2, ...Buffer.from('hi')]));
+  });
+  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  await c.value('fetch("style.css").then((r) => r.text()).then((t) => t.length)', { awaitPromise: true });
+  await c.send('Network.enable');
+  assert.ok(!c.events.some((e) => e.method.startsWith('Network.')), 'only what happens from now on');
+  /** Follows a request to its end. */
+  const follow = async (end) => {
+    const sent = await c.event('Network.requestWillBeSent', (e) => e.request.url.endsWith(end));
+    const own = (e) => e.requestId === sent.requestId;
+    const answer = await c.event('Network.responseReceived', own);
+    await c.event('Network.loadingFinished', own);
+    return { sent, response: answer.response, body: () => c.send('Network.getResponseBody', { requestId: sent.requestId }) };
+  };
+  assert.equal(await c.value(`(async function ask() { return (await (await fetch("${base}/api", { method: "POST", body: "hi", headers: { "x-a": "b" } })).json()).path })()`, { awaitPromise: true }), '/api');
+  const api = await follow('/api');
+  assert.deepEqual([api.sent.type, api.sent.request.method, api.sent.request.headers['x-a'], api.response.status, api.response.mimeType], ['Fetch', 'POST', 'b', 200, 'application/json']);
+  assert.equal(api.sent.initiator.stack.callFrames[0].functionName, 'ask');
+  assert.deepEqual(await api.body(), { body: '{"path":"/api"}', base64Encoded: false });
+  assert.equal((await c.send('Network.getRequestPostData', { requestId: api.sent.requestId })).postData, 'hi');
+
+  await c.value(`for (const wait of [true, false]) { const x = new XMLHttpRequest(); x.open("GET", "${base}/xhr?" + wait, wait); x.send(); }`);
+  for (const wait of [true, false]) assert.equal((await follow(`/xhr?${wait}`)).sent.type, 'XHR');
+  await c.value(`new Image().src = "${base}/missing.png"`);
+  const image = await follow('/missing.png');
+  assert.deepEqual([image.sent.type, image.response.status], ['Image', 404]);
+  await c.value('fetch("http://127.0.0.1:1/").catch(() => {}); 0');
+  const { errorText } = await c.event('Network.loadingFailed');
+  assert.match(errorText, /ECONNREFUSED/);
+  await c.value(`globalThis.socket = new WebSocket("${base.replace('http', 'ws')}/chat"); socket.onmessage = () => socket.send(new Uint8Array([1, 2])); 0`);
+  const { requestId } = await c.event('Network.webSocketCreated', (e) => e.url.endsWith('/chat'));
+  const frames = [await c.event('Network.webSocketFrameReceived'), await c.event('Network.webSocketFrameSent')];
+  assert.deepEqual(frames.map((f) => [f.requestId, f.response.opcode, f.response.payloadData]), [[requestId, 1, 'hi'], [requestId, 2, 'AQI=']]);
+  server.close();
+
+  // The page and what it loads.
+  await c.send('Page.reload');
+  const page = await follow('index.html');
+  assert.deepEqual([page.sent.type, page.sent.requestId], ['Document', page.sent.loaderId]);
+  assert.match((await page.body()).body, /^<!doctype html>/);
+  const sheet = await follow('style.css');
+  assert.deepEqual([sheet.sent.type, sheet.response.mimeType], ['Stylesheet', 'text/css']);
+  await c.send('Network.disable');
+}
+
 async function pageDomain(c) {
   const shot = async (params) => Buffer.from((await c.send('Page.captureScreenshot', params)).data, 'base64');
   const size = (png) => [png.readUInt32BE(16), png.readUInt32BE(20)];
@@ -214,4 +294,7 @@ debug(['--inspect=0', path.join(__dirname, 'elements-app')], async (_, get) => {
   await css(c, nodes);
   await overlay(c, nodes);
   await pageDomain(c);
+  await lists(c);
+  await storage(c);
+  await network(c);
 });

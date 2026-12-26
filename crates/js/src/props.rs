@@ -84,6 +84,7 @@ impl Context {
                 }
                 continue;
             }
+            cur.fill();
             let next = {
                 let d = cur.0.d.borrow();
                 let found = match key {
@@ -442,6 +443,7 @@ impl Context {
             (_, PropKey::Index(_)) if cur.has_flag(INDEX_EXOTIC) => return None,
             _ => {}
         }
+        cur.fill();
         let mut d = cur.0.d.borrow_mut();
         let d = &mut *d;
         match key {

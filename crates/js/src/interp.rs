@@ -20,6 +20,7 @@ use crate::value::{Bool, JsResult, JsType, Value};
 use std::cmp::Ordering;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
+use thin_vec::ThinVec;
 
 /// Why a suspendable frame stopped running.
 pub(crate) enum Exit {
@@ -466,7 +467,7 @@ impl Context {
     }
     /// Defines the instance fields of class `c` on `this`.
     pub(crate) fn run_fields(&mut self, this: &Object, c: &Closure) -> JsResult<()> {
-        let fields = c.fields.borrow().clone();
+        let fields = c.fields();
         if let Some(f) = fields {
             self.call(&f.into(), &Value::Object(this.clone()), &[])?;
         }
@@ -474,29 +475,21 @@ impl Context {
     }
 
     /// Function object for compiled code.
-    pub(crate) fn make_closure(&mut self, code: &Rc<FunctionCode>, cells: Box<[CellRef]>, home: Option<Object>) -> Object {
+    pub(crate) fn make_closure(&mut self, code: &Rc<FunctionCode>, cells: Box<[CellRef]>) -> Object {
         let proto = self.intr(match (code.is_async, code.is_generator) {
             (false, false) => I::FunctionP,
             (false, true) => I::GeneratorFunctionP,
             (true, false) => I::AsyncFunctionP,
             (true, true) => I::AsyncGeneratorFunctionP,
         });
-        let mut slots = Vec::with_capacity(3);
-        slots.push(Slot::Value(Value::int(code.length as i32)));
-        slots.push(Slot::Value(Value::String(code.name.clone())));
-        if code.has_prototype {
-            // Created on first use; see `materialize`.
-            slots.push(Slot::Value(Value::Uninit));
-        }
         let shape = self.realm.fn_shapes[code.has_prototype as usize].clone();
         let c = Closure {
             code: code.clone(),
             cells,
             realm: self.realm.clone(),
-            home: std::cell::RefCell::new(home),
-            fields: std::cell::RefCell::default(),
+            links: std::cell::OnceCell::new(),
         };
-        Object::with_layout(Kind::Function(Box::new(c)), Some(proto), shape, slots, Vec::new())
+        Object::with_layout(Kind::Function(Box::new(c)), Some(proto), shape, ThinVec::new(), ThinVec::new())
     }
 
     // ------------------------------------------------------------ running

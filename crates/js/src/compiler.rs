@@ -11,8 +11,8 @@ use crate::lower::target_mut;
 use crate::string::JsStr;
 use crate::value::{JsType, Value};
 use nw_syntax::ast::*;
+use rustc_hash::FxHashMap;
 use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
 type Label = u32;
@@ -67,7 +67,7 @@ struct DynScope {
 
 #[derive(Default)]
 struct ScopeInfo {
-    names: HashMap<Name, u32>,
+    names: FxHashMap<Name, u32>,
     dynamic: Option<DynScope>,
     /// `var` scope of the function.
     is_var_scope: bool,
@@ -149,9 +149,9 @@ impl LValue {
 struct Func {
     ops: Vec<Op>,
     consts: Vec<Value>,
-    const_ids: HashMap<ConstKey, u32>,
+    const_ids: FxHashMap<ConstKey, u32>,
     atoms: Vec<Atom>,
-    atom_ids: HashMap<Atom, u32>,
+    atom_ids: FxHashMap<Atom, u32>,
     ics: Vec<Atom>,
     children: Vec<FunctionCode>,
     literals: Vec<ObjectLit>,

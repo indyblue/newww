@@ -8,6 +8,7 @@ use hashbrown::HashTable;
 use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::{Rc, Weak};
+use thin_vec::thin_vec;
 
 struct Entry {
     /// `Uninit` once deleted.
@@ -407,7 +408,7 @@ impl CollIter {
         Some(match self.kind {
             IterKind::Keys => k,
             IterKind::Values => v,
-            IterKind::Entries => ctx.new_array(vec![k, v]).into(),
+            IterKind::Entries => ctx.array_of(thin_vec![k, v]).into(),
         })
     }
 }

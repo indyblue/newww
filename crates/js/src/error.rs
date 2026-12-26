@@ -53,7 +53,7 @@ impl Context {
     /// the innermost activations.
     pub fn attach_stack(&mut self, e: &Object, skip: usize) {
         let calls = self.active_calls().skip(skip).take(MAX_CALLS).map(|(code, pc)| (code.clone(), pc)).collect();
-        let trace = Object::new(Kind::Host(Box::new(Trace { head: self.stack_head(e), calls })), None);
+        let trace = Object::new_host(Trace { head: self.stack_head(e), calls }, None);
         e.raw_put(&stack_key(), Slot::Value(trace.into()), 0);
     }
     /// What `attach_stack` captured.

@@ -403,7 +403,7 @@ pub enum Rule {
     FontFace(Rc<FontFace>),
     Keyframes(Rc<Keyframes>),
     Property(Rc<PropertyRule>),
-    /// `@page` without a selector; the others are in `Other`.
+    /// `@page` without a selector or with `:first`; the others are in `Other`.
     Page(Rc<PageRule>),
     /// Kept only so that rule indices and text stay right (`@namespace`, `@page :left`, ...).
     Other(Str),
@@ -461,6 +461,8 @@ pub struct PageRule {
     pub landscape: Option<bool>,
     /// Top, right, bottom, left.
     pub margins: [Option<f32>; 4],
+    /// Those of the first page, where they differ.
+    pub first: [Option<f32>; 4],
     pub text: Str,
 }
 
@@ -479,7 +481,7 @@ impl PageRule {
         if o.size.is_some() || o.landscape.is_some() {
             (self.size, self.landscape) = (o.size, o.landscape);
         }
-        for (m, o) in self.margins.iter_mut().zip(o.margins) {
+        for (m, o) in self.margins.iter_mut().zip(o.margins).chain(self.first.iter_mut().zip(o.first)) {
             *m = o.or(*m);
         }
     }
@@ -929,9 +931,15 @@ impl<'i> AtRuleParser<'i> for BodyParser {
             Prelude::Other(s) => {
                 let start = p.state();
                 let text: Str = format!("{s} {{ {} }}", squeeze(rest(p))).as_str().into();
-                if s == "@page" {
+                let first = s.split_ascii_whitespace().collect::<String>().eq_ignore_ascii_case("@page:first");
+                if first || s == "@page" {
                     p.reset(&start);
-                    Rule::Page(Rc::new(page(p, text)))
+                    let mut page = page(p, text);
+                    if first {
+                        // Paper of another size for one page is not supported.
+                        page = PageRule { first: page.margins, text: page.text, ..Default::default() };
+                    }
+                    Rule::Page(Rc::new(page))
                 } else {
                     Rule::Other(text)
                 }
@@ -1434,7 +1442,9 @@ mod tests {
         assert_eq!(page("@page{size:letter landscape}").paper((1.0, 2.0)), (1056.0, 816.0));
         assert_eq!(page("@page { size: landscape }").paper((1.0, 2.0)), (2.0, 1.0));
         assert_eq!(page("@page { size: auto a4; margin-top: -1px }").paper((1.0, 2.0)), (1.0, 2.0));
-        assert!(matches!(StyleSheet::parse("@page :first { margin: 0 }", Origin::Author).rules[0], Rule::Other(_)));
+        let p = page("@page :first { margin: 0 1px }");
+        assert_eq!((p.margins, p.first), ([None; 4], [0.0, 1.0, 0.0, 1.0].map(Some)));
+        assert!(matches!(StyleSheet::parse("@page :left { margin: 0 }", Origin::Author).rules[0], Rule::Other(_)));
     }
 
     #[test]

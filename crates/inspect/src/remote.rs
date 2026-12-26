@@ -64,6 +64,8 @@ fn subtype(o: &Object) -> Option<&'static str> {
             "Set" => "set",
             "WeakMap" => "weakmap",
             "WeakSet" => "weakset",
+            // Lists of the DOM
+            "Collection" => "array",
             n if n.ends_with(" Iterator") => "iterator",
             _ => return None,
         },
@@ -125,12 +127,16 @@ fn collection_entries(ctx: &mut Context, o: &Object) -> Vec<(Option<Value>, Valu
 fn length(ctx: &mut Context, o: &Object) -> usize {
     match o.kind() {
         Kind::TypedArray(t) => t.len().unwrap_or(0),
+        Kind::Host(h) if h.class_name() == "Collection" => ctx.get(o, "length").ok().and_then(|n| n.as_f64()).unwrap_or(0.0) as usize,
         Kind::Host(_) => collection_entries(ctx, o).len(),
         _ => o.array_len().unwrap_or(0) as usize,
     }
 }
 
 fn describe(ctx: &mut Context, o: &Object) -> String {
+    if let Some(n) = node(ctx, o) {
+        return n;
+    }
     let this = Value::from(o);
     let text = |v: Option<Value>| v.and_then(|v| v.as_str().map(ToString::to_string));
     if o.is_callable() && !matches!(o.kind(), Kind::Proxy(_)) {
@@ -171,10 +177,14 @@ fn primitive(v: &Value) -> Option<Json> {
 fn number(n: f64) -> Json {
     if n.fract() == 0.0 && n.abs() < 9e15 { json!(n as i64) } else { json!(n) }
 }
-fn type_of(v: &Value) -> (&'static str, Option<&'static str>) {
+/// If this is a node of the DOM, how to call it.
+fn node(ctx: &Context, o: &Object) -> Option<String> {
+    Domains::of(ctx)?.describe_node(o)
+}
+fn type_of(ctx: &Context, v: &Value) -> (&'static str, Option<&'static str>) {
     match v {
         Value::Null => ("object", Some("null")),
-        Value::Object(o) if !o.is_callable() => ("object", subtype(o)),
+        Value::Object(o) if !o.is_callable() => ("object", subtype(o).or_else(|| node(ctx, o).map(|_| "node"))),
         v => (v.type_of(), None),
     }
 }
@@ -289,7 +299,7 @@ impl Agent {
         if !source.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err(fail("Invalid value"));
         }
-        ctx.eval(source.as_bytes(), crate::agent::CONSOLE).map_err(|e| fail(ctx.describe_error(&e)))
+        ctx.eval(source.as_bytes(), crate::agent::CLIENT).map_err(|e| fail(ctx.describe_error(&e)))
     }
 
     // ------------------------------------------------------------ values
@@ -299,11 +309,10 @@ impl Agent {
         if let Some(p) = primitive(v) {
             return Ok(p);
         }
-        let (kind, subtype) = type_of(v);
-        let node = v.as_object().and_then(|o| Domains::of(ctx)?.describe_node(o));
+        let (kind, subtype) = type_of(ctx, v);
         let mut r = Map::new();
         r.insert("type".into(), kind.into());
-        if let Some(s) = subtype.or(node.is_some().then_some("node")) {
+        if let Some(s) = subtype {
             r.insert("subtype".into(), s.into());
         }
         if style.by_value {
@@ -313,7 +322,7 @@ impl Agent {
         let description = match v {
             Value::Object(o) => {
                 r.insert("className".into(), class_of(ctx, o).into());
-                node.unwrap_or_else(|| describe(ctx, o))
+                describe(ctx, o)
             }
             _ => brief(ctx, v),
         };
@@ -454,7 +463,7 @@ fn internals(ctx: &mut Context, o: &Object) -> Vec<(&'static str, Value)> {
 
 /// An `ObjectPreview`
 fn preview(ctx: &mut Context, o: &Object) -> Json {
-    let is_list = matches!(o.kind(), Kind::Array(_) | Kind::TypedArray(_));
+    let is_list = matches!(subtype(o), Some("array" | "typedarray"));
     let max = if is_list { MAX_ARRAY_PREVIEW } else { MAX_PREVIEW };
     let mut overflow = false;
     let mut properties = Vec::new();
@@ -495,7 +504,7 @@ fn preview(ctx: &mut Context, o: &Object) -> Json {
     r
 }
 fn preview_value(ctx: &mut Context, name: &str, v: &Value) -> Json {
-    let (kind, subtype) = type_of(v);
+    let (kind, subtype) = type_of(ctx, v);
     let mut r = json!({ "name": name, "type": kind, "value": brief(ctx, v) });
     if let Some(s) = subtype {
         r["subtype"] = s.into();
@@ -503,7 +512,7 @@ fn preview_value(ctx: &mut Context, name: &str, v: &Value) -> Json {
     r
 }
 fn preview_entry(ctx: &mut Context, v: &Value) -> Json {
-    let (kind, subtype) = type_of(v);
+    let (kind, subtype) = type_of(ctx, v);
     let mut r = json!({ "type": kind, "description": brief(ctx, v), "overflow": false, "properties": [] });
     if let Some(s) = subtype {
         r["subtype"] = s.into();

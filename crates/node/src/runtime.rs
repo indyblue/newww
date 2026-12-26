@@ -60,7 +60,13 @@ fn add_node(ctx: &mut Context, argv: Vec<String>) {
 /// [`run`], or drive the event loop some other way.
 pub fn run_main(ctx: &mut Context, path: &Path) {
     let file = path.to_string_lossy().into_owned();
-    enter(ctx, |ctx| modules::run_main(ctx, &file));
+    enter(ctx, |ctx| {
+        // A child made by `fork` talks to its parent even if the script never mentions `process`.
+        if std::env::var_os("NEWWW_IPC").is_some() {
+            builtin::require(ctx, "process")?;
+        }
+        modules::run_main(ctx, &file)
+    });
 }
 /// Runs the event loop until nothing is left to do, with `beforeExit` and `exit` events.
 /// Returns the exit code.

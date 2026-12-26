@@ -117,7 +117,7 @@ impl Exotic for Declaration {
 
 fn new(s: &Rc<Shared>, source: Source) -> Object {
     let d = Declaration { s: s.clone(), source };
-    Object::new(nw_js::Kind::Host(Box::new(d)), Some(s.proto("CSSStyleDeclaration")))
+    Object::new_host(d, Some(s.proto("CSSStyleDeclaration")))
 }
 /// `element.style`
 pub fn inline(ctx: &mut Context, this: &Value, _: &[Value]) -> R {

@@ -243,6 +243,20 @@ pub fn has_listeners(ctx: &mut Context, o: &Object, ty: &str) -> bool {
     storage(&state(ctx), o).is_some_and(|s| with_listeners(&s, |l| l.iter().any(|l| l.ty.eq_str(ty))) == Some(true))
 }
 
+/// A listener or handler, for debuggers.
+pub struct ListenerInfo {
+    pub ty: JsStr,
+    pub callback: Value,
+    pub options: ListenerOptions,
+}
+pub fn listeners(ctx: &mut Context, o: &Object) -> Vec<ListenerInfo> {
+    let info = |l: &Rc<Listener>| {
+        let options = ListenerOptions { capture: l.capture, once: l.once, passive: l.passive };
+        ListenerInfo { ty: l.ty.clone(), callback: l.callback.clone(), options }
+    };
+    storage(&state(ctx), o).and_then(|s| with_listeners(&s, |l| l.iter().map(info).collect())).unwrap_or_default()
+}
+
 /// Options of [`add_listener`].
 #[derive(Clone, Copy, Default, Debug)]
 pub struct ListenerOptions {
@@ -540,7 +554,12 @@ fn define_class(ctx: &mut Context, st: &State, name: &'static str, parent: Optio
     }
     let class = Rc::new(EventClass { name, parent: parent.clone(), fields, proto: proto.clone() });
     st.classes.borrow_mut().insert(name, class.clone());
-    let ctor = ctx.new_ctor_closure(name, 1, Rc::new(move |ctx, args, nt| construct(ctx, &class, args, nt)));
+    // Weak, as the garbage collector does not see what closures hold.
+    let class = Rc::downgrade(&class);
+    let ctor = ctx.new_ctor_closure(name, 1, Rc::new(move |ctx, args, nt| match class.upgrade() {
+        Some(class) => construct(ctx, &class, args, nt),
+        None => Err(ctx.type_error("The context is gone")),
+    }));
     ctx.link_class(&ctor, &proto);
     ctx.def(&proto, Sym::ToStringTag, name, CONFIG);
     let global = ctx.global();
@@ -695,17 +714,16 @@ pub(crate) fn install(ctx: &mut Context) {
         start: Instant::now(),
     });
     ctx.set_data(st.clone());
-    let fallback = target_proto.clone();
-    let ctor = ctx.new_ctor_closure("EventTarget", 0, Rc::new(move |ctx, _, nt| {
+    let ctor = ctx.new_ctor("EventTarget", 0, |ctx, _, nt| {
         let Some(nt) = nt else {
             return Err(ctx.type_error("Class constructor EventTarget cannot be invoked without 'new'"));
         };
         let proto = match ctx.get(nt, K::prototype)? {
             Value::Object(p) => p,
-            _ => fallback.clone(),
+            _ => state(ctx).target_proto.clone(),
         };
         Ok(ctx.new_host(EventTarget::default(), proto).into())
-    }));
+    });
     ctx.link_class(&ctor, &target_proto);
     ctx.def(&target_proto, Sym::ToStringTag, "EventTarget", CONFIG);
     ctx.methods(&target_proto, &[

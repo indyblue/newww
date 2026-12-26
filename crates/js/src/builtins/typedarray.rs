@@ -1051,7 +1051,7 @@ fn sorted(ctx: &mut Context, t: &ViewData, len: usize, cmp: &Value) -> JsResult<
         sort_bytes(&mut b, t.ty);
         return Ok(b);
     }
-    let mut v = (0..len).map(|i| elem(t, i)).collect();
+    let mut v = (0..len).map(|i| elem(t, i)).collect::<Vec<_>>();
     merge_sort(ctx, &mut v, cmp)?;
     let s = t.ty.size();
     let mut b = Vec::with_capacity(len * s);

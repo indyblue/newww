@@ -4,7 +4,7 @@ use crate::bind::*;
 use crate::collection::{self, Query};
 use crate::shared::*;
 use nw_dom::{Document, Element, ElementState, NodeId, SelectionDirection};
-use nw_js::{Args, Context, Desc, JsResult, Object, PropKey, Value};
+use nw_js::{Args, Context, JsResult, Object, PropKey, Value};
 use nw_node::events::{EventInit, fire};
 use std::rc::Rc;
 
@@ -39,6 +39,10 @@ pub fn is_text_control(e: &Element) -> bool {
 }
 fn has_selection(e: &Element) -> bool {
     e.is("textarea") || e.is("input") && matches!(control_type(e), "text" | "search" | "tel" | "url" | "password")
+}
+/// Whether the user can read the value as it is.
+pub fn shows_value(e: &Element) -> bool {
+    e.is("textarea") || e.is("input") && matches!(control_type(e), "text" | "search" | "tel" | "url" | "email" | "number" | "submit" | "reset" | "button")
 }
 /// Whether the value is separate from the `value` attribute.
 fn has_live_value(e: &Element) -> bool {
@@ -711,49 +715,44 @@ fn progress_value(h: &NodeHost) -> (Option<f64>, f64) {
     (get("value").map(|v| v.clamp(0.0, max)), max)
 }
 
-/// `new FormData(form)`: teaches the runtime's class about forms.
-fn form_data(ctx: &mut Context) {
-    let g = ctx.global();
-    let Ok(Value::Object(base)) = ctx.get(&g, "FormData") else { return };
-    let Ok(proto) = ctx.get(&base, "prototype") else { return };
-    let inner = base.clone();
-    let ctor = ctx.new_ctor_closure(
-        "FormData",
-        0,
-        Rc::new(move |ctx, args, nt| {
-            ctor_proto(ctx, nt)?;
-            let o = ctx.construct(&inner, &[], nt)?;
-            if args.at(0).is_undefined() {
-                return Ok(o);
-            }
-            let Some(h) = node_of(&args[0]).filter(|h| h.s.doc().element(h.id).is_some_and(|e| e.is("form"))) else {
-                return Err(ctx.type_error("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'."));
-            };
-            let submitter = opt_node_arg(ctx, args, 1)?;
-            for (k, v) in entries(&h.s, h.id, submitter) {
-                ctx.invoke(&o, "append", &[js_str(&k), js_str(&v)])?;
-            }
-            let files: Vec<_> = {
-                let doc = h.s.doc();
-                let wanted = |c: &NodeId| doc.element(*c).is_some_and(|e| control_type(e) == "file") && !doc.is_disabled(*c);
-                controls(&doc, h.id).into_iter().filter(wanted).filter_map(|c| Some((h.s.attr(c, "name")?, c))).collect()
-            };
-            for (name, c) in files {
-                let input = h.s.wrap(c);
-                let list = ctx.get(&input, "files")?;
-                for f in ctx.iterate_to_vec(&list)? {
-                    ctx.invoke(&o, "append", &[js_str(&name), f])?;
-                }
-            }
-            fire(ctx, args[0].as_object().unwrap(), "FormDataEvent", "formdata", BUBBLE, &[("formData", o.clone())]);
-            Ok(o)
-        }),
-    );
-    let _ = ctx.define_own(&ctor, &PropKey::from("prototype"), Desc::data(proto.clone(), 0));
-    if let Value::Object(p) = proto {
-        ctx.def(&p, "constructor", &ctor, nw_js::HIDDEN);
+/// The `fill` of `new FormData(form, submitter)`: (data, form, submitter)
+fn fill_form_data(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let o = args.at(0);
+    let Some(h) = node_of(args.at(1)).filter(|h| h.s.doc().element(h.id).is_some_and(|e| e.is("form"))) else {
+        return Err(ctx.type_error("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'."));
+    };
+    let submitter = opt_node_arg(ctx, args, 2)?;
+    for (k, v) in entries(&h.s, h.id, submitter) {
+        ctx.invoke(o, "append", &[js_str(&k), js_str(&v)])?;
     }
-    ctx.def(&g, "FormData", ctor, nw_js::HIDDEN);
+    let files: Vec<_> = {
+        let doc = h.s.doc();
+        let wanted = |c: &NodeId| doc.element(*c).is_some_and(|e| control_type(e) == "file") && !doc.is_disabled(*c);
+        controls(&doc, h.id).into_iter().filter(wanted).filter_map(|c| Some((h.s.attr(c, "name")?, c))).collect()
+    };
+    for (name, c) in files {
+        let input = h.s.wrap(c);
+        let list = ctx.get(&input, "files")?;
+        for f in ctx.iterate_to_vec(&list)? {
+            ctx.invoke(o, "append", &[js_str(&name), f])?;
+        }
+    }
+    if let Some(form) = args.at(1).as_object() {
+        fire(ctx, form, "FormDataEvent", "formdata", BUBBLE, &[("formData", o.clone())]);
+    }
+    Ok(U)
+}
+/// Teaches the runtime's class about forms, once a script asks for it.
+fn form_data(ctx: &mut Context) {
+    use nw_node::builtin::{lazy_property, register_module, register_native};
+    register_native(ctx, "forms", |ctx| {
+        let o = ctx.new_object();
+        ctx.method(&o, "fill", 3, fill_form_data);
+        Ok(o)
+    });
+    register_module(ctx, "newww/form-data", "const blob = require('internal/blob'); blob.formEntries = native('forms').fill; exports.FormData = blob.FormData;");
+    let g = ctx.global();
+    lazy_property(ctx, &g, "FormData", "newww/form-data", false);
 }
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {

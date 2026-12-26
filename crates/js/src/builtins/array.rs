@@ -12,6 +12,7 @@ use crate::shape::*;
 use crate::string::{MAX_LEN, StrBuilder};
 use crate::*;
 use std::cell::{Cell, RefCell};
+use thin_vec::ThinVec;
 
 const MAX_SAFE: usize = 9007199254740991;
 /// Longest gap filled with holes instead of switching to sparse storage.
@@ -165,12 +166,12 @@ fn dense<R>(o: &Object, len: usize, f: impl FnOnce(&[Value]) -> R) -> Option<R> 
 
 /// Like [`dense`] with mutable access; `length` follows the vector. Requires that elements can
 /// be added and removed.
-fn dense_mut<R>(o: &Object, len: usize, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
+fn dense_mut<R>(o: &Object, len: usize, f: impl FnOnce(&mut ThinVec<Value>) -> R) -> Option<R> {
     dense_mut_gap(o, len, MAX_GAP, f)
 }
 
 /// `gap` limits how many missing elements at the end may be stored as holes.
-fn dense_mut_gap<R>(o: &Object, len: usize, gap: usize, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
+fn dense_mut_gap<R>(o: &Object, len: usize, gap: usize, f: impl FnOnce(&mut ThinVec<Value>) -> R) -> Option<R> {
     let Kind::Array(l) = o.kind() else { return None };
     if l.len.get() as usize != len || !l.writable.get() || o.has_flag(NOT_EXTENSIBLE) || !holes_are_plain(o) {
         return None;
@@ -248,11 +249,11 @@ fn prev_elem(ctx: &mut Context, o: &Object, end: &mut usize) -> JsResult<Option<
 // ------------------------------------------------------------ creation
 
 /// New array of any length up to 2^32 - 1 with the first elements given.
-fn new_array_len(ctx: &mut Context, elems: Vec<Value>, len: usize) -> JsResult<Object> {
+fn new_array_len(ctx: &mut Context, elems: ThinVec<Value>, len: usize) -> JsResult<Object> {
     if len > u32::MAX as usize {
         return Err(ctx.range_error("Invalid array length"));
     }
-    let a = ctx.new_array(elems);
+    let a = ctx.array_of(elems);
     if let Kind::Array(l) = a.kind() {
         l.len.set(len as u32);
     }
@@ -262,7 +263,7 @@ fn new_array_len(ctx: &mut Context, elems: Vec<Value>, len: usize) -> JsResult<O
 /// Result array of a method. A plain new array cannot be seen by user code before the method
 /// returns, so it is built as a vector.
 pub(super) enum Out {
-    Vec(Vec<Value>),
+    Vec(ThinVec<Value>),
     /// What a vector turns into when the elements are too far apart.
     Sparse(Object),
     /// Made by a constructor chosen by the script.
@@ -285,7 +286,7 @@ impl Out {
                 Ok(())
             }
             Out::Vec(out) => {
-                let a = ctx.new_array(std::mem::take(out));
+                let a = ctx.array_of(std::mem::take(out));
                 *self = Out::Sparse(a);
                 self.set(ctx, i, v)
             }
@@ -322,7 +323,7 @@ fn out_create(ctx: &mut Context, len: usize) -> JsResult<Out> {
     if len > u32::MAX as usize {
         return Err(ctx.range_error("Invalid array length"));
     }
-    Ok(Out::Vec(Vec::with_capacity(len.min(MAX_GAP))))
+    Ok(Out::Vec(ThinVec::with_capacity(len.min(MAX_GAP))))
 }
 
 /// ArraySpeciesCreate.
@@ -377,9 +378,9 @@ fn array_ctor(ctx: &mut Context, args: &[Value], nt: Option<&Object>) -> JsResul
             if n < 0.0 || n > u32::MAX as f64 || n.fract() != 0.0 || n.is_nan() {
                 return Err(ctx.range_error("Invalid array length"));
             }
-            new_array_len(ctx, Vec::new(), n as usize)?
+            new_array_len(ctx, ThinVec::new(), n as usize)?
         }
-        _ => ctx.new_array(args.to_vec()),
+        _ => ctx.array_of(args.into()),
     };
     if a.raw_proto().as_ref() != Some(&proto) {
         a.set_raw_proto(Some(proto));
@@ -965,9 +966,9 @@ fn splice(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let mut out = species_create(ctx, &o, count)?;
     if new_len <= u32::MAX as usize && matches!(out, Out::Vec(_)) {
         let removed =
-            dense_mut(&o, len, |v| v.splice(start..start + count, items.iter().cloned()).collect::<Vec<_>>());
+            dense_mut(&o, len, |v| v.splice(start..start + count, items.iter().cloned()).collect::<ThinVec<_>>());
         if let Some(removed) = removed {
-            return Ok(ctx.new_array(removed).into());
+            return Ok(ctx.array_of(removed).into());
         }
     }
     let mut k = start;
@@ -1050,9 +1051,9 @@ fn slice(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let end = relative(ctx, args.at(1), len, len)?.max(start);
     let mut out = species_create(ctx, &o, end - start)?;
     if matches!(out, Out::Vec(_))
-        && let Some(v) = dense(&o, len, |v| v[start..end].to_vec())
+        && let Some(v) = dense(&o, len, |v| v[start..end].into())
     {
-        return Ok(ctx.new_array(v).into());
+        return Ok(ctx.array_of(v).into());
     }
     let mut k = start;
     while let Some(v) = next_elem(ctx, &o, &mut k, end)? {
@@ -1071,15 +1072,15 @@ fn check_len(ctx: &mut Context, len: usize) -> JsResult<()> {
 }
 
 /// All elements in order, reading holes through the prototype chain.
-fn read_all(ctx: &mut Context, o: &Object, len: usize) -> JsResult<Vec<Value>> {
+fn read_all(ctx: &mut Context, o: &Object, len: usize) -> JsResult<ThinVec<Value>> {
     if let Some(v) = dense(o, len, |v| v.iter().map(plain).collect()) {
         return Ok(v);
     }
     read_range(ctx, o, 0, len)
 }
 
-fn read_range(ctx: &mut Context, o: &Object, start: usize, end: usize) -> JsResult<Vec<Value>> {
-    let mut out = Vec::new();
+fn read_range(ctx: &mut Context, o: &Object, start: usize, end: usize) -> JsResult<ThinVec<Value>> {
+    let mut out = ThinVec::new();
     for k in start..end {
         out.push(elem(ctx, o, k)?);
         poll(ctx)?;
@@ -1090,10 +1091,10 @@ fn read_range(ctx: &mut Context, o: &Object, start: usize, end: usize) -> JsResu
 fn to_reversed(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> {
     let (o, len) = this_len(ctx, this)?;
     check_len(ctx, len)?;
-    let out = match dense(&o, len, |v| v.iter().rev().map(plain).collect::<Vec<_>>()) {
+    let out = match dense(&o, len, |v| v.iter().rev().map(plain).collect::<ThinVec<_>>()) {
         Some(v) => v,
         None => {
-            let mut out = Vec::new();
+            let mut out = ThinVec::new();
             for k in (0..len).rev() {
                 out.push(elem(ctx, &o, k)?);
                 poll(ctx)?;
@@ -1101,7 +1102,7 @@ fn to_reversed(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value> 
             out
         }
     };
-    Ok(ctx.new_array(out).into())
+    Ok(ctx.array_of(out).into())
 }
 
 fn to_spliced(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -1115,7 +1116,7 @@ fn to_spliced(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value
     check_len(ctx, new_len)?;
     let out = dense(&o, len, |v| {
         let tail = v[start + skip..].iter();
-        v[..start].iter().chain(items).chain(tail).map(plain).collect::<Vec<_>>()
+        v[..start].iter().chain(items).chain(tail).map(plain).collect::<ThinVec<_>>()
     });
     let out = match out {
         Some(v) => v,
@@ -1126,7 +1127,7 @@ fn to_spliced(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value
             out
         }
     };
-    Ok(ctx.new_array(out).into())
+    Ok(ctx.array_of(out).into())
 }
 
 fn with(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -1138,7 +1139,7 @@ fn with(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     }
     check_len(ctx, len)?;
     let k = k as usize;
-    let out = match dense(&o, len, |v| v.iter().map(plain).collect::<Vec<_>>()) {
+    let out = match dense(&o, len, |v| v.iter().map(plain).collect::<ThinVec<_>>()) {
         Some(mut v) => {
             v[k] = args.at(1).clone();
             v
@@ -1150,7 +1151,7 @@ fn with(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
             out
         }
     };
-    Ok(ctx.new_array(out).into())
+    Ok(ctx.array_of(out).into())
 }
 
 // ------------------------------------------------------------ sorting
@@ -1169,7 +1170,7 @@ fn sort(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     if len < 2 {
         return Ok(o.into());
     }
-    let mut items = Vec::new();
+    let mut items = ThinVec::new();
     let mut k = 0;
     while let Some(v) = next_elem(ctx, &o, &mut k, len)? {
         items.push(v);
@@ -1205,11 +1206,11 @@ fn to_sorted(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value>
     check_len(ctx, len)?;
     let items = read_all(ctx, &o, len)?;
     let items = sort_values(ctx, items, args.at(0))?;
-    Ok(ctx.new_array(items).into())
+    Ok(ctx.array_of(items).into())
 }
 
 /// Stable sort with CompareArrayElements: undefined goes last and is never compared.
-fn sort_values(ctx: &mut Context, mut items: Vec<Value>, f: &Value) -> JsResult<Vec<Value>> {
+fn sort_values(ctx: &mut Context, mut items: ThinVec<Value>, f: &Value) -> JsResult<ThinVec<Value>> {
     let total = items.len();
     items.retain(|v| !v.is_undefined());
     if !f.is_undefined() {
@@ -1240,7 +1241,7 @@ fn is_after(ctx: &mut Context, f: &Value, a: &Value, b: &Value) -> JsResult<bool
 
 /// Merge sort that tolerates comparison functions that throw or are inconsistent, which the
 /// standard library sort does not.
-pub(super) fn merge_sort(ctx: &mut Context, v: &mut Vec<Value>, f: &Value) -> JsResult<()> {
+pub(super) fn merge_sort(ctx: &mut Context, v: &mut [Value], f: &Value) -> JsResult<()> {
     const RUN: usize = 8;
     let n = v.len();
     for start in (0..n).step_by(RUN) {

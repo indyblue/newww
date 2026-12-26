@@ -17,6 +17,7 @@ use num_traits::{Signed, ToPrimitive, Zero};
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
+use thin_vec::ThinVec;
 
 /// Largest BigInt, in bits.
 const MAX_BIGINT_BITS: u64 = 1 << 30;
@@ -439,7 +440,7 @@ impl Context {
             self.name_function(f, fn_name(&key, ["", "get ", "set "][kind as usize & 3]));
         }
         if let Kind::Function(c) = f.kind() {
-            *c.home.borrow_mut() = Some(o.clone());
+            *c.links().home.borrow_mut() = Some(o.clone());
         }
         let e = if enumerable { ENUMERABLE } else { 0 };
         let desc = match kind & 3 {
@@ -468,7 +469,7 @@ impl Context {
                 c.set_raw_proto(Some(p));
             }
             if let Kind::Function(f) = c.kind() {
-                *f.home.borrow_mut() = Some(proto.clone());
+                *f.links().home.borrow_mut() = Some(proto.clone());
             }
             self.link_class(c, &proto);
         }
@@ -526,7 +527,7 @@ impl Context {
             None => Kind::Arguments,
         };
         let proto = self.intr(I::ObjectP);
-        let o = Object::with_layout(kind, Some(proto), Shape::root(), Vec::new(), args.to_vec());
+        let o = Object::with_layout(kind, Some(proto), Shape::root(), ThinVec::new(), args.into());
         self.def(&o, K::length, args.len(), HIDDEN);
         if let Some(v) = self.realm.try_intr(I::ArrayValues) {
             self.def(&o, Sym::Iterator, v, HIDDEN);
@@ -556,7 +557,7 @@ impl Context {
             pos: Cell::new(0),
             seen: RefCell::default(),
         };
-        Ok(Object::new(Kind::Host(Box::new(state)), None))
+        Ok(Object::new_host(state, None))
     }
     pub(crate) fn for_in_next(&mut self, e: &Value) -> JsResult<Option<Value>> {
         let Some(s) = e.as_object().and_then(|o| o.host::<ForIn>()) else { return Ok(None) };
