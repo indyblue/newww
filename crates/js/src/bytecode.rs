@@ -146,9 +146,11 @@ pub(crate) enum Op {
     ToKey,
     /// [obj key -> obj key'] also checks that obj is not nullish
     ToKey2,
-    /// [this home key -> v]
+    /// [home key -> base key]
+    SuperBase,
+    /// [this base key -> v]
     SuperGet,
-    /// [this home key v ->]
+    /// [this base key v ->]
     SuperPut,
     /// [obj name -> v]
     GetPrivate,
@@ -296,8 +298,11 @@ pub(crate) enum Op {
     ThrowRef(u32),
     /// [v -> object]
     ToObjectOp,
-    PushHandler(u32),
+    /// Remembers the stack depth, `under` places below the top.
+    PushHandler { target: u32, under: u8 },
     PopHandler,
+    /// Also drops everything pushed since, for leaving in the middle of an expression.
+    Unwind,
     Gosub(u32),
     Ret,
     /// [v -> v] throws if nullish (destructuring)
@@ -405,6 +410,8 @@ pub(crate) struct EvalScope {
     pub names: Rc<Vec<EvalName>>,
     pub strict: bool,
     pub in_function: bool,
+    /// Inside a parameter list, whose names a sloppy eval may not redeclare.
+    pub in_params: bool,
     pub allow_super_prop: bool,
     pub allow_super_call: bool,
     pub forbid_arguments: bool,

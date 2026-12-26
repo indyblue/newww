@@ -286,7 +286,7 @@ impl Context {
             (true, true) => I::AsyncGeneratorFunctionP,
         });
         let mut slots = Vec::with_capacity(3);
-        slots.push(Slot::Value(Value::Int(code.length as i32)));
+        slots.push(Slot::Value(Value::int(code.length as i32)));
         slots.push(Slot::Value(Value::String(code.name.clone())));
         if code.has_prototype {
             // Created on first use; see `materialize`.
@@ -413,7 +413,7 @@ impl Context {
                         let a = top!();
                         #[allow(clippy::redundant_closure_call)]
                         let fast = match (&*a, &b) {
-                            (Value::Int(x), Value::Int(y)) => $int(*x, *y).map(Value::Int),
+                            (Value::Int(x), Value::Int(y)) => $int(*x as i32, *y as i32).map(Value::int),
                             _ => None,
                         };
                         if let Some(v) = fast {
@@ -435,7 +435,7 @@ impl Context {
                         let a = top!();
                         if let (Value::Int(x), Value::Int(y)) = (&*a, &b) {
                             #[allow(clippy::redundant_closure_call)]
-                            let v = $int(*x, *y);
+                            let v = $int(*x as i32, *y as i32);
                             *a = v;
                         } else {
                             let a = std::mem::take(a);
@@ -470,9 +470,9 @@ impl Context {
                     ($op:ident, $int:ident, $f:expr) => {{
                         let a = top!();
                         if let Value::Int(i) = a
-                            && let Some(n) = i.$int(1)
+                            && let Some(n) = (*i as i32).$int(1)
                         {
-                            *i = n;
+                            *i = n as i64;
                         } else {
                             let a = std::mem::take(a);
                             let v = ok!(self.increment(&a, $f));
@@ -489,7 +489,7 @@ impl Context {
                         Op::True => stack.push(Value::TRUE),
                         Op::False => stack.push(Value::FALSE),
                         Op::Uninit => stack.push(Value::Uninit),
-                        Op::Int(i) => stack.push(Value::Int(i)),
+                        Op::Int(i) => stack.push(Value::int(i)),
                         Op::Const(i) => stack.push(code.consts[i as usize].clone()),
                         Op::This => stack.push(frame.this.clone()),
 
@@ -632,7 +632,7 @@ impl Context {
                         }
                         Op::DeleteName(a) => {
                             let r = ok!(self.delete_global(&code.atoms[a as usize]));
-                            stack.push(Value::Bool(r));
+                            stack.push(Value::bool(r));
                         }
 
                         // ---------------------------------------- dynamic scopes
@@ -687,7 +687,7 @@ impl Context {
                                 && let Value::Object(o) = &o
                             {
                                 let r = ok!(self.delete(o, a));
-                                stack.push(Value::Bool(r));
+                                stack.push(Value::bool(r));
                                 pc = jump as usize;
                             }
                         }
@@ -785,14 +785,22 @@ impl Context {
                                 stack.push(k);
                             }
                         }
+                        Op::SuperBase => {
+                            let i = stack.len() - 2;
+                            let base = match &stack[i] {
+                                Value::Object(h) => ok!(self.get_proto(h)),
+                                _ => None,
+                            };
+                            stack[i] = base.map_or(Value::Null, Value::Object);
+                        }
                         Op::SuperGet => {
-                            let (key, home, this) = (pop!(), pop!(), pop!());
-                            let v = ok!(self.super_get(&this, &home, &key));
+                            let (key, base, this) = (pop!(), pop!(), pop!());
+                            let v = ok!(self.super_get(&this, &base, &key));
                             stack.push(v);
                         }
                         Op::SuperPut => {
-                            let (v, key, home, this) = (pop!(), pop!(), pop!(), pop!());
-                            ok!(self.super_put(&this, &home, &key, v, code.strict));
+                            let (v, key, base, this) = (pop!(), pop!(), pop!(), pop!());
+                            ok!(self.super_put(&this, &base, &key, v, code.strict));
                         }
                         Op::GetPrivate => {
                             let name = pop!();
@@ -820,7 +828,7 @@ impl Context {
                         Op::HasPrivate => {
                             let (name, o) = (pop!(), pop!());
                             let r = ok!(self.has_private(&o, &name));
-                            stack.push(Value::Bool(r));
+                            stack.push(Value::bool(r));
                         }
                         Op::NewPrivateName(a) => {
                             let a = crate::Atom::new_private(code.atoms[a as usize].as_str());
@@ -1051,10 +1059,7 @@ impl Context {
                             let a = top!();
                             match (&*a, &b) {
                                 (Value::Int(x), Value::Int(y)) => {
-                                    *a = match x.checked_add(*y) {
-                                        Some(n) => Value::Int(n),
-                                        None => Value::Float(*x as f64 + *y as f64),
-                                    }
+                                    *a = Value::from(x + y);
                                 }
                                 (Value::String(x), Value::String(y)) => {
                                     if x.len() + y.len() > MAX_STRING {
@@ -1090,40 +1095,40 @@ impl Context {
                             op
                         ),
                         Op::Exp => arith!(|_, _| None::<i32>, crate::builtins::pow, op),
-                        Op::Shl => bits!(|x: i32, y: i32| Value::Int(x.wrapping_shl(y as u32)), op),
-                        Op::Shr => bits!(|x: i32, y: i32| Value::Int(x.wrapping_shr(y as u32)), op),
+                        Op::Shl => bits!(|x: i32, y: i32| Value::int(x.wrapping_shl(y as u32)), op),
+                        Op::Shr => bits!(|x: i32, y: i32| Value::int(x.wrapping_shr(y as u32)), op),
                         Op::UShr => bits!(|x: i32, y: i32| Value::from((x as u32).wrapping_shr(y as u32)), op),
-                        Op::BitAnd => bits!(|x, y| Value::Int(x & y), op),
-                        Op::BitOr => bits!(|x, y| Value::Int(x | y), op),
-                        Op::BitXor => bits!(|x, y| Value::Int(x ^ y), op),
+                        Op::BitAnd => bits!(|x: i32, y: i32| Value::int(x & y), op),
+                        Op::BitOr => bits!(|x: i32, y: i32| Value::int(x | y), op),
+                        Op::BitXor => bits!(|x: i32, y: i32| Value::int(x ^ y), op),
                         Op::Lt => {
                             let r = compare!(<, Ordering::Less);
-                            stack.push(Value::Bool(r));
+                            stack.push(Value::bool(r));
                         }
                         Op::Le => {
                             let r = compare!(<=, Ordering::Less | Ordering::Equal);
-                            stack.push(Value::Bool(r));
+                            stack.push(Value::bool(r));
                         }
                         Op::Gt => {
                             let r = compare!(>, Ordering::Greater);
-                            stack.push(Value::Bool(r));
+                            stack.push(Value::bool(r));
                         }
                         Op::Ge => {
                             let r = compare!(>=, Ordering::Greater | Ordering::Equal);
-                            stack.push(Value::Bool(r));
+                            stack.push(Value::bool(r));
                         }
                         Op::Eq | Op::Ne => {
                             let (b, a) = (pop!(), pop!());
                             let r = ok!(self.loose_eq(&a, &b));
-                            stack.push(Value::Bool(r == (op == Op::Eq)));
+                            stack.push(Value::bool(r == (op == Op::Eq)));
                         }
                         Op::StrictEq => {
                             let (b, a) = (pop!(), pop!());
-                            stack.push(Value::Bool(a.strict_eq(&b)));
+                            stack.push(Value::bool(a.strict_eq(&b)));
                         }
                         Op::StrictNe => {
                             let (b, a) = (pop!(), pop!());
-                            stack.push(Value::Bool(!a.strict_eq(&b)));
+                            stack.push(Value::bool(!a.strict_eq(&b)));
                         }
                         Op::In => {
                             let (o, k) = (pop!(), pop!());
@@ -1133,19 +1138,19 @@ impl Context {
                             };
                             let key = ok!(self.to_key(&k));
                             let r = ok!(self.has_property(o, key));
-                            stack.push(Value::Bool(r));
+                            stack.push(Value::bool(r));
                         }
                         Op::InstanceOf => {
                             let (c, v) = (pop!(), pop!());
                             let r = ok!(self.instance_of(&v, &c));
-                            stack.push(Value::Bool(r));
+                            stack.push(Value::bool(r));
                         }
                         Op::Neg => {
                             let a = pop!();
                             let v = match &a {
-                                Value::Int(i) if *i != 0 && *i != i32::MIN => Value::Int(-i),
+                                Value::Int(i) if *i != 0 && *i != i32::MIN as i64 => Value::Int(-i),
                                 Value::Int(i) => Value::num(-(*i as f64)),
-                                Value::Float(f) => Value::num(-f),
+                                Value::Float(f) => Value::num(-f.get()),
                                 a => match ok!(self.to_numeric(a)) {
                                     Value::BigInt(b) => Value::bigint(-&*b),
                                     n => Value::num(-n.as_f64().unwrap_or(f64::NAN)),
@@ -1162,7 +1167,7 @@ impl Context {
                         }
                         Op::Not => {
                             let a = top!();
-                            *a = Value::Bool(!a.truthy());
+                            *a = Value::bool(!a.truthy());
                         }
                         Op::BitNot => {
                             let a = pop!();
@@ -1170,7 +1175,7 @@ impl Context {
                                 Value::Int(i) => Value::Int(!i),
                                 a => match ok!(self.to_numeric(a)) {
                                     Value::BigInt(b) => Value::bigint(!&*b),
-                                    n => Value::Int(!ok!(self.to_i32(&n))),
+                                    n => Value::int(!ok!(self.to_i32(&n))),
                                 },
                             };
                             stack.push(v);
@@ -1211,9 +1216,9 @@ impl Context {
                             let d = if matches!(op, Op::IncLoc(_)) { 1 } else { -1 };
                             let a = &mut stack[i as usize];
                             if let Value::Int(n) = a
-                                && let Some(r) = n.checked_add(d)
+                                && let Some(r) = (*n as i32).checked_add(d)
                             {
-                                *n = r;
+                                *n = r as i64;
                             } else {
                                 let a = a.clone();
                                 stack[i as usize] = ok!(self.increment(&a, d));
@@ -1337,10 +1342,15 @@ impl Context {
                             let o = ok!(self.to_object(&v));
                             stack.push(o.into());
                         }
-                        Op::PushHandler(l) => handlers.push((l, stack.len() as u32)),
+                        Op::PushHandler { target, under } => handlers.push((target, stack.len() as u32 - under as u32)),
                         Op::PopHandler => drop(handlers.pop()),
+                        Op::Unwind => {
+                            if let Some((_, depth)) = handlers.pop() {
+                                stack.truncate(depth as usize);
+                            }
+                        }
                         Op::Gosub(l) => {
-                            stack.push(Value::Int(pc as i32));
+                            stack.push(Value::int(pc as i32));
                             pc = l as usize;
                         }
                         Op::Ret => {
@@ -1521,7 +1531,7 @@ impl Context {
                                 return Ok(Exit::YieldRaw(v));
                             }
                         }
-                        Op::ResumedByReturn => stack.push(Value::Bool(frame.delegate == Resume::Return)),
+                        Op::ResumedByReturn => stack.push(Value::bool(frame.delegate == Resume::Return)),
 
                         // ---------------------------------------- prologue
                         Op::Arguments => {

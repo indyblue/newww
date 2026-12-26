@@ -592,7 +592,7 @@ impl Serializer {
             let plain = match o.kind() {
                 Kind::Number(_) => ctx.to_number(&v)?.into(),
                 Kind::String(_) => ctx.to_string(&v)?.into(),
-                Kind::Boolean(b) => Value::Bool(*b),
+                Kind::Boolean(b) => Value::bool(*b),
                 Kind::BigInt(b) => Value::BigInt(b.clone()),
                 _ => return Ok(v),
             };
@@ -604,10 +604,9 @@ impl Serializer {
     fn write(&mut self, ctx: &mut Context, v: &Value) -> JsResult<()> {
         match v {
             Value::String(s) => self.quote(s),
-            Value::Int(i) => self.int(*i),
-            Value::Float(n) if n.is_finite() => self.out.push_str(&convert::number_to_string(*n)),
-            Value::Bool(true) => self.out.push_str("true"),
-            Value::Bool(false) => self.out.push_str("false"),
+            Value::Int(i) => self.int(*i as i32),
+            Value::Float(n) if n.get().is_finite() => self.out.push_str(&convert::number_to_string(n.get())),
+            Value::Bool(b) => self.out.push_str(if b.get() { "true" } else { "false" }),
             Value::BigInt(_) => return Err(ctx.type_error("Do not know how to serialize a BigInt")),
             Value::Object(o) if is_raw(o) => {
                 let s = ctx.get(o, "rawJSON")?;

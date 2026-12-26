@@ -242,10 +242,10 @@ impl Context {
             Value::String(s) => s.clone(),
             Value::Int(i @ 0..=9) => JsStr::from_unit(48 + *i as u16),
             Value::Int(i) => JsStr::from(i.to_string()),
-            Value::Float(f) => number_to_js(*f),
+            Value::Float(f) => number_to_js(f.get()),
             Value::Undefined | Value::Uninit => self.atom(K::undefined).as_str().clone(),
             Value::Null => JsStr::from("null"),
-            Value::Bool(b) => JsStr::from(if *b { "true" } else { "false" }),
+            Value::Bool(b) => JsStr::from(if b.get() { "true" } else { "false" }),
             Value::BigInt(b) => JsStr::from(b.to_string()),
             Value::Symbol(_) => {
                 return Err(self.type_error("Cannot convert a Symbol value to a string"));
@@ -276,10 +276,10 @@ impl Context {
     pub fn to_number(&mut self, v: &Value) -> JsResult<f64> {
         match v {
             Value::Int(i) => Ok(*i as f64),
-            Value::Float(f) => Ok(*f),
+            Value::Float(f) => Ok(f.get()),
             Value::Undefined | Value::Uninit => Ok(f64::NAN),
             Value::Null => Ok(0.0),
-            Value::Bool(b) => Ok(*b as i32 as f64),
+            Value::Bool(b) => Ok(b.get() as i32 as f64),
             Value::String(s) => Ok(string_to_number(s)),
             Value::Symbol(_) => Err(self.type_error("Cannot convert a Symbol value to a number")),
             Value::BigInt(_) => Err(self.type_error("Cannot convert a BigInt value to a number")),
@@ -304,7 +304,7 @@ impl Context {
 
     pub fn to_i32(&mut self, v: &Value) -> JsResult<i32> {
         match v {
-            Value::Int(i) => Ok(*i),
+            Value::Int(i) => Ok(*i as i32),
             _ => Ok(f64_to_i32(self.to_number(v)?)),
         }
     }
@@ -345,7 +345,7 @@ impl Context {
         let p = self.to_primitive(v, Hint::Number)?;
         match &p {
             Value::BigInt(b) => Ok(b.clone()),
-            Value::Bool(b) => Ok(Rc::new(BigInt::from(*b as i32))),
+            Value::Bool(b) => Ok(Rc::new(BigInt::from(b.get() as i32))),
             Value::String(s) => match string_to_bigint(s) {
                 Some(b) => Ok(Rc::new(b)),
                 None => Err(self.syntax_error(&format!("Cannot convert {s} to a BigInt"))),
@@ -360,9 +360,9 @@ impl Context {
             Value::Undefined | Value::Null | Value::Uninit => {
                 return Err(self.type_error("Cannot convert undefined or null to object"));
             }
-            Value::Bool(b) => Object::new(Kind::Boolean(*b), Some(self.intr(I::BooleanP))),
+            Value::Bool(b) => Object::new(Kind::Boolean(b.get()), Some(self.intr(I::BooleanP))),
             Value::Int(i) => Object::new(Kind::Number(*i as f64), Some(self.intr(I::NumberP))),
-            Value::Float(f) => Object::new(Kind::Number(*f), Some(self.intr(I::NumberP))),
+            Value::Float(f) => Object::new(Kind::Number(f.get()), Some(self.intr(I::NumberP))),
             Value::String(s) => Object::new(Kind::String(s.clone()), Some(self.intr(I::StringP))),
             Value::Symbol(s) => Object::new(Kind::Symbol(s.clone()), Some(self.intr(I::SymbolP))),
             Value::BigInt(b) => Object::new(Kind::BigInt(b.clone()), Some(self.intr(I::BigIntP))),
@@ -386,8 +386,8 @@ impl Context {
             }
             (Int(_) | Float(_), BigInt(_)) => self.loose_eq(b, a)?,
             (Bool(x), Bool(y)) => x == y,
-            (Bool(x), _) => self.loose_eq(&Int(*x as i32), b)?,
-            (_, Bool(y)) => self.loose_eq(a, &Int(*y as i32))?,
+            (Bool(x), _) => self.loose_eq(&Value::int(x.get() as i32), b)?,
+            (_, Bool(y)) => self.loose_eq(a, &Value::int(y.get() as i32))?,
             (Object(_), Object(_)) => a.strict_eq(b),
             (Object(_), _) => {
                 let p = self.to_primitive(a, Hint::Default)?;

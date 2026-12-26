@@ -397,7 +397,7 @@ impl Compiler<'_> {
             self.emit(Op::IterCallNext);
             self.emit(Op::Await);
             self.emit(Op::IterUnwrap(done));
-            self.emit(Op::PushHandler(handler));
+            self.emit(Op::PushHandler { target: handler, under: 1 });
             self.f().blocks.push(Block::ForOf { is_async: true });
             self.for_head(scope, head)?;
             self.for_each_body(body)?;
@@ -408,7 +408,7 @@ impl Compiler<'_> {
             self.f().blocks.pop();
             self.bind_label(done);
         } else {
-            self.emit(Op::PushHandler(handler));
+            self.emit(Op::PushHandler { target: handler, under: 0 });
             self.f().blocks.push(Block::ForOf { is_async: false });
             self.bind_label(cont);
             self.emit(Op::ForOfNext(done));
@@ -429,7 +429,7 @@ impl Compiler<'_> {
             let e = self.hidden();
             let h2 = self.label();
             self.emit(Op::PutBind(e));
-            self.emit(Op::PushHandler(h2));
+            self.emit(Op::PushHandler { target: h2, under: 0 });
             self.emit(Op::AsyncIterClose);
             self.emit(Op::Await);
             self.emit(Op::PopHandler);
@@ -449,7 +449,7 @@ impl Compiler<'_> {
             Block::Loop { .. } | Block::Breakable { .. } => {}
             Block::ForOf { is_async } => {
                 let is_async = *is_async;
-                self.emit(Op::PopHandler);
+                self.emit(Op::Unwind);
                 if is_async {
                     self.emit(Op::AsyncIterClose);
                     self.emit(Op::Await);
@@ -459,14 +459,14 @@ impl Compiler<'_> {
                 }
             }
             Block::Destructure => {
-                self.emit(Op::PopHandler);
+                self.emit(Op::Unwind);
                 self.emit(Op::IterClose);
             }
             Block::ForIn | Block::InFinally => self.emit(Op::Drop),
-            Block::Try => self.emit(Op::PopHandler),
+            Block::Try => self.emit(Op::Unwind),
             Block::Finally(l) => {
                 let l = *l;
-                self.emit(Op::PopHandler);
+                self.emit(Op::Unwind);
                 self.emit(Op::Gosub(l));
             }
         }
@@ -548,13 +548,13 @@ impl Compiler<'_> {
         let fin = self.label();
         let fin_handler = self.label();
         if finalizer.is_some() {
-            self.emit(Op::PushHandler(fin_handler));
+            self.emit(Op::PushHandler { target: fin_handler, under: 0 });
             self.f().blocks.push(Block::Finally(fin));
         }
         if let Some(h) = handler {
             let catch = self.label();
             let after = self.label();
-            self.emit(Op::PushHandler(catch));
+            self.emit(Op::PushHandler { target: catch, under: 0 });
             self.f().blocks.push(Block::Try);
             self.block(block)?;
             self.f().blocks.pop();
@@ -689,7 +689,7 @@ impl Compiler<'_> {
                 self.mark(p.pos);
                 let (handler, end) = (self.label(), self.label());
                 self.emit(Op::IterStart);
-                self.emit(Op::PushHandler(handler));
+                self.emit(Op::PushHandler { target: handler, under: 0 });
                 self.f().blocks.push(Block::Destructure);
                 for e in elems {
                     match e {
@@ -848,6 +848,7 @@ impl Compiler<'_> {
                 self.special(Special::This, false);
                 self.special(Special::Home, false);
                 self.string_lit(name);
+                self.emit(Op::SuperBase);
                 self.mark(e.pos);
                 LValue::Super
             }
@@ -855,6 +856,7 @@ impl Compiler<'_> {
                 self.special(Special::This, false);
                 self.special(Special::Home, false);
                 self.expr(index)?;
+                self.emit(Op::SuperBase);
                 self.mark(e.pos);
                 LValue::Super
             }
@@ -888,7 +890,10 @@ impl Compiler<'_> {
                 let i = self.ic(a);
                 self.emit(Op::GetField2(i));
             }
-            LValue::Index => self.emit(Op::GetIndex3),
+            LValue::Index => {
+                self.emit(Op::ToKey2);
+                self.emit(Op::GetIndex3);
+            }
             LValue::Private => {
                 self.emit(Op::Dup2);
                 self.emit(Op::GetPrivate);
@@ -1811,6 +1816,7 @@ impl Compiler<'_> {
             names: Rc::new(names),
             strict: self.f().strict,
             in_function,
+            in_params: self.f().in_params,
             allow_super_prop: self.funcs[level].has_super_prop || outer.is_some_and(|o| o.allow_super_prop),
             allow_super_call: self.funcs[level].is_derived || outer.is_some_and(|o| o.allow_super_call),
             forbid_arguments: self.funcs[level].is_field_init || outer.is_some_and(|o| o.forbid_arguments),

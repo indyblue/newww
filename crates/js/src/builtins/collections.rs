@@ -34,8 +34,8 @@ struct Table {
 /// equality of representation.
 fn normalize(v: &Value) -> Value {
     match v {
-        Value::Float(f) if *f == 0.0 => Value::Int(0),
-        Value::Float(f) => Value::num(*f),
+        Value::Float(f) if f.get() == 0.0 => Value::int(0),
+        Value::Float(f) => Value::num(f.get()),
         _ => v.clone(),
     }
 }
@@ -44,8 +44,8 @@ fn normalize(v: &Value) -> Value {
 fn hash_key(v: &Value) -> u64 {
     let h = match v {
         Value::Int(i) => *i as u32 as u64,
-        Value::Float(f) if f.is_nan() => 7,
-        Value::Float(f) => f.to_bits(),
+        Value::Float(f) if f.get().is_nan() => 7,
+        Value::Float(f) => f.get().to_bits(),
         Value::String(s) => s.hash() as u64 | 1 << 32,
         Value::Symbol(a) => a.hash() as u64 | 1 << 33,
         Value::Object(o) => o.addr() as u64 >> 3,

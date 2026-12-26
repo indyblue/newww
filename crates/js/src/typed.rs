@@ -159,11 +159,11 @@ impl ElemType {
             }};
         }
         match self {
-            ElemType::I8 => Value::Int(b[0] as i8 as i32),
-            ElemType::U8 | ElemType::U8C => Value::Int(b[0] as i32),
-            ElemType::I16 => Value::Int(n!(i16, 2) as i32),
-            ElemType::U16 => Value::Int(n!(u16, 2) as i32),
-            ElemType::I32 => Value::Int(n!(i32, 4)),
+            ElemType::I8 => Value::int(b[0] as i8 as i32),
+            ElemType::U8 | ElemType::U8C => Value::int(b[0] as i32),
+            ElemType::I16 => Value::int(n!(i16, 2) as i32),
+            ElemType::U16 => Value::int(n!(u16, 2) as i32),
+            ElemType::I32 => Value::int(n!(i32, 4)),
             ElemType::U32 => Value::from(n!(u32, 4)),
             ElemType::F16 => Value::num(f16_to_f64(n!(u16, 2))),
             ElemType::F32 => Value::num(n!(f32, 4) as f64),
@@ -184,7 +184,7 @@ impl ElemType {
         }
         let f = v.as_f64().unwrap_or(0.0);
         let i = match v {
-            Value::Int(i) => *i,
+            Value::Int(i) => *i as i32,
             _ => crate::convert::f64_to_i32(f),
         };
         match self {
