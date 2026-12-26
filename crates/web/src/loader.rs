@@ -170,7 +170,7 @@ impl Shared {
         self.set_location_base();
         let scripts: Vec<_> = {
             let doc = self.doc();
-            doc.descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script"))).collect()
+            doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script"))).collect()
         };
         let mut steps = VecDeque::from([Step::Sheets]);
         let mut deferred = Vec::new();
@@ -251,7 +251,7 @@ impl Shared {
         enter(ctx, |ctx| {
             let resources: Vec<_> = {
                 let doc = self.doc();
-                doc.descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("img") || e.is("link"))).collect()
+                doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("img") || e.is("link"))).collect()
             };
             for id in resources {
                 self.resource_inserted(ctx, id);
@@ -270,7 +270,7 @@ impl Shared {
     fn autofocus(self: &Rc<Self>, ctx: &mut Context) {
         let found = {
             let doc = self.doc();
-            let mut all = doc.descendants(doc.root());
+            let mut all = doc.composed_descendants(doc.root());
             all.find(|&n| doc.element(n).is_some_and(|e| e.has_attr("autofocus")) && crate::input::is_focusable(&doc, n))
         };
         if found.is_some() && self.doc().focused().is_none() {
@@ -450,7 +450,7 @@ impl Shared {
     pub fn parsed(self: &Rc<Self>, ctx: &mut Context, root: NodeId) {
         {
             let doc = self.doc();
-            let scripts = doc.descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script")));
+            let scripts = doc.composed_descendants(root).filter(|&n| doc.element(n).is_some_and(|e| e.is("script")));
             self.loading.started.borrow_mut().extend(scripts);
         }
         self.parsed_handlers(ctx, root);

@@ -5,7 +5,7 @@ use crate::forms::{BUBBLE, control_type};
 use crate::shared::*;
 use nw_dom::{Document, ElementState, NodeId};
 use nw_js::{Context, Object, Value};
-use nw_node::events::{self, Event, EventHooks, EventInit, Field, define_event_class};
+use nw_node::events::{self, Event, EventHooks, Seen, EventInit, Field, define_event_class};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -157,15 +157,54 @@ impl EventHooks for Hooks {
         let h = target.host::<NodeHost>()?;
         let parent = {
             let doc = h.s.doc();
+            if let Some(r) = doc.as_shadow(h.id) {
+                let ev = event.host::<Event>()?;
+                let from = ev.target.borrow().as_ref().and_then(|t| Some(t.host::<NodeHost>()?.id))?;
+                let related = ev.field("relatedTarget").and_then(|v| Some(node_of(&v)?.id));
+                // Nothing happened as far as the outside can see.
+                let inside = related.is_some_and(|r2| crate::shadow::retarget(&doc, r2, r.host()) == r.host());
+                let stays = !ev.composed.get() && doc.root_of(from) == h.id;
+                let host = (!stays && !inside).then(|| r.host());
+                drop(doc);
+                return Some(h.s.wrap(host?));
+            }
             if h.id == doc.root() {
                 // `load` does not reach the window.
                 let load = event.host::<Event>().is_some_and(|e| e.ty.borrow().eq_str("load"));
                 drop(doc);
                 return (!load).then(|| ctx.global());
             }
-            doc.parent(h.id)
+            doc.assigned_slot(h.id).or(doc.parent(h.id))
         };
         Some(h.s.wrap(parent?))
+    }
+
+    fn adjust(&self, path: &[Object], event: &Object) -> Option<Vec<Seen>> {
+        let s = self.s.upgrade()?;
+        let target = path[0].host::<NodeHost>()?.id;
+        let related = event.host::<Event>()?.field("relatedTarget").and_then(|v| Some(node_of(&v)?.id));
+        let root = {
+            let doc = s.doc();
+            let shadowed = |n: NodeId| doc.get(n).is_some() && doc.containing_shadow(n).is_some();
+            if !shadowed(target) && !related.is_some_and(shadowed) {
+                return None;
+            }
+            doc.root()
+        };
+        let seen = path.iter().map(|o| {
+            let from = o.host::<NodeHost>().map_or(root, |h| h.id);
+            let see = |n: NodeId| s.wrap({
+                let doc = s.doc();
+                crate::shadow::retarget(&doc, n, from)
+            });
+            Seen { target: see(target), related: related.map(|r| see(r).into()) }
+        });
+        Some(seen.collect())
+    }
+    fn is_visible(&self, item: &Object, from: &Object) -> bool {
+        let Some(h) = item.host::<NodeHost>() else { return true };
+        let doc = h.s.doc();
+        crate::shadow::is_visible(&doc, h.id, from.host::<NodeHost>().map_or(doc.root(), |h| h.id))
     }
 
     fn before_dispatch(&self, _: &mut Context, path: &[Object], event: &Object) {
@@ -369,7 +408,7 @@ impl Shared {
         let back = self.doc().focused();
         self.dialogs.borrow_mut().push((id, back));
         let target = {
-            let all: Vec<NodeId> = self.doc().descendants(id).collect();
+            let all = self.doc().flat_descendants(id);
             let auto = all.iter().find(|&&n| self.attr(n, "autofocus").is_some() && self.can_focus(n));
             auto.or_else(|| all.iter().find(|&&n| self.can_focus(n))).copied()
         };

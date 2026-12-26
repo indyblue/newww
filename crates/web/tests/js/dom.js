@@ -278,10 +278,6 @@ test('walkers and ranges', () => {
   s.removeAllRanges();
   eq(s.rangeCount, 0);
 });
-test('shadow DOM is refused clearly', () => {
-  const e = throws(() => document.createElement('div').attachShadow({ mode: 'open' }));
-  ok(/shadow/i.test(e.message), e.message);
-});
 test('XPath', () => {
   mount('<ul id=u><li class=a>one</li><li hx-on:click=x>two <b>2</b></li><li>three</li></ul><p>4</p><p>5.5</p>');
   const all = (x, node = root) => { const r = document.evaluate(x, node, null, 7); return Array.from({ length: r.snapshotLength }, (_, i) => r.snapshotItem(i)); };

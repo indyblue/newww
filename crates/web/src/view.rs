@@ -193,7 +193,7 @@ impl Shared {
     }
     /// Whether the user or a script can focus the element now.
     pub fn can_focus(&self, id: NodeId) -> bool {
-        if !crate::input::is_focusable(&self.doc(), id) || self.modal().is_some_and(|m| !self.doc().contains(m, id)) {
+        if !crate::input::is_focusable(&self.doc(), id) || self.modal().is_some_and(|m| !self.doc().flat_ancestors(id).any(|n| n == m)) {
             return false;
         }
         self.update_styles();
@@ -675,6 +675,15 @@ fn scroll_into_view(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     h.s.scroll_to_node(h.id, align);
     Ok(U)
 }
+fn scroll_into_view_if_needed(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_element(ctx, this)?;
+    let hidden = !h.s.with_layout(|l, doc| l.reveal(doc, h.id, l.bounding_rect(doc, h.id), None)).is_empty();
+    if hidden {
+        let center = args.at(0).is_undefined() || args.at(0).truthy();
+        h.s.scroll_to_node(h.id, if center { Align::Center } else { Align::Nearest });
+    }
+    Ok(U)
+}
 
 pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     let rect = class(ctx, "DOMRect", None, 0, |ctx, args, nt| {
@@ -810,6 +819,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("scrollTo", 0, |ctx, this, args| element_scroll(ctx, this, args, false)),
             ("scrollBy", 0, |ctx, this, args| element_scroll(ctx, this, args, true)),
             ("scrollIntoView", 0, scroll_into_view),
+            ("scrollIntoViewIfNeeded", 0, scroll_into_view_if_needed),
             ("checkVisibility", 0, |ctx, this, _| {
                 let h = this_element(ctx, this)?;
                 h.s.update_styles();

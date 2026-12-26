@@ -126,7 +126,7 @@ pub fn is_focusable(doc: &Document, id: NodeId) -> bool {
                 || e.is("dialog") && !e.has_attr("open")
         })
     };
-    wanted && doc.is_connected(id) && !doc.is_disabled(id) && !doc.ancestors_or_self(id).any(hidden)
+    wanted && doc.is_connected(id) && !doc.is_disabled(id) && !doc.flat_ancestors(id).any(hidden)
 }
 
 impl Shared {
@@ -192,7 +192,8 @@ impl Shared {
         let doc = self.doc();
         let index = |id: NodeId| doc.attr(id, "tabindex").and_then(crate::reflect::parse_int).unwrap_or(0);
         let mut list: Vec<(i64, NodeId)> = doc
-            .descendants(scope.unwrap_or(doc.root()))
+            .flat_descendants(scope.unwrap_or(doc.root()))
+            .into_iter()
             .filter(|&n| is_focusable(&doc, n) && index(n) >= 0)
             .filter(|&n| {
                 // Only the checked member of a radio group is a tab stop.
@@ -310,8 +311,8 @@ fn mouse_target(s: &Shared, hit: Option<NodeId>) -> Option<NodeId> {
     let modal = s.modal();
     let doc = s.doc();
     let id = hit.filter(|&h| doc.get(h).is_some())?;
-    let id = if doc.node(id).is_element() { id } else { doc.parent_element(id)? };
-    let outside = modal.is_some_and(|m| !doc.contains(m, id));
+    let id = if doc.node(id).is_element() { id } else { doc.flat_parent_element(id)? };
+    let outside = modal.is_some_and(|m| !doc.flat_ancestors(id).any(|n| n == m));
     if outside { doc.document_element() } else { Some(id) }
 }
 
@@ -335,7 +336,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
     // Disabled controls swallow mouse events, but not pointer events.
     let disabled = {
         let doc = s.doc();
-        let mut all = doc.ancestors_or_self(id);
+        let mut all = doc.flat_ancestors(id);
         all.any(|n| doc.element(n).is_some_and(|e| matches!(&**e.local_name(), "button" | "input" | "select" | "textarea")) && doc.is_disabled(n))
     };
     match kind {
@@ -406,7 +407,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
             let common = s.input.pressed.take().filter(|&p| s.doc().get(p).is_some()).and_then(|p| {
                 let doc = s.doc();
                 doc.get(id)?;
-                doc.ancestors_or_self(p).find(|&n| doc.node(n).is_element() && doc.contains(n, id))
+                doc.flat_ancestors(p).find(|&n| doc.node(n).is_element() && doc.flat_ancestors(id).any(|a| a == n))
             });
             let Some(click) = common.filter(|_| !disabled) else { return };
             let click = s.wrap(click);
@@ -432,7 +433,7 @@ fn hover(ctx: &mut Context, s: &Rc<Shared>, new: Option<NodeId>) {
     }
     let chain = |id: Option<NodeId>| -> Vec<NodeId> {
         let doc = s.doc();
-        id.map(|id| doc.ancestors_or_self(id).filter(|&n| doc.node(n).is_element()).collect()).unwrap_or_default()
+        id.map(|id| doc.flat_ancestors(id).filter(|&n| doc.node(n).is_element()).collect()).unwrap_or_default()
     };
     let (from, to) = (chain(old), chain(new));
     s.doc_mut().set_hovered(new);
@@ -468,13 +469,15 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
     let focus = {
         let doc = s.doc();
         // A press on a label must not take focus away from its control.
-        let label = doc.ancestors_or_self(id).find(|&n| doc.element(n).is_some_and(|e| e.is("label")));
-        let own = doc.ancestors_or_self(id).find(|&n| is_focusable(&doc, n));
+        let label = doc.flat_ancestors(id).find(|&n| doc.element(n).is_some_and(|e| e.is("label")));
+        let delegates = |n: NodeId| doc.shadow_root(n).is_some_and(|r| doc.as_shadow(r).unwrap().options().delegates_focus);
+        let own = doc.flat_ancestors(id).find(|&n| is_focusable(&doc, n) || delegates(n));
         match (own, label.and_then(|l| crate::forms::labeled_control(&doc, l))) {
             (None, Some(c)) if doc.focused() == Some(c) => Some(c),
             (own, _) => own,
         }
     };
+    let focus = focus.and_then(|f| crate::shadow::focus_target(s, f));
     let text = focus.is_some_and(|f| s.doc().element(f).is_some_and(is_text_control));
     s.set_focus(ctx, focus, text);
     if let Some(f) = focus.filter(|&f| button == MouseButton::Left && is_drop_down(&s.doc(), f)) {
@@ -485,7 +488,7 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
         // Text of buttons cannot be selected, and pressing one keeps the selection.
         let in_control = {
             let doc = s.doc();
-            doc.ancestors_or_self(id).any(|n| doc.element(n).is_some_and(|e| e.is("button") || e.is("input")))
+            doc.flat_ancestors(id).any(|n| doc.element(n).is_some_and(|e| e.is("button") || e.is("input")))
         };
         if !in_control {
             select_text(ctx, s, id, x, y, count, m);
@@ -515,7 +518,7 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
 fn select_text(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, count: u32, m: Modifiers) {
     let host = {
         let doc = s.doc();
-        doc.ancestors_or_self(id).filter(|&n| crate::editing::is_editable(&doc, n)).last()
+        doc.flat_ancestors(id).filter(|&n| crate::editing::is_editable(&doc, n)).last()
     };
     let selectable = s.styles.borrow().style_of(id).is_none_or(|st| nw_dom::get_property_value(st, "user-select") != "none");
     let Some(at) = s.position_at(x, y, host).filter(|_| selectable) else { return };
@@ -910,7 +913,7 @@ pub fn composition(ctx: &mut Context, s: &Rc<Shared>, kind: Composition, data: &
 fn context_menu(s: &Rc<Shared>, id: NodeId, x: f64, y: f64) {
     let (can_copy, can_edit) = {
         let doc = s.doc();
-        let control = doc.ancestors_or_self(id).find(|&n| doc.element(n).is_some_and(is_text_control));
+        let control = doc.flat_ancestors(id).find(|&n| doc.element(n).is_some_and(is_text_control));
         match control {
             Some(c) => {
                 let e = doc.element(c).unwrap();

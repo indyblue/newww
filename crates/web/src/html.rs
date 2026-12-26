@@ -87,6 +87,7 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("Span", "span", ""),
     ("Style", "style", "s:media s:type"),
     ("Table", "table", "s:align s:border s:frame s:rules s:summary s:width s:bgColor s:cellPadding s:cellSpacing"),
+    ("Slot", "slot", "s:name"),
     ("TableCaption", "caption", "s:align"),
     (
         "TableCell",
@@ -96,7 +97,11 @@ const CLASSES: &[(&str, &str, &str)] = &[
     ("TableCol", "col colgroup", "n:span~1 s:align s:width s:vAlign"),
     ("TableRow", "tr", "s:align s:vAlign s:bgColor"),
     ("TableSection", "tbody thead tfoot", "s:align s:vAlign"),
-    ("Template", "template", ""),
+    (
+        "Template",
+        "template",
+        "s:shadowRootMode b:shadowRootDelegatesFocus b:shadowRootClonable b:shadowRootSerializable",
+    ),
     (
         "TextArea",
         "textarea",
@@ -131,12 +136,11 @@ fn click(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 fn focus(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
     let prevent_scroll = opt_bool(ctx, args.at(0), "preventScroll")?;
-    let can = h.s.can_focus(h.id);
-    if can {
-        let visible = h.s.focus_is_visible(h.id);
-        h.s.set_focus(ctx, Some(h.id), visible);
+    if let Some(id) = crate::shadow::focus_target(&h.s, h.id) {
+        let visible = h.s.focus_is_visible(id);
+        h.s.set_focus(ctx, Some(id), visible);
         if !prevent_scroll {
-            h.s.scroll_to_node(h.id, crate::view::Align::Nearest);
+            h.s.scroll_to_node(id, crate::view::Align::Nearest);
         }
     }
     Ok(U)
@@ -361,7 +365,7 @@ impl Shared {
         let found: Vec<_> = {
             let doc = self.doc();
             std::iter::once(root)
-                .chain(doc.descendants(root))
+                .chain(doc.composed_descendants(root))
                 .filter_map(|n| Some((n, doc.element(n)?)))
                 .flat_map(|(n, e)| e.attributes().iter().map(move |a| (n, a)))
                 .filter(|(_, a)| a.name.local.starts_with("on") && a.name.ns.is_empty())

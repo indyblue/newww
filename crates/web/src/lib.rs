@@ -25,6 +25,7 @@ mod range;
 mod reflect;
 mod rich;
 mod script;
+mod shadow;
 mod shared;
 mod storage;
 mod style;
@@ -54,12 +55,14 @@ fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     let node = node::setup(ctx, s, (&target.0, &target.1));
     let element = element::setup(ctx, s, (&node.0, &node.1));
     html::setup(ctx, s, (&element.0, &element.1));
+    shadow::setup(ctx, s, &element.1);
     document::setup(ctx, s, (&node.0, &node.1));
     let proto = |name| s.proto(name);
     let protos = shared::Protos {
         text: proto("Text"),
         comment: proto("Comment"),
         fragment: proto("DocumentFragment"),
+        shadow: proto("ShadowRoot"),
         doctype: proto("DocumentType"),
         document: proto("Document"),
         element: element.1.clone(),

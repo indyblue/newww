@@ -670,7 +670,7 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
                     doc.ancestors_or_self(start).find(|&n| doc.node(n).is_element()).or_else(|| doc.body())
                 };
                 let context = context.unwrap_or(start);
-                let f = s.fragment(ctx, context, &html);
+                let f = s.fragment(ctx, context, &html, false);
                 Ok(s.wrap(f).into())
             }),
             ("getBoundingClientRect", 0, |ctx, this, _| {

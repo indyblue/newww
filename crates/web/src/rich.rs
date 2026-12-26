@@ -116,7 +116,7 @@ pub fn insert(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, text: &str, kind:
 pub fn insert_html(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, html: &str) -> bool {
     change(ctx, s, host, "insertHTML", html, |ctx, (start, end)| {
         let at = clear(ctx, s, host, start, end)?;
-        let f = s.fragment(ctx, host, html);
+        let f = s.fragment(ctx, host, html, false);
         let Some(last) = s.doc().node(f).last_child() else { return Ok(at) };
         range::insert_at(ctx, s, at, f)?;
         let doc = s.doc();

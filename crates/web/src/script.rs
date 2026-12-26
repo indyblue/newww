@@ -16,6 +16,7 @@ const PARTS: &[(&str, &str, &str)] = &[
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
+    ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
     ("svg", include_str!("js/svg.js"), "SVGLength SVGTransform SVGTransformList"),
     ("worker", include_str!("js/worker.js"), "Worker"),
     ("worker_scope", include_str!("js/worker_scope.js"), ""),
@@ -38,6 +39,9 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     let f = ctx.compile_function(&["native"], &strict, &format!("newww:{name}"))?;
     let native = ctx.new_object();
     methods(ctx, &native, NATIVE);
+    if name == &"shadow" {
+        methods(ctx, &native, crate::shadow::NATIVE);
+    }
     let exports = ctx.call(&f.into(), &U, &[native.into()])?;
     let Value::Object(o) = exports else { return Err(ctx.type_error("Nothing exported")) };
     parts.0.borrow_mut().insert(name, o.clone());

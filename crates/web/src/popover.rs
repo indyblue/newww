@@ -71,7 +71,7 @@ impl Shared {
         self.popovers.borrow_mut().push(Popover { id, auto, invoker, back });
         self.touch(ctx);
         let target = {
-            let all: Vec<NodeId> = self.doc().descendants(id).collect();
+            let all = self.doc().flat_descendants(id);
             std::iter::once(id).chain(all).find(|&n| self.attr(n, "autofocus").is_some() && self.can_focus(n))
         };
         if target.is_some() {
@@ -94,7 +94,7 @@ impl Shared {
         self.touch(ctx);
         let back = {
             let doc = self.doc();
-            let inside = doc.focused().is_some_and(|f| doc.contains(id, f));
+            let inside = doc.focused().is_some_and(|f| doc.composed_ancestors(f).any(|n| n == id));
             p.back.filter(|&b| focus_back && inside && doc.get(b).is_some() && doc.is_connected(b))
         };
         if back.is_some() {
@@ -165,7 +165,7 @@ impl Shared {
     fn popover_target(&self, button: NodeId) -> Option<NodeId> {
         let name = self.attr(button, "popovertarget")?;
         let doc = self.doc();
-        doc.get_element_by_id(&name).filter(|&t| doc.attr(t, "popover").is_some())
+        doc.element_by_id_near(button, &name).filter(|&t| doc.attr(t, "popover").is_some())
     }
 }
 

@@ -55,13 +55,17 @@ impl Shared {
     }
 
     pub fn set_inner_html(self: &Rc<Self>, ctx: &mut Context, id: NodeId, html: &str) {
+        self.set_html(ctx, id, html, false);
+    }
+    /// `shadows` allows declarative shadow roots.
+    pub fn set_html(self: &Rc<Self>, ctx: &mut Context, id: NodeId, html: &str, shadows: bool) {
         let target = self.doc().element(id).and_then(|e| e.template_content()).unwrap_or(id);
         let old: Vec<_> = self.doc().children(target).collect();
-        self.doc_mut().set_inner_html(id, html);
+        let f = self.doc_mut().parse_fragment_with(id, html, true, shadows);
+        self.doc_mut().replace_children(target, Some(f));
         self.parsed(ctx, target);
         self.touch(ctx);
         self.removed(ctx, &old);
-        self.upgrade_children(ctx, target);
         let new: Vec<_> = self.doc().children(target).collect();
         self.inserted(ctx, &new);
     }
@@ -527,18 +531,17 @@ fn set_outer_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     if parent == h.s.doc().root() {
         return Err(exception(ctx, "NoModificationAllowedError", "This element's parent is of type '#document'."));
     }
-    let fragment = h.s.fragment(ctx, parent, &html);
+    let fragment = h.s.fragment(ctx, parent, &html, false);
     h.s.replace(ctx, parent, fragment, h.id)?;
     Ok(U)
 }
 
 impl Shared {
     /// Parses HTML into a fragment as `innerHTML` on `context` would.
-    pub fn fragment(self: &Rc<Self>, ctx: &mut Context, context: NodeId, html: &str) -> NodeId {
-        let f = self.doc_mut().parse_fragment(context, html);
+    pub fn fragment(self: &Rc<Self>, ctx: &mut Context, context: NodeId, html: &str, shadows: bool) -> NodeId {
+        let f = self.doc_mut().parse_fragment_with(context, html, true, shadows);
         self.parsed(ctx, f);
         self.touch(ctx);
-        self.upgrade_children(ctx, f);
         f
     }
 
@@ -571,7 +574,7 @@ fn insert_adjacent(ctx: &mut Context, this: &Value, args: &[Value], make: fn(&mu
 fn insert_adjacent_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     insert_adjacent(ctx, this, args, |ctx, h, parent, v| {
         let html = string(ctx, v)?;
-        Ok(h.s.fragment(ctx, parent, &html))
+        Ok(h.s.fragment(ctx, parent, &html, false))
     })?;
     Ok(U)
 }
@@ -649,8 +652,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) -> (Ob
                 Ok(h.s.doc().element(h.id).unwrap().prefix().map_or(Value::Null, |p| js_str(p)))
             }),
             ("attributes", attributes),
-            ("shadowRoot", |_, _, _| Ok(Value::Null)),
-            ("assignedSlot", |_, _, _| Ok(Value::Null)),
             ("part", |ctx, this, _| token_list(ctx, this, "part")),
         ],
     );
@@ -693,7 +694,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) -> (Ob
             ("insertAdjacentHTML", 2, insert_adjacent_html),
             ("insertAdjacentText", 2, insert_adjacent_text),
             ("insertAdjacentElement", 2, insert_adjacent_element),
-            ("attachShadow", 1, |ctx, _, _| Err(exception(ctx, "NotSupportedError", "Shadow DOM is not supported."))),
         ],
     );
     methods(ctx, p, LOOKUPS);

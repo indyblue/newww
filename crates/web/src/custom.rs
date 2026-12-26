@@ -2,7 +2,7 @@
 
 use crate::bind::*;
 use crate::shared::*;
-use nw_dom::{NodeId, QualName};
+use nw_dom::{ElementState, NodeId, QualName};
 use nw_js::{Args, Context, JsResult, K, Object, Value};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
@@ -13,6 +13,7 @@ pub struct Definition {
     name: String,
     ctor: Object,
     observed: Vec<String>,
+    pub form_associated: bool,
     connected: Option<Object>,
     disconnected: Option<Object>,
     attribute_changed: Option<Object>,
@@ -58,6 +59,9 @@ pub fn construct_element(ctx: &mut Context, _: &[Value], nt: Option<&Object>) ->
         }
     };
     if let Some(h) = o.host::<NodeHost>() {
+        if def.form_associated {
+            s.doc_mut().set_state(h.id, ElementState::FORM_CONTROL, true);
+        }
         h.extra().custom = Some(def);
     }
     Ok(o.into())
@@ -127,16 +131,10 @@ impl Shared {
 
     /// Upgrades custom elements in new, not yet inserted nodes.
     pub fn upgrade_tree(self: &Rc<Self>, ctx: &mut Context, root: NodeId) {
-        if !self.custom.is_empty() {
-            self.upgrade(ctx, root);
-            self.upgrade_children(ctx, root);
-        }
-    }
-    pub fn upgrade_children(self: &Rc<Self>, ctx: &mut Context, root: NodeId) {
         if self.custom.is_empty() {
             return;
         }
-        let all: Vec<_> = self.doc().descendants(root).collect();
+        let all: Vec<_> = std::iter::once(root).chain(self.doc().composed_descendants(root)).collect();
         for id in all {
             if self.doc().get(id).is_some() {
                 self.upgrade(ctx, id);
@@ -152,8 +150,7 @@ impl Shared {
             let doc = self.doc();
             let custom = !self.custom.is_empty();
             for &root in nodes.iter().filter(|&&n| doc.is_connected(n)) {
-                let mut next = Some(root);
-                while let Some(id) = next {
+                for id in std::iter::once(root).chain(doc.composed_descendants(root)) {
                     if let Some(e) = doc.element(id) {
                         if e.is("script") || e.is("img") || e.is("link") {
                             scripts.push(id);
@@ -161,7 +158,6 @@ impl Shared {
                             customs.push(id);
                         }
                     }
-                    next = doc.next_in(root, id);
                 }
             }
         }
@@ -169,6 +165,10 @@ impl Shared {
             match self.custom_of(id) {
                 Some((o, def)) => callback(ctx, &def.connected, &o, &[]),
                 None => self.upgrade(ctx, id),
+            }
+            let form = self.doc().get(id).and_then(|_| self.doc().form_owner(id));
+            if form.is_some() {
+                crate::shadow::form_callback(ctx, self, id, "formAssociatedCallback", &[node_value(self, form)]);
             }
         }
         for id in scripts {
@@ -183,7 +183,7 @@ impl Shared {
             return;
         }
         for &root in nodes {
-            let all: Vec<_> = std::iter::once(root).chain(self.doc().descendants(root)).collect();
+            let all: Vec<_> = std::iter::once(root).chain(self.doc().composed_descendants(root)).collect();
             for id in all {
                 if let Some((o, def)) = self.custom_of(id) {
                     callback(ctx, &def.disconnected, &o, &[]);
@@ -199,6 +199,13 @@ impl Shared {
         {
             let v = |v: Option<&str>| v.map_or(Value::Null, js_str);
             callback(ctx, &def.attribute_changed, &o, &[js_str(&name.local), v(old), v(new), Value::Null]);
+        }
+        if &*name.local == "disabled" && !self.custom.is_empty() {
+            let inside = if self.doc().element(id).is_some_and(|e| e.is("fieldset")) { crate::forms::controls(&self.doc(), id) } else { vec![] };
+            for c in std::iter::once(id).chain(inside) {
+                let disabled = self.doc().get(c).is_some() && self.doc().is_disabled(c);
+                crate::shadow::form_callback(ctx, self, c, "formDisabledCallback", &[disabled.into()]);
+            }
         }
         if name.ns.is_empty() {
             if name.local.starts_with("on") {
@@ -239,10 +246,13 @@ fn define(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
             }
         }
     }
-    let def = Definition { name: name.clone(), ctor: ctor.clone(), observed, connected, disconnected, attribute_changed };
+    let form_associated = ctx.get(&ctor, "formAssociated")?.truthy();
+    let def = Definition { name: name.clone(), ctor: ctor.clone(), observed, form_associated, connected, disconnected, attribute_changed };
     s.custom.by_name.borrow_mut().insert(name.clone(), Rc::new(def));
-    let root = s.doc().root();
-    let existing = s.doc().get_elements_by_tag_name(root, &name);
+    let existing: Vec<_> = {
+        let doc = s.doc();
+        doc.composed_descendants(doc.root()).filter(|&n| doc.element(n).is_some_and(|e| e.is(&name))).collect()
+    };
     for id in existing {
         if s.doc().get(id).is_some() {
             s.upgrade(ctx, id);

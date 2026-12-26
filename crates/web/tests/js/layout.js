@@ -57,6 +57,11 @@ test('IntersectionObserver and scrolling', async () => {
   s.scrollTop = 0;
   t.scrollIntoView({ block: 'end' });
   eq(s.scrollTop, 420);
+  t.scrollIntoViewIfNeeded();
+  eq(s.scrollTop, 420, 'already visible');
+  s.scrollTop = 0;
+  t.scrollIntoViewIfNeeded();
+  eq(s.scrollTop, 460);
   io.disconnect();
 });
 test('page scrolling', async () => {
