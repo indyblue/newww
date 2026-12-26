@@ -3,6 +3,7 @@
 mod cli;
 mod clipboard;
 mod data;
+mod instance;
 mod main_process;
 mod package;
 mod ui;

@@ -16,9 +16,20 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, Ime, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, OwnedDisplayHandle};
-use winit::window::{CursorIcon, Fullscreen, Icon, Theme, Window as OsWindow, WindowAttributes, WindowId, WindowLevel};
+use winit::window::{CursorIcon, Fullscreen, Icon, ResizeDirection, Theme, Window as OsWindow, WindowAttributes, WindowId, WindowLevel};
 
 type Surface = softbuffer::Surface<OwnedDisplayHandle, Rc<OsWindow>>;
+
+const EDGES: [(&str, ResizeDirection); 8] = [
+    ("n-resize", ResizeDirection::North),
+    ("ne-resize", ResizeDirection::NorthEast),
+    ("e-resize", ResizeDirection::East),
+    ("se-resize", ResizeDirection::SouthEast),
+    ("s-resize", ResizeDirection::South),
+    ("sw-resize", ResizeDirection::SouthWest),
+    ("w-resize", ResizeDirection::West),
+    ("nw-resize", ResizeDirection::NorthWest),
+];
 
 struct Desktop {
     os: Rc<OsWindow>,
@@ -77,6 +88,16 @@ impl Host for Desktop {
         if self.cursor.replace(icon) != icon {
             self.os.set_cursor(icon);
         }
+    }
+    fn is_maximized(&self) -> bool {
+        self.os.is_maximized()
+    }
+    fn drag(&self, edge: &str) {
+        // Fails when the button is up again already.
+        let _ = match EDGES.iter().find(|e| e.0 == edge) {
+            Some(e) => self.os.drag_resize_window(e.1),
+            None => self.os.drag_window(),
+        };
     }
     fn ime_area(&self, r: nw_gfx::Rect) {
         self.os.set_ime_cursor_area(LogicalPosition::new(r.x, r.y), LogicalSize::new(r.w, r.h));
@@ -271,11 +292,7 @@ fn handle(w: &mut Window, at: &mut (f32, f32), e: WindowEvent) {
         WindowEvent::RedrawRequested => w.exposed(),
         WindowEvent::Resized(s) => {
             let scale = w.scale() as f64;
-            w.update_state(|st| {
-                (st.width, st.height) = (s.width as f64 / scale, s.height as f64 / scale);
-                // Some window managers report an empty size for minimized windows.
-                st.minimized = s.width == 0 || s.height == 0;
-            });
+            w.resized(s.width as f64 / scale, s.height as f64 / scale);
         }
         WindowEvent::ScaleFactorChanged { scale_factor, .. } => w.set_scale(scale_factor as f32),
         WindowEvent::Moved(p) => {

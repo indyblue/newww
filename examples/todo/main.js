@@ -4,6 +4,16 @@ const fs = require('fs');
 const path = require('path');
 const { share } = require('./share');
 
+// Started a second time, the app hands its arguments to the first run and ends:
+//   newww examples/todo --add "Buy milk"
+const wanted = (argv) => argv.flatMap((a, i) => (argv[i - 1] === '--add' ? [a] : []));
+if (!app.requestSingleInstanceLock()) app.exit();
+app.on('second-instance', (_event, argv) => {
+  for (const add of wanted(argv)) change({ add });
+  win?.show();
+  win?.focus();
+});
+
 const file = () => path.join(app.getPath('userData'), 'todos.json');
 
 function load() {
@@ -22,6 +32,9 @@ function save(state) {
 }
 
 let win;
+/** Applies `{ add }` or `{ id, done }` from elsewhere; the page of the main window owns the list. */
+const change = (what) => win?.webContents.send('command', 'remote', what);
+ipcMain.on('change', (_event, what) => change(what));
 
 function createWindow() {
   win = new BrowserWindow({
@@ -33,7 +46,8 @@ function createWindow() {
     backgroundColor: load().theme === 'dark' ? '#16181d' : '#f4f5f7',
     webPreferences: { preload: path.join(__dirname, 'preload.js') },
   });
-  win.loadFile('index.html');
+  win.loadFile('index.html').then(() => wanted(process.argv).forEach((add) => change({ add })));
+  win.on('closed', () => app.quit());
 }
 
 /** Lets phones and other computers in the network see and edit the list. */
@@ -46,7 +60,7 @@ async function toggleSharing() {
   }
   shared = await share({
     list: () => load().todos,
-    change: (what) => win?.webContents.send('command', 'remote', what),
+    change,
     host: process.env.TODO_HOST,
   });
   const { response } = await dialog.showMessageBox(win, {
@@ -75,6 +89,23 @@ function showStats() {
   stats.setMenu(null);
   stats.loadFile('stats.html');
   stats.on('closed', () => (stats = null));
+}
+
+/** What is open, in a small window without a frame that stays on top. */
+let mini;
+function toggleMini() {
+  if (mini) return mini.close();
+  mini = new BrowserWindow({
+    width: 260,
+    height: 320,
+    minWidth: 180,
+    minHeight: 120,
+    frame: false,
+    alwaysOnTop: true,
+    webPreferences: { preload: path.join(__dirname, 'preload.js') },
+  });
+  mini.loadFile('mini.html');
+  mini.on('closed', () => (mini = null));
 }
 
 const send = (command) => () => win?.webContents.send('command', command);
@@ -125,6 +156,7 @@ Menu.setApplicationMenu(
         { label: 'Done', accelerator: 'CmdOrCtrl+3', click: send('done') },
         { type: 'separator' },
         { label: 'Statistics', accelerator: 'CmdOrCtrl+I', click: showStats },
+        { label: 'Mini Window', accelerator: 'CmdOrCtrl+M', click: toggleMini },
         { label: 'Switch Theme', accelerator: 'CmdOrCtrl+T', click: send('theme') },
         { type: 'separator' },
         { role: 'zoomIn' },
@@ -180,7 +212,7 @@ ipcMain.handle('load', () => {
 ipcMain.handle('save', (_event, state) => {
   followTheme(state);
   save(state);
-  stats?.webContents.send('change', state);
+  for (const w of [stats, mini]) w?.webContents.send('change', state);
   shared?.update();
 });
 

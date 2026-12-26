@@ -6,6 +6,8 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const ui = native('ui');
+const { protocol, net, session, load } = require('newww/net');
+process.type = 'browser';
 
 // ---------------------------------------------------------------- app
 
@@ -44,7 +46,10 @@ class App extends EventEmitter {
     return (process.env.LANG || 'en-US').split('.')[0].replace('_', '-');
   }
   getPath(name) {
-    if (customPaths[name]) return customPaths[name];
+    if (customPaths[name]) {
+      if (name === 'userData') fs.mkdirSync(customPaths[name], { recursive: true });
+      return customPaths[name];
+    }
     const home = os.homedir();
     switch (name) {
       case 'home':
@@ -100,10 +105,28 @@ class App extends EventEmitter {
   focus() {
     BrowserWindow.getAllWindows()[0]?.focus();
   }
-  requestSingleInstanceLock() {
-    return true;
+  /** False if the app runs already; that run then gets `second-instance` with our arguments. */
+  requestSingleInstanceLock(data) {
+    return ui.lock(this.getPath('userData'), JSON.stringify([process.argv, process.cwd(), data ?? null]));
   }
-  releaseSingleInstanceLock() {}
+  releaseSingleInstanceLock() {
+    ui.unlock();
+  }
+  getSystemLocale() {
+    return this.getLocale();
+  }
+  getPreferredSystemLanguages() {
+    return [this.getLocale()];
+  }
+  setAboutPanelOptions(options) {
+    this._about = options;
+  }
+  showAboutPanel() {
+    const { applicationName = this.name, applicationVersion = this.getVersion(), copyright, credits } = this._about ?? {};
+    dialog.showMessageBox({ title: 'About', message: `${applicationName} ${applicationVersion}`, detail: [copyright, credits].filter(Boolean).join('\n') });
+  }
+  // Switches for Chromium.
+  commandLine = { appendSwitch() {}, appendArgument() {}, hasSwitch: () => false, getSwitchValue: () => '', removeSwitch() {} };
   disableHardwareAcceleration() {}
   setAppUserModelId() {}
 }
@@ -134,16 +157,37 @@ const windows = new Map();
 let nextId = 1;
 let focused = null;
 
-/** Picture from `capturePage`. */
 class NativeImage {
   #png;
   #size;
-  constructor(png, width, height) {
+  constructor({ png, width, height } = { png: [], width: 0, height: 0 }) {
     this.#png = png;
     this.#size = { width, height };
   }
   toPNG() {
     return Buffer.from(this.#png);
+  }
+  crop({ x, y, width, height }) {
+    return new NativeImage(ui.image(this.#png, [x, y, width, height]) ?? undefined);
+  }
+  /** With only one side given, the other keeps the proportions. */
+  resize({ width, height }) {
+    const size = this.#size;
+    width ??= height ? (size.width * height) / size.height : size.width;
+    height ??= (size.height * width) / size.width;
+    return new NativeImage(ui.image(this.#png, null, [width, height]) ?? undefined);
+  }
+  getAspectRatio() {
+    return this.#size.width / this.#size.height;
+  }
+  /** Path of a file with the picture, for programs that want one. */
+  _file() {
+    if (this.isEmpty()) return undefined;
+    const name = require('crypto').createHash('sha1').update(this.#png).digest('hex');
+    const dir = path.join(app.getPath('userData'), 'Images');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, name + '.png'), this.#png);
+    return path.join(dir, name + '.png');
   }
   toDataURL() {
     return 'data:image/png;base64,' + this.toPNG().toString('base64');
@@ -155,6 +199,21 @@ class NativeImage {
     return !this.#size.width;
   }
 }
+
+const nativeImage = {
+  createEmpty: () => new NativeImage(),
+  createFromBuffer: (bytes) => new NativeImage(ui.image(bytes) ?? undefined),
+  createFromDataURL: (url) => nativeImage.createFromBuffer(Buffer.from(url.slice(url.indexOf(',') + 1), 'base64')),
+  /** An empty picture if the file cannot be read. */
+  createFromPath(file) {
+    try {
+      return nativeImage.createFromBuffer(fs.readFileSync(file));
+    } catch {
+      return new NativeImage();
+    }
+  },
+};
+const imageFile = (image) => (image instanceof NativeImage ? image._file() : image && path.resolve(info.path, String(image)));
 
 class WebContents extends EventEmitter {
   #win;
@@ -192,6 +251,7 @@ class WebContents extends EventEmitter {
   }
   #load(op, ...args) {
     this.#op(op, ...args);
+    this.emit('did-start-loading', {});
     return new Promise((resolve, reject) => this.#loads.push({ resolve, reject }));
   }
   reload() {
@@ -216,9 +276,10 @@ class WebContents extends EventEmitter {
   settle() {
     return this.#ask('settle');
   }
-  async capturePage() {
-    const { png, width, height } = await this.#ask('capture');
-    return new NativeImage(png, width, height);
+  /** The whole window, or a part of it in device pixels. */
+  async capturePage(rect) {
+    const image = new NativeImage(await this.#ask('capture'));
+    return rect ? image.crop(rect) : image;
   }
   setZoomFactor(factor) {
     this.zoomFactor = +factor;
@@ -226,6 +287,39 @@ class WebContents extends EventEmitter {
   }
   getZoomFactor() {
     return this.zoomFactor ?? 1;
+  }
+  setZoomLevel(level) {
+    this.setZoomFactor(1.2 ** level);
+  }
+  getZoomLevel() {
+    return Math.log(this.getZoomFactor()) / Math.log(1.2);
+  }
+  setVisualZoomLevelLimits() {
+    return Promise.resolve();
+  }
+  isLoading() {
+    return this.#loads.length > 0;
+  }
+  focus() {
+    this.#win.focus();
+  }
+  isFocused() {
+    return this.#win.isFocused();
+  }
+  getOwnerBrowserWindow() {
+    return this.#win;
+  }
+  static getAllWebContents() {
+    return BrowserWindow.getAllWindows().map((w) => w.webContents);
+  }
+  static getFocusedWebContents() {
+    return focused?.webContents ?? null;
+  }
+  static fromId(id) {
+    return windows.get(id)?.webContents;
+  }
+  get session() {
+    return session.defaultSession;
   }
   getURL() {
     return this.#url;
@@ -253,9 +347,12 @@ class WebContents extends EventEmitter {
     switch (name) {
       case 'loaded': {
         this.#url = args[0];
+        const loads = this.#loads.splice(0);
+        this.emit('did-navigate', {}, args[0], 200, 'OK');
         this.emit('dom-ready', {});
         this.emit('did-finish-load', {});
-        for (const l of this.#loads.splice(0)) l.resolve();
+        this.emit('did-stop-loading', {});
+        for (const l of loads) l.resolve();
         break;
       }
       case 'load-failed': {
@@ -307,7 +404,16 @@ class WebContents extends EventEmitter {
   }
 }
 
+for (const [method, role] of Object.entries({ undo: 'undo', redo: 'redo', cut: 'cut', copy: 'copy', paste: 'paste', delete: 'delete', selectAll: 'selectall' })) {
+  WebContents.prototype[method] = function () {
+    ui.op(this.id, 'edit', role);
+  };
+}
+
 class BrowserWindow extends EventEmitter {
+  #parent;
+  #fixed = {};
+  #menuShown;
   #state;
   #title;
   #menu;
@@ -317,6 +423,11 @@ class BrowserWindow extends EventEmitter {
     super();
     if (!ready) throw new Error('Cannot create BrowserWindow before app is ready');
     const web = options.webPreferences ?? {};
+    // Title bars belong to the window manager here: all or nothing.
+    const frame = options.frame !== false && !String(options.titleBarStyle ?? 'default').startsWith('hidden');
+    this.#parent = options.parent ?? null;
+    this.#fixed = { resizable: options.resizable !== false, alwaysOnTop: !!options.alwaysOnTop, modal: !!options.modal };
+    this.#menuShown = { on: frame && !options.autoHideMenuBar, auto: frame && !!options.autoHideMenuBar };
     this.id = nextId++;
     this.#title = String(options.title ?? app.name);
     this.#state = {
@@ -336,6 +447,8 @@ class BrowserWindow extends EventEmitter {
       ...options,
       title: this.#title,
       parent: options.parent?.id,
+      frame,
+      icon: imageFile(options.icon),
       preload: web.preload && path.resolve(info.path, web.preload),
       nodeIntegration: !!web.nodeIntegration,
       zoomFactor: web.zoomFactor,
@@ -376,8 +489,8 @@ class BrowserWindow extends EventEmitter {
   reload() {
     this.webContents.reload();
   }
-  capturePage() {
-    return this.webContents.capturePage();
+  capturePage(rect) {
+    return this.webContents.capturePage(rect);
   }
 
   /** Asks the window to close; `close` handlers can prevent it. */
@@ -427,6 +540,25 @@ class BrowserWindow extends EventEmitter {
   }
   setFullScreen(on) {
     this.#op('fullscreen', !!on);
+  }
+  blur() {}
+  moveTop() {
+    this.focus();
+  }
+  getParentWindow() {
+    return this.#parent;
+  }
+  getChildWindows() {
+    return BrowserWindow.getAllWindows().filter((w) => w.getParentWindow() === this);
+  }
+  isModal() {
+    return this.#fixed.modal;
+  }
+  isResizable() {
+    return this.#fixed.resizable;
+  }
+  isAlwaysOnTop() {
+    return this.#fixed.alwaysOnTop;
   }
   isVisible() {
     return this.#state.visible;
@@ -491,9 +623,11 @@ class BrowserWindow extends EventEmitter {
     this.#op('center');
   }
   setResizable(on) {
+    this.#fixed.resizable = !!on;
     this.#op('resizable', !!on);
   }
   setAlwaysOnTop(on) {
+    this.#fixed.alwaysOnTop = !!on;
     this.#op('on-top', !!on);
   }
   setBackgroundColor(color) {
@@ -507,7 +641,24 @@ class BrowserWindow extends EventEmitter {
     this.setMenu(null);
   }
   setMenuBarVisibility(on) {
-    this.#op('menu', on && this.#menu ? this.#menu._describe(this) : null);
+    this.#showMenu({ on: !!on });
+  }
+  isMenuBarVisible() {
+    return this.#menuShown.on;
+  }
+  setAutoHideMenuBar(auto) {
+    this.#showMenu({ auto: !!auto, on: !auto });
+  }
+  isMenuBarAutoHide() {
+    return this.#menuShown.auto;
+  }
+  #showMenu(change) {
+    Object.assign(this.#menuShown, change);
+    this.#op('menu-shown', this.#menuShown.on, this.#menuShown.auto);
+  }
+  /** Shows changed items. */
+  _refreshMenu() {
+    if (this.#menu) this.#op('menu', this.#menu._describe(this));
   }
 
   _event(name, args) {
@@ -639,11 +790,15 @@ ui.onEvent((id, name, ...args) => {
       app.emit('will-finish-launching');
       readyResolve();
       app.emit('ready', {}, {});
+    } else if (name === 'second-instance') {
+      const [argv, cwd, data] = JSON.parse(args[0]);
+      app.emit('second-instance', {}, argv, cwd, data);
     } else if (name === 'theme') {
       nativeTheme._set(args[0]);
     }
     return;
   }
+  if (name === 'load') return load(args[0]).then((answer) => ui.answerSync(args[1], answer));
   const win = windows.get(id);
   if (!win) return;
   if (name === 'ipc-sync') onIpcSync(win, args[0], ui.unpack(args[1]), args[2]);
@@ -663,7 +818,7 @@ const ROLES = {
   resetzoom: ['Actual Size', 'CmdOrCtrl+0', (w) => w?.webContents.setZoomFactor(1)],
   zoomin: ['Zoom In', 'CmdOrCtrl+Plus', (w) => w?.webContents.setZoomFactor(w.webContents.getZoomFactor() * 1.1)],
   zoomout: ['Zoom Out', 'CmdOrCtrl+-', (w) => w?.webContents.setZoomFactor(w.webContents.getZoomFactor() / 1.1)],
-  about: ['About', null, () => dialog.showMessageBox({ message: `${app.name} ${app.getVersion()}` })],
+  about: ['About', null, () => app.showAboutPanel()],
 };
 // The window handles these itself; the keys already work there.
 const EDIT_ROLES = {
@@ -792,7 +947,7 @@ class Menu {
     else if (ROLES[item.role]) ROLES[item.role][2](win);
     else if (EDIT_ROLES[item.role] && win) ui.op(win.id, 'edit', item.role);
     if (item.type === 'checkbox' || item.type === 'radio') {
-      for (const w of BrowserWindow.getAllWindows()) w.setMenuBarVisibility(true);
+      for (const w of BrowserWindow.getAllWindows()) w._refreshMenu();
     }
   }
 }
@@ -854,6 +1009,10 @@ const clipboard = {
   clear: () => ui.clipboardWrite(''),
 };
 
+/** Shortcuts outside of the app's windows. Not supported, which Electron allows for: nothing gets registered. */
+const globalShortcut = { register: () => false, registerAll() {}, isRegistered: () => false, unregister() {}, unregisterAll() {} };
+
+
 function open(target) {
   const { spawn } = require('child_process');
   const cmd = { darwin: 'open', win32: 'explorer' }[process.platform] ?? 'xdg-open';
@@ -886,7 +1045,7 @@ class Notification extends EventEmitter {
   }
   show() {
     const args = ['--app-name', app.name, '--urgency', this.urgency, '--action', 'default=Open'];
-    if (this.icon) args.push('--icon', String(this.icon));
+    if (this.icon) args.push('--icon', imageFile(this.icon));
     const failed = (why) => this.emit('failed', {}, String(why).trim());
     const child = (this.#child = require('child_process').spawn('notify-send', [...args, '--', String(this.title), String(this.body)]));
     let picked = '', problem = '';
@@ -906,13 +1065,19 @@ class Notification extends EventEmitter {
 }
 
 const dialog = {};
-for (const name of ['showMessageBox', 'showOpenDialog', 'showSaveDialog', 'showErrorBox']) {
+for (const name of ['showMessageBox', 'showOpenDialog', 'showSaveDialog', 'showErrorBox', 'showMessageBoxSync', 'showOpenDialogSync', 'showSaveDialogSync']) {
   dialog[name] = (...args) => require('newww/dialog')[name](...args);
 }
 
 module.exports = {
   app,
   BrowserWindow,
+  webContents: WebContents,
+  protocol,
+  net,
+  session,
+  nativeImage,
+  globalShortcut,
   ipcMain,
   Menu,
   MenuItem,

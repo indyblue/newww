@@ -10,6 +10,8 @@ const subscribe = (channel, callback) => {
 contextBridge.exposeInMainWorld('store', {
   load: () => ipcRenderer.invoke('load'),
   save: (state) => ipcRenderer.invoke('save', state),
+  /** For the other windows: `{ add }` or `{ id, done }`. */
+  change: (what) => ipcRenderer.send('change', what),
   /** Shows the menu of an item; resolves to what was picked. */
   menu: (todo) => ipcRenderer.invoke('menu', todo),
   onCommand: (callback) => subscribe('command', callback),
