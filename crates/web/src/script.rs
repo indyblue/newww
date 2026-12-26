@@ -15,7 +15,7 @@ const PARTS: &[(&str, &str, &str)] = &[
         include_str!("js/animate.js"),
         "Animation AnimationEffect KeyframeEffect DocumentTimeline AnimationPlaybackEvent CSSTransition CSSAnimation",
     ),
-    ("bitmap", include_str!("js/bitmap.js"), "OffscreenCanvas createImageBitmap"),
+    ("bitmap", include_str!("js/bitmap.js"), "OffscreenCanvas OffscreenCanvasRenderingContext2D ImageBitmapRenderingContext createImageBitmap"),
     (
         "files",
         include_str!("js/files.js"),
@@ -337,5 +337,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     globals(ctx, if s.hooks.network.get().is_some() { &[] } else { &["socket"] });
     members(ctx, &s.proto("Document"), "xpath", "createExpression createNSResolver evaluate", "");
     members(ctx, &s.proto("Document"), "animate", "getAnimations", "timeline");
+    members(ctx, &s.proto("HTMLCanvasElement"), "bitmap", "transferControlToOffscreen", "");
     members(ctx, &s.proto("Document"), "platform", "startViewTransition", "");
 }

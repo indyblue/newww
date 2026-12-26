@@ -15,6 +15,25 @@ const start = (port, url, name, module, navigator) => {
     close: () => native.closeWorker(),
     importScripts: (...urls) => { if (module) throw new TypeError('Module workers use import.'); for (const u of urls.map(u => new URL(u, url).href)) native.run(u); },
   });
+  // Animation frames, by the clock.
+  let next = 0, waiting = new Map(), timer = 0;
+  const frame = () => {
+    const now = performance.now(), l = waiting;
+    timer = 0;
+    waiting = new Map();
+    for (const f of l.values()) {
+      try { f(now); } catch (e) { reportError(e); }
+    }
+  };
+  define({
+    requestAnimationFrame(f) {
+      if (typeof f !== 'function') throw new TypeError('The callback provided as parameter 1 is not a function.');
+      waiting.set(++next, f);
+      timer ||= setTimeout(frame, 1000 / 60 - performance.now() % (1000 / 60));
+      return next;
+    },
+    cancelAnimationFrame: id => void waiting.delete(id),
+  });
   const open = () => {
     port.onmessage = e => g.dispatchEvent(new MessageEvent('message', { data: e.data, ports: e.ports }));
     port.onmessageerror = () => g.dispatchEvent(new MessageEvent('messageerror'));

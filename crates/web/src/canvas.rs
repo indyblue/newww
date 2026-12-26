@@ -4,11 +4,14 @@ use crate::bind::*;
 use crate::shared::*;
 use nw_dom::NodeId;
 use nw_gfx::canvas::{image_pattern, parse_font};
-use nw_gfx::{Affine, BlendMode, Brush, Canvas2d, Color, FillRule, Gradient, GradientKind, Image, PathData, Pattern, RRect, Rect, Stop, TextAlign, TextBaseline, pt};
+use nw_gfx::{FontContext, Affine, BlendMode, Brush, Canvas2d, Color, FillRule, Gradient, GradientKind, Image, PathData, Pattern, RRect, Rect, Stop, TextAlign, TextBaseline, pt};
 use nw_js::{Args, Context, Host, JsResult, Object, Value};
-use std::cell::{Cell, RefCell, RefMut};
+use nw_node::event_loop::EventLoop;
+use rustc_hash::FxHashMap;
+use std::cell::{Cell, OnceCell, RefCell, RefMut};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Larger canvases stay empty, as in browsers.
 const MAX_PIXELS: u64 = 1 << 28;
@@ -25,18 +28,63 @@ impl Default for Named {
         Named { fill: js_str("#000000"), stroke: js_str("#000000"), font: "10px sans-serif".into() }
     }
 }
+/// What canvases need of their context, a page or a worker.
+pub struct Kit {
+    shared: FontContext,
+    /// A worker gets its own copy when it draws text or anything else.
+    fonts: OnceCell<FontContext>,
+    protos: RefCell<FxHashMap<&'static str, Object>>,
+}
+impl Kit {
+    fn of(ctx: &mut Context) -> JsResult<Rc<Kit>> {
+        ctx.data::<Kit>().ok_or_else(|| ctx.type_error("The page is gone"))
+    }
+    fn fonts(&self) -> FontContext {
+        self.fonts.get_or_init(|| self.shared.separate()).clone()
+    }
+}
+/// For the start of a worker.
+pub fn fonts_to_share(ctx: &Context) -> FontContext {
+    ctx.data::<Kit>().map_or_else(FontContext::new, |k| k.shared.clone())
+}
+fn make<T: Host + 'static>(ctx: &mut Context, class: &str, host: T) -> R {
+    let proto = Kit::of(ctx)?.protos.borrow().get(class).cloned();
+    let proto = proto.unwrap_or_else(|| ctx.intr(nw_js::I::ObjectP));
+    Ok(ctx.new_host(host, proto).into())
+}
+
 pub struct Context2d {
-    s: Rc<Shared>,
+    /// The page, for a canvas element.
+    s: Option<Rc<Shared>>,
+    /// The element or `OffscreenCanvas`.
     canvas: Object,
+    /// What `getContext` finds instead, if a script does not draw here itself: null, or the
+    /// context for bitmaps.
+    instead: Option<Value>,
+    /// For an `OffscreenCanvas` that a page shows.
+    watcher: Option<Watcher>,
     c: RefCell<Canvas2d>,
     named: RefCell<Named>,
     stack: RefCell<Vec<Named>>,
     /// Something was drawn since the page was painted.
     changed: Cell<bool>,
 }
+/// Gets called a moment after something was drawn, at most once per frame.
+struct Watcher {
+    event_loop: Rc<EventLoop>,
+    call: Value,
+    last: Cell<Option<Instant>>,
+}
+const FRAME: Duration = Duration::from_micros(16_667);
 impl Host for Context2d {
     fn trace(&self, t: &mut nw_js::heap::Tracer) {
         t.object(&self.canvas);
+        if let Some(v) = &self.instead {
+            t.value(v);
+        }
+        if let Some(w) = &self.watcher {
+            t.value(&w.call);
+        }
         for n in std::iter::once(&*self.named.borrow()).chain(self.stack.borrow().iter()) {
             t.value(&n.fill);
             t.value(&n.stroke);
@@ -51,12 +99,31 @@ struct PathHost(RefCell<PathData>);
 impl Host for PathHost {}
 
 impl Context2d {
+    fn new(ctx: &mut Context, canvas: &Object, s: Option<Rc<Shared>>, w: u32, h: u32) -> JsResult<Context2d> {
+        Ok(Context2d {
+            s,
+            canvas: canvas.clone(),
+            instead: None,
+            watcher: None,
+            c: RefCell::new(Canvas2d::new(w, h, Kit::of(ctx)?.fonts())),
+            named: RefCell::default(),
+            stack: RefCell::default(),
+            changed: Cell::new(false),
+        })
+    }
     /// For drawing: the page needs painting afterwards.
     fn draw(&self) -> RefMut<'_, Canvas2d> {
         if !self.changed.replace(true) {
-            let epoch = &self.s.view.epoch;
-            epoch.set(epoch.get() + 1);
-            self.s.hooks.request_frame();
+            if let Some(s) = &self.s {
+                s.view.epoch.set(s.view.epoch.get() + 1);
+                s.hooks.request_frame();
+            }
+            if let Some(w) = &self.watcher {
+                let wait = w.last.get().map_or(Duration::ZERO, |t| FRAME.saturating_sub(t.elapsed()));
+                w.last.set(Some(Instant::now() + wait));
+                let f = w.call.clone();
+                w.event_loop.add_timer(wait, false, move |ctx| ctx.call(&f, &U, &[]).map(drop));
+            }
         }
         self.c.borrow_mut()
     }
@@ -82,7 +149,16 @@ impl Context2d {
         self.c.borrow_mut().image()
     }
     fn reset(&self) {
-        let (w, h) = size(&self.s, node_of(&(&self.canvas).into()).map(|h| h.id));
+        let (w, h) = match &self.s {
+            Some(s) => size(s, node_of(&(&self.canvas).into()).map(|h| h.id)),
+            None => {
+                let c = self.c.borrow();
+                (c.width(), c.height())
+            }
+        };
+        self.reset_to(w, h);
+    }
+    fn reset_to(&self, w: u32, h: u32) {
         self.draw().resize(w, h);
         *self.named.borrow_mut() = Named::default();
         self.stack.borrow_mut().clear();
@@ -274,11 +350,86 @@ fn with_state(ctx: &mut Context, this: &Value, f: impl FnOnce(&mut Canvas2d)) ->
 struct Bitmap(RefCell<Option<Arc<Image>>>);
 impl Host for Bitmap {}
 fn new_bitmap(ctx: &mut Context, image: Arc<Image>) -> Value {
-    let proto = shared(ctx).proto("ImageBitmap");
-    ctx.new_host(Bitmap(Some(image).into()), proto).into()
+    make(ctx, "ImageBitmap", Bitmap(Some(image).into())).unwrap_or(Value::Null)
+}
+/// (number, number) as the size of a canvas
+fn size_args(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<(u32, u32)> {
+    let (w, h) = (ctx.to_u32(args.at(i))?, ctx.to_u32(args.at(i + 1))?);
+    Ok(if w as u64 * h as u64 > MAX_PIXELS { (0, 0) } else { (w, h) })
 }
 /// The native half of `js/bitmap.js`.
 pub const BITMAP: Methods = &[
+    // The class of contexts of an `OffscreenCanvas`.
+    ("contextClass", 0, |ctx, _, _| {
+        let c = context_class(ctx, "OffscreenCanvasRenderingContext2D")?;
+        Ok(c.into())
+    }),
+    // (OffscreenCanvas, width, height, what to call when something was drawn)
+    ("context", 4, |ctx, _, args| {
+        let Some(o) = args.at(0).as_object() else { return illegal(ctx, &[], None) };
+        let (w, h) = size_args(ctx, args, 1)?;
+        let mut c = Context2d::new(ctx, o, None, w, h)?;
+        if args.at(3).is_callable() {
+            c.watcher = Some(Watcher { event_loop: EventLoop::of(ctx), call: args[3].clone(), last: Cell::default() });
+        }
+        make(ctx, "OffscreenCanvasRenderingContext2D", c)
+    }),
+    // (context, width, height)
+    ("resize", 3, |ctx, _, args| {
+        let (w, h) = size_args(ctx, args, 1)?;
+        this_2d(ctx, args.at(0))?.reset_to(w, h);
+        Ok(U)
+    }),
+    // (context, type, quality) -> [bytes, type]
+    ("encode", 3, |ctx, _, args| {
+        let write = encoder(ctx, &args[1..])?;
+        let (bytes, ty) = write(this_2d(ctx, args.at(0))?.c.borrow_mut().finished());
+        let bytes = nw_node::util::uint8_array(ctx, bytes);
+        Ok(ctx.new_array(vec![bytes, js_str(ty)]).into())
+    }),
+    // (context, whether to empty it) -> ImageBitmap
+    ("shot", 2, |ctx, _, args| {
+        let c = this_2d(ctx, args.at(0))?;
+        let image = c.image();
+        if args.at(1).truthy() {
+            c.draw().clear();
+        }
+        Ok(new_bitmap(ctx, image))
+    }),
+    // Lets something else than a script's 2D context fill a canvas element: (canvas, what
+    // `getContext` finds from now on)
+    ("occupy", 2, |ctx, _, args| {
+        let h = this_element(ctx, args.at(0))?;
+        if h.extra().context.is_some() {
+            return Err(exception(ctx, "InvalidStateError", "The canvas has a context already."));
+        }
+        let (w, height) = size(&h.s, Some(h.id));
+        let mut c = Context2d::new(ctx, args[0].as_object().expect("an element"), Some(h.s.clone()), w, height)?;
+        c.instead = Some(args.at(1).clone());
+        let o = ctx.new_host(c, ctx.intr(nw_js::I::ObjectP));
+        h.extra().context = Some(o);
+        Ok(U)
+    }),
+    // (such a canvas, ImageBitmap)
+    ("show", 2, |ctx, _, args| {
+        let h = this_element(ctx, args.at(0))?;
+        let Some((image, w, height)) = picture(ctx, args.at(1))? else { return Ok(U) };
+        if let Some(c) = h.s.context_2d(h.id).as_ref().and_then(|o| o.host::<Context2d>()) {
+            c.reset_to(image.w, image.h);
+            let all = Rect::new(0.0, 0.0, w, height);
+            c.draw().draw_image(&image, all, all);
+        }
+        Ok(U)
+    }),
+    // (width, height, bytes) -> ImageBitmap, after a clone
+    ("received", 3, |ctx, _, args| {
+        let (w, h) = size_args(ctx, args, 0)?;
+        let data: Vec<u32> = nw_node::util::with_bytes(args.at(2), |b| b.as_chunks::<4>().0.iter().map(|p| u32::from_ne_bytes(*p)).collect()).unwrap_or_default();
+        if data.len() as u64 != w as u64 * h as u64 {
+            return Err(ctx.type_error("Not a picture"));
+        }
+        Ok(new_bitmap(ctx, Arc::new(Image::from_premul(w, h, data))))
+    }),
     ("bitmap", 1, |ctx, _, args| {
         let found = picture(ctx, args.at(0))?;
         Ok(found.map_or(Value::Null, |(image, ..)| new_bitmap(ctx, image)))
@@ -309,10 +460,12 @@ fn picture(ctx: &mut Context, v: &Value) -> JsResult<Option<(Arc<Image>, f32, f3
             return Ok(Some((i, w, h)));
         }
         if node_of(v).is_none() {
-            // An `OffscreenCanvas` has a real one inside.
-            let inner = ctx.get(o, "canvas")?;
-            if node_of(&inner).is_some() {
-                return picture(ctx, &inner);
+            // An `OffscreenCanvas` tells its context.
+            let key = nw_js::PropKey::from(ctx.symbol_for("newww.pixels".into()));
+            let inner = ctx.get(o, key)?;
+            if let Some(c) = inner.as_object().and_then(|o| o.host::<Context2d>()) {
+                let i = c.c.borrow_mut().image();
+                return Ok(Some((i.clone(), i.w as f32, i.h as f32)).filter(|_| i.w > 0 && i.h > 0));
             }
         }
     }
@@ -343,9 +496,8 @@ fn draw_image(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
 }
 
 fn gradient(ctx: &mut Context, kind: GradientKind) -> R {
-    let proto = shared(ctx).proto("CanvasGradient");
     let g = Gradient { premultiplied: false, ..Gradient::new(kind, vec![]) };
-    Ok(ctx.new_host(GradientHost(RefCell::new(g)), proto).into())
+    make(ctx, "CanvasGradient", GradientHost(RefCell::new(g)))
 }
 fn add_stop(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let Some(g) = this.as_object().and_then(|o| o.host::<GradientHost>()) else { return illegal(ctx, &[], None) };
@@ -409,8 +561,8 @@ fn restore(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 }
 
 fn image_data(ctx: &mut Context, w: u32, h: u32, data: Object) -> R {
-    let proto = shared(ctx).proto("ImageData");
-    let o = Object::new(nw_js::Kind::Ordinary, Some(proto));
+    let proto = Kit::of(ctx)?.protos.borrow().get("ImageData").cloned();
+    let o = Object::new(nw_js::Kind::Ordinary, proto);
     ctx.def(&o, "width", w, nw_js::ENUMERABLE);
     ctx.def(&o, "height", h, nw_js::ENUMERABLE);
     ctx.def(&o, "data", data, nw_js::ENUMERABLE);
@@ -645,8 +797,7 @@ const DRAWING: Methods = &[
         let Some(p) = image_pattern(image, &repeat) else {
             return Err(exception(ctx, "SyntaxError", &format!("The provided type ('{repeat}') is not one of 'repeat', 'no-repeat', 'repeat-x', or 'repeat-y'.")));
         };
-        let proto = shared(ctx).proto("CanvasPattern");
-        Ok(ctx.new_host(PatternHost(RefCell::new(p)), proto).into())
+        make(ctx, "CanvasPattern", PatternHost(RefCell::new(p)))
     }),
     ("createImageData", 1, |ctx, _, args| {
         let (w, h) = match args.at(0).as_object() {
@@ -693,32 +844,40 @@ const DRAWING: Methods = &[
 
 fn get_context(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    if str_arg(ctx, args, 0)? != "2d" {
+    let kind = str_arg(ctx, args, 0)?;
+    let known = h.extra().context.clone();
+    if let Some(o) = known {
+        let Some(c) = o.host::<Context2d>() else { return Ok(Value::Null) };
+        return match &c.instead {
+            None => Ok(if kind == "2d" { o.into() } else { Value::Null }),
+            Some(Value::Null) => Err(exception(ctx, "InvalidStateError", "The canvas belongs to an OffscreenCanvas.")),
+            Some(v) => Ok(if kind == "2d" { Value::Null } else { v.clone() }),
+        };
+    }
+    if kind == "bitmaprenderer" {
+        let part = crate::script::part(ctx, "bitmap")?;
+        return ctx.invoke(&part.into(), "renderer", std::slice::from_ref(this));
+    }
+    if kind != "2d" {
         return Ok(Value::Null);
     }
-    let known = h.extra().context.clone();
-    if let Some(c) = known {
-        return Ok(c.into());
-    }
     let (w, height) = size(&h.s, Some(h.id));
-    let c = Context2d {
-        s: h.s.clone(),
-        canvas: this.as_object().expect("an element").clone(),
-        c: RefCell::new(Canvas2d::new(w, height, h.s.resources.fonts.clone())),
-        named: RefCell::default(),
-        stack: RefCell::default(),
-        changed: Cell::new(false),
-    };
-    let o = ctx.new_host(c, h.s.proto("CanvasRenderingContext2D"));
-    h.extra().context = Some(o.clone());
-    Ok(o.into())
+    let c = Context2d::new(ctx, this.as_object().expect("an element"), Some(h.s.clone()), w, height)?;
+    let o = make(ctx, "CanvasRenderingContext2D", c)?;
+    h.extra().context = o.as_object().cloned();
+    Ok(o)
 }
-/// The canvas as a file, and its type: PNG unless JPEG is asked for. None if it is empty.
-fn encode(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Option<(Vec<u8>, &'static str)>> {
+type Encoder = Box<dyn Fn(&nw_gfx::Canvas) -> (Vec<u8>, &'static str)>;
+/// Makes files of the asked type and quality: PNG unless JPEG is asked for.
+fn encoder(ctx: &mut Context, args: &[Value]) -> JsResult<Encoder> {
     let jpeg = matches!(args.at(0), Value::String(t) if t.to_string().eq_ignore_ascii_case("image/jpeg"));
     let quality = if args.at(1).is_number() { ctx.to_number(args.at(1))? as f32 } else { 0.92 };
     let quality = if (0.0..=1.0).contains(&quality) { quality } else { 0.92 };
-    let write = |c: &nw_gfx::Canvas| if jpeg { (c.to_jpeg(quality), "image/jpeg") } else { (c.to_png(), "image/png") };
+    Ok(Box::new(move |c| if jpeg { (c.to_jpeg(quality), "image/jpeg") } else { (c.to_png(), "image/png") }))
+}
+/// The canvas as a file, and its type. None if it is empty.
+fn encode(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Option<(Vec<u8>, &'static str)>> {
+    let write = encoder(ctx, args)?;
     let h = this_element(ctx, this)?;
     let (w, height) = size(&h.s, Some(h.id));
     if w == 0 || height == 0 {
@@ -730,14 +889,24 @@ fn encode(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Option<(V
     }))
 }
 
-pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
-    let c = class(ctx, "CanvasRenderingContext2D", None, 0, illegal);
+fn context_class(ctx: &mut Context, name: &'static str) -> JsResult<Object> {
+    let c = class(ctx, name, None, 0, illegal);
     methods(ctx, &c.1, PATH);
     methods(ctx, &c.1, DRAWING);
     accessors(ctx, &c.1, STATE);
     getters(ctx, &c.1, &[("canvas", |ctx, this, _| Ok((&this_2d(ctx, this)?.canvas).into()))]);
-    s.classes.borrow_mut().insert("CanvasRenderingContext2D", c.1);
+    Kit::of(ctx)?.protos.borrow_mut().insert(name, c.1);
+    Ok(c.0)
+}
 
+/// For a worker, with the fonts of the page.
+pub fn setup_worker(ctx: &mut Context, fonts: FontContext) {
+    install(ctx, Kit { shared: fonts, fonts: OnceCell::new(), protos: RefCell::default() });
+}
+/// The classes that pages and workers have.
+fn install(ctx: &mut Context, kit: Kit) {
+    let kit = Rc::new(kit);
+    ctx.set_data(kit.clone());
     let path = class(ctx, "Path2D", None, 0, |ctx, args, nt| {
         let proto = ctor_proto(ctx, nt)?;
         let data = match args.at(0) {
@@ -800,13 +969,36 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         })],
     );
     let data = class(ctx, "ImageData", None, 2, new_image_data);
+    let key = nw_js::PropKey::from(ctx.symbol_for("newww.clone".into()));
+    let clone = ctx.new_function("clone", 1, |ctx, this, args| {
+        let Some(b) = this.as_object().and_then(|o| o.host::<Bitmap>()) else { return illegal(ctx, &[], None) };
+        let image = if args.at(0).truthy() { b.0.take() } else { b.0.borrow().clone() };
+        let Some(i) = image else { return Err(exception(ctx, "DataCloneError", "The ImageBitmap is closed.")) };
+        let bytes = nw_node::util::uint8_array(ctx, i.data.iter().flat_map(|p| p.to_ne_bytes()).collect());
+        Ok(ctx.new_array(vec![js_str("bitmap"), js_str("image"), i.w.into(), i.h.into(), bytes]).into())
+    });
+    ctx.def(&bitmap.1, key.clone(), clone, nw_js::HIDDEN);
+    let clone = ctx.new_function("clone", 1, |ctx, this, _| {
+        let mut l = vec![js_str("bitmap"), js_str("data")];
+        for name in ["data", "width", "height"] {
+            l.push(ctx.get_v(this, name)?);
+        }
+        Ok(ctx.new_array(l).into())
+    });
+    ctx.def(&data.1, key, clone, nw_js::HIDDEN);
     {
-        let mut classes = s.classes.borrow_mut();
+        let mut classes = kit.protos.borrow_mut();
         classes.insert("CanvasGradient", gradient.1);
         classes.insert("CanvasPattern", pattern.1);
         classes.insert("ImageData", data.1);
         classes.insert("ImageBitmap", bitmap.1);
     }
+}
+
+pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
+    let fonts = s.resources.fonts.clone();
+    install(ctx, Kit { shared: fonts.clone(), fonts: fonts.into(), protos: RefCell::default() });
+    let _ = context_class(ctx, "CanvasRenderingContext2D");
 
     let canvas = s.proto("HTMLCanvasElement");
     methods(

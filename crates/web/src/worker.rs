@@ -34,6 +34,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         None => ctx.data::<Agent>().map(|a| a.0.clone()).unwrap_or_default(),
     };
     let databases = ctx.data::<crate::indexeddb::Place>().and_then(|p| p.0.clone());
+    let fonts = crate::canvas::fonts_to_share(ctx);
     let g = ctx.global();
     let navigator = ctx.get(&g, "navigator")?;
     let language = opt(ctx, &navigator, "language")?;
@@ -43,6 +44,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let thread = Thread::spawn(&title, move |ctx| {
         web_api::install(ctx);
         nw_node::events::install_global(ctx);
+        crate::canvas::setup_worker(ctx, fonts.clone());
         ctx.set_data(Rc::new(Agent(agent.clone())));
         ctx.set_data(Rc::new(crate::indexeddb::Place(databases.clone())));
         let to = page.clone();
@@ -82,7 +84,7 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
         if let Some(fallback) = ctx.loader.take() {
             ctx.loader = Some(Rc::new(Modules { page: None, base: url.clone(), fallback }));
         }
-        crate::script::globals(ctx, &["animate", "bitmap", "fonts", "platform", "shadow", "socket", "svg", "xpath"]);
+        crate::script::globals(ctx, &["animate", "fonts", "platform", "shadow", "socket", "svg", "xpath"]);
         enter(ctx, |ctx| {
             let port = message.deserialize(ctx)?.0;
             let scope = crate::script::part(ctx, "worker_scope")?;
