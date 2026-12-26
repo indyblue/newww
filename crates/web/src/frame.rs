@@ -334,17 +334,22 @@ impl Shared {
     }
 }
 
-/// A copy of a node that belongs to the document of another window, for this one.
+/// Takes a node of another window out of its place there and gives a copy of it for this one.
 pub fn import_foreign(ctx: &mut Context, s: &Rc<Shared>, h: &NodeHost) -> NodeId {
-    let html = {
-        let doc = h.s.doc();
-        if let Some(t) = doc.text(h.id) { Err(t.to_owned()) } else { Ok(if doc.element(h.id).is_some() { doc.outer_html(h.id) } else { doc.inner_html(h.id) }) }
-    };
+    let copy = copy_foreign(ctx, s, h);
     let text = "A node of another window was copied. Changes to the original do not show; create it with the document it is for.";
     s.hooks.emit(Event::Console(ConsoleLevel::Warn, text.into()));
     if h.s.doc().parent(h.id).is_some() {
         h.s.remove(ctx, h.id);
     }
+    copy
+}
+/// A copy of a node of another window.
+pub fn copy_foreign(ctx: &mut Context, s: &Rc<Shared>, h: &NodeHost) -> NodeId {
+    let html = {
+        let doc = h.s.doc();
+        if let Some(t) = doc.text(h.id) { Err(t.to_owned()) } else { Ok(if doc.element(h.id).is_some() { doc.outer_html(h.id) } else { doc.inner_html(h.id) }) }
+    };
     let html = match html {
         Ok(h) => h,
         Err(text) => return s.doc_mut().create_text(&text),

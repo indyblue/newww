@@ -59,6 +59,7 @@ pub fn construct_element(ctx: &mut Context, _: &[Value], nt: Option<&Object>) ->
         }
     };
     if let Some(h) = o.host::<NodeHost>() {
+        s.doc_mut().set_state(h.id, ElementState::DEFINED, true);
         if def.form_associated {
             s.doc_mut().set_state(h.id, ElementState::FORM_CONTROL, true);
         }
@@ -116,6 +117,7 @@ impl Shared {
         let r = ctx.construct(&def.ctor, &[], None);
         self.custom.upgrading.borrow_mut().truncate(depth);
         if let Err(e) = r {
+            self.doc_mut().set_state(id, ElementState::DEFINED, false);
             nw_node::event_loop::report_uncaught(ctx, &e);
             return;
         }

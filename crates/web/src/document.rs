@@ -90,18 +90,25 @@ fn create_event(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
 }
 
 fn import_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, import_node) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
-    let id = node_arg(ctx, args, 0)?;
-    if matches!(h.s.doc().node(id).kind, nw_dom::NodeKind::Document) {
+    let node = any_node_arg(ctx, args, 0)?;
+    if matches!(node.s.doc().node(node.id).kind, nw_dom::NodeKind::Document) {
         return Err(exception(ctx, "NotSupportedError", "The node provided is a document, which may not be imported."));
     }
+    let id = if Rc::ptr_eq(&h.s, &node.s) { node.id } else { crate::frame::copy_foreign(ctx, &h.s, node) };
     let copy = h.s.doc_mut().clone_node(id, args.at(1).truthy());
     h.s.upgrade_tree(ctx, copy);
     Ok(h.s.wrap(copy).into())
 }
 fn adopt_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, adopt_node) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
-    let id = node_arg(ctx, args, 0)?;
+    let id = new_node_arg(ctx, args, 0)?;
     h.s.remove(ctx, id);
     Ok(args[0].clone())
 }
@@ -138,8 +145,11 @@ fn part(ctx: &mut Context, this: &Value, tags: &[&str]) -> R {
     Ok(node_value(&h.s, found))
 }
 fn set_body(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    if let Some(r) = elsewhere(ctx, this, args, set_body) {
+        return r;
+    }
     let h = this_document(ctx, this)?;
-    let new = node_arg(ctx, args, 0)?;
+    let new = new_node_arg(ctx, args, 0)?;
     let old = part(ctx, this, &["body", "frameset"])?;
     let root = root_element(&h.s.doc(), h.id);
     match (node_of(&old), root) {

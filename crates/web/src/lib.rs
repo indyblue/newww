@@ -58,6 +58,7 @@ use std::rc::Rc;
 /// Turns the global object of `ctx` into a window for `s`.
 fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     ctx.set_data(s.clone());
+    *s.realm.borrow_mut() = Rc::downgrade(&ctx.realm);
     let roots: Rc<dyn nw_js::heap::HostRoots> = s.clone();
     nw_js::heap::add_host_roots(&roots);
     events::define(ctx);

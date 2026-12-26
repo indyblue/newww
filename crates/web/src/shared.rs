@@ -4,10 +4,10 @@ use crate::bind::*;
 use crate::page::Embedder;
 use nw_dom::{Document, LocalName, NodeId, NodeKind, StyleEngine, ns};
 use nw_js::heap::{HostRoots, Tracer};
-use nw_js::{Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
+use nw_js::{Context, Exotic, Host, JsResult, Object, Prop, PropKey, Realm, Value};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, Ref, RefCell, RefMut};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 /// Payload of every node wrapper.
@@ -126,6 +126,7 @@ pub struct Shared {
     /// The global object, and what pages of other sites get instead.
     pub window: RefCell<Option<Object>>,
     pub remote: RefCell<Option<Object>>,
+    pub realm: RefCell<Weak<Realm>>,
     pub frames: RefCell<Vec<Rc<crate::frame::Frame>>>,
     /// Frames that left the document, and those whose objects scripts may still use.
     pub closing: RefCell<Vec<Rc<crate::frame::Frame>>>,
@@ -186,6 +187,7 @@ impl Shared {
             site: setup.site,
             window: RefCell::default(),
             remote: RefCell::default(),
+            realm: RefCell::default(),
             frames: RefCell::default(),
             closing: RefCell::default(),
             retired: RefCell::default(),
@@ -381,8 +383,19 @@ pub fn this_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHos
         _ => Err(ctx.type_error("Illegal invocation")),
     }
 }
-/// The node behind an argument, for the window of `ctx`.
-pub fn own_node(ctx: &mut Context, h: &NodeHost) -> NodeId {
+/// Calls `f` in the window of `this` if that is another one, because its arguments are for the document there:
+/// `Node.prototype.appendChild.call(nodeOfAFrame, child)`.
+pub fn elsewhere(ctx: &mut Context, this: &Value, args: &[Value], f: fn(&mut Context, &Value, &[Value]) -> R) -> Option<R> {
+    let h = node_of(this)?;
+    if Rc::ptr_eq(&h.s, &shared(ctx)) {
+        return None;
+    }
+    let realm = h.s.realm.borrow().upgrade()?;
+    Some(ctx.with_realm(&realm, |ctx| f(ctx, this, args)))
+}
+
+/// The node behind an argument that becomes part of the document of `ctx`. One of another window leaves its place there.
+pub fn adopted(ctx: &mut Context, h: &NodeHost) -> NodeId {
     let s = shared(ctx);
     if Rc::ptr_eq(&h.s, &s) { h.id } else { crate::frame::import_foreign(ctx, &s, h) }
 }
@@ -391,12 +404,19 @@ pub fn own_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost
     let h = this_element(ctx, v)?;
     if Rc::ptr_eq(&h.s, &shared(ctx)) { Ok(h) } else { Err(ctx.type_error("The element belongs to another window; use the class of that window")) }
 }
-/// A required `Node` argument.
+/// A required `Node` argument, of any window.
+pub fn any_node_arg<'a>(ctx: &mut Context, args: &'a [Value], i: usize) -> JsResult<&'a NodeHost> {
+    args.get(i).and_then(node_of).ok_or_else(|| ctx.type_error(&format!("parameter {} is not of type 'Node'", i + 1)))
+}
+/// A required `Node` argument that gets inserted.
+pub fn new_node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<NodeId> {
+    let h = any_node_arg(ctx, args, i)?;
+    Ok(adopted(ctx, h))
+}
+/// A required `Node` argument of this window.
 pub fn node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<NodeId> {
-    match args.get(i).and_then(node_of) {
-        Some(h) => Ok(own_node(ctx, h)),
-        None => Err(ctx.type_error(&format!("parameter {} is not of type 'Node'", i + 1))),
-    }
+    let h = any_node_arg(ctx, args, i)?;
+    if Rc::ptr_eq(&h.s, &shared(ctx)) { Ok(h.id) } else { Err(exception(ctx, "NotFoundError", "The node belongs to another window.")) }
 }
 /// A `Node?` argument.
 pub fn opt_node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<Option<NodeId>> {
