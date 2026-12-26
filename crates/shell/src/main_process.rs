@@ -118,6 +118,7 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         ("newww/utility", include_str!("../js/utility.js")),
         ("newww/request", include_str!("../js/request.js")),
         ("newww/session", include_str!("../js/session.js")),
+        ("newww/downloads", include_str!("../js/downloads.js")),
         ("newww/stubs", include_str!("../js/stubs.js")),
         ("newww/net-request", include_str!("../js/net_request.js")),
     ] {

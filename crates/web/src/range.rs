@@ -48,6 +48,8 @@ pub struct State {
     ranges: RefCell<Vec<Weak<Data>>>,
     object: RefCell<Option<Object>>,
     scheduled: Cell<bool>,
+    /// A formatting command without selected text waits for what is typed next.
+    pub styled: Cell<bool>,
 }
 impl State {
     pub fn clear(&self) {
@@ -303,6 +305,7 @@ impl Shared {
     }
     fn set_selected(self: &Rc<Self>, ctx: &mut Context, range: Option<Object>) {
         let old = self.selection.selected.replace(range);
+        self.selection.styled.set(false);
         drop(old);
         self.selection_changed(ctx, None);
     }

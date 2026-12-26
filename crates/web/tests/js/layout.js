@@ -99,6 +99,14 @@ test('transitions and animations', async () => {
   eq(log.sort(), ['animationendk', 'animationstartk', 'transitionendwidth', 'transitionrunwidth', 'transitionstartwidth']);
   eq(a.offsetWidth, 50);
 });
+test('content from an attribute that changes', async () => {
+  mount('<style>span::after{content:attr(data-c)}</style><span id=a></span>');
+  eq(a.offsetWidth, 0);
+  a.dataset.c = 'hello';
+  ok(a.offsetWidth > 10, 'shown');
+  delete a.dataset.c;
+  eq(a.offsetWidth, 0);
+});
 test('mouse position', async () => {
   mount('<div style="height:30px"></div><button id=b style="width:100px;height:40px;padding:0;border:0">x</button>');
   let e;
@@ -170,4 +178,15 @@ test('Selection.modify and lines', async () => {
   sel.collapse(text, 12);
   await input.key('Home');
   eq(sel.focusOffset, 10, 'start of the wrapped line');
+});
+test('buttons leave the selection alone', async () => {
+  mount('<button id=x style="display:block"><b>B</b></button><div id=e contenteditable>some text</div>');
+  e.focus();
+  getSelection().setBaseAndExtent(e.firstChild, 0, e.firstChild, 4);
+  x.onclick = () => document.execCommand('bold');
+  const r = x.getBoundingClientRect();
+  await input.mouse('down', r.x + r.width / 2, r.y + r.height / 2);
+  await input.mouse('up', r.x + r.width / 2, r.y + r.height / 2);
+  eq(e.innerHTML, '<b>some</b> text');
+  eq(String(getSelection()), 'some');
 });

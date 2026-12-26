@@ -50,15 +50,24 @@ impl PdfOptions {
     }
 }
 
+/// Where pages may end, in the content's pixels.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageBreaks {
+    /// New pages start here.
+    pub forced: Vec<f32>,
+    /// Ranges to keep on one page if they fit.
+    pub whole: Vec<(f32, f32)>,
+}
+
 /// `content` is the size of what `list` paints. Content that is too wide is shrunk to fit.
-pub fn to_pdf(list: &DisplayList, content: (f32, f32), links: &[(Rect, String)], options: &PdfOptions) -> Vec<u8> {
+pub fn to_pdf(list: &DisplayList, content: (f32, f32), breaks: &PageBreaks, links: &[(Rect, String)], options: &PdfOptions) -> Vec<u8> {
     let (wide, high) = options.content_size();
     let fit = (wide / content.0.max(1.0)).min(1.0);
     let (scale, high) = (options.scale * fit * PT, high / fit);
     let prep = list.prepare(&Affine::IDENTITY);
     let mut pdf = Pdf { list, prep, objects: vec![vec![]; 4], fonts: HashMap::new(), images: HashMap::new(), alphas: vec![], xobjects: vec![], type3: vec![], page: Rect::default() };
     let mut pages = Vec::new();
-    for (i, (y0, y1)) in split(list, &pdf.prep, content.1, high).into_iter().enumerate() {
+    for (i, (y0, y1)) in split(list, &pdf.prep, breaks, content.1, high).into_iter().enumerate() {
         if !options.pages.is_empty() && !options.pages.iter().any(|(a, b)| (*a..=*b).contains(&(i + 1))) {
             continue;
         }
@@ -83,8 +92,9 @@ pub fn to_pdf(list: &DisplayList, content: (f32, f32), links: &[(Rect, String)],
 }
 
 /// Where each page starts and ends. Lines of text, pictures and small boxes stay whole.
-fn split(list: &DisplayList, prep: &Prepared, height: f32, page: f32) -> Vec<(f32, f32)> {
-    let mut whole: Vec<(f32, f32)> = Vec::new();
+fn split(list: &DisplayList, prep: &Prepared, breaks: &PageBreaks, height: f32, page: f32) -> Vec<(f32, f32)> {
+    let asked: Vec<(f32, f32)> = breaks.whole.iter().copied().filter(|(a, b)| b - a <= page).collect();
+    let mut whole = asked.clone();
     for (c, b) in list.cmds.iter().zip(&prep.bounds) {
         let limit = match c {
             Cmd::Text { .. } | Cmd::Image { .. } => page,
@@ -96,22 +106,31 @@ fn split(list: &DisplayList, prep: &Prepared, height: f32, page: f32) -> Vec<(f3
             whole.push((y0, y1));
         }
     }
-    let mut out = Vec::new();
-    let mut y = 0.0;
-    while height - y > page + 0.5 {
-        let mut cut = y + page;
-        // Moving above one box can land inside another.
+    // Moving above one box can land inside another.
+    let above = |mut cut: f32, whole: &[(f32, f32)]| {
         while let Some(top) = whole.iter().filter(|(a, b)| *a < cut && *b > cut).map(|s| s.0).reduce(f32::min) {
             cut = top;
         }
-        if cut <= y + page * 0.25 {
-            cut = y + page;
-        }
+        cut
+    };
+    let mut out = Vec::new();
+    let mut y = 0.0;
+    loop {
+        let forced = breaks.forced.iter().copied().filter(|f| *f > y + 1.0 && *f < height - 0.5).reduce(f32::min);
+        let end = forced.unwrap_or(height.max(y + 1.0));
+        let cut = if end - y <= page + 0.5 {
+            end
+        } else {
+            // What the author wants whole may leave most of a page empty, other things may not.
+            let fallback = Some(above(y + page, &asked)).filter(|c| *c > y + 1.0).unwrap_or(y + page);
+            Some(above(fallback, &whole)).filter(|c| *c > y + page * 0.25).unwrap_or(fallback)
+        };
         out.push((y, cut));
         y = cut;
+        if y >= end && forced.is_none() {
+            return out;
+        }
     }
-    out.push((y, height.max(y + 1.0)));
-    out
 }
 
 /// A content stream.
@@ -679,7 +698,10 @@ mod tests {
             l.fill_rect(Rect::new(0.0, i as f32 * 60.0 + 1.0, 50.0, 50.0), Color::BLACK);
         }
         let prep = l.prepare(&Affine::IDENTITY);
-        assert_eq!(split(&l, &prep, 600.0, 250.0), [(0.0, 240.0), (240.0, 480.0), (480.0, 600.0)]);
+        assert_eq!(split(&l, &prep, &PageBreaks::default(), 600.0, 250.0), [(0.0, 240.0), (240.0, 480.0), (480.0, 600.0)]);
+        // The range from 300 is too long to stay whole.
+        let breaks = PageBreaks { forced: vec![0.0, 60.0, 600.0], whole: vec![(120.0, 360.0), (300.0, 590.0)] };
+        assert_eq!(split(&l, &prep, &breaks, 600.0, 250.0), [(0.0, 60.0), (60.0, 120.0), (120.0, 360.0), (360.0, 600.0)]);
     }
 
     #[test]
@@ -689,7 +711,7 @@ mod tests {
         l.fill_rect(Rect::new(1.0, 2.0, 3.0, 4.0), Color::rgba(255, 0, 0, 255));
         l.push(Cmd::PopLayer);
         l.push(Cmd::Shadow(Box::new(crate::Shadow { shape: Rect::new(10.0, 10.0, 20.0, 20.0).into(), dx: 0.0, dy: 0.0, blur: 4.0, spread: 0.0, color: Color::BLACK, inset: false })));
-        let p = to_pdf(&l, (100.0, 100.0), &[(Rect::new(0.0, 0.0, 9.0, 9.0), "https://x.y/(a)".into())], &PdfOptions::default());
+        let p = to_pdf(&l, (100.0, 100.0), &PageBreaks::default(), &[(Rect::new(0.0, 0.0, 9.0, 9.0), "https://x.y/(a)".into())], &PdfOptions::default());
         let raw = String::from_utf8_lossy(&p);
         assert!(raw.starts_with("%PDF-1.7") && raw.contains("/Count 1") && raw.contains("/SMask"));
         assert!(raw.contains("/S/Transparency") && raw.contains("/ca 0.502") && raw.contains("https://x.y/%28a%29"));

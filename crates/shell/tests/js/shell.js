@@ -420,6 +420,50 @@ const tests = {
     win.webContents.stopFindInPage('keepSelection');
     assert.strictEqual(await win.js('String(getSelection())'), 'FISH');
   },
+  async 'downloads'() {
+    const session = require('electron').session.defaultSession;
+    const next = (setUp) => new Promise((resolve) => session.once('will-download', (event, item) => {
+      item.once('done', (_e, state) => resolve({ item, state }));
+      setUp(item, event);
+    }));
+    const to = path.join(dir, 'saved.csv');
+    const win = await open('<a id=a download="a/b.csv">x</a>');
+    let done = next((item) => item.setSavePath(to));
+    await win.js(`a.href = URL.createObjectURL(new Blob(['1,2'], { type: 'text/csv' })); a.click(); URL.revokeObjectURL(a.href)`);
+    const { item, state } = await done;
+    assert.deepStrictEqual([state, item.getFilename(), item.getMimeType(), item.getReceivedBytes(), item.getTotalBytes()], ['completed', 'a_b.csv', 'text/csv', 3, 3]);
+    assert.strictEqual(fs.readFileSync(to, 'utf8'), '1,2');
+
+    // From a server, slowly, and given up on.
+    const server = require('http').createServer((req, res) => {
+      res.setHeader('content-disposition', `attachment; filename="x.txt"; filename*=UTF-8''%C3%A4.txt`);
+      res.write('part');
+      if (req.url === '/all') res.end(' and rest');
+    }).listen(0, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    const url = `http://127.0.0.1:${server.address().port}`;
+    done = next((item) => item.setSavePath(to));
+    win.webContents.downloadURL(url + '/all');
+    assert.strictEqual((await done).item.getFilename(), 'ä.txt');
+    assert.strictEqual(fs.readFileSync(to, 'utf8'), 'part and rest');
+    done = next((item) => (item.setSavePath(to), setTimeout(() => item.cancel(), 50)));
+    session.downloadURL(url + '/some');
+    assert.strictEqual((await done).state, 'cancelled');
+    await sleep(20);
+    assert.strictEqual(fs.readFileSync(to, 'utf8'), 'part and rest');
+    assert.strictEqual(fs.existsSync(to + '.part'), false);
+    server.closeAllConnections();
+    server.close();
+
+    // Without a path, the user is asked.
+    app.once('dialog-created', (_e, box) => box.webContents.once('did-finish-load', async () => {
+      await box.webContents.settle();
+      box.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    }));
+    done = next(() => {});
+    await win.js(`a.href = 'data:text/plain,hi'; a.click()`);
+    assert.strictEqual((await done).state, 'cancelled');
+  },
   async 'history'() {
     const win = await open('one');
     const page = win.webContents;

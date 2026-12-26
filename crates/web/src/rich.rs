@@ -1,5 +1,5 @@
 //! Editing of `contenteditable` elements: typing, line and block breaks, deleting, undo.
-//! There are no formatting commands.
+//! Formatting commands are in `js/format.js`.
 
 use crate::bind::*;
 use crate::editing::{self, Snapshot};
@@ -8,7 +8,7 @@ use crate::input::Key;
 use crate::range::{self, Point};
 use crate::shared::*;
 use nw_dom::{Document, NodeId, SelectionDirection};
-use nw_js::{Context, JsResult};
+use nw_js::{Args, Context, JsResult, Value};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -108,8 +108,15 @@ fn change(
 
 pub fn insert(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, text: &str, kind: &'static str) -> bool {
     change(ctx, s, host, kind, text, |ctx, (start, end)| {
+        let styled = s.selection.styled.get() && !text.contains('\n');
         let at = clear(ctx, s, host, start, end)?;
-        range::insert_text(ctx, s, at, text)
+        let end = range::insert_text(ctx, s, at, text)?;
+        let from = end.1.checked_sub(utf16_len(text) as u32).filter(|_| styled && !text.is_empty() && s.doc().text(end.0).is_some());
+        let Some(from) = from else { return Ok(end) };
+        let args = [s.wrap(host).into(), s.wrap(end.0).into(), from.into(), end.1.into()];
+        let at = format_part(ctx, "typed", &args)?;
+        let at = ctx.list_from_array_like(&at)?;
+        point(ctx, &at)
     })
 }
 /// `execCommand('insertHTML')`, or pasting, which leaves out what could run or change the page.
@@ -201,21 +208,175 @@ fn join(ctx: &mut Context, s: &Rc<Shared>, host: NodeId, a: NodeId, b: NodeId) -
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Formatting
+
+/// Calls a function of `js/format.js`.
+fn format_part(ctx: &mut Context, name: &str, args: &[Value]) -> R {
+    let part = crate::script::part(ctx, "format")?;
+    let f = ctx.get(&part, name)?;
+    ctx.call(&f, &U, args)
+}
+fn point(ctx: &mut Context, v: &[Value]) -> JsResult<Point> {
+    let id = this_node(ctx, v.at(0))?.id;
+    Ok((id, num(ctx, v.at(1))? as u32))
+}
+
+/// What `js/format.js` needs besides the DOM.
+pub const NATIVE: Methods = &[
+    // (host, input type, data): announces a change; false if the page does not want it.
+    ("announce", 3, |ctx, _, args| {
+        let (host, kind, data) = change_args(ctx, args)?;
+        Ok(editing::before_input(ctx, &shared(ctx), host, &kind, data.as_deref()).into())
+    }),
+    // The same, and makes a step for undo.
+    ("begin", 3, |ctx, _, args| {
+        let (host, kind, data) = change_args(ctx, args)?;
+        let s = shared(ctx);
+        if !editing::before_input(ctx, &s, host, &kind, data.as_deref()) || selected(&s, host).is_none() {
+            return Ok(false.into());
+        }
+        editing::remember(&s, host, "format", (0, 0), "", || snapshot(&s, host));
+        Ok(true.into())
+    }),
+    ("end", 3, |ctx, _, args| {
+        let (host, kind, data) = change_args(ctx, args)?;
+        let s = shared(ctx);
+        editing::after_input(ctx, &s, host, &kind, data.as_deref());
+        s.selection_changed(ctx, None);
+        Ok(U)
+    }),
+    // Deletes what is selected.
+    ("clear", 0, |ctx, _, _| {
+        let s = shared(ctx);
+        if let Some(host) = editing_host(&s)
+            && let Some((a, b)) = selected(&s, host)
+        {
+            let at = clear(ctx, &s, host, a, b)?;
+            s.select(ctx, at, at);
+        }
+        Ok(U)
+    }),
+    // Styles wait for the text typed next, until the selection changes.
+    ("pend", 0, |ctx, _, _| {
+        shared(ctx).selection.styled.set(true);
+        Ok(U)
+    }),
+    ("pending", 0, |ctx, _, _| Ok(shared(ctx).selection.styled.get().into())),
+    ("color", 1, |ctx, _, args| Ok(crate::canvas::parse_color(&str_arg(ctx, args, 0)?).map_or(Value::Null, |c| js_str(&crate::canvas::css_color(c))))),
+];
+fn change_args(ctx: &mut Context, args: &[Value]) -> JsResult<(NodeId, String, Option<String>)> {
+    let host = this_node(ctx, args.at(0))?.id;
+    let data = if args.at(2).is_nullish() { None } else { Some(string(ctx, args.at(2))?) };
+    Ok((host, str_arg(ctx, args, 1)?, data))
+}
+
+pub const FORMATS: &[&str] = &[
+    "bold", "italic", "underline", "strikethrough", "subscript", "superscript", "forecolor", "backcolor", "hilitecolor", "fontname", "fontsize",
+    "formatblock", "insertunorderedlist", "insertorderedlist", "indent", "outdent", "justifyleft", "justifycenter", "justifyright", "justifyfull",
+    "createlink", "unlink", "removeformat", "inserthorizontalrule", "insertparagraph", "insertlinebreak", "stylewithcss", "defaultparagraphseparator",
+];
+/// The outermost element being edited that has the selection.
+pub fn editing_host(s: &Shared) -> Option<NodeId> {
+    let doc = s.doc();
+    if doc.focused().is_some_and(|f| doc.element(f).is_some_and(crate::forms::is_text_control)) {
+        return None;
+    }
+    let host = |id| doc.ancestors_or_self(id).take_while(|&n| editing::is_editable(&doc, n) || doc.text(n).is_some()).filter(|&n| doc.text(n).is_none()).last();
+    let (a, b) = s.selected_range()?;
+    host(a.0).filter(|&h| host(b.0) == Some(h))
+}
+/// Runs one of [`FORMATS`] on the selection.
+pub fn format(ctx: &mut Context, s: &Rc<Shared>, name: &str, value: &str) -> bool {
+    let host = editing_host(s).filter(|&h| !is_plain(s, h));
+    match (name, host) {
+        ("insertparagraph", Some(h)) => split(ctx, s, h),
+        ("insertlinebreak", Some(h)) => insert(ctx, s, h, "\n", "insertLineBreak"),
+        (_, None) if !matches!(name, "stylewithcss" | "defaultparagraphseparator") => false,
+        _ => format_part(ctx, "exec", &[node_value(s, host), js_str(name), js_str(value)]).unwrap_or_else(|e| {
+            nw_node::event_loop::report_uncaught(ctx, &e);
+            false.into()
+        }).truthy(),
+    }
+}
+/// `queryCommandState`, null where only parts of the selection have it, and `queryCommandValue`.
+pub fn query(ctx: &mut Context, s: &Rc<Shared>, name: &str, value: bool) -> R {
+    if !FORMATS.contains(&name) {
+        return Ok(if value { js_str("") } else { false.into() });
+    }
+    let host = editing_host(s);
+    format_part(ctx, if value { "read" } else { "query" }, &[node_value(s, host), js_str(name)])
+}
+/// `queryCommandEnabled`
+pub fn is_enabled(s: &Rc<Shared>, name: &str) -> bool {
+    let control = {
+        let doc = s.doc();
+        doc.focused().filter(|&f| doc.element(f).is_some_and(crate::forms::is_text_control))
+    };
+    let host = editing_host(s);
+    let editable = control.is_some_and(|c| editing::is_mutable(&s.doc(), c)) || host.is_some();
+    let ranged = match control {
+        Some(c) => {
+            let (a, b, _) = editing::selection(s, c);
+            a != b
+        }
+        None => s.selected_range().is_some_and(|(a, b)| a != b),
+    };
+    match name {
+        "stylewithcss" | "defaultparagraphseparator" | "selectall" => true,
+        "copy" => ranged,
+        "cut" => ranged && editable,
+        "undo" | "redo" => control.or(host).is_some_and(|id| {
+            let steps = s.edit_steps(id);
+            if name == "undo" { steps.0 } else { steps.1 }
+        }),
+        "unlink" => ranged && host.is_some_and(|h| !is_plain(s, h)),
+        "insertlinebreak" => editable,
+        _ if FORMATS.contains(&name) => host.is_some_and(|h| !is_plain(s, h)),
+        _ => editable && editing::COMMANDS.contains(&name),
+    }
+}
+
 /// Whether only text can be put in.
 pub fn is_plain(s: &Shared, host: NodeId) -> bool {
     s.attr(host, "contenteditable").is_some_and(|v| v.eq_ignore_ascii_case("plaintext-only"))
 }
 
-/// Enter: splits the block, or breaks the line where there is none.
+fn is_empty(doc: &Document, id: NodeId) -> bool {
+    !doc.descendants(id).any(|n| weight(doc, n) > 0 || doc.element(n).is_some_and(|e| e.is("img")))
+}
+/// Whether nothing is there but the break that keeps a line open.
+fn is_blank(doc: &Document, id: NodeId) -> bool {
+    doc.descendants(id).filter(|&n| weight(doc, n) > 0 || doc.element(n).is_some_and(|e| e.is("img"))).all(|n| doc.element(n).is_some_and(|e| e.is("br")))
+}
+
+/// Enter: splits the block, makes one where there is none, or ends a list in an empty item.
 fn split(ctx: &mut Context, s: &Rc<Shared>, host: NodeId) -> bool {
-    let plain = is_plain(s, host);
-    let block = {
+    let start = selected(s, host).map_or(host, |r| r.0.0);
+    let in_pre = {
         let doc = s.doc();
-        selected(s, host).and_then(|(a, _)| block_of(&doc, host, a.0)).filter(|&b| !doc.element(b).is_some_and(|e| e.is("pre")))
+        doc.ancestors_or_self(start).take_while(|&n| n != host).any(|n| doc.element(n).is_some_and(|e| e.is("pre")))
     };
-    let Some(block) = block.filter(|_| !plain) else { return insert(ctx, s, host, "\n", if plain { "insertLineBreak" } else { "insertParagraph" }) };
+    if is_plain(s, host) || in_pre {
+        return insert(ctx, s, host, "\n", if in_pre { "insertParagraph" } else { "insertLineBreak" });
+    }
     change(ctx, s, host, "insertParagraph", "\n", |ctx, (start, end)| {
-        let at = clear(ctx, s, host, start, end)?;
+        let mut at = clear(ctx, s, host, start, end)?;
+        let (mut block, leaves) = {
+            let doc = s.doc();
+            let block = block_of(&doc, host, at.0);
+            (block, block.is_some_and(|b| doc.element(b).is_some_and(|e| e.is("li")) && is_blank(&doc, b)))
+        };
+        let mut made = None;
+        if block.is_none() || leaves {
+            let args = [s.wrap(host).into(), s.wrap(at.0).into(), at.1.into()];
+            let r = format_part(ctx, "enter", &args)?;
+            let r = ctx.list_from_array_like(&r)?;
+            at = point(ctx, &r[1..])?;
+            made = node_of(r.at(0)).map(|h| h.id);
+            block = made;
+        }
+        let Some(block) = block else { return Ok(at) };
         let to = (block, range::length(&s.doc(), block));
         let tail = range::take(ctx, s, at, to, true)?;
         let new = {
@@ -226,19 +387,20 @@ fn split(ctx: &mut Context, s: &Rc<Shared>, host: NodeId) -> bool {
         };
         s.insert(ctx, new, tail, None)?;
         for b in [block, new] {
-            let empty = {
-                let doc = s.doc();
-                !doc.descendants(b).any(|n| weight(&doc, n) > 0 || doc.element(n).is_some_and(|e| e.is("img")))
-            };
+            let empty = is_empty(&s.doc(), b);
             if empty {
-                // Splitting text at its end leaves nothing of it.
-                let texts: Vec<_> = {
+                // Splitting text at its end leaves nothing of it. The styles around stay for what
+                // is typed next, but links end.
+                let (texts, links, inner) = {
                     let doc = s.doc();
-                    doc.descendants(b).filter(|&n| doc.text(n).is_some()).collect()
+                    let all = |f: &dyn Fn(NodeId) -> bool| doc.descendants(b).filter(|&n| f(n)).collect::<Vec<_>>();
+                    let links = all(&|n| doc.element(n).is_some_and(|e| e.is("a")));
+                    let inner = std::iter::successors(Some(b), |&n| doc.children(n).find(|&c| doc.element(c).is_some_and(|e| !e.is("a")))).last();
+                    (all(&|n| doc.text(n).is_some()), links, inner.unwrap_or(b))
                 };
-                texts.into_iter().for_each(|n| s.remove(ctx, n));
+                texts.into_iter().chain(links).for_each(|n| s.remove(ctx, n));
                 let br = s.doc_mut().create_element("br");
-                s.insert(ctx, b, br, None)?;
+                s.insert(ctx, inner, br, None)?;
             }
         }
         let (parent, next) = {
@@ -246,9 +408,26 @@ fn split(ctx: &mut Context, s: &Rc<Shared>, host: NodeId) -> bool {
             (doc.parent(block).unwrap_or(host), doc.node(block).next_sibling())
         };
         s.insert(ctx, parent, new, next)?;
+        let (heading, blank, kept) = {
+            let doc = s.doc();
+            let heading = doc.element(new).is_some_and(|e| matches!(&**e.local_name(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6"));
+            (heading, is_blank(&doc, new), made.filter(|&m| !is_blank(&doc, m)))
+        };
+        let new = match heading && blank {
+            true => {
+                let e = format_part(ctx, "plain", &[s.wrap(new).into()])?;
+                this_node(ctx, &e)?.id
+            }
+            false => new,
+        };
+        // Chromium leaves the first line as it was.
+        if let Some(m) = kept {
+            format_part(ctx, "unwrap", &[s.wrap(m).into()])?;
+        }
         let doc = s.doc();
         let first = doc.descendants(new).find(|&n| doc.text(n).is_some_and(|t| !t.is_empty()));
-        Ok(first.map_or((new, 0), |t| (t, 0)))
+        let filler = || doc.descendants(new).find(|&n| doc.element(n).is_some_and(|e| e.is("br"))).and_then(|n| doc.parent(n));
+        Ok(first.or_else(filler).map_or((new, 0), |t| (t, 0)))
     })
 }
 

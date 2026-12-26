@@ -304,6 +304,11 @@ fn activate(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, clicked: NodeId, was_
         ("a" | "area", _) => {
             let href = s.attr(id, "href").unwrap_or_default();
             let target = s.attr(id, "target").unwrap_or_default();
+            if let Some(filename) = s.attr(id, "download") {
+                let url = s.resolve_url(&href);
+                let content = nw_node::blob_urls::get(&url);
+                return s.hooks.emit(crate::Event::Download { url, filename, content });
+            }
             let modified = event.host::<Event>().is_some_and(|e| e.field("ctrlKey").is_some_and(|v| v.truthy()));
             if modified || !matches!(target.as_str(), "" | "_self" | "_top" | "_parent") {
                 let target = if target.is_empty() || modified { "_blank".to_owned() } else { target };

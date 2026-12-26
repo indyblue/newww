@@ -152,7 +152,7 @@ fn rule_arg(ctx: &mut Context, v: &Value) -> JsResult<FillRule> {
 fn path_arg(v: &Value) -> Option<&PathHost> {
     v.as_object()?.host::<PathHost>()
 }
-fn css_color(c: Color) -> String {
+pub fn css_color(c: Color) -> String {
     if c.a == 255 { format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b) } else { format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, (c.a as f64 / 255.0 * 1000.0).round() / 1000.0) }
 }
 
@@ -363,7 +363,7 @@ fn add_stop(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     g.stops.insert(at, Stop { offset, color });
     Ok(U)
 }
-fn parse_color(s: &str) -> Option<Color> {
+pub fn parse_color(s: &str) -> Option<Color> {
     nw_gfx::svg::parse_color(s.trim())
 }
 

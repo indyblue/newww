@@ -96,6 +96,20 @@ fn pictures_fill_grid_tracks() {
 }
 
 #[test]
+fn pages_break_where_asked() {
+    let p = Page::new(
+        "<style>i{display:block;height:20px;margin:10px 0}</style><section style='break-before:page'><i></i></section>
+         <section><h1 style='break-before:page;margin:30px 0 0;height:10px;break-after:avoid;font-size:10px'></h1><i style='break-after:always'></i></section>
+         <section><i style='break-inside:avoid'></i><div style='columns:2'><i style='break-before:page'></i></div><i style='float:left;break-before:page'></i><b style='break-after:page'>x</b></section>",
+    );
+    let (_, size, breaks) = p.engine.borrow().paint_whole(&p.doc, &p.styles, &(), &PaintOptions::default());
+    assert_eq!(size.0, 400.0);
+    // The heading is at 60, below its margin.
+    assert_eq!(breaks.forced, [30.0, 110.0]);
+    assert_eq!(breaks.whole, [(60.0, 100.0), (110.0, 130.0)]);
+}
+
+#[test]
 fn columns_and_what_spans_them() {
     let p = Page::new(
         "<style>i{display:block;height:20px}</style><div id=c style='columns:2;column-gap:20px'><i id=a></i><i id=b></i><h1 id=h style='column-span:all;margin:5px 0;height:10px'></h1><i id=d></i><i id=e></i><i id=f></i></div>",

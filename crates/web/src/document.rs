@@ -217,12 +217,24 @@ fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     Ok(U)
 }
 
-/// Commands of `execCommand` that clipboard libraries use.
 fn exec_command(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_document(ctx, this)?;
     let cmd = str_arg(ctx, args, 0)?.to_ascii_lowercase();
     let value = if args.at(2).is_nullish() { String::new() } else { string(ctx, &args[2])? };
-    Ok(crate::editing::command(ctx, &h.s, &cmd, &value).into())
+    // A listener of the events it causes does not run another one, as in Chromium.
+    if h.s.input.commanding.replace(true) {
+        return Ok(false.into());
+    }
+    let done = crate::editing::command(ctx, &h.s, &cmd, &value);
+    h.s.input.commanding.set(false);
+    Ok(done.into())
+}
+fn command_arg(ctx: &mut Context, args: &[Value]) -> JsResult<String> {
+    Ok(str_arg(ctx, args, 0)?.to_ascii_lowercase())
+}
+fn query_command(ctx: &mut Context, this: &Value, args: &[Value], value: bool) -> R {
+    let (h, cmd) = (this_document(ctx, this)?, command_arg(ctx, args)?);
+    crate::rich::query(ctx, &h.s, &cmd, value)
 }
 
 /// Parses a whole page into a new document node.
@@ -486,9 +498,13 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("close", 0, |_, _, _| Ok(U)),
             ("execCommand", 1, exec_command),
             ("queryCommandSupported", 1, |ctx, _, args| {
-                let cmd = str_arg(ctx, args, 0)?.to_ascii_lowercase();
-                Ok(crate::editing::COMMANDS.contains(&cmd.as_str()).into())
+                let cmd = command_arg(ctx, args)?;
+                Ok([crate::editing::COMMANDS, crate::rich::FORMATS].iter().any(|l| l.contains(&cmd.as_str())).into())
             }),
+            ("queryCommandEnabled", 1, |ctx, this, args| Ok(crate::rich::is_enabled(&this_document(ctx, this)?.s, &command_arg(ctx, args)?).into())),
+            ("queryCommandState", 1, |ctx, this, args| Ok(query_command(ctx, this, args, false)?.truthy().into())),
+            ("queryCommandIndeterm", 1, |ctx, this, args| Ok(query_command(ctx, this, args, false)?.is_null().into())),
+            ("queryCommandValue", 1, |ctx, this, args| query_command(ctx, this, args, true)),
             ("exitFullscreen", 0, |ctx, _, _| {
                 let p = ctx.new_promise();
                 ctx.resolve_promise(&p, U);

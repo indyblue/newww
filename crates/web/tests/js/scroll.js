@@ -33,6 +33,21 @@ test('scroll snapping', async () => {
   s.scrollTop = 120;
   eq(s.scrollTop, 100);
 });
+test('hover follows what moves under a still pointer', async () => {
+  const root = mount('<div id=s style="height:100px;overflow:auto"><div id=a style="height:100px"></div><div id=b style="height:300px"></div></div>');
+  const log = [], matches = () => ['a', 'b'].filter(i => document.getElementById(i)?.matches(':hover')).join();
+  b.onmouseenter = () => log.push('enter b');
+  await input.mouse('move', 30, 40);
+  eq(matches(), 'a');
+  s.scrollTop = 100;
+  await frame(), await frame();
+  eq([matches(), log.join()], ['b', 'enter b']);
+  s.scrollTop = 0;
+  await frame(), await frame();
+  a.remove();
+  await frame(), await frame();
+  eq([matches(), log.length], ['b', 2]);
+});
 test('overscroll-behavior', async () => {
   const root = mount(`<div style="height:100px;overflow:auto"><div id=i style="height:50px;overflow:auto"><p style="margin:0;height:60px"></p></div><p style="height:500px"></p></div>`);
   await input.wheel(20, 20, 0, 40);

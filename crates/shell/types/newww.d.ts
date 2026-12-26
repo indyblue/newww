@@ -239,6 +239,7 @@ declare module 'newww' {
     getZoomFactor(): number;
     setZoomLevel(level: number): void;
     getZoomLevel(): number;
+    downloadURL(url: string, options?: { headers?: Record<string, string> }): void;
     isLoading(): boolean;
     focus(): void;
     undo(): void;
@@ -440,7 +441,31 @@ declare module 'newww' {
     onCompleted: RequestNews<ResponseDetails>;
     onErrorOccurred: RequestNews<{ error: string }>;
   }
+  /** Without a save path by the end of `will-download`, the user is asked for one. */
+  export interface DownloadItem extends EventEmitter {
+    getURL(): string;
+    getFilename(): string;
+    getMimeType(): string;
+    /** 0 if unknown. */
+    getTotalBytes(): number;
+    getReceivedBytes(): number;
+    /** -1 if the size is unknown. */
+    getPercentComplete(): number;
+    getState(): 'progressing' | 'completed' | 'cancelled' | 'interrupted';
+    setSavePath(path: string): void;
+    getSavePath(): string;
+    setSaveDialogOptions(options: FileDialogOptions): void;
+    pause(): void;
+    isPaused(): boolean;
+    resume(): void;
+    cancel(): void;
+    on(event: 'updated', listener: (event: object, state: 'progressing') => void): this;
+    on(event: 'done', listener: (event: object, state: 'completed' | 'cancelled' | 'interrupted') => void): this;
+  }
   export interface Session extends EventEmitter {
+    downloadURL(url: string, options?: { headers?: Record<string, string> }): void;
+    /** A link with `download` was clicked, or `downloadURL` called. `webContents` is null for downloads of the session. */
+    on(event: 'will-download', listener: (event: Preventable, item: DownloadItem, webContents: WebContents | null) => void): this;
     readonly cookies: Cookies;
     readonly webRequest: WebRequest;
     protocol: typeof protocol;
