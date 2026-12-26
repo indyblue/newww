@@ -85,6 +85,11 @@ pub struct StyleUpdate {
 /// A stylesheet known to the engine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SheetId(u32);
+impl SheetId {
+    pub fn number(self) -> u32 {
+        self.0
+    }
+}
 
 struct SheetEntry {
     id: SheetId,
@@ -1220,10 +1225,9 @@ impl StyleEngine {
         self.sheets[entry].edited = was_edited && !at.imports.is_empty();
     }
 
-    /// The rules for an element or a pseudo-element of it, from the least to the most important.
-    pub fn matched_rules(&self, doc: &Document, id: NodeId, pseudo: Option<PseudoElement>) -> Vec<MatchedRule> {
+    /// The rules for elements or pseudo-elements of them, from the least to the most important.
+    pub fn matched_rules(&self, doc: &Document, subjects: impl IntoIterator<Item = (NodeId, Option<PseudoElement>)>) -> Vec<Vec<MatchedRule>> {
         let ua = ua_sheet();
-        let mut out: Vec<(*const DeclarationBlock, MatchedRule)> = Vec::new();
         // The blocks of rules tell where they are from.
         let mut places = FxHashMap::default();
         let mut path = Vec::new();
@@ -1234,20 +1238,24 @@ impl StyleEngine {
         }
         rule_places(&ua.rules, &None, &mut path, None, &mut places);
         let mut matcher = Matcher { bloom: None, caches: SelectorCaches::default() };
-        for &i in matcher.run(&self.rules, doc, id, pseudo).iter() {
-            let flat = &self.rules.rules[i as usize];
-            let key = Rc::as_ptr(&flat.block);
-            let Some((sheet, path, rule, selectors)) = places.get(&key) else { continue };
-            let mut found = vec![];
-            // With several matching selectors, the strongest counts.
-            if let Some(i) = out.iter().position(|o| o.0 == key) {
-                found = out.remove(i).1.selectors;
+        let rules_of = |(id, pseudo)| {
+            let mut out: Vec<(*const DeclarationBlock, MatchedRule)> = Vec::new();
+            for &i in matcher.run(&self.rules, doc, id, pseudo).iter() {
+                let flat = &self.rules.rules[i as usize];
+                let key = Rc::as_ptr(&flat.block);
+                let Some((sheet, path, rule, selectors)) = places.get(&key) else { continue };
+                let mut found = vec![];
+                // With several matching selectors, the strongest counts.
+                if let Some(i) = out.iter().position(|o| o.0 == key) {
+                    found = out.remove(i).1.selectors;
+                }
+                found.extend(selectors.slice().iter().position(|s| *s == flat.selector));
+                let rule = StyleRule { rules: vec![], ..(*rule).clone() };
+                out.push((key, MatchedRule { sheet: sheet.clone(), path: path.clone(), origin: flat.origin, rule, selectors: found }));
             }
-            found.extend(selectors.slice().iter().position(|s| *s == flat.selector));
-            let rule = StyleRule { rules: vec![], ..(*rule).clone() };
-            out.push((key, MatchedRule { sheet: sheet.clone(), path: path.clone(), origin: flat.origin, rule, selectors: found }));
-        }
-        out.into_iter().map(|o| o.1).collect()
+            out.into_iter().map(|o| o.1).collect()
+        };
+        subjects.into_iter().map(rules_of).collect()
     }
 
     /// `@keyframes` that an animation name stands for.

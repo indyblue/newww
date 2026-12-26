@@ -77,6 +77,14 @@ pub trait Layout {
     fn bounding_rect(&self, _doc: &Document, _node: NodeId) -> Rect {
         Rect::default()
     }
+    /// The corners of the margin, border, padding and content box.
+    fn quads(&self, _doc: &Document, _node: NodeId) -> Option<[[(f32, f32); 4]; 4]> {
+        None
+    }
+    /// Names of the fonts that text is drawn with, and how many glyphs of each.
+    fn fonts_for(&self, _style: &nw_dom::ComputedStyle, _text: &str) -> Vec<(String, usize)> {
+        vec![]
+    }
     /// Geometry inside an inline `<svg>`.
     fn svg_box(&self, _doc: &Document, _styles: &StyleEngine, _node: NodeId) -> Option<nw_layout::SvgBox> {
         None

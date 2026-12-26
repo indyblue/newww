@@ -1,6 +1,7 @@
 //! Values as clients see them: `RemoteObject` and its previews and properties.
 
 use crate::agent::{Agent, js};
+use crate::domains::Domains;
 use nw_js::debug::{Variable, function_place};
 use nw_js::promise::PromiseState;
 use nw_js::{Context, I, Kind, Object, PropKey, Slot, Value};
@@ -299,9 +300,10 @@ impl Agent {
             return Ok(p);
         }
         let (kind, subtype) = type_of(v);
+        let node = v.as_object().and_then(|o| Domains::of(ctx)?.describe_node(o));
         let mut r = Map::new();
         r.insert("type".into(), kind.into());
-        if let Some(s) = subtype {
+        if let Some(s) = subtype.or(node.is_some().then_some("node")) {
             r.insert("subtype".into(), s.into());
         }
         if style.by_value {
@@ -311,7 +313,7 @@ impl Agent {
         let description = match v {
             Value::Object(o) => {
                 r.insert("className".into(), class_of(ctx, o).into());
-                describe(ctx, o)
+                node.unwrap_or_else(|| describe(ctx, o))
             }
             _ => brief(ctx, v),
         };

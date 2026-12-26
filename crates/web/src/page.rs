@@ -182,6 +182,8 @@ pub struct Options {
     pub user_agent: String,
     /// Runs in every new page after the globals exist and before its scripts.
     pub preload: Option<Preload>,
+    /// Answers questions of debuggers about the page.
+    pub inspect: bool,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -194,6 +196,7 @@ impl Default for Options {
             storage: None,
             user_agent: concat!("Mozilla/5.0 (X11; Linux x86_64) newww/", env!("CARGO_PKG_VERSION")).to_owned(),
             preload: None,
+            inspect: false,
         }
     }
 }
@@ -226,6 +229,8 @@ struct Paint {
     caret: Option<(NodeId, u32)>,
     caret_visible: bool,
     background: Color,
+    /// Changes with what developer tools draw.
+    marks: u64,
 }
 const BLINK: Duration = Duration::from_millis(500);
 
@@ -256,6 +261,9 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
     let s = Shared::new(Document::new(), setup);
     let _ = s.resources.page.set(Rc::downgrade(&s));
     crate::install(&mut ctx, &s, &options.user_agent);
+    if options.inspect {
+        crate::devtools::install(&mut ctx, &s);
+    }
     if let Some(preload) = &options.preload {
         enter(&mut ctx, |ctx| {
             preload(ctx);
@@ -342,6 +350,9 @@ impl Page {
         self.title = Default::default();
         self.painted = None;
         let s = self.s.clone();
+        if let Some(d) = s.devtools.get() {
+            d.started(&self.ctx, &s, html);
+        }
         self.guarded(|p| {
             s.load_html(&mut p.ctx, html);
             s.enter_entry(&mut p.ctx);
@@ -444,6 +455,7 @@ impl Page {
             caret,
             caret_visible: self.focused && self.caret_phase().is_multiple_of(2),
             background: self.options.background,
+            marks: s.devtools.get().map_or(0, |d| d.drawn.get()),
         };
         let drag = s.is_dragging().then(|| s.input.pos.get());
         let from = (doc.version(), s.view.epoch.get(), options, drag);
@@ -467,6 +479,9 @@ impl Page {
         let mut list = s.view.layout.borrow().paint(&doc, &s.styles.borrow(), &paint);
         if let Some((x, y)) = drag {
             s.paint_drag(&mut list, (x as f32, y as f32));
+        }
+        if let Some(d) = s.devtools.get() {
+            d.draw(&s, &mut list);
         }
         let all = canvas.rect();
         let damage = match &old {
@@ -503,6 +518,9 @@ impl Page {
     fn after(&mut self) {
         event_loop::checkpoint(&mut self.ctx);
         self.s.fetch_sheets();
+        if let Some(d) = self.s.devtools.get() {
+            d.flush(&self.ctx, &self.s);
+        }
         self.s.doc_mut().collect_garbage();
         if self.title.0 != self.s.version.get() {
             let title = crate::document::title_text(&self.s.doc());
@@ -538,8 +556,7 @@ impl Page {
     /// Mouse input in CSS px. For moves, `button` is ignored.
     pub fn mouse(&mut self, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers) {
         self.task(|ctx, s| {
-            let hit = if kind == MouseKind::Leave { None } else { s.hit_test(x, y) };
-            crate::input::mouse(ctx, s, kind, x, y, button, modifiers, hit);
+            crate::input::mouse_at(ctx, s, kind, x, y, button, modifiers);
         });
     }
     /// Whether the nearest `-webkit-app-region` around a point is `drag`.
@@ -657,47 +674,12 @@ impl Page {
     }
     /// The paper `@page { size }` asks for, or the given one.
     pub fn css_page_size(&self, (width, height): (f32, f32)) -> (f32, f32) {
-        let media = MediaContext { width, height, print: true, dark: false, ..self.media };
-        self.s.styles.borrow().page_rule(&media).paper((width, height))
+        self.s.css_page_size((width, height))
     }
     /// The page on paper, as a PDF file. The title is the document's. Margins in `@page` rules win
     /// over those in the options.
-    pub fn pdf(&mut self, mut options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
-        self.task(|ctx, _| {
-            let window = ctx.global();
-            fire(ctx, &window, "Event", "beforeprint", EventInit::default(), &[]);
-        });
-        let mut media = MediaContext { print: true, dark: false, ..self.media };
-        (media.width, media.height) = options.content_size();
-        let page = self.s.styles.borrow().page_rule(&media);
-        let mut margins = options.margins;
-        margins.iter_mut().zip(page.margins).for_each(|(m, css)| *m = css.unwrap_or(*m));
-        if margins[0] + margins[2] < options.height && margins[1] + margins[3] < options.width {
-            options.margins = margins;
-            (media.width, media.height) = options.content_size();
-        }
-        let mut css = "*,::before,::after{transition:none!important}".to_owned();
-        if !backgrounds {
-            css += "*,::before,::after{background:none!important}";
-        }
-        options.title = crate::document::title_text(&self.s.doc());
-        let s = self.s.clone();
-        let pdf = s.with_media(media, &css, |l, doc| {
-            let paint = PaintOptions { caret_visible: false, scrollbars: false, ..Default::default() };
-            let (list, size, breaks) = l.paint_whole(doc, &s.styles.borrow(), &paint);
-            let (x, y) = doc.document_element().map_or((0.0, 0.0), |r| l.scroll_offset(doc, r));
-            let mut links = Vec::new();
-            for a in doc.get_elements_by_tag_name(doc.root(), "a") {
-                let Some(url) = doc.attr(a, "href").map(|h| s.resolve_url(h)).filter(|u| u.starts_with("http") || u.starts_with("mailto:")) else { continue };
-                links.extend(l.client_rects(doc, a).into_iter().map(|r| (r.translate(x, y), url.clone())));
-            }
-            nw_gfx::to_pdf(&list, size, &breaks, &links, &options)
-        });
-        self.task(|ctx, _| {
-            let window = ctx.global();
-            fire(ctx, &window, "Event", "afterprint", EventInit::default(), &[]);
-        });
-        pdf
+    pub fn pdf(&mut self, options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
+        self.task(|ctx, s| s.print(ctx, options, backgrounds))
     }
     /// Adds a style sheet that no element owns.
     pub fn insert_css(&mut self, css: &str) -> nw_dom::SheetId {
@@ -724,6 +706,45 @@ impl Page {
     /// The DOM tree, for reading.
     pub fn document(&self) -> std::cell::Ref<'_, Document> {
         self.s.doc()
+    }
+}
+
+impl Shared {
+    pub fn css_page_size(&self, (width, height): (f32, f32)) -> (f32, f32) {
+        let media = MediaContext { width, height, print: true, dark: false, ..self.view.media.get() };
+        self.styles.borrow().page_rule(&media).paper((width, height))
+    }
+    pub fn print(&self, ctx: &mut Context, mut options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
+        let window = ctx.global();
+        fire(ctx, &window, "Event", "beforeprint", EventInit::default(), &[]);
+        event_loop::checkpoint(ctx);
+        let mut media = MediaContext { print: true, dark: false, ..self.view.media.get() };
+        (media.width, media.height) = options.content_size();
+        let page = self.styles.borrow().page_rule(&media);
+        let mut margins = options.margins;
+        margins.iter_mut().zip(page.margins).for_each(|(m, css)| *m = css.unwrap_or(*m));
+        if margins[0] + margins[2] < options.height && margins[1] + margins[3] < options.width {
+            options.margins = margins;
+            (media.width, media.height) = options.content_size();
+        }
+        let mut css = "*,::before,::after{transition:none!important}".to_owned();
+        if !backgrounds {
+            css += "*,::before,::after{background:none!important}";
+        }
+        options.title = crate::document::title_text(&self.doc());
+        let pdf = self.with_media(media, &css, |l, doc| {
+            let paint = PaintOptions { caret_visible: false, scrollbars: false, ..Default::default() };
+            let (list, size, breaks) = l.paint_whole(doc, &self.styles.borrow(), &paint);
+            let (x, y) = doc.document_element().map_or((0.0, 0.0), |r| l.scroll_offset(doc, r));
+            let mut links = Vec::new();
+            for a in doc.get_elements_by_tag_name(doc.root(), "a") {
+                let Some(url) = doc.attr(a, "href").map(|h| self.resolve_url(h)).filter(|u| u.starts_with("http") || u.starts_with("mailto:")) else { continue };
+                links.extend(l.client_rects(doc, a).into_iter().map(|r| (r.translate(x, y), url.clone())));
+            }
+            nw_gfx::to_pdf(&list, size, &breaks, &links, &options)
+        });
+        fire(ctx, &window, "Event", "afterprint", EventInit::default(), &[]);
+        pdf
     }
 }
 

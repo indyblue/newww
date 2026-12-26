@@ -172,6 +172,7 @@ impl Page {
             background: o.background,
             user_agent: crate::session::user_agent(),
             storage: o.storage.map(|d| d.join("localStorage.json")),
+            inspect: debug.is_some(),
             preload: Some(Rc::new(move |ctx: &mut Context| {
                 let wake = wake.clone();
                 EventLoop::of(ctx).set_waker(move || wake());

@@ -3,6 +3,7 @@
 
 use crate::stylesheet::{DeclaredProperty, declare};
 use std::ops::Range;
+use std::rc::Rc;
 
 /// A block with what is in front of it: a style rule, `@media` and so on.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -73,22 +74,31 @@ impl Block {
 }
 
 /// Converts between bytes and lines with columns in UTF-16, both from 0.
-pub struct Lines<'a> {
-    text: &'a str,
+pub struct Lines {
+    pub text: Rc<str>,
     starts: Vec<usize>,
+    /// Then columns are bytes, which matters where a whole sheet is on one line.
+    ascii: bool,
 }
-impl<'a> Lines<'a> {
-    pub fn new(text: &'a str) -> Self {
+impl Lines {
+    pub fn new(text: impl Into<Rc<str>>) -> Self {
+        let text = text.into();
         let b = text.as_bytes();
         let ends = |i: usize| matches!(b[i], b'\n' | b'\x0c') || b[i] == b'\r' && b.get(i + 1) != Some(&b'\n');
-        Self { text, starts: std::iter::once(0).chain((0..b.len()).filter(|&i| ends(i)).map(|i| i + 1)).collect() }
+        let starts = std::iter::once(0).chain((0..b.len()).filter(|&i| ends(i)).map(|i| i + 1)).collect();
+        Self { starts, ascii: text.is_ascii(), text }
     }
     pub fn place(&self, at: usize) -> (u32, u32) {
         let line = self.starts.partition_point(|s| *s <= at) - 1;
-        (line as u32, self.text[self.starts[line]..at].encode_utf16().count() as u32)
+        let start = self.starts[line];
+        let column = if self.ascii { at - start } else { self.text[start..at].encode_utf16().count() };
+        (line as u32, column as u32)
     }
     pub fn byte(&self, (line, column): (u32, u32)) -> Option<usize> {
         let start = *self.starts.get(line as usize)?;
+        if self.ascii {
+            return Some((start + column as usize).min(self.text.len()));
+        }
         let mut units = 0;
         for (i, c) in self.text[start..].char_indices() {
             if units >= column as usize {

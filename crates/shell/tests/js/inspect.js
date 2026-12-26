@@ -1,61 +1,11 @@
 // A client of the Chrome DevTools Protocol that debugs `inspect-app`.
 'use strict';
 const assert = require('node:assert');
-const { spawn } = require('node:child_process');
 const path = require('node:path');
+const debug = require('./cdp.js');
+const { Client } = debug;
 
 const app = path.join(__dirname, 'inspect-app');
-const child = spawn(process.execPath, ['--headless', '--inspect-brk=0', app], { stdio: ['ignore', 'ignore', 'pipe'] });
-let stderr = '';
-child.stderr.on('data', (d) => { stderr += d; });
-const timeout = setTimeout(() => finish(new Error(`timeout; the app said:\n${stderr}`)), 10_000);
-function finish(e) {
-  clearTimeout(timeout);
-  child.kill('SIGKILL');
-  if (e) console.error(e);
-  process.exit(e ? 1 : 0);
-}
-
-class Client {
-  #id = 0;
-  #calls = new Map();
-  #waiting = [];
-  events = [];
-  static async open(url) {
-    const c = new Client();
-    c.ws = new WebSocket(url);
-    c.ws.onmessage = (m) => c.#receive(JSON.parse(m.data));
-    await new Promise((ok, no) => { c.ws.onopen = ok; c.ws.onerror = () => no(new Error(`cannot connect to ${url}`)); });
-    return c;
-  }
-  #receive(m) {
-    if (m.id) {
-      const { ok, no } = this.#calls.get(m.id);
-      this.#calls.delete(m.id);
-      return m.error ? no(Object.assign(new Error(m.error.message), m.error)) : ok(m.result);
-    }
-    const i = this.#waiting.findIndex((w) => w.method === m.method && w.test(m.params));
-    if (i >= 0) this.#waiting.splice(i, 1)[0].ok(m.params);
-    else this.events.push(m);
-  }
-  send(method, params = {}) {
-    const id = ++this.#id;
-    this.ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((ok, no) => this.#calls.set(id, { ok, no }));
-  }
-  /** The next event of that kind, or one that came before and nobody waited for. */
-  event(method, test = () => true) {
-    const i = this.events.findIndex((e) => e.method === method && test(e.params));
-    if (i >= 0) return Promise.resolve(this.events.splice(i, 1)[0].params);
-    return new Promise((ok) => this.#waiting.push({ method, test, ok }));
-  }
-  async value(expression, more) {
-    const r = await this.send('Runtime.evaluate', { expression, returnByValue: true, ...more });
-    assert.equal(r.exceptionDetails, undefined, r.exceptionDetails?.exception?.description);
-    return r.result.value;
-  }
-}
-
 const place = (paused) => {
   const f = paused.callFrames[0];
   return `${f.functionName}:${f.location.lineNumber + 1}`;
@@ -214,17 +164,12 @@ async function page(url) {
   assert.equal(await other.value('count'), 1);
 }
 
-async function main() {
-  while (!/listening on (ws:\S+)/.test(stderr)) await new Promise((ok) => child.stderr.once('data', ok));
-  const url = /listening on (ws:\S+)/.exec(stderr)[1];
-  const { host } = new URL(url);
+debug(['--inspect-brk=0', app], async (url, get) => {
   await mainProcess(url);
-  const get = async (p) => (await fetch(`http://${host}${p}`)).json();
   assert.match((await get('/json/version')).Browser, /^newww\//);
   let targets;
   do { targets = await get('/json/list'); } while (targets[1]?.title !== 'Inspected');
   assert.deepEqual(targets.map((t) => t.type), ['node', 'page']);
   assert.equal(targets[0].webSocketDebuggerUrl, url);
   await page(targets[1].webSocketDebuggerUrl);
-}
-main().then(() => finish(), finish);
+});

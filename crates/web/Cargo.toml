@@ -11,6 +11,7 @@ workspace = true
 nw-js.workspace = true
 nw-dom.workspace = true
 nw-gfx.workspace = true
+nw-inspect.workspace = true
 nw-layout.workspace = true
 nw-node.workspace = true
 rustc-hash = "2"

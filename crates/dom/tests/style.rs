@@ -655,7 +655,7 @@ fn rules_tell_where_they_are_from() {
     let p = doc.query_selector(doc.root(), &nw_dom::selector::parse_selector("p").unwrap()).unwrap();
     let (all, lines) = (scan(css), Lines::new(css));
     let found = |styles: &StyleEngine, doc: &Document| {
-        let rules = styles.matched_rules(doc, p, None);
+        let rules = styles.matched_rules(doc, [(p, None)]).remove(0);
         assert!(rules[0].sheet.is_none());
         rules.into_iter().filter(|r| r.sheet.is_some()).map(|r| (r.path, r.selectors, r.rule.place)).collect::<Vec<_>>()
     };

@@ -72,7 +72,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] TypeScript/JSX via `oxc`, behind an off-by-default feature
 - [x] SQLite, behind an off-by-default feature
 - [x] Debugger: Chrome DevTools and VS Code attach through `--inspect`
-- [ ] Elements panel (`DOM` and `CSS` domains)
+- [x] Elements panel (`DOM` and `CSS` domains), highlighting and picking elements, screenshots and screencast
 - [ ] Type checking (`check` command)
 - [ ] macOS and Windows testing
 

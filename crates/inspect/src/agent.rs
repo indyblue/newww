@@ -2,6 +2,7 @@
 
 use crate::console::Logged;
 use crate::debugger::{Pause, Scripts};
+use crate::domains::Domains;
 use crate::remote::{Fail, Held, Style, fail};
 use crate::server::{In, Out};
 use crate::{Session, TargetState};
@@ -107,11 +108,11 @@ impl Agent {
         let current = self.session().client.as_ref().map(|c| c.0);
         match m {
             In::Connect(id, out) => {
-                self.end_session();
+                self.end_session(ctx);
                 eprintln!("Debugger attached.");
                 self.target.session.borrow_mut().client = Some((id, out));
             }
-            In::Disconnect(id) if current == Some(id) => self.end_session(),
+            In::Disconnect(id) if current == Some(id) => self.end_session(ctx),
             In::Message(id, text) if current == Some(id) => {
                 let Ok(m) = serde_json::from_str::<Json>(&text) else { return };
                 let method = m["method"].as_str().unwrap_or("");
@@ -123,7 +124,10 @@ impl Agent {
             _ => {}
         }
     }
-    fn end_session(&self) {
+    fn end_session(&self, ctx: &Context) {
+        if let Some(d) = Domains::of(ctx) {
+            d.detached();
+        }
         let old = self.target.session.take();
         if let Some((_, out)) = old.client {
             let _ = out.send(Out::Close);
@@ -149,6 +153,14 @@ impl Agent {
     fn call(self: &Rc<Self>, ctx: &mut Context, id: &Json, method: &str, p: &Json) -> Reply {
         let empty = || Ok(Some(json!({})));
         let Some((domain, name)) = method.split_once('.') else { return Err(unknown(method)) };
+        match name {
+            "enable" => drop(self.target.session.borrow_mut().domains.insert(domain.into())),
+            "disable" => drop(self.target.session.borrow_mut().domains.remove(domain)),
+            _ => {}
+        }
+        if let Some(r) = self.others(ctx, method, p) {
+            return r.map(Some);
+        }
         match (domain, name) {
             ("Runtime", "enable") => {
                 self.target.session.borrow_mut().runtime = true;
