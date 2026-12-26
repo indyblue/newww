@@ -57,10 +57,15 @@ pub fn define(ctx: &mut Context) {
     class("PopStateEvent", "Event", &[("state", Null), ("hasUAVisualTransition", Bool(false))]);
     class("HashChangeEvent", "Event", &[("oldURL", Str("")), ("newURL", Str(""))]);
     class("PageTransitionEvent", "Event", &[("persisted", Bool(false))]);
-    class("BeforeUnloadEvent", "Event", &[]);
+    let leaving = class("BeforeUnloadEvent", "Event", &[]);
     class("ToggleEvent", "Event", &[("oldState", Str("")), ("newState", Str(""))]);
     class("MediaQueryListEvent", "Event", &[("media", Str("")), ("matches", Bool(false))]);
 
+    accessors(ctx, &leaving, &[(
+        "returnValue",
+        |_, _, _| Ok(js_str("")),
+        |ctx, this, args| if string(ctx, &args[0])?.is_empty() { Ok(U) } else { ctx.invoke(this, "preventDefault", &[]) },
+    )]);
     let alias = |ctx: &Context, proto: &Object, name: &str, get: nw_js::function::NativeFn| getters(ctx, proto, &[(name, get)]);
     alias(ctx, &mouse, "x", |ctx, this, _| ctx.get_v(this, "clientX"));
     alias(ctx, &mouse, "y", |ctx, this, _| ctx.get_v(this, "clientY"));

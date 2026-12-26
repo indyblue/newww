@@ -78,4 +78,45 @@ const locks = {
     return { held: all('held'), pending: all('waiting') };
   },
 };
-return { startViewTransition, sendBeacon, permissions: () => permissions, locks: () => locks, ViewTransition, PermissionStatus };
+// `performance.timing`, and what `performance.getEntriesByType('navigation')` is made from.
+const timing = () => {
+  const [interactive, contentStart, contentEnd, complete, loadStart, loadEnd] = native.loadTimes();
+  const at = t => t === undefined ? 0 : Math.round(performance.timeOrigin + t), start = at(0), t = {};
+  for (const n of ['navigationStart', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd', 'domLoading']) t[n] = start;
+  for (const n of ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart']) t[n] = 0;
+  return { ...t, domInteractive: at(interactive), domContentLoadedEventStart: at(contentStart), domContentLoadedEventEnd: at(contentEnd), domComplete: at(complete), loadEventStart: at(loadStart), loadEventEnd: at(loadEnd) };
+};
+
+// Media never loads, so tracks have no cues and nothing is buffered.
+class TextTrack extends EventTarget {
+  mode = 'disabled'; cues = null; activeCues = null; oncuechange = null;
+  constructor(kind = 'subtitles', label = '', language = '') { super(); Object.assign(this, { kind, label, language, id: '' }); }
+  addCue(cue) { (this.cues ??= []).push(cue); }
+  removeCue(cue) { this.cues = this.cues?.filter(c => c !== cue) ?? null; }
+}
+const tracks = new WeakMap();
+const of = (el, make) => { if (!tracks.has(el)) tracks.set(el, make()); return tracks.get(el); };
+class TextTrackList extends EventTarget {
+  #el; #added = [];
+  static make(el) { const l = new this(); l.#el = el; return l; }
+  add(t) { this.#added.push(t); return t; }
+  get #all() { return [...[...this.#el.querySelectorAll('track')].map(t => t.track), ...this.#added]; }
+  get length() { return this.#all.length; }
+  [Symbol.iterator]() { return this.#all[Symbol.iterator](); }
+  getTrackById(id) { return this.#all.find(t => t.id === id) ?? null; }
+}
+// Pages read the list by index.
+Object.setPrototypeOf(TextTrackList.prototype, new Proxy(EventTarget.prototype, { get(t, k, r) { return typeof k === 'string' && /^\d+$/.test(k) ? [...r][k] : Reflect.get(t, k, r); } }));
+class TimeRanges {
+  length = 0;
+  start() { throw new DOMException('There is no such range.', 'IndexSizeError'); }
+  end() { this.start(); }
+}
+const media = {
+  track() { return of(this, () => new TextTrack(this.kind || 'subtitles', this.label, this.srclang)); },
+  textTracks() { return of(this, () => TextTrackList.make(this)); },
+  addTextTrack(kind, label, language) { return this.textTracks.add(new TextTrack(kind, label, language)); },
+  buffered: () => new TimeRanges(), played: () => new TimeRanges(), seekable: () => new TimeRanges(),
+};
+
+return { ...media, TextTrack, TextTrackList, TimeRanges, timing, navigation: () => ({ type: 0, redirectCount: 0 }), startViewTransition, sendBeacon, permissions: () => permissions, locks: () => locks, ViewTransition, PermissionStatus };

@@ -4,7 +4,7 @@
 //! gives the `EventTarget` prototype methods (DOM wrappers, the global object). Event paths come
 //! from [`EventHooks::parent`]. Event subclasses are declared with [`define_event_class`].
 
-use crate::event_loop::{self, EventLoop};
+use crate::event_loop;
 use nw_js::heap::{Tracer, new_weak_id};
 use nw_js::{Args, CONFIG, Context, Desc, ENUMERABLE, HIDDEN, Host, I, JsResult, JsStr, K, Object, Sym, Value};
 use std::cell::{Cell, RefCell};
@@ -451,8 +451,12 @@ fn call_listener(ctx: &mut Context, ev: &Event, event: &Object, target: &Object,
         if r.strict_eq(&Value::TRUE) {
             ev.prevent_default();
         }
-    } else if ctx.call(&l.callback, &target.into(), &[event.into()])?.strict_eq(&Value::FALSE) {
-        ev.prevent_default();
+    } else {
+        let r = ctx.call(&l.callback, &target.into(), &[event.into()])?;
+        // Any answer of `onbeforeunload` is a wish to stay.
+        if r.strict_eq(&Value::FALSE) || ev.class.name == "BeforeUnloadEvent" && !r.is_nullish() {
+            ev.prevent_default();
+        }
     }
     Ok(())
 }
@@ -663,9 +667,7 @@ fn dispatch_event(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<V
     if let Some(ev) = e.host::<Event>() {
         ev.trusted.set(false);
     }
-    // Called by a script, so microtasks wait until that script is done.
-    let l = EventLoop::of(ctx);
-    Ok(l.nested(|| dispatch(ctx, &target, e)).into())
+    Ok(dispatch(ctx, &target, e).into())
 }
 
 /// Makes the global object an event target with `addEventListener` and the usual handlers, as in

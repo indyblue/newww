@@ -119,6 +119,21 @@ test('custom elements', () => {
   root.append(document.createElement('x-a'));
   eq(log, ['k2', 'out', 'in']);
 });
+test('microtasks', async () => {
+  const log = [], b = document.createElement('button');
+  for (const n of [1, 2]) b.addEventListener('click', () => { log.push(n); Promise.resolve().then(() => log.push(-n)); });
+  b.click();
+  eq(log, [1, 2], 'they wait for the script that clicked');
+  await 0;
+  eq(log, [1, 2, -1, -2]);
+  log.length = 0;
+  const { port1, port2 } = new MessageChannel();
+  for (const n of [1, 2]) port2.addEventListener('message', () => { log.push(n); Promise.resolve().then(() => log.push(-n)); });
+  port2.start();
+  port1.postMessage(0);
+  await sleep(20);
+  eq(log, [1, -1, 2, -2], 'and run after each listener otherwise');
+});
 test('scripts and modules', async () => {
   const add = (props, text) => {
     const s = Object.assign(document.createElement('script'), props);
@@ -143,6 +158,24 @@ test('images', async () => {
 });
 const blobUrl = code => URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
 const answer = w => new Promise((ok, no) => { w.onmessage = e => ok(e.data); w.onerror = e => { e.preventDefault(); no(e); }; });
+test('performance timing', () => {
+  const t = performance.timing;
+  ok(t.navigationStart > 1e12 && t.domInteractive >= t.navigationStart);
+  eq(performance.navigation.type, 0);
+  eq(performance.measure('m', 'navigationStart').startTime, 0);
+  const [n] = performance.getEntriesByType('navigation');
+  eq([n.entryType, n.type, n.startTime], ['navigation', 'navigate', 0]);
+});
+test('text tracks', () => {
+  const v = document.createElement('video');
+  v.innerHTML = '<track kind=captions label=English>';
+  eq([v.textTracks.length, v.textTracks[0].kind, v.textTracks[0] === v.firstChild.track, v.textTracks[0].cues, v.buffered.length], [1, 'captions', true, null, 0]);
+});
+test('className of SVG', () => {
+  const e = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+  e.className.baseVal = 'a b';
+  eq([e.getAttribute('class'), e.className.animVal, e.className instanceof SVGAnimatedString], ['a b', 'a b', true]);
+});
 test('Worker', async () => {
   const lib = blobUrl('self.twice = x => x * 2');
   const w = new Worker(blobUrl(`importScripts('${lib}'); let n = 0;
@@ -152,6 +185,9 @@ test('Worker', async () => {
   eq(await answer(w), [42, 1, 'undefined', 'undefined', true, 'w1', 8, true]);
   eq(b.byteLength, 0, 'transferred');
   w.terminate();
+  const gone = blobUrl('postMessage(1)'), late = new Worker(gone);
+  URL.revokeObjectURL(gone);
+  eq(await answer(late), 1, 'a URL taken back after the start');
   const dep = blobUrl('export default 5');
   const m = new Worker(blobUrl(`import x from '${dep}'; const r = await fetch('data:,hi'); addEventListener('message', async e => { e.ports[0].postMessage([x, await r.text(), e.data]); setTimeout(() => { throw new Error('later'); }); })`), { type: 'module' });
   const c = new MessageChannel();

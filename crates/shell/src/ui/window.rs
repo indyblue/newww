@@ -288,6 +288,12 @@ impl Window {
             }
             "edit" => self.edit(&text),
             "input" => self.synthetic_input(a.at(0)),
+            "may-leave" => {
+                let free = self.page.may_leave();
+                // What it still wanted to say comes first.
+                self.after_page();
+                respond(answer, Ok(free.into()));
+            }
             "crash" => panic!("asked to crash"),
             "notification" => self.page.notification(pair.0 as u32, a.at(1).bool() == Some(true)),
             "settle" => self.settling.extend(answer.map(|a| (Instant::now(), a))),
@@ -659,7 +665,7 @@ impl Window {
     fn after_page(&mut self) {
         for e in self.page.take_events() {
             match e {
-                PageEvent::Loaded(url) => self.emit("loaded", vec![url.into()]),
+                PageEvent::Loaded(url, status) => self.emit("loaded", vec![url.into(), (status as f64).into()]),
                 PageEvent::Failed(url, why) => self.emit("load-failed", vec![url.into(), why.into()]),
                 PageEvent::Title(t) => self.emit("title", vec![t.into()]),
                 PageEvent::Console(level, text) => self.emit("console", vec![level.into(), text.into()]),

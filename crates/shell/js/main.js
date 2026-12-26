@@ -14,6 +14,7 @@ process._become('browser');
 const info = ui.appInfo(); // { path, name, version, packaged, headless }
 let ready = false;
 let quitting = false;
+let exiting = false;
 let relaunch;
 let customPaths = {};
 let readyResolve;
@@ -89,9 +90,8 @@ class App extends EventEmitter {
     if (!emitCancelable(app, 'before-quit')) return;
     quitting = true;
     for (const w of [...windows.values()]) w.isDestroyed() || w._internal ? w.destroy() : w.close();
-    // A window can veto from its `close` event.
-    if (windows.size) quitting = false;
-    else finishQuit();
+    // The last one to close goes on, unless a window or its page vetoes.
+    if (!windows.size) finishQuit();
   }
   /** Starts the app again once it has quit. */
   relaunch({ args = info.args, execPath = process.execPath } = {}) {
@@ -99,7 +99,7 @@ class App extends EventEmitter {
   }
   exit(code = 0) {
     // The last window must not make the app quit with another code.
-    quitting = true;
+    quitting = exiting = true;
     for (const w of [...windows.values()]) w.destroy();
     app.emit('quit', {}, code);
     if (relaunch) ui.relaunch(...relaunch);
@@ -282,7 +282,7 @@ class WebContents extends EventEmitter {
     return new Promise((resolve, reject) => this.#loads.push({ resolve, reject }));
   }
   reload() {
-    this.#op('reload');
+    this.#load('reload').catch(() => {});
   }
   send(channel, ...args) {
     this.#op('ipc', String(channel), ui.pack(args));
@@ -439,12 +439,16 @@ class WebContents extends EventEmitter {
   isDevToolsOpened() {
     return false;
   }
+  /** Asks the page before its window closes. */
+  _mayLeave() {
+    return this.#ask('may-leave').catch(() => true);
+  }
   _event(name, args) {
     switch (name) {
       case 'loaded': {
         this.#url = args[0];
         const loads = this.#loads.splice(0);
-        this.emit('did-navigate', {}, args[0], 200, 'OK');
+        this.emit('did-navigate', {}, args[0], args[1], require('http').STATUS_CODES[args[1]] ?? '');
         this.emit('dom-ready', {});
         this.emit('did-finish-load', {});
         this.emit('did-stop-loading', {});
@@ -452,9 +456,14 @@ class WebContents extends EventEmitter {
         break;
       }
       case 'load-failed': {
-        const e = new Error(`${args[1]} loading '${args[0]}'`);
-        this.emit('did-fail-load', {}, -2, args[1], args[0], true);
-        for (const l of this.#loads.splice(0)) l.reject(e);
+        // A handler may load something else.
+        const e = new Error(`${args[1]} loading '${args[0]}'`), loads = this.#loads.splice(0);
+        // The address of a download, which goes on by itself.
+        const aborted = args[1] === 'ERR_ABORTED';
+        Object.assign(e, { code: aborted ? args[1] : 'ERR_FAILED', errno: aborted ? -3 : -2, url: args[0] });
+        this.emit('did-fail-load', {}, e.errno, args[1], args[0], true);
+        this.emit('did-stop-loading', {});
+        for (const l of loads) l.reject(e);
         break;
       }
       case 'crashed': {
@@ -471,6 +480,15 @@ class WebContents extends EventEmitter {
           pass = emitCancelable(this, 'before-input-event', args[0]);
         } finally {
           ui.answerSync(args[1], !pass);
+        }
+        break;
+      }
+      case 'leave-anyway': {
+        let anyway = false;
+        try {
+          anyway = !emitCancelable(this, 'will-prevent-unload');
+        } finally {
+          ui.answerSync(args[0], anyway);
         }
         break;
       }
@@ -553,6 +571,8 @@ class BrowserWindow extends EventEmitter {
   #title;
   #menu;
   #destroyed = false;
+  /** While the page is asked whether it may close. */
+  #closing = null;
   #wasReady = false;
   constructor(options = {}) {
     super();
@@ -649,7 +669,15 @@ class BrowserWindow extends EventEmitter {
     if (this.#destroyed) return;
     const over = !quitting && this._modalChild();
     if (over) over.focus();
-    else if (emitCancelable(this, 'close')) this.destroy();
+    else if (!emitCancelable(this, 'close')) quitting = false;
+    else {
+      // The page may still have something to save, or wish to stay.
+      this.#closing ??= this.webContents._mayLeave().then((free) => {
+        this.#closing = null;
+        if (free) this.destroy();
+        else quitting = false;
+      });
+    }
   }
   destroy() {
     if (this.#destroyed) return;
@@ -661,6 +689,7 @@ class BrowserWindow extends EventEmitter {
     this.#parent?._block();
     this.webContents.emit('destroyed');
     this.emit('closed');
+    if (quitting && !exiting && !windows.size) return finishQuit();
     if (this._internal || quitting || BrowserWindow.getAllWindows().length) return;
     if (app.listenerCount('window-all-closed')) app.emit('window-all-closed');
     else app.quit();
@@ -1029,7 +1058,7 @@ ui.onEvent((id, name, ...args) => {
   if (name === 'load') return load(args[0]).then((answer) => ui.answerSync(args[1], answer));
   const win = windows.get(id);
   // Whoever waits must get an answer.
-  if (!win) return name === 'ipc-sync' ? ui.answerSync(args[2], ui.pack(null)) : name === 'before-input' && ui.answerSync(args[1], false);
+  if (!win) return name === 'ipc-sync' ? ui.answerSync(args[2], ui.pack(null)) : name === 'before-input' ? ui.answerSync(args[1], false) : name === 'leave-anyway' && ui.answerSync(args[0], true);
   if (name === 'ipc-sync') onIpcSync(win, args[0], ui.unpack(args[1]), args[2]);
   else if (name === 'ipc') onIpc(win, args[0], args[1], args[2]);
   else win._event(name, args);

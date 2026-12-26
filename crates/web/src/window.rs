@@ -186,6 +186,9 @@ fn navigator(ctx: &mut Context, user_agent: &str) {
         &n.1,
         &[("vibrate", 1, |_, _, _| Ok(false.into())), ("javaEnabled", 0, |_, _, _| Ok(false.into()))],
     );
+    if let Ok(Value::Object(p)) = ctx.get(&ctx.global(), "performance") {
+        crate::script::members(ctx, &p, "platform", "", "timing navigation");
+    }
     crate::script::members(ctx, &n.1, "platform", "sendBeacon", "locks permissions");
     let c = class(ctx, "Clipboard", None, 0, illegal);
     methods(

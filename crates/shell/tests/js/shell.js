@@ -267,6 +267,33 @@ const tests = {
     assert.deepStrictEqual(await win.js('keys'), ['y', 'x', 'K']);
     assert.strictEqual(seen.length, 2);
   },
+  async 'before unload'() {
+    const { app, ipcMain } = require('newww');
+    const win = await open('<title>a</title>');
+    const closes = (w) => new Promise((resolve) => w.once('closed', resolve));
+    const prevented = () => new Promise((resolve) => win.webContents.once('will-prevent-unload', resolve));
+    await win.js(`(onbeforeunload = () => false, 0)`);
+    let stays = prevented();
+    await assert.rejects(win.webContents.loadHTML('<title>b</title>'), /ERR_ABORTED/);
+    await stays;
+    stays = prevented();
+    app.quit();
+    await stays;
+    await sleep(5);
+    assert.ok(!win.isDestroyed(), 'a page can stop the app from quitting');
+    await win.js(`(onbeforeunload = null, addEventListener('beforeunload', (e) => (e.returnValue = 'no')), 0)`);
+    win.webContents.once('will-prevent-unload', (e) => e.preventDefault());
+    let closed = closes(win);
+    win.close();
+    await closed;
+
+    const saving = await open('', {}, `addEventListener('beforeunload', () => require('electron').ipcRenderer.send('last-words', 'bye'))`);
+    const words = new Promise((resolve) => ipcMain.once('last-words', (_event, text) => resolve(text)));
+    closed = closes(saving);
+    saving.close();
+    await closed;
+    assert.strictEqual(await words, 'bye');
+  },
   async 'trash'() {
     process.env.XDG_DATA_HOME = path.join(dir, 'share');
     for (const text of ['one', 'two']) await shell.trashItem(write('old ä.txt', text));
@@ -569,7 +596,7 @@ const tests = {
     win.setEnabled(true);
     const other = new BrowserWindow({ parent: win });
     win.close();
-    assert.strictEqual(other.isDestroyed(), true);
+    await once(other, 'closed');
   },
   /** What apps for Electron call without checking. */
   async 'small things from Electron'() {

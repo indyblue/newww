@@ -178,6 +178,9 @@ impl Shared {
             let text = self.doc().element(t).is_some_and(is_text_control);
             *self.input.committed.borrow_mut() = text.then(|| (t, self.value(t)));
             self.input.edited.set(false);
+            if !text && crate::editing::is_editable(&self.doc(), t) {
+                crate::rich::focused(ctx, self, t);
+            }
             send(ctx, t, "focus", false, old);
             send(ctx, t, "focusin", true, old);
         }

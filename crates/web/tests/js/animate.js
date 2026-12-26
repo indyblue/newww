@@ -50,7 +50,7 @@ test('cancel, reverse, keyframes', async () => {
 test('CSS transitions are listed', async () => {
   const d = box();
   css(d);
-  d.style.transition = 'opacity 40ms';
+  d.style.transition = 'opacity 200ms';
   d.style.opacity = 1;
   const [t] = d.getAnimations();
   eq([t.transitionProperty, t instanceof CSSTransition, t.playState], ['opacity', true, 'running']);
