@@ -13,6 +13,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// A connected socket's stream.
@@ -110,7 +111,8 @@ enum Command {
     Read(bool),
     Tls(Box<Connection>),
     NoDelay(bool),
-    Close,
+    /// Answers when it is done.
+    Close(SyncSender<()>),
 }
 
 struct Socket {
@@ -146,7 +148,7 @@ impl Socket {
             written: 0,
             in_tls: 0,
             connecting,
-            reading: !connecting,
+            reading: false,
             readable: false,
             writable: false,
             secure: false,
@@ -167,7 +169,6 @@ impl Socket {
             match self.io.ends() {
                 Ok(ends) => {
                     self.connecting = false;
-                    self.reading = true;
                     self.tx.send(Event::Connect(ends));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotConnected => return Ok(false),
@@ -448,9 +449,16 @@ fn command(poll: &Poll, entries: &mut HashMap<usize, Entry>, id: usize, c: Comma
             entries.insert(id, Entry::Listener(l, tx.clone()));
             r.map_err(|e| (e, tx))
         }
-        Command::Close => {
+        Command::Close(done) => {
+            // Closing right after `end` still has to say goodbye.
+            if let Some(Entry::Socket(s)) = entries.get_mut(&id)
+                && s.shutdown.is_some()
+            {
+                let _ = s.write();
+            }
             // Dropping closes the descriptor, which also ends its registration.
             entries.remove(&id);
+            let _ = done.send(());
             Ok(())
         }
         c => {
@@ -485,6 +493,7 @@ fn command(poll: &Poll, entries: &mut HashMap<usize, Entry>, id: usize, c: Comma
 /// A socket or listener as JS holds it.
 struct Handle {
     id: usize,
+    listener: bool,
     channel: u64,
     pending: Pending,
 }
@@ -502,8 +511,9 @@ fn open(ctx: &mut Context, id: usize, cb: Value, c: impl FnOnce(Sender<Event>) -
     });
     let pending = Pending::default();
     pending.set_ref(&l, true);
-    let h = Handle { id, channel: tx.id(), pending };
-    send(id, c(tx));
+    let c = c(tx.clone());
+    let h = Handle { id, listener: matches!(c, Command::Listen(..)), channel: tx.id(), pending };
+    send(id, c);
     ctx.new_host(h, ctx.intr(I::ObjectP)).into()
 }
 fn ends_value(ctx: &mut Context, e: Ends) -> Value {
@@ -659,7 +669,12 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         ("close", 1, |ctx, _, args| {
             let l = EventLoop::of(ctx);
             let h = handle(ctx, args.at(0))?;
-            send(h.id, Command::Close);
+            let (tx, rx) = sync_channel(1);
+            send(h.id, Command::Close(tx));
+            // The address of a listener must be free when this returns.
+            if h.listener {
+                let _ = rx.recv();
+            }
             h.pending.finish(&l);
             l.close(h.channel);
             Ok(Value::Undefined)

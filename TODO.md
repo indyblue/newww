@@ -25,10 +25,10 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Event loop, timers, microtasks
 - [x] ES modules, CommonJS, `node_modules` resolution
 - [x] fs, path, os, process, child_process
-- [ ] events, stream, buffer, util, url, assert
-- [ ] net, dns, http, https, fetch, WebSocket
-- [ ] crypto, zlib
-- [ ] Built-in JS loads from disk in dev mode, embedded in release
+- [x] events, stream, buffer, util, url, assert
+- [x] net, dns, http, https, fetch, WebSocket
+- [x] crypto, zlib
+- [x] Built-in JS loads from disk in dev mode, embedded in release
 - [x] `add` command: download npm packages, never run install scripts
 
 ## 3. Renderer

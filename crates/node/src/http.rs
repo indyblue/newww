@@ -1,6 +1,6 @@
 //! Binding for `http`: an incremental parser for HTTP/1 messages, on `httparse`.
 
-use crate::util::{functions, uint8_array, with_bytes};
+use crate::util::{functions, string_arg, uint8_array, with_bytes};
 use nw_js::{Args, Context, Host, I, JsResult, JsStr, Object, Value};
 use std::cell::RefCell;
 
@@ -41,6 +41,13 @@ enum Event {
     Raw(Vec<u8>),
 }
 type Failure = (&'static str, &'static str);
+/// What a response answers, as that decides whether it has a body.
+#[derive(Clone, Copy, PartialEq)]
+enum Answers {
+    Head,
+    Connect,
+    Other,
+}
 
 struct Parser {
     requests: bool,
@@ -60,8 +67,7 @@ fn has_token(v: &[u8], token: &str) -> bool {
 }
 
 impl Parser {
-    /// `no_body`: the response is to HEAD.
-    fn feed(&mut self, input: &[u8], no_body: bool, out: &mut Vec<Event>) -> Result<(), Failure> {
+    fn feed(&mut self, input: &[u8], to: Answers, out: &mut Vec<Event>) -> Result<(), Failure> {
         self.buf.extend_from_slice(input);
         let data = std::mem::take(&mut self.buf);
         let mut b = &data[..];
@@ -69,7 +75,7 @@ impl Parser {
             if b.is_empty() {
                 break Ok(());
             }
-            match self.step(&mut b, no_body, out) {
+            match self.step(&mut b, to, out) {
                 Ok(true) => {}
                 Ok(false) => break Ok(()),
                 Err(e) => break Err(e),
@@ -79,9 +85,9 @@ impl Parser {
         r
     }
     /// Takes one element off the input. False if it is not complete yet.
-    fn step(&mut self, b: &mut &[u8], no_body: bool, out: &mut Vec<Event>) -> Result<bool, Failure> {
+    fn step(&mut self, b: &mut &[u8], to: Answers, out: &mut Vec<Event>) -> Result<bool, Failure> {
         match self.state {
-            State::Head => return self.head(b, no_body, out),
+            State::Head => return self.head(b, to, out),
             State::Length(left) | State::Chunk(left) => {
                 let all = left.min(usize::MAX as u64) as usize;
                 let part = take(b, all.min(b.len())).to_vec();
@@ -144,7 +150,7 @@ impl Parser {
         }
         Ok(true)
     }
-    fn head(&mut self, b: &mut &[u8], no_body: bool, out: &mut Vec<Event>) -> Result<bool, Failure> {
+    fn head(&mut self, b: &mut &[u8], to: Answers, out: &mut Vec<Event>) -> Result<bool, Failure> {
         let mut headers = vec![httparse::EMPTY_HEADER; 1024];
         let (parsed, method, url, status, minor, list) = if self.requests {
             let mut r = httparse::Request::new(&mut headers);
@@ -188,11 +194,11 @@ impl Parser {
         let upgrade = if self.requests {
             method == "CONNECT" || (connection("upgrade") && all("upgrade").next().is_some())
         } else {
-            status == 101
+            status == 101 || (to == Answers::Connect && status / 100 == 2)
         };
         let mut keep_alive = if minor == 0 { connection("keep-alive") } else { !connection("close") };
-        let empty = no_body || status == 204 || status == 304 || (100..200).contains(&status);
-        let next = if !self.requests && (status == 101 || empty) {
+        let empty = upgrade || to == Answers::Head || status == 204 || status == 304 || (100..200).contains(&status);
+        let next = if !self.requests && empty {
             State::Head
         } else if chunked {
             State::ChunkSize
@@ -273,18 +279,22 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let p = Parser { requests: args.at(0).truthy(), state: State::Head, buf: Vec::new() };
             Ok(ctx.new_host(Handle(RefCell::new(p)), ctx.intr(I::ObjectP)).into())
         }),
-        // (parser, bytes, no body expected)
+        // (parser, bytes, method the responses are to)
         ("feed", 3, |ctx, _, args| {
             let b = with_bytes(args.at(1), <[u8]>::to_vec).unwrap_or_default();
-            let no_body = args.at(2).truthy();
-            parser(ctx, args.at(0), |p, out| p.feed(&b, no_body, out))
+            let to = match string_arg(ctx, args.at(2))?.as_str() {
+                "HEAD" => Answers::Head,
+                "CONNECT" => Answers::Connect,
+                _ => Answers::Other,
+            };
+            parser(ctx, args.at(0), |p, out| p.feed(&b, to, out))
         }),
         ("finish", 1, |ctx, _, args| parser(ctx, args.at(0), Parser::finish)),
         // Stops parsing; gives back input not used yet.
         ("detach", 1, |ctx, _, args| {
             parser(ctx, args.at(0), |p, out| {
                 p.state = State::Raw;
-                p.feed(&[], false, out)
+                p.feed(&[], Answers::Other, out)
             })
         }),
     ]))

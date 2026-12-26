@@ -119,7 +119,13 @@ fn handshake(url: &Url, protocols: &str, cancel: &Cancel) -> io::Result<(Duplex,
 }
 
 fn write_frames(mut d: Duplex, rx: &mpsc::Receiver<Out>, tx: &Sender<Event>) {
+    let mut closed = false;
     while let Ok(Out::Frame(op, data)) = rx.recv() {
+        // Nothing follows a closing frame, not even an answer to the one it brings back.
+        if closed {
+            continue;
+        }
+        closed = op == 8;
         let mut f = vec![0x80 | op];
         match data.len() {
             n @ 0..=125 => f.push(0x80 | n as u8),
