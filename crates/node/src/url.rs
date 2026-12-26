@@ -811,7 +811,7 @@ impl Url {
 
 pub fn path_to_file_url(path: &str) -> String {
     let mut s = String::from("file://");
-    let path = path.replace('\\', if cfg!(windows) { "/" } else { "%5C" });
+    let path = path.replace('%', "%25").replace('\\', if cfg!(windows) { "/" } else { "%5C" });
     if !path.starts_with('/') {
         s.push('/');
     }

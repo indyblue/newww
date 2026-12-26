@@ -30,6 +30,7 @@ function parse(s, parseQuery = false, slashesDenoteHost = false) {
     m = /:(\d*)$/.exec(host);
     if (m && !(host.startsWith('[') && !host.includes(']:'))) { if (m[1]) u.port = m[1]; host = host.slice(0, m.index); }
     u.hostname = (host.startsWith('[') ? host.slice(1, -1) : /[^\0-\x7f]/.test(host) ? native_.domainToASCII(host) : host).toLowerCase();
+    if ((host && !u.hostname) || /[\0\t\n\r #%/:<>?@[\\\]^|]/.test(host.startsWith('[') ? u.hostname.replaceAll(':', '') : u.hostname)) throw codedError(TypeError, 'ERR_INVALID_URL', 'Invalid URL', { input: s });
     u.host = (host.startsWith('[') ? host.toLowerCase() : u.hostname) + (u.port ? `:${u.port}` : '');
     if (rest && !/^[/?#]/.test(rest)) rest = `/${rest}`;
   }
@@ -38,7 +39,7 @@ function parse(s, parseQuery = false, slashesDenoteHost = false) {
   if (h !== -1) { u.hash = rest.slice(h); rest = rest.slice(0, h); }
   const q = rest.indexOf('?');
   if (q !== -1) { u.search = rest.slice(q); u.query = rest.slice(q + 1); rest = rest.slice(0, q); }
-  if (parseQuery) { u.search ??= ''; u.query = querystring.parse(u.query ?? ''); }
+  if (parseQuery) u.query = querystring.parse(u.query ?? '');
   if (rest) u.pathname = rest;
   if (slashed.has(u.protocol) && u.hostname && !u.pathname) u.pathname = '/';
   if (u.pathname || u.search) u.path = (u.pathname ?? '') + (u.search ?? '');
@@ -91,7 +92,7 @@ function fileURLToPath(u) {
   else if (!(u instanceof URL)) throw invalidArgType('path', ['string', 'URL'], u);
   if (u.protocol !== 'file:') throw codedError(TypeError, 'ERR_INVALID_URL_SCHEME', 'The URL must be of scheme file');
   if (u.hostname && process.platform !== 'win32') throw codedError(TypeError, 'ERR_INVALID_FILE_URL_HOST', `File URL host must be "localhost" or empty on ${process.platform}`);
-  if (/%2f/i.test(u.pathname)) throw codedError(TypeError, 'ERR_INVALID_FILE_URL_PATH', 'File URL path must not include encoded / characters');
+  if (/%2f/i.test(u.pathname)) throw codedError(TypeError, 'ERR_INVALID_FILE_URL_PATH', 'File URL path must not include encoded / characters', { input: u });
   return native_.fileURLToPath(u.href);
 }
 function pathToFileURL(p) {
@@ -101,9 +102,9 @@ function pathToFileURL(p) {
   return new URL(native_.pathToFileURL(r));
 }
 module.exports = {
-  Url, parse, format, resolve, resolveObject: (a, b) => parse(resolve(a, b)), URL, URLSearchParams, domainToUnicode, domainToASCII: (d) => native_.domainToASCII(`${d}`), fileURLToPath, pathToFileURL,
+  Url, parse, format, resolve, resolveObject: (a, b) => (a ? parse(resolve(a, b)) : b), URL, URLSearchParams, domainToUnicode, domainToASCII: (d) => native_.domainToASCII(`${d}`), fileURLToPath, pathToFileURL,
   urlToHttpOptions(u) {
-    const o = { __proto__: null, protocol: u.protocol, hostname: u.hostname.replace(/^\[|\]$/g, ''), hash: u.hash, search: u.search, pathname: u.pathname, path: `${u.pathname}${u.search}`, href: u.href };
+    const o = { __proto__: null, ...u, protocol: u.protocol, hostname: u.hostname?.replace(/^\[|\]$/g, ''), hash: u.hash, search: u.search, pathname: u.pathname, path: `${u.pathname ?? ''}${u.search ?? ''}`, href: u.href };
     if (u.port !== '') o.port = Number(u.port);
     if (u.username || u.password) o.auth = `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`;
     return o;

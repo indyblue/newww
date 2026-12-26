@@ -3,10 +3,12 @@
 use crate::event_loop::{EventLoop, enter};
 use crate::pipe::{self, Pipe};
 use crate::util::{functions, io_error, string_arg, with_bytes};
+use command_fds::{CommandFdExt, FdMapping};
 use nw_js::{ALL, Args, Context, JsResult, Object, Value};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::Arc;
@@ -14,8 +16,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Builds the command from `{file, args, argv0, cwd, env, uid, gid, detached, stdio}`. `stdio`
-/// has three entries: "pipe", "ignore", or a descriptor number.
-fn command(ctx: &mut Context, o: &Object) -> JsResult<Command> {
+/// has at least three entries: "pipe", "ignore", a descriptor number or the handle of a pipe. Also
+/// returns our ends of pipes beyond the first three; those go both ways.
+fn command(ctx: &mut Context, o: &Object) -> JsResult<(Command, Vec<Option<UnixStream>>)> {
     let file = ctx.get(o, "file")?;
     let file = string_arg(ctx, &file)?;
     let mut c = Command::new(&file);
@@ -51,23 +54,31 @@ fn command(ctx: &mut Context, o: &Object) -> JsResult<Command> {
         c.process_group(0);
     }
     let stdio = ctx.get(o, "stdio")?;
-    for (i, v) in ctx.list_from_array_like(&stdio)?.iter().take(3).enumerate() {
-        let s = match v {
-            Value::String(s) if s.eq_str("pipe") => Stdio::piped(),
-            Value::String(_) => Stdio::null(),
-            v => {
-                let fd = ctx.to_number(v)? as i32;
-                let f = crate::fs::file(fd).and_then(|f| f.try_clone());
-                f.map_err(|e| io_error(ctx, &e, "spawn", None))?.into()
-            }
+    let (mut ours, mut more) = (Vec::new(), Vec::new());
+    for (i, v) in ctx.list_from_array_like(&stdio)?.iter().enumerate() {
+        let r = match v {
+            Value::String(s) if s.eq_str("pipe") && i < 3 => Ok(None),
+            Value::String(s) if s.eq_str("pipe") => UnixStream::pair().map(|(a, b)| {
+                ours.resize_with(i - 3, || None);
+                ours.push(Some(a));
+                Some(OwnedFd::from(b))
+            }),
+            Value::String(_) => File::options().read(true).write(true).open("/dev/null").map(|f| Some(f.into())),
+            Value::Object(p) => p.host::<Pipe>().ok_or(io::ErrorKind::InvalidInput.into()).and_then(|p| p.try_clone()).map(Some),
+            v => crate::fs::file(ctx.to_number(v)? as i32).and_then(|f| f.try_clone()).map(|f| Some(f.into())),
         };
+        let fd = r.map_err(|e| io_error(ctx, &e, "spawn", None))?;
         match i {
-            0 => c.stdin(s),
-            1 => c.stdout(s),
-            _ => c.stderr(s),
-        };
+            0 => drop(c.stdin(fd.map_or_else(Stdio::piped, Into::into))),
+            1 => drop(c.stdout(fd.map_or_else(Stdio::piped, Into::into))),
+            2 => drop(c.stderr(fd.map_or_else(Stdio::piped, Into::into))),
+            _ => more.extend(fd.map(|parent_fd| FdMapping { parent_fd, child_fd: i as i32 })),
+        }
     }
-    Ok(c)
+    if !more.is_empty() {
+        c.fd_mappings(more).map_err(|e| ctx.type_error(&e.to_string()))?;
+    }
+    Ok((c, ours))
 }
 fn spawn_error(ctx: &mut Context, o: &Object, e: &io::Error) -> JsResult<Value> {
     let file = ctx.get(o, "file")?;
@@ -94,17 +105,20 @@ fn pipe<T: Into<OwnedFd>>(ctx: &mut Context, p: Option<T>) -> Value {
     }
 }
 
-/// (options, onExit(code, signal)) -> {pid, stdio: [pipe or null; 3], setRef(bool)}
+/// (options, onExit(code, signal)) -> {pid, stdio: [pipe or null], setRef(bool)}
 fn spawn(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     let Value::Object(o) = args.at(0) else { return Err(ctx.type_error("options expected")) };
-    let mut c = command(ctx, o)?;
+    let (mut c, more) = command(ctx, o)?;
     let mut child = match c.spawn() {
         Ok(c) => c,
         Err(e) => return Err(spawn_error(ctx, o, &e)?),
     };
+    // Closes the child's ends here.
+    drop(c);
     let r = ctx.new_object();
     ctx.def(&r, "pid", child.id(), ALL);
-    let ends = vec![pipe(ctx, child.stdin.take()), pipe(ctx, child.stdout.take()), pipe(ctx, child.stderr.take())];
+    let mut ends = vec![pipe(ctx, child.stdin.take()), pipe(ctx, child.stdout.take()), pipe(ctx, child.stderr.take())];
+    ends.extend(more.into_iter().map(|s| pipe(ctx, s)));
     let ends = ctx.new_array(ends);
     ctx.def(&r, "stdio", ends, ALL);
     let cb = args.at(1).clone();
@@ -194,9 +208,8 @@ fn wait_with_limits(child: &mut Child, input: Vec<u8>, timeout: Option<Duration>
         match rx.recv_timeout(left) {
             Ok((_, _, true)) => open -= 1,
             Ok((i, bytes, _)) => {
-                let room = max.saturating_sub(out.output[i].len());
-                out.output[i].extend_from_slice(&bytes[..bytes.len().min(room)]);
-                if bytes.len() > room {
+                out.output[i].extend_from_slice(&bytes);
+                if out.output[i].len() > max {
                     stop(child, "ENOBUFS");
                 }
             }
@@ -209,7 +222,7 @@ fn wait_with_limits(child: &mut Child, input: Vec<u8>, timeout: Option<Duration>
 /// (options, input, timeout ms, max output, kill signal) -> [pid, code, signal, stdout, stderr, error code]
 fn spawn_sync(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     let Value::Object(o) = args.at(0) else { return Err(ctx.type_error("options expected")) };
-    let mut c = command(ctx, o)?;
+    let (mut c, _) = command(ctx, o)?;
     let input = with_bytes(args.at(1), <[u8]>::to_vec).unwrap_or_default();
     let timeout = ctx.to_number(args.at(2))?;
     let max = ctx.to_number(args.at(3))?;

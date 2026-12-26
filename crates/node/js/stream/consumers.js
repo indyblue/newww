@@ -6,7 +6,7 @@ async function bytes(stream) {
 }
 const text = async (s) => new TextDecoder().decode(await bytes(s));
 module.exports = {
-  buffer: bytes, text,
+  buffer: bytes, bytes: async (s) => new Uint8Array(await bytes(s)), text,
   arrayBuffer: async (s) => { const b = await bytes(s); return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength); },
   json: async (s) => JSON.parse(await text(s)),
   blob: async (s) => new Blob([await bytes(s)]),

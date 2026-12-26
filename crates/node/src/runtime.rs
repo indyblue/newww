@@ -145,6 +145,8 @@ pub fn eval(ctx: &mut Context, code: &str) {
         let r = require_here(ctx)?;
         let g = ctx.global();
         ctx.def(&g, "require", r, HIDDEN);
+        let define = builtin::require_member(ctx, "repl", "_defineModules")?;
+        ctx.call(&define, &Value::Undefined, &[g.into()])?;
         ctx.eval(code.as_bytes(), "[eval]")
     });
 }

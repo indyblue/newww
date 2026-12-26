@@ -10,7 +10,9 @@ const unescapeBuffer = (s) => {
 };
 function qsUnescape(s) { try { return decodeURIComponent(s); } catch { return unescapeBuffer(s).toString(); } }
 const primitive = (v) => (typeof v === 'string' ? v : (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'bigint' || typeof v === 'boolean' ? `${v}` : '');
-function stringify(o, sep = '&', eq = '=', options) {
+function stringify(o, sep, eq, options) {
+  sep ||= '&';
+  eq ||= '=';
   const enc = options?.encodeURIComponent ?? module.exports.escape;
   if (o === null || typeof o !== 'object') return '';
   return Object.keys(o).flatMap((k) => [].concat(o[k]).map((v) => `${enc(primitive(k))}${eq}${enc(primitive(v))}`)).join(sep);
@@ -19,6 +21,7 @@ function parse(s, sep = '&', eq = '=', { maxKeys = 1000, decodeURIComponent: dec
   const out = Object.create(null);
   if (typeof s !== 'string' || !s) return out;
   let parts = s.split(sep || '&');
+  if (typeof maxKeys !== 'number') maxKeys = 1000;
   if (maxKeys > 0) parts = parts.slice(0, maxKeys);
   const d = (x) => { x = x.replace(/\+/g, ' '); try { return dec(x); } catch { return qsUnescape(x); } };
   for (const p of parts) {

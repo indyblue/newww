@@ -11,6 +11,14 @@ class Recoverable extends SyntaxError {
 }
 const REPL_MODE_SLOPPY = Symbol('repl-sloppy'), REPL_MODE_STRICT = Symbol('repl-strict');
 const writer = Object.assign((v) => inspect(v, writer.options), { options: { ...inspect.defaultOptions, showProxy: true } });
+/** Makes the modules of Node variables, as `node -e` does too. They load at first use. */
+function defineModules(context) {
+  for (const name of builtinModules) {
+    if (name.includes('/') || name.startsWith('node:') || name in context) continue;
+    const set = (value) => Object.defineProperty(context, name, { value, writable: true, configurable: true });
+    Object.defineProperty(context, name, { configurable: true, get: () => { const m = require(name); set(m); return m; }, set });
+  }
+}
 const builtinModules = require('module').builtinModules.filter((m) => !m.startsWith('_') && !m.startsWith('newww') && !m.startsWith('electron') && !m.startsWith('@'));
 const KEYWORDS = 'async await break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof let new null return static super switch this throw true try typeof undefined var void while with yield'.split(' ');
 
@@ -70,11 +78,7 @@ class REPLServer extends Interface {
     const { createRequire } = require('module'), value = (v) => ({ value: v, writable: true, configurable: true });
     const Module = require('module'), module = Object.assign(new Module('<repl>'), { paths: Module._nodeModulePaths(process.cwd()) });
     Object.defineProperties(this.context, { require: value(createRequire(`${process.cwd()}/<repl>`)), module: value(module), exports: value(module.exports) });
-    for (const name of builtinModules) {
-      if (name.includes('/') || name.startsWith('node:') || name in this.context) continue;
-      const set = (v) => Object.defineProperty(this.context, name, value(v));
-      Object.defineProperty(this.context, name, { configurable: true, get: () => { const m = require(name); set(m); return m; }, set });
-    }
+    defineModules(this.context);
     for (const [name, key] of [['_', 'last'], ['_error', 'lastError']]) {
       this[key] = undefined;
       let own = true;
@@ -277,4 +281,4 @@ function open() {
   if (process.stdin.isTTY) main();
   else run(require('fs').readFileSync(0, 'utf8'));
 }
-Object.defineProperties(module.exports, { _main: { value: main }, _run: { value: run }, _start: { value: open } });
+Object.defineProperties(module.exports, { _defineModules: { value: defineModules }, _main: { value: main }, _run: { value: run }, _start: { value: open } });

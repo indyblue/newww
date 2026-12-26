@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 aes = "0.9"
 brotli-decompressor = "6.4"
+command-fds = "0.3"
 num-bigint = { version = "0.4", default-features = false, features = ["std"] }
 nw-js.workspace = true
 nw-syntax.workspace = true
@@ -29,7 +30,7 @@ socket2 = { version = "0.6", features = ["all"] }
 webpki-roots = "1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", default-features = false, features = ["feature", "fs", "hostname", "inotify", "net", "process", "resource", "signal", "term", "time", "user"] }
+nix = { version = "0.32", default-features = false, features = ["feature", "fs", "hostname", "inotify", "net", "process", "resource", "signal", "term", "time", "user"] }
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 
 [features]

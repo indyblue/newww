@@ -36,6 +36,7 @@ function common(sepRe, sep, rootOf) {
     basename(p, suffix) {
       check(p, 'path');
       if (suffix !== undefined) check(suffix, 'suffix');
+      if (p === suffix) return '';
       const root = sep === '/' ? 0 : /^[a-z]:/i.test(p) ? 2 : 0;
       const end = trimEnd(p, root);
       const b = p.slice(Math.max(root, lastSep(p, end) + 1), end);
@@ -59,7 +60,10 @@ function common(sepRe, sep, rootOf) {
     },
     join(...parts) {
       parts.forEach((p) => check(p, 'path'));
-      const s = parts.filter((p) => p !== '').join(sep);
+      parts = parts.filter((p) => p !== '');
+      let s = parts.join(sep);
+      // Only a first part that is the start of a share makes the result one.
+      if (sep === '\\' && !/^[\\/]{2}(?:[^\\/]|$)/.test(parts[0])) s = s.replace(/^[\\/]{2,}/, '\\');
       return s ? api.normalize(s) : '.';
     },
     matchesGlob(p, pattern) { return require('internal/glob').matches(p, pattern); },
@@ -100,6 +104,8 @@ Object.assign(posix, {
 /** `C:\`, `C:`, `\\server\share\` or `\`. */
 const winRoot = (p) => /^(?:[a-z]:[\\/]?|[\\/]{2}[^\\/]+[\\/]+[^\\/]+[\\/]?|[\\/])/i.exec(p)?.[0] ?? '';
 const win32 = common(/[\\/]/, '\\', winRoot);
+/** The root of a share as `\\server\share`; others stay. */
+const share = (root) => (/^[\\/]{2}/.test(root) ? `\\\\${root.split(/[\\/]+/).filter(Boolean).join('\\')}` : root);
 Object.assign(win32, {
   isAbsolute(p) { check(p, 'path'); return /^(?:[a-z]:)?[\\/]/i.test(p); },
   normalize(p) {
@@ -109,9 +115,10 @@ Object.assign(win32, {
     const abs = win32.isAbsolute(p);
     let s = normalizeParts(p.slice(root.length), abs, /[\\/]+/);
     if (s && /[\\/]$/.test(p)) s += '\\';
-    root = root.replace(/\//g, '\\');
+    root = share(root).replace(/\//g, '\\');
     if (root.startsWith('\\\\') && !root.endsWith('\\')) root += '\\';
-    return root + s || '.';
+    if (!s && !abs) s = /[\\/]$/.test(p) ? '.\\' : '.';
+    return root + s;
   },
   resolve(...parts) {
     let drive = '', tail = '', abs = false;
@@ -119,7 +126,7 @@ Object.assign(win32, {
       const p = i >= 0 ? parts[i] : isWindows ? cwd() : cwd().replaceAll('/', '\\');
       check(p, `paths[${i}]`);
       if (p === '') continue;
-      const root = winRoot(p), d = /^[a-z]:/i.exec(root)?.[0] ?? (root.length > 1 ? root.replace(/[\\/]$/, '') : '');
+      const root = winRoot(p), d = /^[a-z]:/i.exec(root)?.[0] ?? (root.length > 1 ? share(root) : '');
       if (d && drive && d.toLowerCase() !== drive.toLowerCase()) continue;
       drive ||= d;
       if (!abs) {
@@ -138,7 +145,12 @@ Object.assign(win32, {
     while (i < a.length && i < b.length && a[i].toLowerCase() === b[i].toLowerCase()) i++;
     return [...a.slice(i).fill('..'), ...b.slice(i)].join('\\');
   },
-  toNamespacedPath: (p) => p,
+  toNamespacedPath(p) {
+    if (typeof p !== 'string' || !p) return p;
+    const r = win32.resolve(p);
+    if (/^\\\\[^.?\\]/.test(r)) return `\\\\?\\UNC\\${r.slice(2)}`;
+    return /^[a-z]:\\/i.test(r) ? `\\\\?\\${r}` : r;
+  },
 });
 for (const api of [posix, win32]) { api.posix = posix; api.win32 = win32; api._makeLong = api.toNamespacedPath; }
 module.exports = isWindows ? win32 : posix;

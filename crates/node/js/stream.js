@@ -3,7 +3,7 @@
 const EE = require('events');
 const { StringDecoder } = require('string_decoder');
 const { Buffer } = require('buffer');
-const { codedError, invalidArgType, invalidArgValue, outOfRange, AbortError, checkFunction, checkSignal } = require('internal/errors');
+const { codedError, invalidArgType, invalidArgValue, outOfRange, AbortError, checkFunction, checkInteger, checkObject, checkSignal, describe } = require('internal/errors');
 const { nextTick } = native('timers');
 const err = (code, message, Base = Error) => codedError(Base, code, message);
 const premature = () => err('ERR_STREAM_PREMATURE_CLOSE', 'Premature close');
@@ -140,6 +140,7 @@ function ReadableState(options = {}, isDuplex = false) {
     sync: true, needReadable: false, emittedReadable: false, readableListening: false, resumeScheduled: false, readingMore: false,
     dataEmitted: false, awaitDrain: new Set(), defaultEncoding: options.defaultEncoding ?? 'utf8', decoder: null, encoding: null,
   });
+  if (!Buffer.isEncoding(this.defaultEncoding)) throw err('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${this.defaultEncoding}`, TypeError);
   if (options.encoding) { this.decoder = new StringDecoder(options.encoding); this.encoding = options.encoding; }
 }
 function Readable(options) {
@@ -185,8 +186,8 @@ function add(self, chunk, enc, front) {
       }
     } else if (isBytes(chunk)) { chunk = toBuffer(chunk); enc = ''; }
     else if (ArrayBuffer.isView(chunk)) { chunk = Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength); enc = ''; }
-    else { errorOrDestroy(self, invalidArgType('chunk', ['string', 'Buffer', 'TypedArray', 'DataView'], chunk)); return false; }
-    if (chunk.length === 0) {
+    else if (chunk !== undefined) { errorOrDestroy(self, invalidArgType('chunk', ['string', 'Buffer', 'TypedArray', 'DataView'], chunk)); return false; }
+    if (!chunk?.length) {
       if (!front) { s.reading = false; maybeReadMore(self, s); }
       return !s.ended && (s.length < s.highWaterMark || s.length === 0);
     }
@@ -275,14 +276,14 @@ const updateListening = (self) => {
 methods(Readable, {
   ...sharedMethods,
   _read() { throw err('ERR_METHOD_NOT_IMPLEMENTED', 'The _read() method is not implemented'); },
-  push(chunk, enc) { return add(this, chunk === undefined ? null : chunk, enc, false); },
-  unshift(chunk, enc) { return add(this, chunk === undefined ? null : chunk, enc, true); },
+  push(chunk, enc) { return add(this, chunk, enc, false); },
+  unshift(chunk, enc) { return add(this, chunk, enc, true); },
   isPaused() { const s = this._readableState; return s.paused === true || s.flowing === false; },
   setEncoding(enc) {
     const s = this._readableState;
     s.decoder = new StringDecoder(enc);
     s.encoding = s.decoder.encoding;
-    const text = s.buffer.map((b) => s.decoder.write(b)).join('');
+    const text = s.buffer.map((b) => s.decoder.write(b)).join('') + (s.ended ? s.decoder.end() : '');
     s.buffer = text ? [text] : [];
     s.length = text.length;
     return this;
@@ -343,6 +344,7 @@ methods(Readable, {
   },
   resume() {
     const s = this._readableState;
+    if (s.destroyed) return this;
     if (!s.flowing) {
       s.flowing = !s.readableListening;
       if (!s.resumeScheduled) {
@@ -361,6 +363,7 @@ methods(Readable, {
   },
   pause() {
     const s = this._readableState;
+    if (s.destroyed) return this;
     if (s.flowing !== false) { s.flowing = false; this.emit('pause'); }
     s.paused = true;
     return this;
@@ -405,7 +408,11 @@ methods(Readable, {
     };
     dest.on('unpipe', onUnpipe);
     src.on('data', onData);
-    dest.prependListener('error', onError);
+    if (dest.prependListener) dest.prependListener('error', onError);
+    else {
+      process.emitWarning('Piping to an EventEmitter without a prependListener method is deprecated. The emitter should have a prependListener method.', 'DeprecationWarning', 'DEP0216');
+      dest.on('error', onError);
+    }
     dest.once('close', onClose);
     dest.once('finish', onFinish);
     dest.emit('pipe', src);
@@ -425,6 +432,8 @@ methods(Readable, {
     old.on('error', (e) => errorOrDestroy(this, e));
     old.on('close', () => this.destroy());
     this._read = () => old.resume?.();
+    // Its other methods, as they are when used.
+    for (const k in old) if (typeof old[k] === 'function' && this[k] === undefined) this[k] = (...args) => old[k](...args);
     return this;
   },
   [Symbol.asyncIterator]() { return iterate(this); },
@@ -512,32 +521,65 @@ Readable.from = function (source, options) {
   return r;
 };
 // Iterator helpers. Results are streams, or promises for the ones that consume everything.
-const lazy = (f) => function (...args) { return Readable.from(f(this, ...args)); };
-const concurrent = async function* (self, fn, { concurrency = 1, signal } = {}) {
+/** `f(self, ...args)` makes the values, after `check(...args)`. */
+const lazy = (check, f) => function (...args) { check(...args); return Readable.from(f(this, ...args)); };
+function checkOptions(options) {
+  if (options === undefined) return;
+  checkObject(options, 'options');
+  if (options.signal !== undefined) checkSignal(options.signal, 'options.signal');
+}
+function checkMap(fn, options) {
   checkFunction(fn, 'fn');
-  const running = [], call = (x) => { const p = Promise.resolve(fn(x, { signal })); p.catch(noop); return p; };
-  for await (const x of self) {
-    signal?.throwIfAborted();
-    running.push(call(x));
-    if (running.length >= concurrency) yield await running.shift();
+  checkOptions(options);
+  if (options?.concurrency !== undefined && !(Math.floor(options.concurrency) >= 1)) throw outOfRange('concurrency', '>= 1', options.concurrency);
+}
+const checkCount = (n, options) => { checkOptions(options); if (Number(n) < 0) throw outOfRange('number', '>= 0', n); };
+/** The chunks of a stream. An abort destroys it, and ends the waiting for `others` too. */
+async function* chunks(self, signal, others) {
+  if (!signal) { yield* self; return; }
+  const failed = () => new AbortError(undefined, { cause: signal.reason });
+  const abort = () => { destroyStream(self, failed()); others?.reject(failed()); };
+  if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true });
+  try {
+    for await (const x of self) {
+      if (signal.aborted) break;
+      yield x;
+    }
+    if (signal.aborted) throw failed();
+  } catch (e) { throw signal.aborted ? failed() : e; } finally { signal.removeEventListener('abort', abort); }
+}
+async function* concurrent(self, fn, { concurrency = 1, signal } = {}) {
+  const inner = new AbortController(), aborted = Promise.withResolvers();
+  aborted.promise.catch(noop);
+  signal?.addEventListener('abort', () => inner.abort(signal.reason), { once: true });
+  const running = [], call = async (x) => fn(x, { signal: inner.signal });
+  const first = () => (signal ? Promise.race([running.shift(), aborted.promise]) : running.shift());
+  for await (const x of chunks(self, signal, aborted)) {
+    const p = call(x);
+    p.catch(noop);
+    running.push(p);
+    if (running.length >= concurrency) yield await first();
   }
-  while (running.length) yield await running.shift();
-};
+  while (running.length) yield await first();
+}
+const withInput = (fn) => async (x, o) => [x, await fn(x, o)];
 methods(Readable, {
-  map: lazy(concurrent),
-  filter: lazy(async function* (self, fn, options) { checkFunction(fn, 'fn'); for await (const [x, keep] of concurrent(self, async (x, o) => [x, await fn(x, o)], options)) if (keep) yield x; }),
-  flatMap: lazy(async function* (self, fn, options) { for await (const x of concurrent(self, fn, options)) yield* x; }),
-  take: lazy(async function* (self, n) { if (n > 0) for await (const x of self) { yield x; if (--n <= 0) return; } }),
-  drop: lazy(async function* (self, n) { for await (const x of self) if (n-- <= 0) yield x; }),
-  async forEach(fn, options) { for await (const _ of concurrent(this, fn, options)); },
-  async toArray() { const out = []; for await (const x of this) out.push(x); return out; },
-  async some(fn, options) { for await (const x of concurrent(this, fn, options)) if (x) return true; return false; },
-  async every(fn, options) { for await (const x of concurrent(this, fn, options)) if (!x) return false; return true; },
-  async find(fn, options) { for await (const [x, ok] of concurrent(this, async (x, o) => [x, await fn(x, o)], options)) if (ok) return x; return undefined; },
-  async reduce(fn, ...init) {
-    let acc = init[0], first = init.length === 0;
-    for await (const x of this) { if (first) { acc = x; first = false; } else acc = await fn(acc, x, {}); }
-    if (first) throw new TypeError('Reduce of an empty stream requires an initial value');
+  map: lazy(checkMap, concurrent),
+  filter: lazy(checkMap, async function* (self, fn, options) { for await (const [x, keep] of concurrent(self, withInput(fn), options)) if (keep) yield x; }),
+  flatMap: lazy(checkMap, async function* (self, fn, options) { for await (const x of concurrent(self, fn, options)) yield* x; }),
+  take: lazy(checkCount, async function* (self, n, options) { if (n > 0) for await (const x of chunks(self, options?.signal)) { yield x; if (--n <= 0) return; } }),
+  drop: lazy(checkCount, async function* (self, n, options) { for await (const x of chunks(self, options?.signal)) if (!(n-- > 0)) yield x; }),
+  async forEach(fn, options) { checkMap(fn, options); for await (const _ of concurrent(this, fn, options)); },
+  async toArray(options) { checkOptions(options); const out = []; for await (const x of chunks(this, options?.signal)) out.push(x); return out; },
+  async some(fn, options) { checkMap(fn, options); for await (const x of concurrent(this, fn, options)) if (x) return true; return false; },
+  async every(fn, options) { checkMap(fn, options); for await (const x of concurrent(this, fn, options)) if (!x) return false; return true; },
+  async find(fn, options) { checkMap(fn, options); for await (const [x, ok] of concurrent(this, withInput(fn), options)) if (ok) return x; return undefined; },
+  async reduce(fn, ...rest) {
+    checkFunction(fn, 'reducer');
+    let [acc, options] = rest, first = rest.length === 0;
+    checkOptions(options);
+    for await (const x of chunks(this, options?.signal)) { if (first) { acc = x; first = false; } else acc = await fn(acc, x, { signal: options?.signal }); }
+    if (first) throw err('ERR_MISSING_ARGS', 'Reduce of an empty stream requires an initial value', TypeError);
     return acc;
   },
   compose(stream, options) { return compose(this, stream, options); },
@@ -674,7 +716,7 @@ function finishMaybe(self, s, sync) {
 function finish(self, s) {
   s.pendingcb--;
   s.finished = true;
-  for (const f of s.onFinished.splice(0)) f();
+  for (const f of s.onFinished.splice(0)) f(null);
   self.emit('finish');
   const r = self._readableState;
   if (s.autoDestroy && (!r || (r.autoDestroy && (r.endEmitted || r.readable === false)))) self.destroy();
@@ -689,7 +731,7 @@ const writableMethods = {
   cork() { this._writableState.corked++; },
   uncork() { const s = this._writableState; if (s.corked && !--s.corked && !s.writing) clearBuffer(this, s); },
   setDefaultEncoding(enc) {
-    if (!Buffer.isEncoding(enc)) throw err('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${enc}`, TypeError);
+    if (!Buffer.isEncoding(enc)) throw err('ERR_UNKNOWN_ENCODING', `Unknown encoding: ${typeof enc === 'object' ? require('internal/inspect').inspect(enc) : enc}`, TypeError);
     this._writableState.defaultEncoding = String(enc).toLowerCase();
     return this;
   },
@@ -704,7 +746,7 @@ const writableMethods = {
       else if (s.finished) e = err('ERR_STREAM_ALREADY_FINISHED', 'Cannot call end after a stream was finished');
       else if (s.destroyed) e = destroyedError('end');
     }
-    if (typeof cb === 'function') { if (e) nextTick(cb, e); else if (s.finished) nextTick(cb); else s.onFinished.push(cb); }
+    if (typeof cb === 'function') { if (e) nextTick(cb, e); else if (s.finished) nextTick(cb, null); else s.onFinished.push(cb); }
     return this;
   },
 };
@@ -909,6 +951,7 @@ function pipelineImpl(streams, cb, opts) {
     }
     if (i === 0) {
       ret = typeof s === 'function' ? s({ signal: ac.signal }) : s;
+      if (typeof s === 'function' && !isIterable(ret)) throw err('ERR_INVALID_RETURN_VALUE', `Expected Iterable, AsyncIterable or Stream to be returned from the "source" function but got ${describe(ret)}.`, TypeError);
       if (!isIterable(ret) && !isReadableNode(ret)) throw invalidArgType('source', ['Stream', 'Iterable', 'AsyncIterable'], ret);
     } else if (typeof s === 'function') {
       ret = s(isReadableNode(ret) && !isIterable(ret) ? new Readable().wrap(ret) : ret, { signal: ac.signal });
@@ -947,7 +990,8 @@ function pipelineImpl(streams, cb, opts) {
 }
 function compose(...streams) {
   const objectMode = true, first = streams[0], last = streams.at(-1);
-  if (streams.length === 1) return Duplex.from(first);
+  if (streams.length === 0) throw err('ERR_MISSING_ARGS', 'The "streams" argument must be specified', TypeError);
+  if (streams.length === 1 && typeof first !== 'function') return Duplex.from(first);
   const input = isWritableNode(first) || typeof first === 'function' ? new PassThrough({ objectMode }) : null;
   const output = new PassThrough({ objectMode });
   const all = [...(input ? [input] : []), ...streams, ...(typeof last === 'function' || isReadableNode(last) ? [output] : [])];
@@ -991,6 +1035,23 @@ function half(r, w) {
   r?.on('error', (e) => d.destroy(e));
   w?.on('error', (e) => d.destroy(e));
   return d;
+}
+/** Two ends of one connection. */
+function duplexPair(options) {
+  const ends = [], waiting = [null, null];
+  for (const i of [0, 1]) {
+    ends.push(new Duplex({
+      ...options,
+      read() { const cb = waiting[i]; waiting[i] = null; cb?.(); },
+      write(chunk, _, cb) {
+        if (chunk.length === 0) { nextTick(cb); return; }
+        waiting[1 - i] = cb;
+        ends[1 - i].push(chunk);
+      },
+      final(cb) { ends[1 - i].on('end', cb); ends[1 - i].push(null); },
+    }));
+  }
+  return ends;
 }
 function addAbortSignal(signal, stream) {
   checkSignal(signal, 'signal');
@@ -1039,14 +1100,14 @@ Duplex.fromWeb = ({ readable, writable }, options) => half(Readable.fromWeb(read
 
 module.exports = Stream;
 Object.assign(Stream, {
-  Stream, Readable, Writable, Duplex, Transform, PassThrough, finished, pipeline, compose, addAbortSignal,
+  Stream, Readable, Writable, Duplex, Transform, PassThrough, finished, pipeline, compose, addAbortSignal, duplexPair,
   destroy: destroyStream,
   isReadable: (s) => (isNode(s) ? !!s.readable : null),
   isWritable: (s) => (isNode(s) ? !!s.writable : null),
   isErrored: (s) => !!(s?.errored ?? s?._readableState?.errored ?? s?._writableState?.errored),
   isDisturbed: (s) => !!(s?.locked || s?.readableDidRead || s?.readableAborted),
   getDefaultHighWaterMark: (objectMode) => (objectMode ? hwmObjects : hwmBytes),
-  setDefaultHighWaterMark(objectMode, v) { if (objectMode) hwmObjects = v; else hwmBytes = v; },
+  setDefaultHighWaterMark(objectMode, v) { checkInteger(v, 'value', 0); if (objectMode) hwmObjects = v; else hwmBytes = v; },
   _isUint8Array: isBytes,
   _uint8ArrayToBuffer: toBuffer,
   _pipelineImpl: pipelineImpl,

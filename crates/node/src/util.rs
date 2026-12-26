@@ -94,9 +94,16 @@ pub fn errno_name(e: &std::io::Error) -> (&'static str, &'static str) {
         _ => match e.raw_os_error() {
             Some(3) => ("ESRCH", "no such process"),
             Some(9) => ("EBADF", "bad file descriptor"),
+            Some(10) => ("ECHILD", "no child processes"),
+            Some(12) => ("ENOMEM", "not enough memory"),
+            Some(14) => ("EFAULT", "bad address in system call argument"),
+            Some(16) => ("EBUSY", "resource busy or locked"),
             Some(24) => ("EMFILE", "too many open files"),
+            Some(38) => ("ENOSYS", "function not implemented"),
             Some(40) => ("ELOOP", "too many symbolic links encountered"),
-            Some(95) => ("ENOTSUP", "operation not supported"),
+            Some(95) => ("ENOTSUP", "operation not supported on socket"),
+            Some(106) => ("EISCONN", "socket is already connected"),
+            Some(125) => ("ECANCELED", "operation canceled"),
             _ => ("EIO", "i/o error"),
         },
     }

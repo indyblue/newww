@@ -5,7 +5,7 @@ use crate::{builtin, event_loop, process};
 use nw_js::{Context, Value};
 
 /// Options whose value may be the next argument.
-const WITH_VALUE: &[&str] = &["--conditions", "-C", "--env-file", "--import", "--input-type", "--require", "-r", "--stack-trace-limit", "--title"];
+const WITH_VALUE: &[&str] = &["--conditions", "-C", "--env-file", "--import", "--input-type", "--require", "-r", "--stack-trace-limit", "--title", "--unhandled-rejections"];
 
 #[derive(Default)]
 struct Options {
@@ -40,6 +40,12 @@ fn options(args: &mut Vec<String>) -> Result<Options, String> {
             }
             "-r" | "--require" | "--import" => o.preload.extend(value),
             "--expose-gc" | "--expose_gc" => o.gc = true,
+            "--unhandled-rejections" => {
+                let v = value.unwrap_or_default();
+                if !["throw", "strict", "warn", "none", "warn-with-error-codes"].contains(&&*v) {
+                    return Err(format!("invalid value for {name}"));
+                }
+            }
             _ => {}
         }
     }

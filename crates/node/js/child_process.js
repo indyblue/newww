@@ -1,8 +1,9 @@
 'use strict';
 const n = native('child');
 const p = native('process');
+const isPipe = Symbol.for('newww.pipe');
 const EventEmitter = require('events');
-const { codedError, invalidArgType, invalidArgValue, checkFunction, checkSignal, checkString, AbortError } = require('internal/errors');
+const { codedError, invalidArgType, invalidArgValue, checkFunction, checkInteger, checkNumber, checkObject, checkSignal, checkString, AbortError } = require('internal/errors');
 const { signals } = require('os').constants;
 const signalName = (num) => (num == null ? null : Object.keys(signals).find((k) => signals[k] === num) ?? null);
 function toSignal(s) {
@@ -17,31 +18,49 @@ function normalize(file, args, options) {
   checkString(file, 'file');
   if (file === '') throw invalidArgValue('file', file, 'cannot be empty');
   if (args != null && !Array.isArray(args)) { if (typeof args !== 'object') throw invalidArgType('args', 'object', args); options = args; args = []; }
-  if (options !== undefined && (options === null || typeof options !== 'object')) throw invalidArgType('options', 'object', options);
-  const o = { ...options };
+  if (options !== undefined) checkObject(options, 'options');
+  // Without a prototype, as what someone adds to `Object.prototype` must not get to choose the program.
+  const o = { __proto__: null, ...options };
   args = (args ?? []).map(String);
   if (o.cwd instanceof URL) o.cwd = require('url').fileURLToPath(o.cwd);
+  for (const [name, type, ...others] of OPTIONS) if (o[name] != null && typeof o[name] !== type && !others.includes(typeof o[name])) throw invalidArgType(`options.${name}`, [type, ...others], o[name]);
+  for (const id of ['uid', 'gid']) if (o[id] != null) checkInteger(o[id], `options.${id}`, -(2 ** 31), 2 ** 31 - 1);
+  if (o.timeout != null) checkInteger(o.timeout, 'timeout', 0);
+  if (o.maxBuffer != null) checkNumber(o.maxBuffer, 'options.maxBuffer', 0);
+  if (o.killSignal != null) toSignal(o.killSignal);
   if (o.shell) {
+    if (args.length) deprecateArgs();
     args = ['-c', [file, ...args].join(' ')];
     file = typeof o.shell === 'string' ? o.shell : '/bin/sh';
   }
-  for (const s of [file, ...args]) if (s.includes('\0')) throw invalidArgValue('args', s, 'must be a string without null bytes');
+  const env = { __proto__: null }, from = o.env ?? process.env;
+  for (const k in from) {
+    if (k === '' || k.includes('=')) throw invalidArgValue('options.env', k, 'must be a valid environment variable name');
+    if (from[k] !== undefined) env[k] = `${from[k]}`;
+  }
+  for (const s of [file, ...args, o.cwd, o.argv0, o.shell, ...Object.entries(env).flat()]) if (typeof s === 'string' && s.includes('\0')) throw invalidArgValue('args', s, 'must be a string without null bytes');
   let stdio = o.stdio ?? 'pipe';
   if (typeof stdio === 'string') stdio = [stdio, stdio, stdio];
   else if (!Array.isArray(stdio)) throw invalidArgValue('stdio', stdio);
-  const ipc = stdio.includes('ipc');
-  if (![undefined, 'json', 'advanced'].includes(o.serialization)) throw invalidArgValue('options.serialization', o.serialization);
-  stdio = [0, 1, 2].map((i) => {
+  const ipc = stdio.indexOf('ipc');
+  if (ipc !== stdio.lastIndexOf('ipc')) throw codedError(Error, 'ERR_IPC_ONE_PIPE', 'Child process can have only one IPC pipe');
+  if (![undefined, 'json', 'advanced'].includes(o.serialization)) throw invalidArgValue('options.serialization', o.serialization, "must be one of: undefined, 'json', 'advanced'");
+  stdio = Array.from({ length: Math.max(stdio.length, 3) }, (_, i) => {
     const s = stdio[i];
-    if (s == null || s === 'pipe' || s === 'overlapped') return 'pipe';
-    if (s === 'ignore' || s === 'ipc') return 'ignore';
+    if (s === 'pipe' || s === 'overlapped' || (s == null && i < 3)) return 'pipe';
+    if (s == null || s === 'ignore' || s === 'ipc') return 'ignore';
     if (s === 'inherit') return i;
     if (typeof s === 'number') return s;
-    if (typeof s?.fd === 'number') return s.fd;
+    if (typeof s.fd === 'number') return s.fd;
+    // The end of a pipe to another child.
+    if (s._handle && s[isPipe]) return s._handle;
     throw invalidArgValue('stdio', s);
   });
-  return { ...o, ipc, native: { file, args, argv0: o.argv0, cwd: o.cwd, env: { ...(o.env ?? process.env) }, uid: o.uid, gid: o.gid, detached: !!o.detached, stdio } };
+  return { ...o, ipc: ipc !== -1, native: { __proto__: null, file, args, argv0: o.argv0, cwd: o.cwd, env, uid: o.uid, gid: o.gid, detached: o.detached, stdio } };
 }
+/** Options and the types they may have. */
+const OPTIONS = [['cwd', 'string'], ['detached', 'boolean'], ['shell', 'boolean', 'string'], ['argv0', 'string'], ['windowsHide', 'boolean'], ['windowsVerbatimArguments', 'boolean'], ['killSignal', 'string', 'number'], ['env', 'object']];
+const deprecateArgs = require('util').deprecate(() => {}, 'Passing args to a child process with shell option true can lead to security vulnerabilities, as the arguments are not escaped, only concatenated.', 'DEP0190');
 
 class ChildProcess extends EventEmitter {
   constructor() {
@@ -70,7 +89,7 @@ class ChildProcess extends EventEmitter {
       });
     } catch (e) {
       afterMessages(() => {});
-      if (e.syscall === undefined) throw e;
+      if (!['ENOENT', 'EACCES', 'EAGAIN', 'EMFILE', 'ENFILE'].includes(e.code)) throw e;
       this.exitCode = e.errno;
       this._failed = true;
       if (opt.stdio.includes('pipe')) this.#fakeStreams(opt.stdio);
@@ -78,8 +97,8 @@ class ChildProcess extends EventEmitter {
       return;
     }
     this.pid = this._handle.pid;
-    const { readable, writable } = this._handle.stdio.some(Boolean) ? require('internal/pipe') : {};
-    this.stdio = this._handle.stdio.map((pipe, i) => (pipe ? (i === 0 ? writable(pipe) : readable(pipe)) : null));
+    const { duplex, readable, writable } = this._handle.stdio.some(Boolean) ? require('internal/pipe') : {};
+    this.stdio = this._handle.stdio.map((pipe, i) => (pipe ? (i === 0 ? writable(pipe) : i < 3 ? readable(pipe) : duplex(pipe)) : null));
     [this.stdin, this.stdout, this.stderr] = this.stdio;
     // A child that does not read its input is not our error unless someone looks.
     for (const s of this.stdio.slice(1)) if (s) { open++; s.once('close', closed); }
@@ -93,7 +112,8 @@ class ChildProcess extends EventEmitter {
   kill(signal = 'SIGTERM') {
     const num = toSignal(signal);
     if (!this._handle) return false;
-    try { p.kill(this.pid, num); } catch (e) { if (e.code === 'ESRCH') return false; this.emit('error', e); return false; }
+    const err = p.kill(this.pid, num);
+    if (err) { if (err !== -3) this.emit('error', require('util')._errnoException(err, 'kill')); return false; }
     if (num !== 0) this.killed = true;
     return true;
   }
@@ -120,7 +140,13 @@ function spawn(file, args, options) {
 }
 function execFile(file, args, options, cb) {
   if (typeof args === 'function') { cb = args; args = undefined; options = undefined; } else if (typeof options === 'function') { cb = options; options = undefined; }
-  if (args != null && !Array.isArray(args)) { options = args; args = undefined; }
+  if (args != null && !Array.isArray(args)) {
+    if (typeof args !== 'object') throw invalidArgType('args', 'object', args);
+    if (options != null) checkFunction(options);
+    options = args;
+    args = undefined;
+  }
+  if (options != null) checkObject(options, 'options');
   if (cb != null) checkFunction(cb);
   const o = { encoding: 'utf8', timeout: 0, maxBuffer: 1024 * 1024, killSignal: 'SIGTERM', ...options };
   const child = spawn(file, args, { ...o, stdio: undefined, timeout: 0 });
@@ -130,18 +156,19 @@ function execFile(file, args, options, cb) {
   const collect = (s, name) => {
     const parts = [];
     let size = 0;
+    if (text) s?.setEncoding(text);
     s?.on('data', (c) => {
-      if (size + c.length > o.maxBuffer) {
-        parts.push(c.subarray(0, o.maxBuffer - size));
-        size = o.maxBuffer;
+      const length = s.readableEncoding ? Buffer.byteLength(c, s.readableEncoding) : c.length;
+      if (size + length > o.maxBuffer) {
+        parts.push(c.slice(0, o.maxBuffer - size));
         error ??= codedError(RangeError, 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', `${name} maxBuffer length exceeded`);
         stop();
         return;
       }
-      size += c.length;
+      size += length;
       parts.push(c);
     });
-    return () => { const b = Buffer.concat(parts); return text ? b.toString(text) : b; };
+    return () => (s?.readableEncoding || text ? parts.join('') : Buffer.concat(parts));
   };
   const out = collect(child.stdout, 'stdout'), err = collect(child.stderr, 'stderr');
   const stop = () => { killed = true; child.stdout?.destroy(); child.stderr?.destroy(); child.kill(o.killSignal); };
@@ -173,15 +200,15 @@ const exec = (command, options, cb) => {
 const custom = Symbol.for('nodejs.util.promisify.custom');
 for (const f of [exec, execFile]) {
   Object.defineProperty(f, custom, { value: (...args) => {
-    let child;
-    const promise = new Promise((resolve, reject) => { child = f(...args, (e, stdout, stderr) => (e ? reject(Object.assign(e, { stdout, stderr })) : resolve({ stdout, stderr }))); });
-    promise.child = child;
+    const { promise, resolve, reject } = Promise.withResolvers();
+    promise.child = f(...args, (e, stdout, stderr) => (e ? reject(Object.assign(e, { stdout, stderr })) : resolve({ stdout, stderr })));
     return promise;
   } });
 }
 
 function spawnSync(file, args, options) {
   const o = normalize(file, args, options);
+  if (o.input != null && typeof o.input !== 'string' && !ArrayBuffer.isView(o.input)) throw invalidArgType('options.stdio[0]', ['Buffer', 'TypedArray', 'DataView', 'string'], o.input);
   const input = o.input == null ? undefined : typeof o.input === 'string' ? Buffer.from(o.input, o.encoding && o.encoding !== 'buffer' ? o.encoding : 'utf8') : o.input;
   if (input !== undefined) o.native.stdio[0] = 'pipe';
   const r = { pid: 0, output: null, stdout: null, stderr: null, status: null, signal: null };
@@ -215,7 +242,9 @@ function execFileSync(file, args, options) {
 }
 const execSync = (command, options) => checkSync(spawnSync(command, [], { ...options, shell: typeof options?.shell === 'string' ? options.shell : true }), command, !options?.stdio);
 function fork(file, args, options) {
-  if (args != null && !Array.isArray(args)) { options = args; args = undefined; }
+  if (typeof file !== 'string' && !(file instanceof URL)) throw invalidArgType('modulePath', ['string', 'Buffer', 'URL'], file);
+  if (args != null && !Array.isArray(args)) { if (typeof args !== 'object') throw invalidArgType('args', 'object', args); options = args; args = undefined; }
+  if (options != null) checkObject(options, 'options');
   const o = { ...options };
   let stdio = o.stdio ?? (o.silent ? 'pipe' : 'inherit');
   if (typeof stdio === 'string') stdio = [stdio, stdio, stdio, 'ipc'];
