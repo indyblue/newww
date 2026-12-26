@@ -102,7 +102,7 @@ pub fn main() -> i32 {
                 continue;
             }
             "--ask" => return ask(&args[i + 2..]),
-            "-e" | "-p" | "--eval" | "--print" => return evaluate(&args[i + 1..]),
+            "-e" | "-p" | "--eval" | "--print" => return nw_node::node(args[i + 1..].to_vec(), |_| {}),
             "--test" => return test(&args[i + 2..]),
             "add" => return add(&args[i + 2..]),
             "check" => return check(&args[i + 2..]),
@@ -134,48 +134,16 @@ fn interactive(o: &Options) -> i32 {
     run(&std::env::current_dir().unwrap_or_default(), false, &Options { script: Some(script), headless: o.headless, ..Default::default() }, &[])
 }
 
-/// Runs a script without windows, like `node script.js args`.
+/// Runs without windows, like `node`.
 fn as_node(args: &[String]) -> i32 {
-    // Options are for V8 or the debugger.
-    let start = args.iter().skip(1).take_while(|a| a.starts_with('-') && !matches!(a.as_str(), "-e" | "-p" | "--eval" | "--print")).count() + 1;
-    let rest = &args[start..];
-    match rest.first() {
-        None => fail("ELECTRON_RUN_AS_NODE is set, which needs a script to run"),
-        Some(a) if a.starts_with('-') => evaluate(rest),
-        Some(script) => {
-            let script = PathBuf::from(script);
-            let argv = std::iter::once(program()).chain(rest.iter().cloned()).collect();
-            let run = move || {
-                let mut ctx = Context::new();
-                ctx.set_stack_size(56 << 20);
-                nw_node::install(&mut ctx, argv);
-                if std::env::var_os("NEWWW_UTILITY").is_some() {
-                    main_process::install_utility(&mut ctx);
-                }
-                nw_node::run_main(&mut ctx, &script);
-                nw_node::run(&mut ctx)
-            };
-            match std::thread::Builder::new().stack_size(64 << 20).spawn(run).map(std::thread::JoinHandle::join) {
-                Ok(Ok(code)) => code,
-                _ => fail("the script crashed"),
-            }
+    nw_node::node(args[1..].to_vec(), |ctx| {
+        if std::env::var_os("NEWWW_UTILITY").is_some() {
+            main_process::install_utility(ctx);
         }
-    }
+    })
 }
 fn program() -> String {
     std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned()
-}
-
-/// `-e code args` and `-p code args`.
-fn evaluate(args: &[String]) -> i32 {
-    let Some(code) = args.get(1) else { return fail(format!("{} needs code", args[0])) };
-    let mut ctx = Context::new();
-    let mut argv = vec![program()];
-    argv.extend_from_slice(&args[2..]);
-    nw_node::install(&mut ctx, argv);
-    let print = args[0].contains('p');
-    nw_node::eval(&mut ctx, &if print { format!("console.log((0, eval)({code:?}))") } else { code.clone() });
-    nw_node::run(&mut ctx)
 }
 
 /// Test files are apps of their own, without windows on screen.

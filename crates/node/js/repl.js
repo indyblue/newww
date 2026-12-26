@@ -272,4 +272,9 @@ function run(code) {
 module.exports = {
   start, REPLServer, Recoverable, writer, REPL_MODE_SLOPPY, REPL_MODE_STRICT, builtinModules,
 };
-Object.defineProperties(module.exports, { _main: { value: main }, _run: { value: run } });
+/** `node` without a script. */
+function open() {
+  if (process.stdin.isTTY) main();
+  else run(require('fs').readFileSync(0, 'utf8'));
+}
+Object.defineProperties(module.exports, { _main: { value: main }, _run: { value: run }, _start: { value: open } });

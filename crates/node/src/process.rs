@@ -18,6 +18,7 @@ type ExitHook = Rc<dyn Fn(&mut Context, i32)>;
 #[derive(Default)]
 pub struct Process {
     pub argv: RefCell<Vec<String>>,
+    pub exec_argv: RefCell<Vec<String>>,
     /// Environment of its own, for workers and embedders; the real one otherwise.
     pub env: RefCell<Option<Vec<(String, String)>>>,
     /// `process.type` of a window.
@@ -201,6 +202,10 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         }),
         ("argv", 0, |ctx, _, _| {
             let l = process(ctx).argv.borrow().iter().map(|s| s.as_str().into()).collect();
+            Ok(ctx.new_array(l).into())
+        }),
+        ("execArgv", 0, |ctx, _, _| {
+            let l = process(ctx).exec_argv.borrow().iter().map(|s| s.as_str().into()).collect();
             Ok(ctx.new_array(l).into())
         }),
         ("kind", 0, |ctx, _, _| Ok(process(ctx).kind.get().map_or(Value::Undefined, Into::into))),

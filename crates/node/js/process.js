@@ -33,7 +33,7 @@ Object.assign(self, {
   release: { name: 'node', lts: 'Jod' },
   platform, arch,
   argv: p.argv(),
-  execArgv: [],
+  execArgv: p.execArgv(),
   execPath: p.execPath(),
   pid: p.pid(),
   ppid: p.ppid(),
@@ -181,3 +181,4 @@ p.setHooks((error, isRejection, promise) => {
   else if (!self._exiting) { self._exiting = true; self.emit('exit', self.exitCode || 0); }
 });
 if (p.kind()) self._become(p.kind());
+for (const [flag, name] of [['--no-deprecation', 'noDeprecation'], ['--throw-deprecation', 'throwDeprecation'], ['--trace-deprecation', 'traceDeprecation'], ['--no-warnings', 'noWarnings']]) if (self.execArgv.includes(flag)) self[name] = true;

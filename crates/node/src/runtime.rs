@@ -132,12 +132,17 @@ pub fn run_preload(ctx: &mut Context, argv: Vec<String>, files: &[PathBuf]) {
     }
 }
 
+/// `require` for the current folder.
+pub(crate) fn require_here(ctx: &mut Context) -> JsResult<Value> {
+    let create = builtin::require_member(ctx, "module", "createRequire")?;
+    let here = std::env::current_dir().unwrap_or_default().join("[eval]");
+    ctx.call(&create, &Value::Undefined, &[here.to_string_lossy().into_owned().into()])
+}
+
 /// Evaluates code as `node -e` does: a script with `require`.
 pub fn eval(ctx: &mut Context, code: &str) {
     enter(ctx, |ctx| {
-        let create = builtin::require_member(ctx, "module", "createRequire")?;
-        let here = std::env::current_dir().unwrap_or_default().join("[eval]");
-        let r = ctx.call(&create, &Value::Undefined, &[here.to_string_lossy().into_owned().into()])?;
+        let r = require_here(ctx)?;
         let g = ctx.global();
         ctx.def(&g, "require", r, HIDDEN);
         ctx.eval(code.as_bytes(), "[eval]")
