@@ -68,7 +68,6 @@ Module._load = function (request, parent, isMain) {
   if (Module.isBuiltin(filename)) return m.requireBuiltin(filename);
   const module = new Module(filename, parent);
   if (isMain) {
-    process.mainModule = module;
     module.id = '.';
     mainModule = module;
   }
@@ -87,6 +86,7 @@ Module._load = function (request, parent, isMain) {
   return module.exports;
 };
 let mainModule;
+Module._main = () => mainModule;
 /** Entry point for the ES loader and the runtime. */
 Module._loadFile = (filename, isMain = false) => Module._load(filename, null, isMain);
 

@@ -4,8 +4,9 @@ use crate::bytecode::FunctionCode;
 use crate::context::{Context, Realm};
 use crate::heap::{CellRef, Tracer};
 use crate::object::Object;
+use crate::string::JsStr;
 use crate::value::{JsResult, Value};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 /// `(ctx, this, args)`.
@@ -31,6 +32,8 @@ pub struct NativeFunc {
     pub f: NativeKind,
     pub data: Box<[Value]>,
     pub(crate) realm: Rc<Realm>,
+    pub(crate) name: JsStr,
+    pub(crate) length: u32,
 }
 
 impl NativeFunc {
@@ -54,21 +57,38 @@ pub struct Closure {
     pub(crate) code: Rc<FunctionCode>,
     pub(crate) cells: Box<[CellRef]>,
     pub(crate) realm: Rc<Realm>,
+    pub(crate) links: OnceCell<Box<Links>>,
+}
+
+/// What few functions have.
+#[derive(Default)]
+pub(crate) struct Links {
     /// `[[HomeObject]]`, for `super`.
-    pub(crate) home: RefCell<Option<Object>>,
+    pub home: RefCell<Option<Object>>,
     /// Class constructors: function that defines instance fields and private methods.
-    pub(crate) fields: RefCell<Option<Object>>,
+    pub fields: RefCell<Option<Object>>,
 }
 
 impl Closure {
+    pub(crate) fn links(&self) -> &Links {
+        self.links.get_or_init(Box::default)
+    }
+    pub(crate) fn home(&self) -> Option<Object> {
+        self.links.get()?.home.borrow().clone()
+    }
+    pub(crate) fn fields(&self) -> Option<Object> {
+        self.links.get()?.fields.borrow().clone()
+    }
     pub(crate) fn trace(&self, t: &mut Tracer) {
         self.cells.iter().for_each(|c| t.cell(c));
-        self.home.borrow().iter().for_each(|o| t.object(o));
-        self.fields.borrow().iter().for_each(|o| t.object(o));
+        if let Some(l) = self.links.get() {
+            l.home.borrow().iter().chain(l.fields.borrow().iter()).for_each(|o| t.object(o));
+        }
     }
     pub(crate) fn clear(&self) {
-        let a = self.home.take();
-        let b = self.fields.take();
-        drop((a, b));
+        if let Some(l) = self.links.get() {
+            let old = (l.home.take(), l.fields.take());
+            drop(old);
+        }
     }
 }

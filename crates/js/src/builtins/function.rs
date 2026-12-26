@@ -6,6 +6,7 @@ use crate::function::*;
 use crate::object::*;
 use crate::shape::*;
 use crate::*;
+use thin_vec::ThinVec;
 
 pub(crate) fn init(ctx: &mut Context) {
     // Function.prototype is itself a function, and the prototype of every other one.
@@ -13,13 +14,15 @@ pub(crate) fn init(ctx: &mut Context) {
         f: NativeKind::Fn(|_, _, _| Ok(Value::Undefined)),
         data: Box::new([]),
         realm: ctx.realm.clone(),
+        name: JsStr::empty(),
+        length: 0,
     };
     let proto = Object::with_layout(
         Kind::Native(Box::new(f)),
         Some(ctx.intr(I::ObjectP)),
         ctx.realm.fn_shapes[0].clone(),
-        vec![Slot::Value(Value::int(0)), Slot::Value(JsStr::empty().into())],
-        Vec::new(),
+        ThinVec::new(),
+        ThinVec::new(),
     );
     ctx.realm.set_intr(I::FunctionP, &proto);
 

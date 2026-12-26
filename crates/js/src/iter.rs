@@ -4,6 +4,7 @@ use crate::context::*;
 use crate::object::*;
 use crate::value::{JsResult, Value};
 use std::cell::{Cell, RefCell};
+use thin_vec::thin_vec;
 
 /// Iterator Record.
 #[derive(Clone)]
@@ -73,7 +74,7 @@ impl Context {
             IterKind::Values => self.get(&o, i)?,
             IterKind::Entries => {
                 let v = self.get(&o, i)?;
-                self.new_array(vec![Value::from(i), v]).into()
+                self.array_of(thin_vec![Value::from(i), v]).into()
             }
         }))
     }

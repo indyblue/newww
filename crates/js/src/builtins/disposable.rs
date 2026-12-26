@@ -148,7 +148,7 @@ impl Stack {
 
 /// Holds the resources of one scope with `using` declarations.
 pub(crate) fn new_dispose_scope() -> Object {
-    Object::new(Kind::Host(Box::<Stack>::default()), None)
+    Object::new_host(Stack::default(), None)
 }
 
 fn stack_of(v: &Value) -> Option<&Stack> {

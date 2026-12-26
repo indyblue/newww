@@ -10,6 +10,7 @@ use crate::object::*;
 use crate::shape::*;
 use crate::value::{JsType, Value};
 use std::rc::Rc;
+use thin_vec::ThinVec;
 
 /// What to do after an instruction.
 pub(crate) enum Flow {
@@ -341,13 +342,13 @@ impl Context {
                 let at = stack.len() - lit.names.len();
                 let slots = stack.take_from(at).map(Slot::Value).collect();
                 let proto = self.intr(I::ObjectP);
-                let o = Object::with_layout(Kind::Ordinary, Some(proto), shape.clone(), slots, Vec::new());
+                let o = Object::with_layout(Kind::Ordinary, Some(proto), shape.clone(), slots, ThinVec::new());
                 stack.push(o.into());
             }
             Op::NewArray(n) => {
                 let at = stack.len() - n as usize;
                 let v = stack.take_from(at).collect();
-                stack.push(self.new_array(v).into());
+                stack.push(self.array_of(v).into());
             }
             Op::ArrayPush => {
                 let v = pop!();
@@ -412,7 +413,7 @@ impl Context {
                 if let (Value::Object(h), Value::Object(f)) = (top!(1).clone(), &*top!())
                     && let Kind::Function(c) = f.kind()
                 {
-                    *c.home.borrow_mut() = Some(h);
+                    *c.links().home.borrow_mut() = Some(h);
                 }
             }
             Op::SetNameComputed(_) => {
@@ -432,7 +433,7 @@ impl Context {
                     })
                     .collect();
                 // Arrows never look at this: they capture the outer home object.
-                let f = self.make_closure(child, captured, None);
+                let f = self.make_closure(child, captured);
                 stack.push(f.into());
             }
             Op::DefineClass => {
@@ -447,7 +448,7 @@ impl Context {
                 if let (Value::Object(ctor), Value::Object(f)) = (&*top!(1), f)
                     && let Kind::Function(c) = ctor.kind()
                 {
-                    *c.fields.borrow_mut() = Some(f);
+                    *c.links().fields.borrow_mut() = Some(f);
                 }
             }
             Op::RunFields => {
@@ -749,7 +750,7 @@ impl Context {
             }
             Op::IterRest(d) => {
                 let at = stack.len() - 2 - d as usize;
-                let mut out = Vec::new();
+                let mut out = ThinVec::new();
                 let mut r = Ok(());
                 while let Value::Object(it) = &stack[at] {
                     match self.iter_step_raw(it, &stack[at + 1]) {
@@ -763,7 +764,7 @@ impl Context {
                 }
                 stack[at] = Value::Undefined;
                 ok!(r);
-                stack.push(self.new_array(out).into());
+                stack.push(self.array_of(out).into());
             }
             Op::IterClose => {
                 stack.pop();
@@ -861,11 +862,11 @@ impl Context {
                 stack.push(o.into());
             }
             Op::Rest(i) => {
-                let rest = frame.args.get(i as usize..).unwrap_or(&[]).to_vec();
-                stack.push(self.new_array(rest).into());
+                let rest = frame.args.get(i as usize..).unwrap_or(&[]);
+                stack.push(self.array_of(rest.into()).into());
             }
             Op::PushFunc => stack.push(func.into()),
-            Op::PushHome => stack.push(closure.home.borrow().clone().into()),
+            Op::PushHome => stack.push(closure.home().into()),
 
             // Translated by `finish` or run by the main loop.
             _ => throw!(type_error, "unexpected instruction"),

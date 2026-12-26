@@ -8,6 +8,7 @@ use crate::*;
 use nw_regexp::{ExecError, Input, Regex};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use thin_vec::{ThinVec, thin_vec};
 
 /// Start and end of each group, group 0 being the whole match.
 type Captures = Vec<Option<(usize, usize)>>;
@@ -146,8 +147,8 @@ fn alloc(source: &JsStr, flags: &JsStr, program: Rc<Regex>, legacy: Option<Rc<Re
         Kind::RegExp(Box::new(data)),
         Some(proto),
         SHAPE.with(|s| s.clone()),
-        vec![Slot::Value(Value::int(0))],
-        Vec::new(),
+        thin_vec![Slot::Value(Value::int(0))],
+        ThinVec::new(),
     )
 }
 
@@ -336,9 +337,9 @@ fn match_object(ctx: &mut Context, d: &RegExpData, s: &JsStr, m: &Captures) -> O
         };
     }
     let program = d.program.borrow().clone();
-    let elems = m.iter().map(|&c| capture(s, c)).collect::<Vec<_>>();
+    let elems = m.iter().map(|&c| capture(s, c)).collect::<ThinVec<_>>();
     let groups = groups_object(ctx, &program, |_, i| elems[i as usize].clone());
-    let mut slots = vec![
+    let mut slots = thin_vec![
         Slot::Value(whole(m).0.into()),
         Slot::Value(s.into()),
         Slot::Value(groups),
@@ -348,16 +349,16 @@ fn match_object(ctx: &mut Context, d: &RegExpData, s: &JsStr, m: &Captures) -> O
         let pairs = m
             .iter()
             .map(|c| match c {
-                Some((a, b)) => ctx.new_array(vec![(*a).into(), (*b).into()]).into(),
+                Some((a, b)) => ctx.array_of(thin_vec![(*a).into(), (*b).into()]).into(),
                 None => Value::Undefined,
             })
-            .collect::<Vec<Value>>();
+            .collect::<ThinVec<Value>>();
         let groups = groups_object(ctx, &program, |_, i| pairs[i as usize].clone());
-        let a = ctx.new_array(pairs);
+        let a = ctx.array_of(pairs);
         ctx.def(&a, K::groups, groups, ALL);
         slots.push(Slot::Value(a.into()));
     }
-    let a = ctx.new_array(elems);
+    let a = ctx.array_of(elems);
     let mut d = a.0.d.borrow_mut();
     d.shape = SHAPES.with(|s| s[indices as usize].clone());
     d.slots = slots;

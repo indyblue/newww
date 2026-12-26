@@ -113,7 +113,7 @@ fn start(ctx: &mut Context, c: &Value, args: &[Value], promise: &Object) -> JsRe
         stage: Cell::new(Stage::Next),
         saved: RefCell::new(Value::Undefined),
     };
-    Ok(Object::new(Kind::Host(Box::new(state)), None))
+    Ok(Object::new_host(state, None))
 }
 
 /// Continues after an await.

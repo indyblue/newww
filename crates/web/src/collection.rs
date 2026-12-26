@@ -184,13 +184,13 @@ pub fn live(s: &Rc<Shared>, owner: &Value, query: Query) -> Object {
     };
     let owner = owner.as_object().expect("owner is a node").clone();
     let c = Collection { s: s.clone(), kind: Source::Live { owner, query, cache: RefCell::default() } };
-    Object::new(nw_js::Kind::Host(Box::new(c)), Some(s.proto(class)))
+    Object::new_host(c, Some(s.proto(class)))
 }
 /// A fixed `NodeList`.
 pub fn fixed(s: &Rc<Shared>, ids: Vec<NodeId>) -> Object {
     let list = ids.into_iter().map(|n| s.wrap(n)).collect();
     let c = Collection { s: s.clone(), kind: Source::Fixed(list) };
-    Object::new(nw_js::Kind::Host(Box::new(c)), Some(s.proto("NodeList")))
+    Object::new_host(c, Some(s.proto("NodeList")))
 }
 
 fn this_collection<'a>(ctx: &mut Context, this: &'a Value) -> JsResult<&'a Collection> {
