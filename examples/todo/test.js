@@ -1,7 +1,8 @@
 // Drives the app like a user would:
 //   newww --headless --require examples/todo/test.js examples/todo
 // Set SHOTS to a folder to keep pictures of the steps.
-const { app } = require('newww');
+const { app, Menu } = require('newww');
+process.env.TODO_HOST = '127.0.0.1';
 const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
@@ -155,10 +156,25 @@ async function run(win) {
   console.log('ok statistics');
   stats.close();
 
+  // Another device, played by this script.
+  const box = new Promise((resolve) => app.once('dialog-created', (_event, w) => resolve(w)));
+  Menu.getApplicationMenu().items[0].submenu.items.find((i) => i.label.startsWith('Share')).click();
+  const message = await box;
+  await new Promise((resolve) => message.webContents.once('did-finish-load', resolve));
+  const [url] = (await message.webContents.executeJavaScript('document.body.textContent')).match(/http:\S+\//);
+  message.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  assert.match(await (await fetch(url)).text(), /<h1>Todo/);
+  assert.strictEqual((await fetch(new URL('/wrong/', url))).status, 404);
+  const events = (await fetch(url + 'events')).body.pipeThrough(new TextDecoderStream()).getReader();
+  assert.strictEqual(JSON.parse((await events.read()).value.slice(5)).length, 6);
+  await fetch(url + 'change', { method: 'POST', body: JSON.stringify({ add: 'From the phone' }) });
+  assert.strictEqual(JSON.parse((await events.read()).value.slice(5))[0].text, 'From the phone');
+  await step('shared', async () => assert.strictEqual((await texts())[0], 'From the phone'));
+
   win.reload();
   await new Promise((resolve) => page.once('did-finish-load', resolve));
   await step('reloaded', async () => {
-    assert.strictEqual((await texts()).length, 6);
+    assert.strictEqual((await texts()).length, 7);
     assert.strictEqual(await js('document.documentElement.dataset.theme'), 'dark');
   });
 }

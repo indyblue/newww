@@ -193,6 +193,7 @@ function App({ initial }) {
       store.onCommand((command, data) => {
         if (command === 'new') input.current.focus();
         else if (command === 'theme') setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
+        else if (command === 'remote') dispatch(data.add ? { type: 'add', texts: [data.add] } : { type: 'change', id: data.id, with: { done: data.done } });
         else if (command === 'import') dispatch({ type: 'load', todos: data });
         else setFilter(command);
       }),
