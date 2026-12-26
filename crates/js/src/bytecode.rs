@@ -402,7 +402,9 @@ pub(crate) enum Op {
     /// [v -> object]
     ToObjectOp,
     /// Remembers the stack depth, `under` places below the top.
-    PushHandler { target: u32, under: u8 },
+    PushHandler { target: u32, under: u8, catches: bool },
+    /// Before one of `DebugInfo::statements`
+    Statement(u32),
     PopHandler,
     /// Also drops everything pushed since, for leaving in the middle of an expression.
     Unwind,
@@ -560,24 +562,65 @@ pub struct Source {
     pub name: String,
     /// WTF-8.
     pub text: Vec<u8>,
-    lines: OnceCell<Vec<u32>>,
+    pub(crate) lines: OnceCell<Vec<u32>>,
+    /// Bytes added before and after the file's own text
+    pub(crate) hidden: (u32, u32),
+    /// Made by `eval` or `Function` in the file `name`
+    pub is_eval: bool,
+    /// Compiled for a debugger. The rest is for its use.
+    pub(crate) debug: bool,
+    /// Offsets of statements, in order
+    pub(crate) stops: RefCell<Vec<u32>>,
+    pub(crate) breaks: RefCell<Vec<u32>>,
 }
 
 impl Source {
-    pub fn new(name: &str, text: Vec<u8>) -> Rc<Source> {
-        Rc::new(Source { name: name.into(), text, lines: OnceCell::new() })
+    pub(crate) fn new(name: &str, text: Vec<u8>) -> Source {
+        Source {
+            name: name.into(),
+            text,
+            lines: OnceCell::new(),
+            hidden: (0, 0),
+            is_eval: false,
+            debug: false,
+            stops: RefCell::default(),
+            breaks: RefCell::default(),
+        }
+    }
+    /// Offsets of the file's own text, without what was added to compile it.
+    pub fn visible(&self) -> std::ops::Range<u32> {
+        self.hidden.0..self.text.len() as u32 - self.hidden.1
+    }
+    /// Offsets of the lines.
+    fn lines(&self) -> &[u32] {
+        self.lines.get_or_init(|| {
+            let mut v = vec![self.hidden.0];
+            v.extend(self.text.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i as u32 + 1));
+            v
+        })
+    }
+    /// Offset of a 1-based line and column, or where the next line starts if there is no such column.
+    pub fn offset(&self, line: u32, col: u32) -> u32 {
+        let last = self.visible().end;
+        let lines = self.lines();
+        let line = line.max(1) as usize;
+        let Some(&start) = lines.get(line - 1) else { return last };
+        let end = lines.get(line).copied().unwrap_or(last).max(start);
+        start + nw_syntax::column_offset(&self.text[start as usize..end as usize], col.max(1) - 1) as u32
+    }
+    /// Offsets where execution can stop, in order.
+    pub fn stops(&self) -> Vec<u32> {
+        self.stops.borrow().clone()
+    }
+    /// Stops at these of the [`Source::stops`].
+    pub fn set_breakpoints(&self, at: Vec<u32>) {
+        *self.breaks.borrow_mut() = at;
     }
     /// 1-based line and column of a byte offset. Columns count UTF-16 units.
     pub fn line_col(&self, pos: u32) -> (u32, u32) {
-        let lines = self.lines.get_or_init(|| {
-            let mut v = vec![0];
-            v.extend(
-                self.text.iter().enumerate().filter(|(_, c)| **c == b'\n').map(|(i, _)| i as u32 + 1),
-            );
-            v
-        });
+        let lines = self.lines();
         let i = lines.partition_point(|&s| s <= pos).max(1) - 1;
-        (i as u32 + 1, nw_syntax::line_col(&self.text[lines[i] as usize..], pos - lines[i]).1)
+        (i as u32 + 1, nw_syntax::line_col(&self.text[lines[i] as usize..], pos.saturating_sub(lines[i])).1)
     }
 }
 
@@ -594,6 +637,51 @@ pub(crate) struct GlobalDecls {
     pub annex_b: Vec<Atom>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StatementKind {
+    Plain,
+    /// `debugger`
+    Debugger,
+    /// Start of a function, or where it continues after `await` and `yield`; not a statement
+    Entry,
+    /// Before an `await`; not a statement
+    Await,
+}
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Statement {
+    pub kind: StatementKind,
+    pub pos: u32,
+    /// Innermost of `DebugInfo::scopes` around it
+    pub scope: u32,
+}
+pub(crate) const NO_SCOPE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScopeKind {
+    /// Parameters and `var` variables of a function
+    Local,
+    Block,
+    Catch,
+    With,
+    Closure,
+    Module,
+    Eval,
+}
+/// Names declared by one scope, for a debugger.
+pub(crate) struct DebugScope {
+    pub kind: ScopeKind,
+    /// Index of the scope around it, or `NO_SCOPE`
+    pub parent: u32,
+    pub names: Vec<EvalName>,
+}
+#[derive(Default)]
+pub(crate) struct DebugInfo {
+    pub statements: Vec<Statement>,
+    pub scopes: Vec<DebugScope>,
+    pub captured: Vec<EvalName>,
+    pub this: Option<Capture>,
+}
+
 /// What is known about the state before an instruction.
 #[derive(Clone, Copy)]
 pub(crate) struct OpInfo {
@@ -608,9 +696,15 @@ pub(crate) struct OpInfo {
 pub(crate) struct Handler {
     pub target: u32,
     pub depth: u32,
+    /// Handler around this one
+    pub parent: u16,
+    /// Of a `catch`, so that the exception ends there
+    pub catches: bool,
 }
 
 pub struct FunctionCode {
+    /// Set when compiled for a debugger
+    pub(crate) debug: Option<Box<DebugInfo>>,
     pub(crate) ops: Box<[Op]>,
     /// For each instruction
     pub(crate) info: Box<[OpInfo]>,
@@ -672,6 +766,14 @@ impl FunctionCode {
             Op::Field(_, _, i) => Some(&self.ics[i as usize].atom),
             _ => None,
         }
+    }
+    /// Whether a `catch` here takes the exceptions of an instruction.
+    pub(crate) fn catches(&self, pc: usize) -> bool {
+        let mut h = self.info[pc].handler;
+        while h != 0 && !self.handlers[h as usize].catches {
+            h = self.handlers[h as usize].parent;
+        }
+        h != 0
     }
     /// Source offset of an instruction.
     pub(crate) fn offset(&self, pc: usize) -> u32 {

@@ -2,7 +2,7 @@
 //! top-level await.
 
 use crate::atom::PropKey;
-use crate::bytecode::{FunctionCode, Source};
+use crate::bytecode::FunctionCode;
 use crate::context::*;
 use crate::heap::{CellRef, VarCell};
 use crate::interp::{Exit, Frame, Resume};
@@ -217,9 +217,10 @@ impl Context {
     // ------------------------------------------------------------ loading
 
     fn compile_module(&mut self, src: &[u8], name: &str) -> JsResult<Rc<Module>> {
-        let source = Source::new(name, src.to_vec());
+        let source = self.source(name, src.to_vec(), (0, 0));
         let mut program = self.parse(src, name, ProgramKind::Module)?;
         let code = crate::compiler::compile_program(&program, &source, None).map_err(|e| self.syntax_error(&e))?;
+        self.source_compiled(&source);
         let cells = (0..code.ncells).map(|_| VarCell::new(Value::Undefined)).collect();
         let info = program.module.take().unwrap_or_default();
         let m = Module::base(name, Some(Rc::new(code)), info, program.has_top_level_await, cells, Vec::new());

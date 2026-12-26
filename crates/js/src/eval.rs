@@ -32,8 +32,12 @@ impl Context {
 
     /// Runs WTF-8 source as a script and returns its completion value.
     pub fn eval(&mut self, src: &[u8], name: &str) -> JsResult<Value> {
+        self.eval_hiding(src, name, (0, 0))
+    }
+    /// For a file with so many bytes added before and after it.
+    fn eval_hiding(&mut self, src: &[u8], name: &str, hidden: (u32, u32)) -> JsResult<Value> {
         let program = self.parse(src, name, ProgramKind::Script)?;
-        let source = Source::new(name, src.to_vec());
+        let source = self.source(name, src.to_vec(), hidden);
         let code = compile_program(&program, &source, None).map_err(|e| self.syntax_error(&e))?;
         self.run_program(code, Box::new([]))
     }
@@ -43,6 +47,7 @@ impl Context {
         self.parse(src, "<parse>", kind).map(|_| ())
     }
     fn run_program(&mut self, code: FunctionCode, cells: Box<[CellRef]>) -> JsResult<Value> {
+        self.source_compiled(&code.source);
         self.declare_globals(&code.globals)?;
         let code = Rc::new(code);
         let f = self.make_closure(&code, cells, None);
@@ -57,9 +62,10 @@ impl Context {
         let mut src = b"(function (".to_vec();
         src.extend_from_slice(params.join(", ").as_bytes());
         src.extend_from_slice(b") {");
+        let before = src.len() as u32;
         src.extend_from_slice(body);
         src.extend_from_slice(b"\n})");
-        match self.eval(&src, name)? {
+        match self.eval_hiding(&src, name, (before, 3))? {
             Value::Object(o) => Ok(o),
             _ => Err(self.syntax_error("not a function body")),
         }
@@ -102,7 +108,7 @@ impl Context {
             .collect();
         self.eval_in(s, scope, captured, &code.source.name)
     }
-    fn eval_in(&mut self, s: &JsStr, scope: &EvalScope, cells: Box<[CellRef]>, name: &str) -> JsResult<Value> {
+    pub(crate) fn eval_in(&mut self, s: &JsStr, scope: &EvalScope, cells: Box<[CellRef]>, name: &str) -> JsResult<Value> {
         let src = s.to_wtf8();
         let private: Vec<Name> = scope.names.iter().filter_map(|n| n.name.strip_prefix('#').map(Name::from)).collect();
         let mut opts = ParseOptions::new(ProgramKind::Eval, &check_regex);
@@ -114,7 +120,7 @@ impl Context {
         opts.private_names = &private;
         opts.stack_budget = self.parse_budget();
         let program = nw_syntax::parse_program(&src, &opts).map_err(|e| self.parse_error(e, &src, "<eval>"))?;
-        let source = Source::new(name, src);
+        let source = self.eval_source(name, src);
         let code = compile_program(&program, &source, Some(EvalContext { scope })).map_err(|e| self.syntax_error(&e))?;
         self.run_program(code, cells)
     }
@@ -148,7 +154,7 @@ impl Context {
         {
             f.name = None;
         }
-        let source = Source::new(&self.caller_name(), src);
+        let source = self.eval_source(&self.caller_name(), src);
         let code = compile_program(&program, &source, None).map_err(|e| self.syntax_error(&e))?;
         let f = self.run_program(code, Box::new([]))?;
         if let Value::Object(f) = &f {

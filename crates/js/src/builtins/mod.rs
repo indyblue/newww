@@ -34,7 +34,7 @@ pub(crate) use iterator::array_iterator_next;
 pub(crate) use json::parse_plain as json_parse;
 pub(crate) use math::pow;
 pub(crate) use regexp::{RegExpStatics, new_regexp};
-pub(crate) use weak::run_finalizer;
+pub(crate) use weak::{run_finalizer, runs_finalizers};
 
 use crate::context::Context;
 

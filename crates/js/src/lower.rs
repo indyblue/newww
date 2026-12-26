@@ -58,7 +58,7 @@ fn flow(op: Op, literals: &[ObjectLit]) -> Flow {
         Op::Perm4 => next(4, 4),
         Op::Perm5 => next(5, 5),
         Op::UninitLoc(_) | Op::UninitCell(_) | Op::CopyCell(_) | Op::IncLoc(_) | Op::DecLoc(_) => next(0, 0),
-        Op::ParamToCell(..) | Op::PushHandler { .. } | Op::PopHandler | Op::Unwind => next(0, 0),
+        Op::ParamToCell(..) | Op::Statement(_) | Op::PushHandler { .. } | Op::PopHandler | Op::Unwind => next(0, 0),
         Op::InitialYield | Op::ModuleBody => next(0, 0),
         Op::DefineVar(_) | Op::PutField(_) | Op::IterClose | Op::DisposeError => next(2, 0),
         Op::WithGet { .. } | Op::VarGet { .. } | Op::WithRef { .. } | Op::VarRef { .. } => both((1, 0), (1, 1)),
@@ -157,6 +157,7 @@ struct Node {
     parent: u32,
     target: u32,
     depth: u32,
+    catches: bool,
 }
 
 struct Analysis {
@@ -172,7 +173,7 @@ struct Analysis {
 fn analyze(code: &[Op], literals: &[ObjectLit]) -> Analysis {
     let mut a = Analysis {
         at: vec![None; code.len()],
-        nodes: vec![Node { parent: 0, target: 0, depth: 0 }],
+        nodes: vec![Node { parent: 0, target: 0, depth: 0, catches: false }],
         leaders: vec![false; code.len() + 1],
         max_depth: 0,
     };
@@ -195,8 +196,8 @@ fn analyze(code: &[Op], literals: &[ObjectLit]) -> Analysis {
             let Some(change) = f.next else { break };
             depth = after(change);
             match op {
-                Op::PushHandler { target, under } => {
-                    let node = Node { parent: handler, target, depth: depth - under as u32 };
+                Op::PushHandler { target, under, catches } => {
+                    let node = Node { parent: handler, target, depth: depth - under as u32, catches };
                     a.leaders[target as usize] = true;
                     work.push((target as usize, node.depth + 1, handler));
                     a.max_depth = a.max_depth.max(node.depth + 1);
@@ -257,7 +258,7 @@ pub(crate) fn lower(code: &[Op], nvars: u32, literals: &[ObjectLit]) -> Option<L
     let handlers = a
         .nodes
         .iter()
-        .map(|n| Handler { target: l.1[n.target as usize], depth: n.depth })
+        .map(|n| Handler { target: l.1[n.target as usize], depth: n.depth, parent: n.parent as u16, catches: n.catches })
         .collect();
     Some(Lowered { ops: l.0.ops, info: l.0.info, handlers, map: l.1, frame_size })
 }

@@ -23,6 +23,7 @@ usage: nw-test262 [options] [path filters under test/]
   --diff FILE            show regressions and fixes against a saved list
   --skip-features A,B    replace the default skip list (use '' to skip nothing)
   --slow N               list the N slowest tests
+  --debugger             compile for a debugger, which never stops
 Root: $TEST262, or refs/test262 in this folder or a parent.";
 
 /// Not planned for now. QuickJS skips these too, except the last row.
@@ -42,6 +43,7 @@ pub struct Options {
     diff: Option<String>,
     slow: usize,
     filters: Vec<String>,
+    pub debugger: bool,
     /// Child mode: run the tests listed on stdin.
     child: bool,
     /// Few enough tests that `print` and panics are shown.
@@ -59,6 +61,7 @@ fn parse_args() -> Result<Options, String> {
         diff: None,
         slow: 0,
         filters: Vec::new(),
+        debugger: false,
         child: false,
         show_output: false,
     };
@@ -85,6 +88,7 @@ fn parse_args() -> Result<Options, String> {
             "--skip-features" => {
                 o.skip = value()?.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
             }
+            "--debugger" => o.debugger = true,
             "--child" => o.child = true,
             "--show-output" => o.show_output = true,
             "-h" | "--help" => return Err(USAGE.into()),
@@ -183,6 +187,9 @@ fn run_child(
         .env("TEST262", &o.root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
+    if o.debugger {
+        cmd.arg("--debugger");
+    }
     if tests.len() <= 10 {
         cmd.arg("--show-output");
     } else {

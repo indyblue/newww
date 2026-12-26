@@ -62,7 +62,7 @@ impl Compiler<'_> {
         let (handler, end) = (self.label(), self.label());
         self.emit(Op::NewDisposeScope);
         self.emit(Op::PutBind(scope));
-        self.emit(Op::PushHandler { target: handler, under });
+        self.emit(Op::PushHandler { target: handler, under, catches: false });
         self.f().blocks.push(Block::Using { scope, is_async });
         f(self)?;
         self.f().blocks.pop();
@@ -82,8 +82,8 @@ impl Compiler<'_> {
         self.emit(Op::DisposeNext(done));
         if is_async {
             let handler = self.label();
-            self.emit(Op::PushHandler { target: handler, under: 1 });
-            self.emit(Op::Await);
+            self.emit(Op::PushHandler { target: handler, under: 1, catches: false });
+            self.await_op();
             self.emit(Op::Drop);
             self.emit(Op::PopHandler);
             self.emit(Op::Loop(next));
@@ -129,9 +129,13 @@ impl Compiler<'_> {
 
     fn statement(&mut self, s: &Stmt) -> Res {
         self.mark(s.pos);
+        if stops_before(&s.kind) {
+            self.stop_at(s.pos);
+        }
         let labels = std::mem::take(&mut self.pending_labels);
         match &s.kind {
-            StmtKind::Empty | StmtKind::Debugger => {}
+            StmtKind::Empty => {}
+            StmtKind::Debugger => self.debug_stop(StatementKind::Debugger, s.pos),
             StmtKind::Expr(e) => match self.f().completion {
                 Some(c) => {
                     self.expr(e)?;
@@ -141,6 +145,9 @@ impl Compiler<'_> {
             },
             StmtKind::Var { kind, decls } => {
                 for d in decls {
+                    if d.init.is_some() {
+                        self.stop_at(d.pos);
+                    }
                     self.var_decl(*kind, d)?;
                 }
             }
@@ -190,6 +197,7 @@ impl Compiler<'_> {
                 self.reset_completion();
                 let (brk, cont) = (self.label(), self.label());
                 self.bind_label(cont);
+                self.stop_at(test.pos);
                 self.jump_if_false(test, brk)?;
                 self.loop_body(labels, brk, cont, body)?;
                 self.emit(Op::Loop(cont));
@@ -201,6 +209,7 @@ impl Compiler<'_> {
                 self.bind_label(start);
                 self.loop_body(labels, brk, cont, body)?;
                 self.bind_label(cont);
+                self.stop_at(test.pos);
                 self.jump_if_false(test, brk)?;
                 self.emit(Op::Loop(start));
                 self.bind_label(brk);
@@ -364,7 +373,10 @@ impl Compiler<'_> {
         let (brk, cont, start) = (self.label(), self.label(), self.label());
         if let Some(i) = init {
             match &i.kind {
-                StmtKind::Expr(e) => self.discard(e)?,
+                StmtKind::Expr(e) => {
+                    self.stop_at(i.pos);
+                    self.discard(e)?;
+                }
                 _ => self.statement(i)?,
             }
         }
@@ -377,12 +389,14 @@ impl Compiler<'_> {
         copies.iter().for_each(|b| self.emit(Op::CopyBind(*b)));
         self.bind_label(start);
         if let Some(t) = test {
+            self.stop_at(t.pos);
             self.jump_if_false(t, brk)?;
         }
         self.loop_body(labels, brk, cont, body)?;
         self.bind_label(cont);
         copies.iter().for_each(|b| self.emit(Op::CopyBind(*b)));
         if let Some(u) = update {
+            self.stop_at(u.pos);
             self.discard(u)?;
         }
         self.emit(Op::Loop(start));
@@ -426,6 +440,7 @@ impl Compiler<'_> {
         // Iterative over else-if chains, which can be very long.
         while let StmtKind::If { test, then, otherwise } = &cur.kind {
             self.mark(cur.pos);
+            self.stop_at(cur.pos);
             let next = self.label();
             self.jump_if_false(test, next)?;
             self.statement(then)?;
@@ -488,9 +503,9 @@ impl Compiler<'_> {
             let next = self.label();
             self.bind_label(next);
             self.emit(Op::IterCallNext);
-            self.emit(Op::Await);
+            self.await_op();
             self.emit(Op::IterUnwrap(done));
-            self.emit(Op::PushHandler { target: handler, under: 1 });
+            self.emit(Op::PushHandler { target: handler, under: 1, catches: false });
             self.f().blocks.push(Block::ForOf { is_async: true });
             self.for_iteration(scope, head, body)?;
             self.f().blocks.pop();
@@ -500,7 +515,7 @@ impl Compiler<'_> {
             self.f().blocks.pop();
             self.bind_label(done);
         } else {
-            self.emit(Op::PushHandler { target: handler, under: 0 });
+            self.emit(Op::PushHandler { target: handler, under: 0, catches: false });
             self.f().blocks.push(Block::ForOf { is_async: false });
             self.bind_label(cont);
             self.emit(Op::ForOfNext(done));
@@ -520,9 +535,9 @@ impl Compiler<'_> {
             let e = self.hidden();
             let h2 = self.label();
             self.emit(Op::PutBind(e));
-            self.emit(Op::PushHandler { target: h2, under: 0 });
+            self.emit(Op::PushHandler { target: h2, under: 0, catches: false });
             self.emit(Op::AsyncIterClose);
-            self.emit(Op::Await);
+            self.await_op();
             self.emit(Op::PopHandler);
             self.emit(Op::GetBind(e));
             self.emit(Op::Throw);
@@ -545,7 +560,7 @@ impl Compiler<'_> {
                 self.emit(Op::Unwind);
                 if is_async {
                     self.emit(Op::AsyncIterClose);
-                    self.emit(Op::Await);
+                    self.await_op();
                     self.emit(Op::AsyncIterCloseCheck);
                 } else {
                     self.emit(Op::IterClose);
@@ -608,7 +623,7 @@ impl Compiler<'_> {
             Some(e) => {
                 self.expr(e)?;
                 if self.f().is_async && self.f().is_generator {
-                    self.emit(Op::Await);
+                    self.await_op();
                 }
             }
             None => {
@@ -646,13 +661,13 @@ impl Compiler<'_> {
         let fin = self.label();
         let fin_handler = self.label();
         if finalizer.is_some() {
-            self.emit(Op::PushHandler { target: fin_handler, under: 0 });
+            self.emit(Op::PushHandler { target: fin_handler, under: 0, catches: false });
             self.f().blocks.push(Block::Finally(fin));
         }
         if let Some(h) = handler {
             let catch = self.label();
             let after = self.label();
-            self.emit(Op::PushHandler { target: catch, under: 0 });
+            self.emit(Op::PushHandler { target: catch, under: 0, catches: true });
             self.f().blocks.push(Block::Try);
             self.block(block)?;
             self.f().blocks.pop();
@@ -791,7 +806,7 @@ impl Compiler<'_> {
                 self.mark(p.pos);
                 let (handler, end) = (self.label(), self.label());
                 self.emit(Op::IterStart);
-                self.emit(Op::PushHandler { target: handler, under: 0 });
+                self.emit(Op::PushHandler { target: handler, under: 0, catches: false });
                 self.f().blocks.push(Block::Destructure);
                 for e in elems {
                     match e {
@@ -1303,7 +1318,8 @@ impl Compiler<'_> {
             ExprKind::Yield { arg, delegate } => self.yield_expr(arg.as_deref(), *delegate)?,
             ExprKind::Await(x) => {
                 self.expr(x)?;
-                self.emit_at(e.pos, Op::Await);
+                self.mark(e.pos);
+                self.await_op();
             }
             ExprKind::ImportCall { specifier, options } => {
                 self.expr(specifier)?;
@@ -1801,16 +1817,18 @@ impl Compiler<'_> {
         }
         if !delegate {
             if is_async {
-                self.emit(Op::Await);
+                self.await_op();
             }
             let next = self.label();
             self.emit(Op::Yield(next));
             // Resumed by return(v).
+            self.debug_stop(StatementKind::Entry, 0);
             if is_async {
-                self.emit(Op::Await);
+                self.await_op();
             }
             self.return_value()?;
             self.bind_label(next);
+            self.debug_stop(StatementKind::Entry, 0);
             return Ok(());
         }
         let (start, no_return, done, end) = (self.label(), self.label(), self.label(), self.label());
@@ -1819,15 +1837,16 @@ impl Compiler<'_> {
         self.bind_label(start);
         self.emit(Op::DelegateCall { is_async, jump: no_return });
         if is_async {
-            self.emit(Op::Await);
+            self.await_op();
         }
         self.emit(Op::DelegateCheck(done));
         self.emit(Op::DelegateYield);
+        self.debug_stop(StatementKind::Entry, 0);
         self.emit(Op::Loop(start));
         // The inner iterator has no return method: just return the value.
         self.bind_label(no_return);
         if is_async {
-            self.emit(Op::Await);
+            self.await_op();
         }
         self.emit(Op::Nip);
         self.emit(Op::Nip);
@@ -1866,11 +1885,7 @@ impl Compiler<'_> {
         let top = self.funcs.len() - 1;
         let mut names: Vec<EvalName> = Vec::new();
         let push = |names: &mut Vec<EvalName>, name: &str, kind, v: VarRef| {
-            let cell = match v {
-                VarRef::Bind(b) => Capture::Local(b),
-                VarRef::Up(u) => Capture::Up(u),
-            };
-            names.push(EvalName { name: name.into(), kind, cell });
+            names.push(EvalName { name: name.into(), kind, cell: v.into() });
         };
         for level in (0..=top).rev() {
             for s in (0..self.funcs[level].scopes.len()).rev() {
@@ -1918,19 +1933,7 @@ impl Compiler<'_> {
         }
         // `this` and friends come from the nearest non-arrow function.
         for (i, s) in [Special::This, Special::NewTarget, Special::Home, Special::Func].into_iter().enumerate() {
-            let v = match self.special_ref(s) {
-                Some((v, _)) => {
-                    if let VarRef::Bind(b) = v {
-                        self.f().bindings[b as usize].captured = true;
-                    }
-                    v
-                }
-                None => {
-                    let b = self.special_binding(top, s);
-                    self.f().bindings[b as usize].captured = true;
-                    VarRef::Bind(b)
-                }
-            };
+            let v = self.special_cell(s);
             push(&mut names, SPECIAL_NAMES[i], EvalNameKind::Special, v);
         }
         let mut level = top;
@@ -1956,6 +1959,17 @@ impl Compiler<'_> {
         f.eval_scopes.push(scope);
         f.eval_scopes.len() as u32 - 1
     }
+    /// Like `special_ref`, but always in a cell.
+    fn special_cell(&mut self, s: Special) -> VarRef {
+        let v = match self.special_ref(s) {
+            Some((v, _)) => v,
+            None => VarRef::Bind(self.special_binding(self.funcs.len() - 1, s)),
+        };
+        if let VarRef::Bind(b) = v {
+            self.f().bindings[b as usize].captured = true;
+        }
+        v
+    }
     fn eval_import(&mut self, level: usize, b: u32) -> VarRef {
         let v = self.import(level, b);
         if let VarRef::Bind(b) = v {
@@ -1977,6 +1991,8 @@ impl Compiler<'_> {
             scopes: vec![ScopeInfo { is_var_scope: true, ..ScopeInfo::default() }],
             ..Func::default()
         });
+        self.start_debugging();
+        self.debug_stop(StatementKind::Entry, 0);
     }
     fn finish_synthetic(&mut self, name: JsStr, span: Span) -> Res<u32> {
         let (code, _, _) = self.finish(name, 0, span)?;
@@ -2127,6 +2143,7 @@ impl Compiler<'_> {
                         match value {
                             Some(e) => {
                                 this.mark(e.pos);
+                                this.stop_at(e.pos);
                                 this.keyed_value(key, e)?;
                             }
                             None => this.emit(Op::Undef),

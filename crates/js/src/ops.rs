@@ -853,6 +853,15 @@ pub(crate) struct Lexicals {
 }
 
 impl Lexicals {
+    pub(crate) fn variables(&self) -> Vec<crate::debug::Variable> {
+        let mut ids: Vec<_> = self.ids.iter().collect();
+        ids.sort_unstable_by_key(|(_, i)| **i);
+        let one = |(a, i): (&Atom, &u32)| {
+            let (c, is_const) = &self.cells[*i as usize];
+            crate::debug::Variable::lexical(&a.as_str().to_string(), *is_const, c.clone())
+        };
+        ids.into_iter().map(one).collect()
+    }
     fn find(&self, a: &Atom) -> Option<(u32, CellRef, bool)> {
         if self.cells.is_empty() {
             return None;
