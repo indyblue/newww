@@ -2,7 +2,7 @@
 
 use crate::boxes::*;
 use crate::geometry::inset;
-use crate::inline::{Frag, FragKind, Line};
+use crate::inline::{Frag, FragKind, InlineContent};
 use crate::paint::{Hit, PaintOptions, Painter, Position, TextRange, caret_rect, selected_text, text_node};
 use crate::scene::{Geo, Scene};
 use crate::{LayoutEngine, Resources};
@@ -95,10 +95,16 @@ impl LayoutEngine {
             return vec![];
         };
         let s = self.scene(doc);
+        let mut out = self.box_rects(&s, id);
+        out.extend(self.tree[id].rest.into_iter().flat_map(|r| self.box_rects(&s, r)));
+        out
+    }
+
+    fn box_rects(&self, s: &Scene, id: BoxId) -> Vec<Rect> {
         let b = &self.tree[id];
         let g = s.geo[id.ix()];
         if !matches!(b.kind, Kind::Inline | Kind::Text(_) | Kind::Br) {
-            return vec![self.view_rect(&s, g.own, Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h })];
+            return vec![self.view_rect(s, g.own, Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h })];
         }
         let c = &self.tree[b.container];
         let cg = s.geo[b.container.ix()];
@@ -111,7 +117,7 @@ impl LayoutEngine {
                 let q = Rect { x: ox + f.x + g.off.0, y: oy + f.y + g.off.1, w: f.w, h: f.h };
                 r = Some(r.map_or(q, |r| Rect::from_edges(r.x.min(q.x), r.y.min(q.y), r.right().max(q.right()), r.bottom().max(q.bottom()))));
             }
-            out.extend(r.map(|r| self.view_rect(&s, cg.inner, r)));
+            out.extend(r.map(|r| self.view_rect(s, cg.inner, r)));
         }
         out
     }
@@ -268,19 +274,17 @@ impl LayoutEngine {
     // -----------------------------------------------------------------------------------------
     // Text
 
-    /// Formatting context and box index of a text node or text control.
-    fn text_context(&self, node: NodeId) -> Option<(BoxId, u32)> {
-        let id = *self.tree.by_node.get(&node)?;
-        let b = &self.tree[id];
-        let c = if matches!(b.kind, Kind::Control(_)) { *b.children.first()? } else { b.container };
-        let bx = self.tree[c].inline_boxes.iter().position(|&k| self.tree[k].node == node && self.tree[k].is_text())?;
+    /// Formatting context and box index of a text box.
+    fn text_context(&self, id: BoxId) -> Option<(BoxId, u32)> {
+        let c = self.tree[id].container;
+        let bx = self.tree[c].inline_boxes.iter().position(|&k| k == id)?;
         Some((c, bx as u32))
     }
 
     /// Where a caret at this position goes, in viewport coordinates with zero width. For text
     /// controls the position is the control and an offset into its value.
     pub fn caret_rect(&self, doc: &Document, at: Position) -> Option<Rect> {
-        let (c, _) = self.text_context(at.0)?;
+        let c = self.tree[self.tree.text_box(at.0, at.1)?].container;
         let content = self.tree[c].d.content.as_ref()?;
         let r = caret_rect(&self.tree, c, content, at.0, at.1)?;
         let s = self.scene(doc);
@@ -300,24 +304,37 @@ impl LayoutEngine {
         let s = self.scene(doc);
         let mut out = Vec::new();
         for (n, (a, z)) in parts {
-            let Some((c, bx)) = self.text_context(n) else { continue };
-            let cb = &self.tree[c];
-            let (Some(content), Some(lines)) = (&cb.d.content, &cb.d.lines) else { continue };
-            let (Some(a), Some(z)) = (content.byte_of_dom(bx, a), content.byte_of_dom(bx, z)) else { continue };
-            let g = s.geo[c.ix()];
-            let off = s.geo[cb.inline_boxes[bx as usize].ix()].off;
-            let (ox, oy) = self.content_origin(&g, c);
-            for f in lines.frags.iter().filter(|f| f.bx == bx) {
+            // A first letter with a style of its own is a separate box.
+            let id = self.tree.text_box(n, 0);
+            for id in id.into_iter().chain(id.and_then(|i| self.tree[i].rest)) {
+                self.text_rects(&s, id, a, z, &mut out);
+            }
+        }
+        out
+    }
+
+    fn text_rects(&self, s: &Scene, id: BoxId, a: u32, z: u32, out: &mut Vec<Rect>) {
+        let Some((c, bx)) = self.text_context(id) else { return };
+        let cb = &self.tree[c];
+        let (Some(all), Some(lines)) = (&cb.d.content, &cb.d.lines) else { return };
+        let g = s.geo[c.ix()];
+        let off = s.geo[id.ix()].off;
+        let (ox, oy) = self.content_origin(&g, c);
+        let bytes = |c: &InlineContent| c.byte_of_dom(bx, a).zip(c.byte_of_dom(bx, z));
+        let (first, rest) = (bytes(lines.content(0, all)), bytes(all));
+        for (li, l) in lines.lines.iter().enumerate() {
+            let content = lines.content(li, all);
+            let Some((a, z)) = (if li == 0 { first } else { rest }) else { return };
+            for f in lines.frags(l).iter().filter(|f| f.bx == bx) {
                 let FragKind::Text { start, end, .. } = &f.kind else { continue };
                 let (p, q) = (a.max(*start), z.min(*end));
                 if p < q {
                     let (x0, x1) = (content.x_in(f, p), content.x_in(f, q));
                     let r = Rect { x: ox + off.0 + f.x + x0.min(x1), y: oy + off.1 + f.y, w: (x1 - x0).abs(), h: f.h };
-                    out.push(self.view_rect(&s, g.inner, r));
+                    out.push(self.view_rect(s, g.inner, r));
                 }
             }
         }
-        out
     }
 
     /// The text position closest to a viewport point, for placing the caret and selecting.
@@ -347,7 +364,7 @@ impl LayoutEngine {
 
     fn closest(&self, s: &Scene, root: BoxId, x: f32, y: f32) -> Option<Position> {
         let t = &self.tree;
-        let mut best: Option<(f32, f32, BoxId, &Line, f32)> = None;
+        let mut best: Option<(f32, f32, BoxId, usize, f32)> = None;
         let mut stack = vec![if t[root].kind == Kind::Inline { t[root].container } else { root }];
         while let Some(id) = stack.pop() {
             let b = &t[id];
@@ -356,7 +373,7 @@ impl LayoutEngine {
             let g = s.geo[id.ix()];
             let (px, py) = unclipped(s, g.inner, x, y);
             let (ox, oy) = self.content_origin(&g, id);
-            for l in &lines.lines {
+            for (li, l) in lines.lines.iter().enumerate() {
                 let has_text = |f: &Frag| matches!(f.kind, FragKind::Text { .. }) && f.bx != u32::MAX && text_node(&t[b.inline_boxes[f.bx as usize]]).is_some();
                 if !lines.frags(l).iter().any(has_text) {
                     continue;
@@ -364,15 +381,16 @@ impl LayoutEngine {
                 let gap = |v: f32, a: f32, z: f32| (a - v).max(v - z).max(0.0);
                 let d = (gap(py, oy + l.y, oy + l.y + l.h), gap(px, ox + l.x0, ox + l.x1));
                 if best.as_ref().is_none_or(|b| d < (b.0, b.1)) {
-                    best = Some((d.0, d.1, id, l, px - ox));
+                    best = Some((d.0, d.1, id, li, px - ox));
                 }
             }
         }
-        let (_, _, id, l, px) = best?;
+        let (_, _, id, li, px) = best?;
         let b = &t[id];
-        let (lines, content) = (b.d.lines.as_ref()?, b.d.content.as_ref()?);
+        let lines = b.d.lines.as_ref()?;
+        let content = lines.content(li, b.d.content.as_ref()?);
         let mut hit: Option<(f32, Position)> = None;
-        for f in lines.frags(l) {
+        for f in lines.frags(&lines.lines[li]) {
             if !matches!(f.kind, FragKind::Text { .. }) || f.bx == u32::MAX {
                 continue;
             }

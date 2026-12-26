@@ -283,7 +283,8 @@ fn snapshot(p: &Page) -> (Vec<String>, Vec<u32>) {
 #[test]
 fn incremental_updates_match_a_fresh_layout() {
     let mut html = String::from("<style>.f{float:left;width:30px;height:25px;background:red}.x{display:flex;gap:4px}.x>*{flex:1}.g{display:grid;grid-template-columns:1fr 2fr}.t{display:table}.t>*{display:table-cell}.a{position:absolute;right:0;top:2px}.r{position:relative}.b{font-weight:bold;padding:3px}.i{display:inline-block;margin:4px}.n{display:none}.w{width:120px}.o{overflow:auto;height:30px}
-        .c{counter-increment:k}.q::before{content:counter(k) open-quote}.z{border-collapse:collapse;border:3px solid}.h{color:red}.e{border:inherit;width:inherit;--v:3px}.e>*{margin:var(--v)}:checked{color:blue}</style><div id=root>");
+        .c{counter-increment:k}.q::before{content:counter(k) open-quote}.z{border-collapse:collapse;border:3px solid}.h{color:red}.e{border:inherit;width:inherit;--v:3px}.e>*{margin:var(--v)}:checked{color:blue}
+        .l::first-letter{color:green;font-size:24px}.u::first-letter{float:left;padding:2px}.k::first-line{text-transform:uppercase;letter-spacing:2px;color:gray}</style><div id=root>");
     for i in 0..12 {
         html += &format!("<div class='{}'><p>para {i} with <b>some</b> text</p><span>one <i>two</i></span><div>nested<div>deeper</div></div></div>", ["", "x", "g", "t"][i % 4]);
     }
@@ -291,7 +292,7 @@ fn incremental_updates_match_a_fresh_layout() {
         <input type=checkbox><input type=radio name=r><input type=radio name=r><input value=text><table class=z><tr><td>a<td>b<tr><td>c<td>d</table>";
     let mut p = Page::new(&(html + "</div>"));
     let mut rnd = seeded(7);
-    let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", "", "c", "q", "z", "h", "e"];
+    let classes = ["f", "x", "g", "t", "a", "r", "b", "i", "n", "w", "o", "", "c", "q", "z", "h", "e", "l", "u", "k"];
     for step in 0..150 {
         let root = p.id("root");
         let all: Vec<NodeId> = p.doc.descendants(root).collect();
@@ -350,6 +351,32 @@ fn incremental_updates_match_a_fresh_layout() {
         (p.engine, p.styles) = (engine, styles);
         p.update();
     }
+}
+
+#[test]
+fn first_letter_and_line() {
+    let css = "<style>*{font:20px/20px monospace}#a::first-letter{float:left;font-size:40px;line-height:40px}#b::first-line{text-transform:uppercase;letter-spacing:4px}</style>";
+    let w = Page::new(&format!("{css}<span id=x>x</span>")).rect("x").2;
+    let p = Page::new(&format!("{css}<p id=a style='margin:0;height:40px'> \u{201c}Once <b>upon</b></p><p id=b style='margin:0;width:{}px'>stra\u{df}e one two</p>", 15.0 * w));
+    let e = p.engine.borrow();
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.1, "{a} is not {b}");
+    // The space, the quote and the O are in the float, the other letters beside it.
+    let t = p.text("a");
+    near(e.caret_rect(&p.doc, (t, 2)).unwrap().x, 2.0 * w);
+    near(e.caret_rect(&p.doc, (t, 3)).unwrap().x, 4.0 * w);
+    near(e.caret_rect(&p.doc, (t, 4)).unwrap().x, 5.0 * w);
+    let rects = e.range_rects(&p.doc, &TextRange { start: (t, 1), end: (t, 5) });
+    assert_eq!(rects.len(), 2);
+    near(rects[1].w, 2.0 * w);
+    assert_eq!(e.position_at(&p.doc, &p.styles, 2.1 * w, 5.0, None), Some((t, 2)));
+    assert_eq!(e.position_at(&p.doc, &p.styles, 5.1 * w, 5.0, None), Some((t, 4)));
+    // The first line is STRASSE ONE, one byte longer than its text in lower case.
+    let t = p.text("b");
+    let c = |at| e.caret_rect(&p.doc, (t, at)).unwrap();
+    near(c(5).x, 6.0 * (w + 4.0));
+    assert_eq!(c(9).y, c(0).y);
+    assert_eq!(c(11).y, c(0).y + 20.0);
+    near(c(12).x, w);
 }
 
 #[test]

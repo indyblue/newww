@@ -81,6 +81,13 @@ pub(crate) struct InlineContent {
     fonts: Vec<Option<Arc<FontSet>>>,
 }
 
+/// Content of a block container as its first line shows it.
+pub(crate) struct FirstLine {
+    pub content: Rc<InlineContent>,
+    /// Style of each inline box on that line.
+    styles: Vec<Rc<ComputedStyle>>,
+}
+
 pub(crate) enum FragKind {
     Text { start: u32, end: u32, run: Option<Arc<GlyphRun>>, rtl: bool, extra: f32 },
     /// Decorations of an inline box on this line; `first`/`last` own the start and end edges.
@@ -117,9 +124,15 @@ pub(crate) struct Lines {
     pub h: f32,
     /// Right-most content edge.
     pub w: f32,
+    /// What the first line refers to, if it has a style of its own.
+    pub first: Option<Rc<InlineContent>>,
 }
 
 impl Lines {
+    /// The content that the fragments of a line refer to; `all` is that of the other lines.
+    pub fn content<'a>(&'a self, line: usize, all: &'a InlineContent) -> &'a InlineContent {
+        self.first.as_deref().filter(|_| line == 0).unwrap_or(all)
+    }
     pub fn frags(&self, l: &Line) -> &[Frag] {
         &self.frags[l.frags.start as usize..l.frags.end as usize]
     }
@@ -147,6 +160,8 @@ pub(crate) fn no_wrap(s: &ComputedStyle) -> bool {
 
 struct Collector<'a> {
     boxes: &'a [crate::boxes::LBox],
+    /// Styles on the first line, if that is what the text is for.
+    first: Option<&'a [Rc<ComputedStyle>]>,
     text: String,
     items: Vec<Item>,
     maps: Vec<(u32, Vec<MapSeg>)>,
@@ -173,7 +188,10 @@ impl Collector<'_> {
             return self.item(ItemKind::Float, bx, at);
         }
         match &b.kind {
-            Kind::Text(t) => self.text_box(bx, t, &b.style),
+            Kind::Text(t) => {
+                let transform = self.first.map_or(&b.style, |f| &f[bx as usize]).text.transform;
+                self.text_box(bx, t, b.from, &b.style, transform);
+            }
             Kind::Br => {
                 self.text.push('\n');
                 self.maps.push((bx, vec![MapSeg { text: at as u32, dom: 0 }]));
@@ -214,12 +232,12 @@ impl Collector<'_> {
         }
     }
 
-    fn text_box(&mut self, bx: u32, t: &str, style: &ComputedStyle) {
+    fn text_box(&mut self, bx: u32, t: &str, from: u32, style: &ComputedStyle, transform: TextTransform) {
         let collapse = style.text.white_space_collapse;
         let keep = preserves(style);
-        let transform = style.text.transform;
         let mut map: Vec<MapSeg> = Vec::new();
-        let mut dom = 0u32;
+        let mut dom = from;
+        self.word |= from > 0;
         // Expected DOM offset if the mapping stays linear.
         let mut expect = u32::MAX;
         let mut start = self.text.len();
@@ -306,7 +324,7 @@ impl Collector<'_> {
             self.item(ItemKind::Text, bx, start);
         }
         if map.is_empty() {
-            map.push(MapSeg { text: self.text.len() as u32, dom: 0 });
+            map.push(MapSeg { text: self.text.len() as u32, dom: from });
         }
         self.maps.push((bx, map));
     }
@@ -340,6 +358,27 @@ pub(crate) fn inline_boxes(boxes: &[crate::boxes::LBox], roots: &[BoxId], out: &
     }
 }
 
+/// The style of an inline box that inherits from `line` instead of `block`. Whatever is the same
+/// as in the block counts as inherited.
+pub(crate) fn rebase(own: &ComputedStyle, block: &ComputedStyle, line: &ComputedStyle) -> ComputedStyle {
+    let mut s = own.clone();
+    macro_rules! inherit {
+        ($group:ident: $($f:ident)*) => {
+            if Rc::ptr_eq(&own.$group, &block.$group) {
+                s.$group = line.$group.clone();
+            } else {
+                let (g, b, l) = (Rc::make_mut(&mut s.$group), &block.$group, &line.$group);
+                $(if g.$f == b.$f && b.$f != l.$f {
+                    g.$f = l.$f.clone();
+                })*
+            }
+        };
+    }
+    inherit!(font: family size weight style stretch line_height letter_spacing word_spacing kerning variant_caps variant_ligatures variant_numeric feature_settings variation_settings);
+    inherit!(text: color transform shadow fill_color stroke_width stroke_color);
+    s
+}
+
 fn may_be_rtl(t: &str) -> bool {
     !t.is_ascii() && t.chars().any(|c| matches!(c as u32, 0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfeff | 0x10800..=0x10fff | 0x1e800..=0x1efff | 0x200f | 0x202b | 0x202e | 0x2067))
 }
@@ -367,10 +406,30 @@ impl Layouter<'_> {
         if let Some(c) = &self.t[id].d.content {
             return c.clone();
         }
+        let c = Rc::new(self.make_content(id, None));
+        self.t[id].d.content = Some(c.clone());
+        c
+    }
+
+    /// What the first line shows if it has a style of its own.
+    fn first_line(&mut self, id: BoxId, all: &InlineContent) -> Option<Rc<FirstLine>> {
+        let b = &self.t[id];
+        let line = b.first_line.as_ref()?;
+        if b.d.first.is_none() {
+            let styles: Vec<_> = b.inline_boxes.iter().map(|&k| Rc::new(rebase(&self.t[k].style, &b.style, line))).collect();
+            let content = Rc::new(self.make_content(id, Some(&styles)));
+            self.t[id].d.first = Some(Rc::new(FirstLine { content, styles }));
+        }
+        // Lines continue at the same piece, so there must be equally many.
+        self.t[id].d.first.clone().filter(|f| f.content.pieces.len() == all.pieces.len())
+    }
+
+    fn make_content(&mut self, id: BoxId, first: Option<&[Rc<ComputedStyle>]>) -> InlineContent {
         let b = &self.t[id];
         let style = b.style.clone();
         let mut col = Collector {
             boxes: &self.t.boxes,
+            first,
             text: String::new(),
             items: Vec::new(),
             maps: Vec::new(),
@@ -397,7 +456,7 @@ impl Layouter<'_> {
         let mut fonts: Vec<Option<Arc<FontSet>>> = vec![None; boxes.len()];
         for (i, &b) in boxes.iter().enumerate() {
             if matches!(self.t[b].kind, Kind::Text(_) | Kind::Br | Kind::Inline) {
-                let s = self.t[b].style.clone();
+                let s = first.map_or(&self.t[b].style, |f| &f[i]).clone();
                 fonts[i] = Some(self.font(&s));
             }
         }
@@ -406,7 +465,7 @@ impl Layouter<'_> {
         let mut adv = vec![0f32; text.len() + 1];
         let mut runs: Vec<ShapedRun> = Vec::new();
         for it in items.iter().filter(|i| i.kind == ItemKind::Text) {
-            let style = &self.t[boxes[it.bx as usize]].style;
+            let style = first.map_or(&self.t[boxes[it.bx as usize]].style, |f| &f[it.bx as usize]);
             let set = fonts[it.bx as usize].as_ref().unwrap();
             let (ls, ws) = (style.font.letter_spacing, style.font.word_spacing);
             let (mut s, end) = (it.start as usize, it.end as usize);
@@ -449,9 +508,7 @@ impl Layouter<'_> {
         }
 
         let pieces = self.pieces(id, &boxes, &text, &items);
-        let c = Rc::new(InlineContent { text, items, maps, pieces, pos, runs, levels, rtl, fonts });
-        self.t[id].d.content = Some(c.clone());
-        c
+        InlineContent { text, items, maps, pieces, pos, runs, levels, rtl, fonts }
     }
 
     fn pieces(&self, id: BoxId, boxes: &[BoxId], text: &str, items: &[Item]) -> Vec<Piece> {
@@ -807,11 +864,19 @@ fn vert(m: &Metrics, style: &ComputedStyle, shift: f32) -> Vert {
 
 struct LineCtx<'c> {
     c: &'c InlineContent,
+    /// Styles of the boxes on the first line, while that is being laid out.
+    first: Option<&'c [Rc<ComputedStyle>]>,
     boxes: &'c [BoxId],
     atoms: Vec<Option<Atom>>,
     width: f32,
     /// Bottom margin of the block that makes up the line above, if it is one.
     above: Option<f32>,
+}
+
+impl LineCtx<'_> {
+    fn style<'a>(&'a self, t: &'a crate::boxes::Tree, bx: u32) -> &'a ComputedStyle {
+        self.first.map_or(&t[self.boxes[bx as usize]].style, |f| &f[bx as usize])
+    }
 }
 
 impl Layouter<'_> {
@@ -850,7 +915,11 @@ impl Layouter<'_> {
         let style = self.t[id].style.clone();
         let block = !self.t[id].inline_level && !self.t[id].floats();
         if let Kind::Bullet(k) = self.t[id].kind {
-            let a = self.bullet_atom(k, &style);
+            let mut a = self.bullet_atom(k, &style);
+            // `list-style-position: inside`
+            if self.t[self.t[id].parent].part != crate::boxes::Part::Marker && a.margin.right == 0.0 {
+                a.margin.right = style.font.size + 1.0;
+            }
             if perform {
                 let d = &mut self.t[id].d;
                 (d.w, d.h) = (a.w, a.h);
@@ -994,7 +1063,7 @@ impl Layouter<'_> {
         let c = self.inline_content(id);
         let boxes = std::mem::take(&mut self.t[id].inline_boxes);
         let style = self.t[id].style.clone();
-        let mut l = LineCtx { c: &c, boxes: &boxes, atoms: vec![None; boxes.len()], width, above: None };
+        let mut l = LineCtx { c: &c, first: None, boxes: &boxes, atoms: vec![None; boxes.len()], width, above: None };
         let has_floats = !bfc.is_empty() || c.pieces.iter().any(|p| p.kind == ItemKind::Float);
         let mut limit = width;
         if style.text.wrap_style == TextWrapStyle::Balance && !has_floats && !no_wrap(&style) {
@@ -1011,13 +1080,34 @@ impl Layouter<'_> {
         let mut placed = vec![false; c.pieces.len()];
         let mut open: Vec<u32> = Vec::new();
         let (mut first_base, mut last_base) = (None, None);
-        let strut = {
-            let f = self.font(&style);
-            vert(&f.metrics, &style, 0.0)
+        let strut_of = |me: &mut Self, style: &ComputedStyle| {
+            let f = me.font(style);
+            vert(&f.metrics, style, 0.0)
         };
+        let mut strut = strut_of(self, &style);
+        let mut first = None;
+        if let Some(s) = self.t[id].first_line.clone() {
+            self.t[id].inline_boxes = boxes.clone();
+            first = self.first_line(id, &c);
+            if first.is_some() {
+                strut = strut_of(self, &s);
+            }
+        }
+        if let Some(f) = &first {
+            (l.c, l.first) = (&f.content, Some(&f.styles[..]));
+            lines.first = Some(f.content.clone());
+        }
         let n = c.pieces.len();
         let mut count = 0usize;
         while cur.p < n {
+            if count == 1 && l.first.take().is_some() {
+                strut = strut_of(self, &style);
+                if cur.off > 0 {
+                    let bx = c.pieces[cur.p].bx;
+                    cur.off = c.byte_of_dom(bx, l.c.to_dom(bx, cur.off)).unwrap_or(0);
+                }
+                l.c = &c;
+            }
             let ind = if count == 0 || style.text.indent.each_line { indent } else { 0.0 };
             let (mut left, mut right);
             let mut later: Vec<usize> = Vec::new();
@@ -1032,7 +1122,7 @@ impl Layouter<'_> {
                         // Move below floats if not even the first unit fits beside them.
                         if has_floats && w > right - left + EPS && right - left < width - EPS
                             && let Some(ny) = bfc.next_bottom(oy + y)
-                            && !self.breaks_inside(&c, cur, end)
+                            && !self.breaks_inside(l.c, cur, end)
                         {
                             y = ny - oy;
                             continue;
@@ -1304,7 +1394,7 @@ impl Layouter<'_> {
             let parent = stack.last().unwrap().1;
             let v = match q.kind {
                 ItemKind::Open => {
-                    let s = &self.t[boxes[q.bx as usize]].style;
+                    let s = l.style(self.t, q.bx);
                     let f = c.fonts[q.bx as usize].as_ref().unwrap();
                     let mut v = vert(&f.metrics, s, 0.0);
                     match align_shift(&s.layout.vertical_align, &parent, v.top, v.bottom, v.top + v.bottom) {
@@ -1337,7 +1427,7 @@ impl Layouter<'_> {
                 }
                 ItemKind::Text => {
                     // Fallback fonts make `normal` line heights grow.
-                    if parent_normal(&self.t[boxes[q.bx as usize]].style) {
+                    if parent_normal(l.style(self.t, q.bx)) {
                         for r in c.runs_in(q.start, q.end) {
                             if Some(r.font.id) != c.fonts[q.bx as usize].as_ref().and_then(|f| f.primary()).map(|f| f.id) {
                                 let m = r.font.metrics(r.size);
