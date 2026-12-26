@@ -348,6 +348,8 @@ impl Context {
     pub fn set_with(&mut self, o: &Object, key: &PropKey, v: Value, receiver: Option<&Value>) -> JsResult<bool> {
         let receiver = receiver.filter(|r| !matches!(r, Value::Object(r) if r == o));
         let mut cur = o.clone();
+        // Whether `o` and all its prototypes are ordinary and lack the property.
+        let mut absent = receiver.is_none();
         loop {
             // Common case: an existing writable data property, or an append, on `o` itself.
             if let Some(done) = self.try_fast_set(&cur, key, &v, receiver.is_none() && cur == *o) {
@@ -360,6 +362,7 @@ impl Context {
                     FastSet::Next(None) => break,
                 }
             }
+            absent = false;
             let recv = || receiver.cloned().unwrap_or_else(|| Value::Object(o.clone()));
             match cur.kind() {
                 Kind::Proxy(p) => return self.proxy_set(p, key, v, &recv()),
@@ -409,6 +412,11 @@ impl Context {
                     None => break,
                 },
             }
+        }
+        let elem = o.is_array() && matches!(key, PropKey::Index(_));
+        if absent && !elem && !o.has_flag(NOT_EXTENSIBLE) {
+            o.raw_put(key, Slot::Value(v), ALL);
+            return Ok(true);
         }
         // OrdinarySet on a data property, or a new one.
         let r = match receiver {
