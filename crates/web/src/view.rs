@@ -453,6 +453,7 @@ impl Shared {
             }
         }
         self.update_layout();
+        crate::input::rehover(ctx, self);
         self.update_images(ctx);
         crate::observe::after_layout(self, ctx, now);
         self.update_layout();
