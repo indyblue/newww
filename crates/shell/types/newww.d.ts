@@ -23,6 +23,8 @@ declare module 'newww' {
     isReady(): boolean;
     quit(): void;
     exit(code?: number): void;
+    /** Starts the app again once it has quit. */
+    relaunch(options?: { args?: string[]; execPath?: string }): void;
     focus(): void;
     getName(): string;
     setName(name: string): void;

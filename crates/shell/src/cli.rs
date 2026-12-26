@@ -19,6 +19,7 @@ Options:
   --headless                  no windows on screen; pages render in memory
   --shot <file.png>           save a picture of the first window once it settles, then quit
   --size <width>x<height>     window size for pages
+  --watch                     reload windows, or restart the app, when its files change
   --require <file.js>         run a script in the main process before the app, e.g. a test
   --help, --version
 ";
@@ -27,6 +28,7 @@ Options:
 #[derive(Default)]
 struct Options {
     headless: bool,
+    watch: bool,
     shot: Option<String>,
     size: Option<(f64, f64)>,
     require: Option<PathBuf>,
@@ -49,6 +51,10 @@ pub fn main() -> i32 {
             "--version" | "-v" => println!("{}", env!("CARGO_PKG_VERSION")),
             "--headless" => {
                 o.headless = true;
+                continue;
+            }
+            "--watch" => {
+                o.watch = true;
                 continue;
             }
             "--shot" => {
@@ -117,7 +123,7 @@ fn run(target: &Path, packaged: bool, o: &Options, args: &[String]) -> i32 {
     argv.extend_from_slice(args);
     let (handle, ui) = ui::channel_pair();
     let (code_tx, code) = channel();
-    let prelude = prelude(&entry, o);
+    let prelude = prelude(&entry, &info.path, o);
     let before = o.require.clone();
     let main = std::thread::Builder::new().name("main".into()).stack_size(64 << 20).spawn(move || {
         let mut ctx = Context::new();
@@ -212,8 +218,8 @@ fn ask(args: &[String]) -> i32 {
     run(&std::env::current_dir().unwrap_or_default(), false, &Options { script: Some(script), ..Default::default() }, &[])
 }
 
-/// Script run before the app: opens a bare page, and takes the picture for `--shot`.
-fn prelude(e: &Entry, o: &Options) -> Option<String> {
+/// Script run before the app, for what the options ask.
+fn prelude(e: &Entry, dir: &Path, o: &Options) -> Option<String> {
     let mut js = o.script.clone().unwrap_or_default();
     if let Some(page) = &e.page {
         let (w, h) = o.size.unwrap_or((1024.0, 768.0));
@@ -222,6 +228,10 @@ fn prelude(e: &Entry, o: &Options) -> Option<String> {
             e.name,
             page.to_string_lossy(),
         );
+    }
+    if o.watch {
+        let main = e.script.as_deref().unwrap_or(dir).to_string_lossy();
+        js += &format!("require('newww/watch').start({:?}, {main:?});", dir.to_string_lossy());
     }
     if let Some(shot) = &o.shot {
         js += &format!(
