@@ -1277,6 +1277,7 @@ dependencies = [
  "arboard",
  "nw-dom",
  "nw-gfx",
+ "nw-inspect",
  "nw-js",
  "nw-layout",
  "nw-node",
@@ -1407,6 +1408,17 @@ dependencies = [
  "unicode-segmentation",
  "wuff",
  "zune-jpeg",
+]
+
+[[package]]
+name = "nw-inspect"
+version = "0.1.0"
+dependencies = [
+ "nw-js",
+ "nw-node",
+ "nw-regexp",
+ "ring",
+ "serde_json",
 ]
 
 [[package]]

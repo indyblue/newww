@@ -3,6 +3,7 @@
 use crate::main_process::{self, AppInfo};
 use crate::ui;
 use nw_js::Context;
+use nw_inspect::{Inspector, TargetKind};
 use nw_node::event_loop;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
@@ -22,6 +23,9 @@ Options:
   --shot <file.png>           save a picture of the first window once it settles, then quit
   --size <width>x<height>     window size for pages
   --watch                     reload windows, or restart the app, when its files change
+  --inspect[=port]            let Chrome DevTools (chrome://inspect) and VS Code debug the main
+                              process and the windows; the port is 9229 unless given
+  --inspect-brk[=port]        the same, but wait for one of them before running the app
   --require <file.js>         run a script in the main process before the app, e.g. a test
   --help, --version
 ";
@@ -34,6 +38,10 @@ struct Options {
     shot: Option<String>,
     size: Option<(f64, f64)>,
     require: Option<PathBuf>,
+    /// Port for debuggers
+    inspect: Option<u16>,
+    /// Wait for a debugger first.
+    inspect_brk: bool,
     /// Script to run instead of an app.
     script: Option<String>,
 }
@@ -73,6 +81,15 @@ pub fn main() -> i32 {
                 if o.require.is_none() {
                     return fail("--require needs a script file");
                 }
+                continue;
+            }
+            _ if a.split('=').next().is_some_and(|n| n == "--inspect" || n == "--inspect-brk") => {
+                let (name, port) = a.split_once('=').unwrap_or((a, ""));
+                o.inspect = if port.is_empty() { Some(nw_inspect::DEFAULT_PORT) } else { port.parse().ok() };
+                if o.inspect.is_none() {
+                    return fail(format!("{name} needs a port number"));
+                }
+                o.inspect_brk = name == "--inspect-brk";
                 continue;
             }
             "--ask" => return ask(&args[i + 2..]),
@@ -124,12 +141,17 @@ fn run(target: &Path, packaged: bool, o: &Options, args: &[String]) -> i32 {
         Ok(e) => e,
         Err(e) => return fail(e),
     };
+    let inspector = match o.inspect.map(Inspector::listen).transpose() {
+        Ok(i) => i,
+        Err(e) => return fail(format!("cannot listen for debuggers: {e}")),
+    };
     let info = AppInfo {
         path: if target.is_dir() { target.clone() } else { target.parent().unwrap_or(&target).to_path_buf() },
         name: entry.name.clone(),
         version: entry.version.clone(),
         packaged,
         headless: o.headless,
+        inspector: inspector.clone(),
     };
     if o.headless {
         crate::clipboard::use_private();
@@ -140,11 +162,22 @@ fn run(target: &Path, packaged: bool, o: &Options, args: &[String]) -> i32 {
     let (code_tx, code) = channel();
     let prelude = prelude(&entry, &info.path, o);
     let before = o.require.clone();
+    let wait = o.inspect_brk;
     let main = std::thread::Builder::new().name("main".into()).stack_size(64 << 20).spawn(move || {
         let mut ctx = Context::new();
         ctx.set_stack_size(56 << 20);
         nw_node::install(&mut ctx, argv);
+        let target = inspector.map(|i| i.target(TargetKind::Node));
+        if let Some(t) = &target {
+            let file = entry.script.as_deref().unwrap_or(&info.path);
+            t.describe(&entry.name, &format!("file://{}", file.display()));
+            eprintln!("Debugger listening on {}", t.address());
+            t.attach(&mut ctx);
+        }
         main_process::install(&mut ctx, handle.clone(), info);
+        if let Some(t) = target.as_ref().filter(|_| wait) {
+            t.wait_for_client(&mut ctx);
+        }
         if let Some(js) = prelude {
             event_loop::enter(&mut ctx, |ctx| ctx.eval(js.as_bytes(), "newww:prelude"));
         }

@@ -7,6 +7,7 @@ use super::{Answer, Event, Op, UiHandle};
 use crate::data::{Data, map};
 use crate::main_process::MainHandle;
 use nw_gfx::{Canvas, Color, FontContext, IRect, pt};
+use nw_inspect::{Inspector, TargetKind};
 use nw_web::{DragKind, Key, Modifiers, MouseButton, MouseKind};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -759,10 +760,11 @@ pub struct Windows {
     production: bool,
     dark: bool,
     headless: bool,
+    inspector: Option<Inspector>,
 }
 
 impl Windows {
-    pub fn new(handle: UiHandle, main: MainHandle, production: bool) -> Windows {
+    pub fn new(handle: UiHandle, main: MainHandle, production: bool, inspector: Option<Inspector>) -> Windows {
         Windows {
             handle,
             main,
@@ -771,6 +773,7 @@ impl Windows {
             scale: 1.0,
             dark: false,
             production,
+            inspector,
             headless: true,
         }
     }
@@ -824,6 +827,7 @@ impl Windows {
             dark: self.dark,
             production: self.production,
             headless: self.headless,
+            debug: self.inspector.as_ref().map(|i| i.target(TargetKind::Page)),
             // Fonts of one page must not show up in another.
             fonts: self.fonts.separate(),
             ask_main: Box::new(move |name, args| main.ask(id, name, args)),

@@ -17,6 +17,7 @@ nw-gfx = { path = "crates/gfx" }
 nw-layout = { path = "crates/layout" }
 nw-node = { path = "crates/node" }
 nw-web = { path = "crates/web" }
+nw-inspect = { path = "crates/inspect" }
 nw-transpile = { path = "crates/transpile" }
 
 [workspace.lints.rust]

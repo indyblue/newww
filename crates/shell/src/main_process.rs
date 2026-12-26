@@ -21,6 +21,8 @@ pub struct AppInfo {
     pub version: String,
     pub packaged: bool,
     pub headless: bool,
+    /// For debugging the windows
+    pub inspector: Option<nw_inspect::Inspector>,
 }
 
 /// Per-context state of the bridge.
