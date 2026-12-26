@@ -686,8 +686,8 @@ pub(crate) fn join<T>(out: &mut String, items: &[T], sep: &str, mut f: impl FnMu
 impl LengthPercentage {
     pub(crate) fn from_calc(c: Calc) -> Self {
         match c {
-            Calc::Linear { px, percent } if percent == 0.0 => Self::Px(finite(px)),
-            Calc::Linear { px, percent } if px == 0.0 => Self::Percent(finite(percent)),
+            Calc::Linear { px, percent: 0.0 } => Self::Px(finite(px)),
+            Calc::Linear { px: 0.0, percent } => Self::Percent(finite(percent)),
             c => Self::Calc(Rc::new(c)),
         }
     }
@@ -699,11 +699,8 @@ impl LengthPercentage {
         }
     }
     /// `100% - self`, for positions from the far edge.
-    pub(crate) fn from_end(&self) -> Self {
+    pub(crate) fn measured_from_end(&self) -> Self {
         Self::from_calc(add(Calc::Linear { px: 0.0, percent: 1.0 }, scale(self.to_calc(), -1.0)))
-    }
-    pub(crate) fn negate(&self) -> Self {
-        Self::from_calc(scale(self.to_calc(), -1.0))
     }
     /// Rejects plainly negative values; calculations are clamped by the consumer.
     pub(crate) fn non_negative(self) -> Res<Self> {
@@ -761,7 +758,7 @@ fn write_calc(c: &Calc, out: &mut String) {
                 write_px(out, px.abs());
             }
         }
-        Calc::Sum(v) => join(out, v, " + ", |c, out| write_calc(c, out)),
+        Calc::Sum(v) => join(out, v, " + ", write_calc),
         Calc::Scale(c, k) => {
             write_num(out, *k);
             out.push_str(" * ");

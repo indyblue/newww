@@ -18,6 +18,8 @@ pub struct ComputedStyle {
     pub svg: Rc<SvgStyle>,
     /// Custom properties (`--name` including the dashes), fully substituted.
     pub vars: Rc<FxHashMap<Str, Str>>,
+    /// Custom properties registered with `inherits: false`. Look both up with `var`.
+    pub own_vars: Rc<FxHashMap<Str, Str>>,
     // Non-inherited groups.
     pub layout: Rc<BoxStyle>,
     pub flex: Rc<FlexGridStyle>,
@@ -697,6 +699,11 @@ impl ComputedStyle {
             vars: self.vars.clone(),
             ..INITIAL.with(|s| s.clone())
         }
+    }
+
+    /// A custom property set on or inherited by this element.
+    pub fn var(&self, name: &str) -> Option<&Str> {
+        self.own_vars.get(name).or_else(|| self.vars.get(name))
     }
 
     /// The element's own `color`.

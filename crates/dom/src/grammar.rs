@@ -348,10 +348,8 @@ fn write_family(f: &FontFamily, out: &mut String) {
     match f {
         FontFamily::Generic(g) => out.push_str(g.name()),
         FontFamily::Named(n) => {
-            let plain = !n.is_empty()
-                && n.split(' ').all(|w| {
-                    w.starts_with(|c: char| c.is_ascii_alphabetic()) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                });
+            // Like browsers, quote anything that is not a single identifier.
+            let plain = n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
             if plain { out.push_str(n) } else { write_string(out, n) }
         }
     }
@@ -893,11 +891,11 @@ fn axis(p: &mut Parser, cx: &Cx, start: &str, end: &str) -> Res<LengthPercentage
     if ident(p, "center") {
         return Ok(LengthPercentage::Percent(0.5));
     }
-    let from_end = ident(p, end);
-    if from_end || ident(p, start) {
+    let measured_from_end = ident(p, end);
+    if measured_from_end || ident(p, start) {
         let offset = opt::<LengthPercentage>(p, cx);
-        return Ok(match (from_end, offset) {
-            (true, Some(o)) => o.from_end(),
+        return Ok(match (measured_from_end, offset) {
+            (true, Some(o)) => o.measured_from_end(),
             (true, None) => LengthPercentage::Percent(1.0),
             (false, o) => o.unwrap_or(LengthPercentage::Percent(0.0)),
         });
