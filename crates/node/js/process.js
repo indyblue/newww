@@ -165,8 +165,18 @@ Object.assign(self, {
   loadEnvFile(path = '.env') { for (const [k, v] of Object.entries(require('util').parseEnv(require('fs').readFileSync(path, 'utf8')))) env[k] ??= v; },
   report: { getReport: () => ({ header: { nodejsVersion: `v${versions.node}`, glibcVersionRuntime: '2.38' }, sharedObjects: [] }) },
   allowedNodeEnvironmentFlags: new Set(),
-  getActiveResourcesInfo: () => [],
+  _getActiveHandles: () => [...handles],
+  _getActiveRequests: () => Array.from({ length: active()[2] }, () => ({})),
+  getActiveResourcesInfo() {
+    const names = ['Timeout', 'Immediate', 'FSReqCallback'].flatMap((name, i) => Array(active()[i]).fill(name));
+    for (const h of handles) names.push(`${typeof h.address() === 'string' ? 'Pipe' : 'TCP'}${'listening' in h ? 'Server' : 'Socket'}Wrap`);
+    return names;
+  },
 });
+const active = () => native('timers').active();
+// The open sockets and servers; `net` fills it.
+const handles = new Set();
+Object.defineProperty(self, Symbol.for('newww.handles'), { value: handles });
 let capture = null;
 self.argv0 = p.argv0();
 self.hrtime.bigint = () => { const [s, n] = p.hrtime(); return BigInt(s) * 1000000000n + BigInt(n); };

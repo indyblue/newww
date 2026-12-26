@@ -18,6 +18,10 @@ function inherit(C, Base) {
 const isBytes = (v) => ArrayBuffer.isView(v) || v instanceof ArrayBuffer;
 const VERSIONS = ['TLSv1', 'TLSv1.1', 'TLSv1.2', 'TLSv1.3'];
 const METHODS = { TLSv1_2_method: 'TLSv1.2', TLSv1_2_client_method: 'TLSv1.2', TLSv1_2_server_method: 'TLSv1.2', TLS_method: undefined, TLS_client_method: undefined, TLS_server_method: undefined, SSLv23_method: undefined, SSLv23_client_method: undefined, SSLv23_server_method: undefined };
+// `--tls-min-v1.3` and `--tls-max-v1.2`; the loosest one counts.
+const flagged = (kind, from) => from.map((v) => `TLSv${v}`).find((v) => process.execArgv.includes(`--tls-${kind}-${v.slice(3)}`));
+const DEFAULT_MIN_VERSION = flagged('min', ['1.0', '1.1', '1.2', '1.3'])?.replace('v1.0', 'v1') ?? 'TLSv1.2', DEFAULT_MAX_VERSION = flagged('max', ['1.3', '1.2']) ?? 'TLSv1.3';
+if (DEFAULT_MIN_VERSION > DEFAULT_MAX_VERSION) throw new Error('either --tls-min-v1.3 or --tls-max-v1.2 can be used, not both');
 /** The only version of TLS to use, if not both. */
 function onlyVersion({ minVersion, maxVersion, secureProtocol }) {
   if (secureProtocol) {
@@ -28,6 +32,8 @@ function onlyVersion({ minVersion, maxVersion, secureProtocol }) {
   }
   for (const [v, which] of [[minVersion, 'minimum'], [maxVersion, 'maximum']]) if (v != null && !VERSIONS.includes(v)) throw codedError(TypeError, 'ERR_TLS_INVALID_PROTOCOL_VERSION', `${JSON.stringify(v)} is not a valid ${which} TLS protocol version`);
   if (maxVersion != null && VERSIONS.indexOf(maxVersion) < 2) throw unsupported(`${maxVersion} is`);
+  minVersion ??= DEFAULT_MIN_VERSION;
+  maxVersion ??= DEFAULT_MAX_VERSION;
   return minVersion === 'TLSv1.3' ? 'TLSv1.3' : maxVersion === 'TLSv1.2' ? 'TLSv1.2' : undefined;
 }
 function checkPem(v, name) {
@@ -51,10 +57,15 @@ function convertALPNProtocols(protocols, out) {
   if (Array.isArray(protocols)) {
     out.ALPNProtocols = Buffer.concat(protocols.map((p, i) => {
       const b = Buffer.from(p);
+      if (!b.length) throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'protocols[${i}]' is invalid. Received ''`);
       if (b.length > 255) throw codedError(RangeError, 'ERR_OUT_OF_RANGE', `The byte length of the protocol at index ${i} exceeds the maximum length. It must be <= 255. Received ${b.length}`);
       return Buffer.concat([Buffer.from([b.length]), b]);
     }));
-  } else if (isBytes(protocols)) out.ALPNProtocols = Buffer.from(protocols.buffer ? Buffer.from(protocols.buffer, protocols.byteOffset, protocols.byteLength) : protocols);
+  } else if (isBytes(protocols)) {
+    const b = Buffer.from(protocols.buffer ? Buffer.from(protocols.buffer, protocols.byteOffset, protocols.byteLength) : protocols);
+    for (let i = 0; i < b.length; i += 1 + b[i]) if (!b[i] || i + b[i] >= b.length) throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', "The argument 'protocols' is invalid. Must be a list of names, each after its length");
+    out.ALPNProtocols = b;
+  }
 }
 function alpnList(protocols) {
   const o = {}, list = [];
@@ -131,8 +142,8 @@ function TLSSocket(stream, options = {}) {
   const socket = stream instanceof net.Socket && !stream.encrypted && stream.readableLength === 0 ? stream : carrier(stream);
   const take = () => {
     if (this.destroyed || socket.destroyed) return;
-    this._handle = socket._handle;
-    socket._handle = null;
+    net._attach(this, socket._handle);
+    net._attach(socket, null);
     this._link = socket._link;
     this._link.to = this;
     // Something may still ask to hold or free the process through the plain socket.
@@ -282,22 +293,39 @@ Object.assign(Server.prototype, {
 
 // ---------------------------------------------------------------- trusted authorities
 
-let bundled, extra;
+const PEM = /-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----\n?/g;
+const authorities = {
+  bundled: () => n.rootCertificates().map(toPem),
+  extra() { const file = process.env.NODE_EXTRA_CA_CERTS; return file ? require('fs').readFileSync(file, 'latin1').match(PEM) ?? [] : []; },
+  system: () => n.systemCertificates().map(toPem),
+  default() {
+    const { execArgv, env } = process, all = [getCACertificates('bundled'), getCACertificates('extra')];
+    if (execArgv.includes('--use-system-ca') || (env.NODE_USE_SYSTEM_CA === '1' && !execArgv.includes('--no-use-system-ca'))) all.splice(1, 0, getCACertificates('system'));
+    return all.flat();
+  },
+};
+const read = {};
 function getCACertificates(type = 'default') {
-  bundled ??= Object.freeze(n.rootCertificates().map(toPem));
-  const file = process.env.NODE_EXTRA_CA_CERTS;
-  extra ??= Object.freeze(file ? require('fs').readFileSync(file, 'latin1').match(/-----BEGIN CERTIFICATE-----[^-]*-----END CERTIFICATE-----\n?/g) ?? [] : []);
-  if (type === 'bundled') return bundled;
-  if (type === 'extra') return extra;
-  if (type === 'default') return Object.freeze([...bundled, ...extra]);
   checkString(type, 'type');
-  if (type === 'system') throw unsupported('Reading the certificates of the system is');
-  throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'type' is invalid. Received '${type}'`);
+  if (!Object.hasOwn(authorities, type)) throw codedError(TypeError, 'ERR_INVALID_ARG_VALUE', `The argument 'type' is invalid. Received '${type}'`);
+  return read[type] ??= Object.freeze(authorities[type]());
+}
+function setDefaultCACertificates(certs) {
+  if (!Array.isArray(certs)) throw invalidArgType('certs', 'Array', certs);
+  certs = certs.map((c, i) => {
+    if (typeof c !== 'string' && !ArrayBuffer.isView(c)) throw invalidArgType(`certs[${i}]`, ['string', 'ArrayBufferView'], c);
+    return typeof c === 'string' ? c : Buffer.from(c.buffer, c.byteOffset, c.byteLength).toString('latin1');
+  });
+  const all = [...new Set(certs.flatMap((c) => c.match(PEM) ?? []))];
+  if (certs.length && !all.length) throw codedError(Error, 'ERR_CRYPTO_OPERATION_FAILED', 'No valid certificates found in the provided array');
+  for (const c of all) try { new X509Certificate(c); } catch { throw codedError(Error, 'ERR_OSSL_PEM_ASN1_LIB', 'error:0488000D:PEM routines::ASN1 lib'); }
+  n.setDefaultCertificates(all.join('\n'));
+  read.default = Object.freeze(all);
 }
 
 module.exports = {
-  connect, TLSSocket, Server, createServer: (options, listener) => new Server(options, listener), createSecureContext, SecureContext, convertALPNProtocols, getCACertificates,
+  connect, TLSSocket, Server, createServer: (options, listener) => new Server(options, listener), createSecureContext, SecureContext, convertALPNProtocols, getCACertificates, setDefaultCACertificates,
   getCiphers: () => ['tls_aes_256_gcm_sha384', 'tls_aes_128_gcm_sha256', 'tls_chacha20_poly1305_sha256', 'ecdhe-ecdsa-aes256-gcm-sha384', 'ecdhe-ecdsa-aes128-gcm-sha256', 'ecdhe-ecdsa-chacha20-poly1305', 'ecdhe-rsa-aes256-gcm-sha384', 'ecdhe-rsa-aes128-gcm-sha256', 'ecdhe-rsa-chacha20-poly1305'],
   checkServerIdentity, get rootCertificates() { return getCACertificates('bundled'); },
-  DEFAULT_ECDH_CURVE: 'auto', DEFAULT_MAX_VERSION: 'TLSv1.3', DEFAULT_MIN_VERSION: 'TLSv1.2', DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256',
+  DEFAULT_ECDH_CURVE: 'auto', DEFAULT_MAX_VERSION, DEFAULT_MIN_VERSION, DEFAULT_CIPHERS: 'TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256',
 };

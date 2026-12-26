@@ -16,7 +16,8 @@ use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, InconsistentKeys, RootCertStore, ServerConfig, SignatureScheme, SupportedProtocolVersion,
 };
 use std::io;
-use std::sync::{Arc, OnceLock};
+use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Options of a `tls` socket or server.
 #[derive(Default)]
@@ -43,15 +44,64 @@ fn provider() -> Arc<CryptoProvider> {
     P.get_or_init(|| Arc::new(ring::default_provider())).clone()
 }
 
-/// The certificate authorities trusted by default.
-fn default_roots() -> io::Result<RootCertStore> {
-    let mut store = RootCertStore::empty();
-    store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
-    // The same escape hatch Node has for private certificate authorities.
-    if let Some(f) = std::env::var_os("NODE_EXTRA_CA_CERTS") {
-        store.add_parsable_certificates(certs(&std::fs::read(f)?)?);
+/// What is trusted by default, and the settings made from it so far.
+#[derive(Default)]
+struct Defaults {
+    /// Set by `tls.setDefaultCACertificates`.
+    roots: Option<Vec<CertificateDer<'static>>>,
+    /// `--use-system-ca`
+    system: bool,
+    client: Option<Arc<ClientConfig>>,
+    verifier: Option<Verified>,
+}
+/// Nothing where no authority is trusted at all, which rustls takes for a mistake.
+type Verified = Option<Arc<WebPkiServerVerifier>>;
+
+fn defaults() -> MutexGuard<'static, Defaults> {
+    static D: LazyLock<Mutex<Defaults>> = LazyLock::new(Mutex::default);
+    D.lock().unwrap_or_else(PoisonError::into_inner)
+}
+/// Trusts these from now on, in place of the built-in ones.
+pub fn set_default_roots(pem: &[u8]) -> io::Result<()> {
+    let roots = if pem.is_empty() { Vec::new() } else { certs(pem)? };
+    let mut d = defaults();
+    *d = Defaults { roots: Some(roots), system: d.system, ..Defaults::default() };
+    Ok(())
+}
+/// Trusts the certificates of the system too.
+pub fn use_system_roots() {
+    defaults().system = true;
+}
+/// The certificates that the system trusts. None where they are not kept in a file.
+pub fn system_roots() -> Vec<CertificateDer<'static>> {
+    const FILES: [&str; 4] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/ca-bundle.pem", "/etc/ssl/cert.pem"];
+    let own = std::env::var_os("SSL_CERT_FILE");
+    let files = own.iter().map(Path::new).chain(FILES.iter().map(Path::new));
+    files.filter_map(|f| certs(&std::fs::read(f).ok()?).ok()).next().unwrap_or_default()
+}
+impl Defaults {
+    fn roots(&self) -> io::Result<RootCertStore> {
+        let mut store = RootCertStore::empty();
+        if let Some(own) = &self.roots {
+            store.add_parsable_certificates(own.iter().cloned());
+            return Ok(store);
+        }
+        store.add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
+        if self.system || std::env::var_os("NODE_USE_SYSTEM_CA").is_some_and(|v| v == "1") {
+            store.add_parsable_certificates(system_roots());
+        }
+        // The same escape hatch Node has for private certificate authorities.
+        if let Some(f) = std::env::var_os("NODE_EXTRA_CA_CERTS") {
+            store.add_parsable_certificates(certs(&std::fs::read(f)?)?);
+        }
+        Ok(store)
     }
-    Ok(store)
+}
+fn verifier(roots: RootCertStore) -> io::Result<Verified> {
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider()).build().map(Some).map_err(invalid)
 }
 fn certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
     let list: Result<Vec<_>, _> = CertificateDer::pem_slice_iter(pem).collect();
@@ -60,31 +110,45 @@ fn certs(pem: &[u8]) -> io::Result<Vec<CertificateDer<'static>>> {
 
 /// Settings of `fetch` and WebSocket: the built-in roots, no client certificate.
 pub fn default_client() -> io::Result<Arc<ClientConfig>> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    if let Some(c) = CONFIG.get() {
+    let mut d = defaults();
+    if let Some(c) = &d.client {
         return Ok(c.clone());
     }
     let b = ClientConfig::builder_with_provider(provider()).with_safe_default_protocol_versions().map_err(invalid)?;
-    let c = Arc::new(b.with_root_certificates(default_roots()?).with_no_client_auth());
-    Ok(CONFIG.get_or_init(|| c).clone())
+    let c = Arc::new(b.with_root_certificates(d.roots()?).with_no_client_auth());
+    Ok(d.client.insert(c).clone())
+}
+/// Node's (that is, OpenSSL's) names for what can be wrong with a certificate.
+pub fn code(e: &rustls::Error) -> &'static str {
+    use rustls::CertificateError as C;
+    match e {
+        rustls::Error::InvalidCertificate(c) => match c {
+            C::Expired | C::ExpiredContext { .. } => "CERT_HAS_EXPIRED",
+            C::NotValidYet | C::NotValidYetContext { .. } => "CERT_NOT_YET_VALID",
+            C::NotValidForName | C::NotValidForNameContext { .. } => "ERR_TLS_CERT_ALTNAME_INVALID",
+            C::UnknownIssuer => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+            C::InvalidPurpose | C::InvalidPurposeContext { .. } => "INVALID_PURPOSE",
+            _ => "CERT_REJECTED",
+        },
+        rustls::Error::AlertReceived(_) => "ERR_SSL_ALERT",
+        _ => "EPROTO",
+    }
 }
 
 fn versions(o: &Options) -> &[&'static SupportedProtocolVersion] {
     o.only.as_ref().map_or(rustls::ALL_VERSIONS, std::slice::from_ref)
 }
 pub fn client(o: &Options, name: &str) -> io::Result<(Arc<ClientConfig>, Check)> {
-    static DEFAULT: OnceLock<Arc<WebPkiServerVerifier>> = OnceLock::new();
-    let verifier = |roots| WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider()).build().map_err(invalid);
-    let (verifier, trusted) = match (&o.ca, DEFAULT.get()) {
-        (Some(ca), _) => {
-            let trusted = certs(ca)?;
-            (verifier(store(&trusted)?)?, trusted)
-        }
-        (None, Some(v)) => (v.clone(), Vec::new()),
-        (None, None) => {
-            let v = verifier(default_roots()?)?;
-            (DEFAULT.get_or_init(|| v).clone(), Vec::new())
-        }
+    let (verifier, trusted) = if let Some(ca) = &o.ca {
+        let trusted = certs(ca)?;
+        (verifier(store(&trusted)?)?, trusted)
+    } else {
+        let mut d = defaults();
+        let v = match &d.verifier {
+            Some(v) => v.clone(),
+            None => verifier(d.roots()?)?,
+        };
+        (d.verifier.insert(v).clone(), d.roots.clone().unwrap_or_default())
     };
     let b = ClientConfig::builder_with_provider(provider()).with_protocol_versions(versions(o)).map_err(invalid)?;
     let b = b.dangerous().with_custom_certificate_verifier(Arc::new(AnyCertificate(Vec::new())));
@@ -101,7 +165,7 @@ pub fn server(o: &Options) -> io::Result<(Arc<ServerConfig>, Option<Check>)> {
     let b = ServerConfig::builder_with_provider(provider()).with_protocol_versions(versions(o)).map_err(invalid)?;
     let (b, check) = if o.request_cert {
         let trusted = o.ca.as_deref().map(certs).transpose()?.unwrap_or_default();
-        let roots = if o.ca.is_some() { store(&trusted)? } else { default_roots()? };
+        let roots = if o.ca.is_some() { store(&trusted)? } else { defaults().roots()? };
         let v = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider()).build().map_err(invalid)?;
         let any = Arc::new(AnyCertificate(v.root_hint_subjects().to_vec()));
         (b.with_client_cert_verifier(any), Some(Check { by: Verifier::Client(v), trusted: trusted.into() }))
@@ -148,7 +212,7 @@ pub struct Check {
 }
 #[derive(Clone)]
 enum Verifier {
-    Server(Arc<WebPkiServerVerifier>, ServerName<'static>),
+    Server(Verified, ServerName<'static>),
     Client(Arc<dyn ClientCertVerifier>),
 }
 impl Check {
@@ -159,7 +223,8 @@ impl Check {
             return Err(C::UnknownIssuer.into());
         };
         let r = match &self.by {
-            Verifier::Server(v, name) => v.verify_server_cert(cert, rest, name, &[], UnixTime::now()).map(drop),
+            Verifier::Server(None, _) => return Err(C::UnknownIssuer.into()),
+            Verifier::Server(Some(v), name) => v.verify_server_cert(cert, rest, name, &[], UnixTime::now()).map(drop),
             Verifier::Client(v) => v.verify_client_cert(cert, rest, UnixTime::now()).map(drop),
         };
         match r {

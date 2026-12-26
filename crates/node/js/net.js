@@ -9,6 +9,12 @@ const {
 } = require('internal/errors');
 const { nextTick } = native('timers');
 const { BlockList, SocketAddress } = require('internal/blocklist');
+const handles = process[Symbol.for('newww.handles')];
+/** Gives a socket or server what stands for it in the system, or takes it away with null. */
+function attach(self, handle) {
+  self._handle = handle;
+  if (handle) handles.add(self); else handles.delete(self);
+}
 const isIP = (s) => n.isIP(`${s}`);
 function inherit(C, Base) {
   Object.setPrototypeOf(C.prototype, Base.prototype);
@@ -144,7 +150,7 @@ Object.assign(Socket.prototype, {
       checkString(path, 'options.path');
       nextTick(() => {
         if (this.destroyed) return;
-        try { this._handle = open((f) => n.connectPath(path, f), this); } catch (e) { this.destroy(describe(e, path)); }
+        try { attach(this, open((f) => n.connectPath(path, f), this)); } catch (e) { this.destroy(describe(e, path)); }
       });
       return this;
     }
@@ -192,7 +198,7 @@ Object.assign(Socket.prototype, {
       clearTimeout(timer);
       errors.push(describe(e, ip, port));
       if (rest.length) this.emit(e.code === 'ETIMEDOUT' ? 'connectionAttemptTimeout' : 'connectionAttemptFailed', ip, port, family, errors.at(-1));
-      if (this._handle) { n.close(this._handle); this._handle = null; }
+      if (this._handle) { n.close(this._handle); attach(this, null); }
       if (rest.length) { this._attempt(rest, port, own, ms, errors); return; }
       if (errors.length > 1) this.destroy(Object.assign(new AggregateError(errors), { code: errors[0].code }));
       else this.destroy(errors[0]);
@@ -206,7 +212,7 @@ Object.assign(Socket.prototype, {
       this._event(kind, v);
     } } };
     this._link = link;
-    try { this._handle = n.connect(ip, port, (kind, v) => link.to._event(kind, v), ...own(ip)); } catch (e) { next(e); return; }
+    try { attach(this, n.connect(ip, port, (kind, v) => link.to._event(kind, v), ...own(ip))); } catch (e) { next(e); return; }
     if (rest.length) timer = setTimeout(() => next(Object.assign(new Error(), { code: 'ETIMEDOUT', syscall: 'connect' })), ms);
   },
   _read() {
@@ -244,7 +250,7 @@ Object.assign(Socket.prototype, {
     this.connecting = false;
     clearTimeout(this._timer);
     this._timer = null;
-    if (this._handle) { n.close(this._handle); this._handle = null; }
+    if (this._handle) { n.close(this._handle); attach(this, null); }
     const failed = this._callbacks.splice(0);
     cb(e);
     if (failed.length) { const x = e ?? codedError(Error, 'ERR_STREAM_DESTROYED', 'Socket was closed'); for (const f of failed) f(x); }
@@ -363,7 +369,7 @@ Object.assign(Server.prototype, {
       const onEvent = (kind, v) => this._event(kind, v);
       try {
         if (path) {
-          this._handle = n.listenPath(path, onEvent);
+          attach(this, n.listenPath(path, onEvent));
           this._address = path;
           const more = (options.readableAll ? 0o444 : 0) | (options.writableAll ? 0o222 : 0);
           if (more) { const fs = require('fs'); fs.chmodSync(path, (fs.statSync(path).mode & 0o777) | more); }
@@ -374,8 +380,8 @@ Object.assign(Server.prototype, {
             if (address || (e.code !== 'EADDRNOTAVAIL' && e.code !== 'EAFNOSUPPORT' && e.code !== 'UNKNOWN')) throw e;
             opened = n.listen('0.0.0.0', p, onEvent, reusePort);
           }
-          let ip, port, family;
-          [this._handle, ip, port, family] = opened;
+          const [handle, ip, port, family] = opened;
+          attach(this, handle);
           this._address = { address: ip, family, port };
           this._connectionKey = `${family.slice(-1)}:${address ?? ip}:${p}`;
         }
@@ -406,7 +412,7 @@ Object.assign(Server.prototype, {
     }
     if (kind === 'accepted') {
       const s = this._incoming;
-      s._handle = v;
+      attach(s, v);
       this._connections++;
       this._sockets.add(s);
       if (this._options.noDelay) s.setNoDelay(true);
@@ -427,7 +433,7 @@ Object.assign(Server.prototype, {
     }
     this._starting = false;
     this._closing = true;
-    if (this._handle) { n.close(this._handle); this._handle = null; }
+    if (this._handle) { n.close(this._handle); attach(this, null); }
     this._closeIfIdle();
     return this;
   },
@@ -447,7 +453,7 @@ Object.defineProperty(Server.prototype, 'listening', { configurable: true, get()
 function pair(options) {
   const both = [new Socket(options), new Socket(options)];
   const handles = n.pair(...both.map((s) => open((f) => f, s)));
-  both.forEach((s, i) => { s._handle = handles[i]; });
+  both.forEach((s, i) => { attach(s, handles[i]); });
   return both;
 }
 module.exports = {
@@ -455,6 +461,6 @@ module.exports = {
   isIP, isIPv4: (s) => isIP(s) === 4, isIPv6: (s) => isIP(s) === 6,
   getDefaultAutoSelectFamily: () => auto.on, setDefaultAutoSelectFamily(on) { checkBoolean(on, 'value'); auto.on = on; },
   getDefaultAutoSelectFamilyAttemptTimeout: () => auto.timeout, setDefaultAutoSelectFamilyAttemptTimeout(ms) { checkInteger(ms, 'value', 1); auto.timeout = Math.max(ms, 10); },
-  _normalizeArgs: normalize, _pair: pair,
+  _normalizeArgs: normalize, _pair: pair, _attach: attach,
 };
 require('internal/lazy')(module.exports, 'promises', () => require('net/promises'));

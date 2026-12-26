@@ -40,6 +40,7 @@ pub(crate) fn options(args: &mut Vec<String>) -> Result<Options, String> {
             }
             "-r" | "--require" | "--import" => o.preload.extend(value),
             "--expose-gc" | "--expose_gc" => o.gc = true,
+            "--use-system-ca" => crate::tls::use_system_roots(),
             "--unhandled-rejections" => {
                 let v = value.unwrap_or_default();
                 if !["throw", "strict", "warn", "none", "warn-with-error-codes"].contains(&&*v) {

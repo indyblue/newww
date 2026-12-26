@@ -32,10 +32,11 @@ function segment(s) {
 const magic = /[*?[{]|[@+!]\(/;
 const segmentRe = (s, dot) => new RegExp(`^${dot || s.startsWith('.') ? '' : '(?!\\.)'}${segment(s)}$`);
 /** `dot`: `*` stands for names that start with a dot too. */
-const matches = (p, pattern, dot = false) => braces(pattern).some((one) => match(p.split('/').filter((x) => x !== '.'), one.split('/').filter((x) => x !== '.'), dot));
+const matches = (p, pattern, dot = false) => braces(pattern).some((one) => match(parts(p), parts(one), dot));
+const parts = (p) => p.split('/').filter((x, i) => x !== '.' && (x !== '' || i === 0));
 function match(parts, pats, dot) {
   if (!pats.length) return !parts.length;
-  if (pats[0] === '**') return match(parts, pats.slice(1), dot) || (parts.length > 0 && (dot || !parts[0].startsWith('.')) && match(parts.slice(1), pats, dot));
+  if (pats[0] === '**') return (pats.length > 1 ? match(parts, pats.slice(1), dot) : parts.length === 1 && (dot || !parts[0].startsWith('.'))) || (parts.length > 0 && (dot || !parts[0].startsWith('.')) && match(parts.slice(1), pats, dot));
   return parts.length > 0 && segmentRe(pats[0], dot).test(parts[0]) && match(parts.slice(1), pats.slice(1), dot);
 }
 function* walk(dir, base, pats, seen) {

@@ -1,7 +1,7 @@
 'use strict';
 // WHATWG streams. Follows the spec's observable behaviour with simpler internals: byte streams
 // use the default queue, and BYOB readers copy into the caller's view.
-const { codedError, invalidArgType } = require('internal/errors');
+const { codedError, illegalConstructor, invalidArgType } = require('internal/errors');
 const invalidState = (text) => codedError(TypeError, 'ERR_INVALID_STATE', `Invalid state: ${text}`);
 const make = Symbol('make');
 const noop = () => {};
@@ -14,7 +14,7 @@ const sizeOf = (strategy, hwm) => {
 };
 
 class ReadableStreamDefaultController {
-  constructor(token, stream) { if (token !== make) throw new TypeError('Illegal constructor'); this._s = stream; }
+  constructor(token, stream) { if (token !== make) throw illegalConstructor(); this._s = stream; }
   get desiredSize() { const s = this._s; return s._state === 'errored' ? null : s._state === 'closed' ? 0 : s._hwm - s._size; }
   enqueue(chunk) {
     const s = this._s;
@@ -47,7 +47,7 @@ class ReadableByteStreamController extends ReadableStreamDefaultController {
 /** Lets the source write into the view of the reader who waits. */
 class ReadableStreamBYOBRequest {
   constructor(token, s, read) {
-    if (token !== make) throw new TypeError('Illegal constructor');
+    if (token !== make) throw illegalConstructor();
     for (const [k, value] of [['_s', s], ['_read', read]]) Object.defineProperty(this, k, { value, writable: true });
   }
   get view() { const v = this._read?.view; return v ? new Uint8Array(v.buffer, v.byteOffset, v.byteLength) : null; }
@@ -285,7 +285,7 @@ class ReadableStreamBYOBReader extends ReadableStreamDefaultReader {
 
 class WritableStreamDefaultController {
   constructor(token, stream) {
-    if (token !== make) throw new TypeError('Illegal constructor');
+    if (token !== make) throw illegalConstructor();
     Object.defineProperty(this, '_s', { value: stream });
     Object.defineProperty(this, '_abort', { value: new AbortController() });
   }
@@ -421,7 +421,7 @@ class WritableStreamDefaultWriter {
 }
 
 class TransformStreamDefaultController {
-  constructor(token, r) { if (token !== make) throw new TypeError('Illegal constructor'); this._r = r; }
+  constructor(token, r) { if (token !== make) throw illegalConstructor(); this._r = r; }
   get desiredSize() { return this._r.c.desiredSize; }
   enqueue(chunk) { this._r.c.enqueue(chunk); }
   error(e) { this._r.c.error(e); this._r.w.error(e); }

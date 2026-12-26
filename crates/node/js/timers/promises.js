@@ -1,6 +1,6 @@
 'use strict';
 const timers = require('timers');
-const { AbortError, checkSignal } = require('internal/errors');
+const { AbortError, illegalConstructor, invalidThis, checkSignal } = require('internal/errors');
 function wait(start, clear, value, { signal, ref = true } = {}) {
   return new Promise((resolve, reject) => {
     checkSignal(signal);
@@ -32,4 +32,12 @@ async function* setInterval(ms, value, { signal, ref = true } = {}) {
     signal?.removeEventListener('abort', onAbort);
   }
 }
-module.exports = { setTimeout, setImmediate, setInterval, scheduler: { wait: (ms, options) => setTimeout(ms, undefined, options), yield: () => setImmediate() } };
+const make = Symbol('make');
+class Scheduler {
+  #own = true;
+  constructor(token) { if (token !== make) throw illegalConstructor(); }
+  static #check(o) { if (!(#own in o)) throw invalidThis('Scheduler'); }
+  wait(ms, options) { Scheduler.#check(this); return setTimeout(ms, undefined, options); }
+  yield() { Scheduler.#check(this); return setImmediate(); }
+}
+module.exports = { setTimeout, setImmediate, setInterval, scheduler: new Scheduler(make) };

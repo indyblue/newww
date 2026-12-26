@@ -14,6 +14,8 @@ function normalizeParts(p, absolute, sep) {
   }
   return out.join(sep === '/' ? '/' : '\\');
 }
+/** `CON:` and the like, which name a device wherever they stand. */
+const DEVICE = /^(?:con|prn|aux|nul|(?:com|lpt)[1-9]):/i;
 /** Functions that only depend on what a separator and a root are. */
 function common(sepRe, sep, rootOf) {
   const trimEnd = (p, root) => {
@@ -28,10 +30,9 @@ function common(sepRe, sep, rootOf) {
     dirname(p) {
       check(p, 'path');
       const root = rootOf(p).length, end = trimEnd(p, root);
-      let i = lastSep(p, end);
+      const i = lastSep(p, end);
       if (i < root) return root ? p.slice(0, root) : '.';
-      while (i > root && sepRe.test(p[i - 1])) i--;
-      return p.slice(0, i) || (root ? p.slice(0, root) : '.');
+      return i === 1 && sep === '/' ? '//' : p.slice(0, i);
     },
     basename(p, suffix) {
       check(p, 'path');
@@ -64,9 +65,14 @@ function common(sepRe, sep, rootOf) {
       let s = parts.join(sep);
       // Only a first part that is the start of a share makes the result one.
       if (sep === '\\' && !/^[\\/]{2}(?:[^\\/]|$)/.test(parts[0])) s = s.replace(/^[\\/]{2,}/, '\\');
+      if (sep === '\\' && s.split(/[\\/]/).some((x) => DEVICE.test(x))) return s.replaceAll('/', '\\');
       return s ? api.normalize(s) : '.';
     },
-    matchesGlob(p, pattern) { return require('internal/glob').matches(p, pattern); },
+    matchesGlob(p, pattern) {
+      check(p, 'path'); check(pattern, 'pattern');
+      if (sep === '\\') { p = p.replaceAll('\\', '/'); pattern = pattern.replaceAll('\\', '/'); }
+      return require('internal/glob').matches(p, pattern);
+    },
   };
   return api;
 }
@@ -103,6 +109,8 @@ Object.assign(posix, {
 
 /** `C:\`, `C:`, `\\server\share\` or `\`. */
 const winRoot = (p) => /^(?:[a-z]:[\\/]?|[\\/]{2}[^\\/]+[\\/]+[^\\/]+[\\/]?|[\\/])/i.exec(p)?.[0] ?? '';
+/** The same, but `\\.\` and `\\?\`, the spaces of devices, are roots too. */
+const winSpace = (p) => /^[\\/]{2}[.?][\\/]/.exec(p)?.[0] ?? winRoot(p);
 const win32 = common(/[\\/]/, '\\', winRoot);
 /** The root of a share as `\\server\share`; others stay. */
 const share = (root) => (/^[\\/]{2}/.test(root) ? `\\\\${root.split(/[\\/]+/).filter(Boolean).join('\\')}` : root);
@@ -111,13 +119,15 @@ Object.assign(win32, {
   normalize(p) {
     check(p, 'path');
     if (p === '') return '.';
-    let root = winRoot(p);
+    let root = winSpace(p);
     const abs = win32.isAbsolute(p);
     let s = normalizeParts(p.slice(root.length), abs, /[\\/]+/);
     if (s && /[\\/]$/.test(p)) s += '\\';
     root = share(root).replace(/\//g, '\\');
     if (root.startsWith('\\\\') && !root.endsWith('\\')) root += '\\';
     if (!s && !abs) s = /[\\/]$/.test(p) ? '.\\' : '.';
+    // What was a name below another directory does not become a drive.
+    else if (!abs && !root && (/^[a-z]:/i.test(s) || /:(?:[\\/]|$)/.test(p))) s = `.\\${s}`;
     return root + s;
   },
   resolve(...parts) {
@@ -126,7 +136,7 @@ Object.assign(win32, {
       const p = i >= 0 ? parts[i] : isWindows ? cwd() : cwd().replaceAll('/', '\\');
       check(p, `paths[${i}]`);
       if (p === '') continue;
-      const root = winRoot(p), d = /^[a-z]:/i.exec(root)?.[0] ?? (root.length > 1 ? share(root) : '');
+      const root = winSpace(p), d = /^[a-z]:/i.exec(root)?.[0] ?? (root.length > 1 ? share(root) : '');
       if (d && drive && d.toLowerCase() !== drive.toLowerCase()) continue;
       drive ||= d;
       if (!abs) {
@@ -139,8 +149,10 @@ Object.assign(win32, {
   relative(from, to) {
     check(from, 'from'); check(to, 'to');
     const f = win32.resolve(from), t = win32.resolve(to), rf = winRoot(f), rt = winRoot(t);
-    if (rf.toLowerCase() !== rt.toLowerCase()) return t;
-    const a = f.slice(rf.length).split('\\').filter(Boolean), b = t.slice(rt.length).split('\\').filter(Boolean);
+    const isShare = f.startsWith('\\\\') && t.startsWith('\\\\');
+    if (!isShare && rf.toLowerCase() !== rt.toLowerCase()) return t;
+    const a = f.slice(isShare ? 2 : rf.length).split('\\').filter(Boolean), b = t.slice(isShare ? 2 : rt.length).split('\\').filter(Boolean);
+    if (isShare && a[0].toLowerCase() !== b[0].toLowerCase()) return t;
     let i = 0;
     while (i < a.length && i < b.length && a[i].toLowerCase() === b[i].toLowerCase()) i++;
     return [...a.slice(i).fill('..'), ...b.slice(i)].join('\\');

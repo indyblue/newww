@@ -301,7 +301,7 @@ impl Socket {
             Err(e) => {
                 // Tell the other side why.
                 let _ = tls.write_tls(&mut self.io);
-                let code = tls_code(&e);
+                let code = tls::code(&e);
                 return Err((tls::invalid(e), "tls", Some(code)));
             }
         };
@@ -344,22 +344,7 @@ fn secure(c: &Connection, check: Option<&Check>) -> Secure {
             Connection::Client(_) => None,
         },
         certificates: chain.iter().map(|c| c.to_vec()).collect(),
-        problem: check.and_then(|c| c.run(chain).err()).map(|e| (tls_code(&e), e.to_string())),
-    }
-}
-/// Node's (that is, OpenSSL's) names for what can be wrong with a certificate.
-fn tls_code(e: &rustls::Error) -> &'static str {
-    use rustls::CertificateError as C;
-    match e {
-        rustls::Error::InvalidCertificate(c) => match c {
-            C::Expired | C::ExpiredContext { .. } => "CERT_HAS_EXPIRED",
-            C::NotValidYet | C::NotValidYetContext { .. } => "CERT_NOT_YET_VALID",
-            C::UnknownIssuer => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-            C::InvalidPurpose | C::InvalidPurposeContext { .. } => "INVALID_PURPOSE",
-            _ => "CERT_REJECTED",
-        },
-        rustls::Error::AlertReceived(_) => "ERR_SSL_ALERT",
-        _ => "EPROTO",
+        problem: check.and_then(|c| c.run(chain).err()).map(|e| (tls::code(&e), e.to_string())),
     }
 }
 
@@ -798,6 +783,14 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         ("rootCertificates", 0, |ctx, _, _| {
             let list = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|c| uint8_array(ctx, c.to_vec())).collect();
             Ok(ctx.new_array(list).into())
+        }),
+        ("systemCertificates", 0, |ctx, _, _| {
+            let list = tls::system_roots().iter().map(|c| uint8_array(ctx, c.to_vec())).collect();
+            Ok(ctx.new_array(list).into())
+        }),
+        ("setDefaultCertificates", 1, |ctx, _, args| {
+            tls::set_default_roots(string_arg(ctx, args.at(0))?.as_bytes()).map_err(|e| tls_error(ctx, &e))?;
+            Ok(Value::Undefined)
         }),
         // Two connected sockets: (callback of the first, callback of the second) -> [handle, handle]
         ("pair", 2, |ctx, _, args| {
