@@ -104,6 +104,7 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         ("newww/tray", include_str!("../js/tray.js")),
         ("newww/safe-storage", include_str!("../js/safe_storage.js")),
         ("newww/power", include_str!("../js/power.js")),
+        ("newww/ports", include_str!("../js/ports.js")),
     ] {
         nw_node::builtin::register_module(ctx, name, source);
     }

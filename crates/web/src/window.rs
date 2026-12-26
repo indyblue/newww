@@ -4,12 +4,15 @@ use crate::bind::*;
 use crate::page::Event;
 use crate::shared::*;
 use nw_js::{ALL, Args, Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
+use nw_node::event_loop::EventLoop;
 use nw_node::events;
+use std::cell::Cell;
 use std::rc::{Rc, Weak};
+use std::time::Duration;
 
 /// Events only windows have.
 pub const HANDLERS: &[&str] = &[
-    "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "offline", "online", "pagehide", "pageshow", "popstate",
+    "afterprint", "beforeprint", "beforeunload", "hashchange", "languagechange", "message", "messageerror", "offline", "online", "pagehide", "pageshow", "popstate",
     "storage", "unload",
 ];
 
@@ -40,6 +43,35 @@ fn open(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let url = if url.is_empty() { "about:blank".to_owned() } else { s.resolve_url(&url) };
     s.hooks.emit(Event::Open { url, target, features });
     Ok(Value::Null)
+}
+
+/// `postMessage(message, targetOrigin, transfer)` or `postMessage(message, { targetOrigin, transfer })`,
+/// from the window to itself.
+fn post_message(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let origin = shared(ctx).location.url.borrow().origin();
+    let (target, transfer) = match args.at(1) {
+        Value::Object(o) => (ctx.get(o, "targetOrigin")?, args.at(1)),
+        v => (v.clone(), args.at(2)),
+    };
+    let transfer = nw_node::ports::transfer_arg(ctx, transfer)?;
+    let message = Cell::new(Some(nw_node::clone::serialize(ctx, args.at(0), &transfer)?));
+    if !target.is_undefined() {
+        let target = string(ctx, &target)?;
+        let same = matches!(target.as_str(), "*" | "/") || target.trim_end_matches('/') == origin || target.starts_with("file:") && origin == "null";
+        if !same {
+            return Ok(U);
+        }
+    }
+    EventLoop::of(ctx).add_timer(Duration::ZERO, false, move |ctx| {
+        let Some(message) = message.take() else { return Ok(()) };
+        let window = ctx.global();
+        let (data, ports) = message.deserialize(ctx)?;
+        let ports = ctx.new_array(ports);
+        let fields = [("data", data), ("ports", ports.into()), ("origin", js_str(&origin)), ("source", (&window).into())];
+        events::fire(ctx, &window, "MessageEvent", "message", events::EventInit::default(), &fields);
+        Ok(())
+    });
+    Ok(U)
 }
 
 /// Sits on the prototype chain of the window and makes elements global variables by `id`.
@@ -238,6 +270,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, user_agent: &str) {
                 shared(ctx).hooks.emit(Event::Close);
                 Ok(U)
             }),
+            ("postMessage", 1, post_message),
             ("focus", 0, |_, _, _| Ok(U)),
             ("blur", 0, |_, _, _| Ok(U)),
             ("print", 0, |ctx, _, _| {

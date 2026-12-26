@@ -136,6 +136,13 @@ pub struct Page {
     select: Option<nw_dom::NodeId>,
 }
 
+impl Drop for Page {
+    fn drop(&mut self) {
+        // They would keep the page's objects alive, open message ports among them.
+        self.bridge.on_message.take();
+        self.bridge.on_reply.take();
+    }
+}
 impl Page {
     pub fn new(o: PageOptions) -> Page {
         let bridge = Rc::new(Bridge {

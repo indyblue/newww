@@ -22,13 +22,17 @@ class IpcRenderer extends EventEmitter {
   sendSync(channel, ...args) {
     return page.unpack(page.sendSync(String(channel), page.pack(args)));
   }
-  postMessage(channel, message) {
-    this.send(channel, message);
+  postMessage(channel, message, transfer) {
+    page.send(String(channel), page.pack([message], transfer), null);
   }
 }
 const ipcRenderer = new IpcRenderer();
 
-page.onMessage((channel, data) => ipcRenderer.emit(channel, { sender: ipcRenderer }, ...page.unpack(data)));
+page.onMessage((channel, data) => {
+  const ports = [];
+  const args = page.unpack(data, ports);
+  ipcRenderer.emit(channel, { sender: ipcRenderer, ports }, ...args);
+});
 page.onReply((id, ok, data) => {
   const call = calls.get(id);
   calls.delete(id);

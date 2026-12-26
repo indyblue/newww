@@ -54,6 +54,13 @@ impl PortCore {
     }
 }
 
+/// Also when a message that carries it gets lost.
+impl Drop for PortCore {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Payload of a JS `MessagePort`. The core is None once transferred or closed.
 struct Port {
     core: RefCell<Option<PortCore>>,
@@ -63,13 +70,6 @@ struct Port {
 impl Host for Port {
     fn class_name(&self) -> &'static str {
         "MessagePort"
-    }
-}
-impl Drop for Port {
-    fn drop(&mut self) {
-        if let Some(c) = self.core.take() {
-            c.close();
-        }
     }
 }
 

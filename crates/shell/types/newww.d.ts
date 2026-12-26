@@ -206,6 +206,8 @@ declare module 'newww' {
     loadHTML: BrowserWindow['loadHTML'];
     reload(): void;
     send(channel: string, ...args: any[]): void;
+    /** The ports arrive as `event.ports`. */
+    postMessage(channel: string, message: any, transfer?: MessagePortMain[]): void;
     /** The result must be cloneable; promises are awaited. */
     executeJavaScript(code: string): Promise<any>;
     /** Resolves with a key for `removeInsertedCSS`. */
@@ -303,6 +305,8 @@ declare module 'newww' {
   export interface IpcMainEvent {
     readonly sender: WebContents;
     readonly senderId: number;
+    /** From `ipcRenderer.postMessage`. */
+    readonly ports: MessagePortMain[];
     reply(channel: string, ...args: any[]): void;
     /** Answers `ipcRenderer.sendSync`. */
     returnValue: any;
@@ -452,6 +456,19 @@ declare module 'newww' {
     themeSource: 'system' | 'light' | 'dark';
   };
 
+  /** One end of a channel. Messages wait until `start()`. Send ports with the `postMessage` methods. */
+  export class MessagePortMain extends EventEmitter {
+    postMessage(message: any, transfer?: MessagePortMain[]): void;
+    start(): void;
+    close(): void;
+    on(event: 'message', listener: (event: { data: any; ports: MessagePortMain[] }) => void): this;
+    on(event: 'close', listener: () => void): this;
+  }
+  export class MessageChannelMain {
+    readonly port1: MessagePortMain;
+    readonly port2: MessagePortMain;
+  }
+
   /** Encryption with a key kept by the desktop's keyring (Secret Service). Calls may wait for the user to unlock it. */
   export const safeStorage: {
     /** False before `ready` and where there is no keyring. */
@@ -491,8 +508,9 @@ declare module 'newww' {
     /** Blocks the window until the main process sets `event.returnValue`. */
     sendSync(channel: string, ...args: any[]): any;
     invoke(channel: string, ...args: any[]): Promise<any>;
-    on(channel: string, listener: (event: object, ...args: any[]) => void): EventEmitter;
-    once(channel: string, listener: (event: object, ...args: any[]) => void): EventEmitter;
+    postMessage(channel: string, message: any, transfer?: (MessagePort | ArrayBuffer)[]): void;
+    on(channel: string, listener: (event: { ports: MessagePort[] }, ...args: any[]) => void): EventEmitter;
+    once(channel: string, listener: (event: { ports: MessagePort[] }, ...args: any[]) => void): EventEmitter;
   };
   export const contextBridge: {
     /** Defines a frozen global for the page. Preload and page share one JS context. */

@@ -281,6 +281,9 @@ class WebContents extends EventEmitter {
   send(channel, ...args) {
     this.#op('ipc', String(channel), ui.pack(args));
   }
+  postMessage(channel, message, transfer) {
+    this.#op('ipc', String(channel), ui.pack([message], require('newww/ports').unwrap(transfer)));
+  }
   async executeJavaScript(code) {
     return ui.unpack(await this.#ask('eval', String(code)));
   }
@@ -842,9 +845,12 @@ function onIpcSync(win, channel, args, call) {
     throw e;
   }
 }
-function onIpc(win, channel, args, call) {
+function onIpc(win, channel, data, call) {
   const sender = win.webContents;
-  const event = { sender, senderId: sender.id, reply: (c, ...a) => sender.send(c, ...a) };
+  let ports = [];
+  const args = ui.unpack(data, ports);
+  if (ports.length) ports = ports.map(require('newww/ports').wrap);
+  const event = { sender, senderId: sender.id, ports, reply: (c, ...a) => sender.send(c, ...a) };
   if (call == null) {
     sender.ipc.emit(channel, event, ...args);
     ipcMain.emit(channel, event, ...args);
@@ -899,7 +905,7 @@ ui.onEvent((id, name, ...args) => {
   // Whoever waits must get an answer.
   if (!win) return name === 'ipc-sync' ? ui.answerSync(args[2], ui.pack(null)) : name === 'before-input' && ui.answerSync(args[1], false);
   if (name === 'ipc-sync') onIpcSync(win, args[0], ui.unpack(args[1]), args[2]);
-  else if (name === 'ipc') onIpc(win, args[0], ui.unpack(args[1]), args[2]);
+  else if (name === 'ipc') onIpc(win, args[0], args[1], args[2]);
   else win._event(name, args);
 });
 
@@ -1248,5 +1254,6 @@ module.exports = {
 for (const [file, names] of Object.entries({
   'safe-storage': ['safeStorage'],
   power: ['powerMonitor', 'powerSaveBlocker'],
+  ports: ['MessageChannelMain', 'MessagePortMain'],
 })) for (const name of names) Object.defineProperty(module.exports, name, { get: () => require('newww/' + file)[name], enumerable: true });
 require('newww/remote').serve(ipcMain, module.exports);
