@@ -72,11 +72,18 @@ pub struct Resources {
     pub event_loop: Rc<EventLoop>,
     base: RefCell<Option<Url>>,
     images: RefCell<FxHashMap<String, Picture>>,
+    /// Files that were asked for with a fragment. Icons often share one.
+    sprites: RefCell<FxHashMap<String, Sprite>>,
     animations: RefCell<FxHashMap<String, Animation>>,
     /// When something in the last painted picture changes by itself.
     pub next_frame: Cell<Option<Instant>>,
     /// Remote fonts by absolute URL; `None` while they are on their way.
     font_files: RefCell<FxHashMap<String, Option<Result<Vec<u8>, String>>>>,
+}
+enum Sprite {
+    /// With the URLs that wait for it.
+    Loading(Vec<String>),
+    Here(Arc<Vec<u8>>),
 }
 impl Resources {
     pub fn new(hooks: Rc<Embedder>, fonts: FontContext, event_loop: Rc<EventLoop>) -> Resources {
@@ -87,6 +94,7 @@ impl Resources {
             event_loop,
             base: RefCell::default(),
             images: RefCell::default(),
+            sprites: RefCell::default(),
             animations: RefCell::default(),
             next_frame: Cell::default(),
             font_files: RefCell::default(),
@@ -108,13 +116,45 @@ impl Resources {
             return p.clone();
         }
         self.images.borrow_mut().insert(url.to_owned(), Picture::Loading);
-        let bytes = if is_remote(url) { None } else { Some(fetch(&self.hooks, url)) };
+        let file = url.split_once('#').filter(|_| is_remote(url)).map(|u| u.0.to_owned());
+        let mut sprites = self.sprites.borrow_mut();
+        let bytes = match file.as_ref().and_then(|f| sprites.get_mut(f)) {
+            Some(Sprite::Loading(waiting)) => {
+                waiting.push(url.to_owned());
+                return Picture::Loading;
+            }
+            Some(Sprite::Here(b)) => Some(Ok(b.clone())),
+            _ if is_remote(url) => None,
+            _ => Some(fetch(&self.hooks, url).map(Arc::new)),
+        };
+        if let Some(f) = file.as_ref().filter(|_| bytes.is_none()) {
+            sprites.insert(f.clone(), Sprite::Loading(vec![]));
+        }
+        drop(sprites);
+        self.decode(url, file, bytes);
+        Picture::Loading
+    }
+    /// Reads the bytes unless they are here and makes a picture of them.
+    fn decode(&self, url: &str, file: Option<String>, bytes: Option<Result<Arc<Vec<u8>>, String>>) {
         let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
         let u = url.clone();
         self.event_loop.spawn_blocking(
-            move || bytes.unwrap_or_else(|| read_remote(&u, &agent).map(|r| r.0)).and_then(|b| decode(&b)),
-            move |ctx, r| {
+            move || {
+                let bytes = bytes.unwrap_or_else(|| read_remote(&u, &agent).map(|r| Arc::new(r.0)));
+                (bytes.clone().and_then(|b| decode(&b, u.split_once('#').map(|u| u.1))), bytes)
+            },
+            move |ctx, (r, bytes)| {
                 let Some(s) = ctx.data::<Shared>() else { return };
+                if let Some(file) = file {
+                    let kept = bytes.clone().map(Sprite::Here);
+                    let old = match kept {
+                        Ok(k) => s.resources.sprites.borrow_mut().insert(file, k),
+                        Err(_) => s.resources.sprites.borrow_mut().remove(&file),
+                    };
+                    if let Some(Sprite::Loading(waiting)) = old {
+                        waiting.iter().for_each(|u| s.resources.decode(u, None, Some(bytes.clone())));
+                    }
+                }
                 let p = r.map_or_else(Picture::Failed, |(p, frames)| {
                     if frames.frames.len() > 1 {
                         let frames = Animation {
@@ -130,14 +170,13 @@ impl Resources {
                 s.image_done(ctx, &url, &p);
             },
         );
-        Picture::Loading
     }
 }
-fn decode(bytes: &[u8]) -> Result<(nw_layout::Picture, Frames), String> {
+fn decode(bytes: &[u8], fragment: Option<&str>) -> Result<(nw_layout::Picture, Frames), String> {
     let start = bytes.iter().find(|b| !b.is_ascii_whitespace() && !matches!(b, 0xEF | 0xBB | 0xBF));
     if start == Some(&b'<') {
         let none = Frames { frames: vec![], loops: 0 };
-        return nw_gfx::Svg::parse(bytes).map(|s| (nw_layout::Picture::Svg(Arc::new(s)), none));
+        return nw_gfx::Svg::parse_at(bytes, fragment).map(|s| (nw_layout::Picture::Svg(Arc::new(s)), none));
     }
     let f = nw_gfx::image::decode_frames(bytes)?;
     let image = f.frames.first().ok_or("no frames")?.0.clone();

@@ -649,12 +649,70 @@ pub fn view_transform(vb: Rect, to: Rect, par: Option<&str>) -> Affine {
 // ---------------------------------------------------------------------------------------------
 // Parsing files
 
-struct CssRule {
-    /// Compound selectors only: tag, id, classes.
+#[derive(Default)]
+struct Compound {
     tag: String,
     id: String,
     classes: Vec<String>,
+    attrs: Vec<(String, Option<String>)>,
+    target: bool,
+    root: bool,
+    /// Has to be the parent of what follows, rather than anywhere above.
+    parent: bool,
+}
+struct CssRule {
+    /// From the outside in.
+    selector: Vec<Compound>,
     decls: Vec<(String, String)>,
+}
+impl Compound {
+    /// `None` for what is not supported.
+    fn parse(s: &str) -> Option<Compound> {
+        let mut c = Compound::default();
+        let mut rest = s;
+        while let Some(kind) = rest.chars().next() {
+            let from = if matches!(kind, '.' | '#' | '[' | ':') { 1 } else { 0 };
+            let end = if kind == '[' { rest.find(']')? } else { rest[from..].find(['.', '#', '[', ':']).map_or(rest.len(), |e| from + e) };
+            let name = &rest[from..end];
+            match kind {
+                '.' => c.classes.push(name.into()),
+                '#' => c.id = name.into(),
+                '[' => {
+                    let (k, v) = name.split_once('=').map_or((name, None), |(k, v)| (k, Some(v.trim_matches(['"', '\'']).to_owned())));
+                    if k.ends_with(['~', '|', '^', '$', '*']) {
+                        return None;
+                    }
+                    c.attrs.push((k.trim().into(), v));
+                }
+                ':' if name == "target" => c.target = true,
+                ':' if name == "root" => c.root = true,
+                ':' | '+' | '~' | '@' => return None,
+                _ if name != "*" => c.tag = name.into(),
+                _ => {}
+            }
+            rest = &rest[if kind == '[' { end + 1 } else { end }..];
+        }
+        Some(c)
+    }
+    fn matches(&self, n: roxmltree::Node, target: Option<&str>) -> bool {
+        let has = |class: &String| n.attribute("class").unwrap_or("").split_whitespace().any(|c| c == class);
+        (self.tag.is_empty() || self.tag == n.tag_name().name())
+            && (self.id.is_empty() || n.attribute("id") == Some(&self.id))
+            && self.classes.iter().all(has)
+            && self.attrs.iter().all(|(k, v)| n.attribute(k.as_str()).is_some_and(|a| v.as_ref().is_none_or(|v| v == a)))
+            && (!self.target || target.is_some() && n.attribute("id") == target)
+            && (!self.root || n.parent_element().is_none())
+    }
+}
+impl CssRule {
+    fn matches(&self, n: roxmltree::Node, target: Option<&str>) -> bool {
+        fn above(l: &[Compound], n: roxmltree::Node, target: Option<&str>) -> bool {
+            let Some((c, more)) = l.split_last() else { return true };
+            let up = n.ancestors().skip(1).filter(|a| a.is_element());
+            up.take(if c.parent { 1 } else { usize::MAX }).any(|a| c.matches(a, target) && above(more, a, target))
+        }
+        self.selector.split_last().is_some_and(|(c, more)| c.matches(n, target) && above(more, n, target))
+    }
 }
 
 fn parse_css(css: &str, out: &mut Vec<CssRule>) {
@@ -665,30 +723,18 @@ fn parse_css(css: &str, out: &mut Vec<CssRule>) {
     }
     for block in css.split('}') {
         let Some((sel, body)) = block.split_once('{') else { continue };
-        let decls = declarations(body);
         for s in sel.split(',') {
-            let s = s.trim();
-            // Only the last compound of a complex selector is looked at.
-            let s = s.rsplit([' ', '>']).next().unwrap_or("");
-            if s.is_empty() || s.contains([':', '[', '@']) {
-                continue;
-            }
-            let mut r = CssRule { tag: String::new(), id: String::new(), classes: vec![], decls: decls.clone() };
-            let mut i = 0;
-            while i < s.len() {
-                let kind = s.as_bytes()[i];
-                let from = if matches!(kind, b'.' | b'#') { i + 1 } else { i };
-                let end = s[from..].find(['.', '#']).map_or(s.len(), |e| from + e);
-                let name = s[from..end].to_string();
-                match kind {
-                    b'.' => r.classes.push(name),
-                    b'#' => r.id = name,
-                    _ if name != "*" => r.tag = name,
-                    _ => {}
+            let mut selector: Vec<Compound> = Vec::new();
+            let known = s.replace('>', " > ").split_whitespace().all(|p| match selector.last_mut() {
+                Some(last) if p == ">" => {
+                    last.parent = true;
+                    true
                 }
-                i = end.max(i + 1);
+                _ => Compound::parse(p).map(|c| selector.push(c)).is_some(),
+            });
+            if known {
+                out.push(CssRule { selector, decls: declarations(body) });
             }
-            out.push(r);
         }
     }
 }
@@ -699,6 +745,10 @@ fn declarations(s: &str) -> Vec<(String, String)> {
 
 impl Svg {
     pub fn parse(src: &[u8]) -> Result<Svg, String> {
+        Svg::parse_at(src, None)
+    }
+    /// `target` is the fragment of its URL: an id for `:target`, or that of a `<view>`.
+    pub fn parse_at(src: &[u8], target: Option<&str>) -> Result<Svg, String> {
         let text = String::from_utf8_lossy(src);
         let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
         let doc = roxmltree::Document::parse_with_options(&text, opt).map_err(|e| e.to_string())?;
@@ -710,26 +760,25 @@ impl Svg {
         for s in doc.descendants().filter(|n| n.has_tag_name("style") || n.tag_name().name() == "style") {
             parse_css(&s.descendants().filter_map(|t| t.is_text().then(|| t.text()).flatten()).collect::<String>(), &mut rules);
         }
-        fn conv(n: roxmltree::Node, rules: &[CssRule]) -> SvgNode {
+        fn conv(n: roxmltree::Node, rules: &[CssRule], target: Option<&str>) -> SvgNode {
             if n.is_text() {
                 return SvgNode { text: n.text().unwrap_or("").to_string(), ..Default::default() };
             }
             let tag = n.tag_name().name().to_string();
             let mut attrs: Vec<(String, String)> = n.attributes().map(|a| (a.name().to_string(), a.value().to_string())).collect();
-            let classes: Vec<&str> = n.attribute("class").unwrap_or("").split_whitespace().collect();
             // CSS wins over attributes, and later entries are applied later.
-            for r in rules {
-                if (r.tag.is_empty() || r.tag == tag)
-                    && (r.id.is_empty() || Some(r.id.as_str()) == n.attribute("id"))
-                    && r.classes.iter().all(|c| classes.contains(&c.as_str()))
-                {
-                    attrs.extend(r.decls.iter().cloned());
-                }
+            for r in rules.iter().filter(|r| r.matches(n, target)) {
+                attrs.extend(r.decls.iter().cloned());
             }
-            let children = n.children().filter(|c| c.is_element() || c.is_text()).map(|c| conv(c, rules)).collect();
+            let children = n.children().filter(|c| c.is_element() || c.is_text()).map(|c| conv(c, rules, target)).collect();
             SvgNode { tag, attrs, children, ..Default::default() }
         }
-        let mut s = Svg { root: conv(root, &rules), external: HashMap::new() };
+        let mut s = Svg { root: conv(root, &rules, target), external: HashMap::new() };
+        let view = doc.descendants().find(|n| n.tag_name().name() == "view" && target.is_some() && n.attribute("id") == target);
+        if let Some(b) = view.and_then(|v| v.attribute("viewBox")) {
+            s.root.attrs.retain(|a| a.0 != "viewBox");
+            s.root.attrs.push(("viewBox".into(), b.into()));
+        }
         // Images scale also without a `viewBox`, as in Chromium.
         if let (None, (Some(w), Some(h), Some(_))) = (s.view_box(), s.natural()) {
             s.root.attrs.push(("viewBox".into(), format!("0 0 {w} {h}")));
@@ -1622,6 +1671,22 @@ mod tests {
         let mut c = crate::Canvas::new(10, 10);
         crate::render(&l, &mut c, 1.0, None);
         assert_eq!((c.pixel(2, 5).a, c.pixel(7, 9)), (0, Color::rgb(0, 255, 0)));
+    }
+
+    #[test]
+    fn sprites() {
+        let src = br##"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><style>svg>[id]{display:none}svg > [id]:target, g .x{display:inline}</style>
+            <rect id="a" width="4" height="4" fill="red"/><g id="b"><rect width="4" height="4" fill="lime"/></g><view id="v" viewBox="0 0 9 9"/></svg>"##;
+        let pixel = |target| {
+            let s = Svg::parse_at(src, target).unwrap();
+            let mut l = DisplayList::new();
+            s.draw(&mut l, Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 }, &SvgStyle::default(), &FontContext::empty());
+            let mut c = crate::Canvas::new(4, 4);
+            crate::render(&l, &mut c, 1.0, None);
+            c.pixel(1, 1)
+        };
+        assert_eq!((pixel(Some("a")), pixel(Some("b")), pixel(None).a), (Color::rgb(255, 0, 0), Color::rgb(0, 255, 0), 0));
+        assert_eq!(Svg::parse_at(src, Some("v")).unwrap().view_box().unwrap().w, 9.0);
     }
 
     #[test]
