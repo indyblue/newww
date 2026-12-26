@@ -71,6 +71,8 @@ pub struct Metrics {
     pub strike_thickness: f32,
     /// Advance of `0`, the CSS `ch` unit.
     pub zero_width: f32,
+    /// Advance of `水`, the CSS `ic` unit.
+    pub ideograph_width: f32,
     pub space_width: f32,
     /// Average advance and widest glyph according to the font's tables.
     pub average_width: f32,
@@ -243,6 +245,7 @@ impl Font {
             strike: if st.offset > 0.0 { st.offset } else { x_height * 0.6 },
             strike_thickness: thick(st.thickness),
             zero_width: adv('0').unwrap_or(size * 0.5),
+            ideograph_width: adv('水').unwrap_or(size),
             space_width: adv(' ').unwrap_or(size * 0.25),
             average_width: m.average_width.filter(|v| *v > 0.0).or_else(|| adv('x')).unwrap_or(size * 0.5),
             max_width: m.bounds.map_or(0.0, |b| b.x_max - b.x_min),
@@ -714,6 +717,13 @@ enum FaceSource {
     Web(usize),
 }
 
+/// What contexts with the same installed fonts share for as long as one of them uses it.
+#[derive(Default)]
+struct Installed {
+    files: HashMap<PathBuf, Weak<Vec<u8>>>,
+    fonts: HashMap<String, Weak<Font>>,
+}
+
 #[derive(Default)]
 struct State {
     db: Option<Database>,
@@ -721,7 +731,7 @@ struct State {
     families: HashMap<String, Vec<ID>>,
     aliases: Vec<fontconfig_parser::Alias>,
     candidates: HashMap<ID, Candidate>,
-    files: HashMap<PathBuf, Weak<Vec<u8>>>,
+    installed: Arc<Mutex<Installed>>,
     web: Vec<WebFace>,
     fonts: HashMap<String, Arc<Font>>,
     sets: Vec<Arc<FontSet>>,
@@ -804,6 +814,7 @@ impl FontContext {
             db: s.db.clone(),
             families: s.families.clone(),
             aliases: s.aliases.clone(),
+            installed: s.installed.clone(),
             ..Default::default()
         })))
     }
@@ -1181,6 +1192,8 @@ impl State {
         // Optical size follows the font size, as `font-optical-sizing: auto` says.
         vars.push((*b"opsz", desc.size));
         vars.extend(desc.variations.iter().copied());
+        let installed = self.installed.clone();
+        let mut installed = installed.lock().unwrap();
         let (data, index): (Bytes, u32) = match c.source {
             FaceSource::Web(i) => (self.web[i].data.clone()?, 0),
             FaceSource::System(id) => {
@@ -1188,11 +1201,11 @@ impl State {
                 match src {
                     fontdb::Source::Binary(b) | fontdb::Source::SharedFile(_, b) => (b, index),
                     fontdb::Source::File(p) => {
-                        let data = match self.files.get(&p).and_then(Weak::upgrade) {
+                        let data = match installed.files.get(&p).and_then(Weak::upgrade) {
                             Some(d) => d,
                             None => {
                                 let d = Arc::new(std::fs::read(&p).ok()?);
-                                self.files.insert(p, Arc::downgrade(&d));
+                                installed.files.insert(p, Arc::downgrade(&d));
                                 d
                             }
                         };
@@ -1208,6 +1221,11 @@ impl State {
         let key = format!("{:?}/{index}/{:?}/{synth_bold}/{skew}", c.source, loc.coords());
         if let Some(f) = self.fonts.get(&key) {
             return Some(f.clone());
+        }
+        let system = matches!(c.source, FaceSource::System(_));
+        if system && let Some(f) = installed.fonts.get(&key).and_then(Weak::upgrade) {
+            self.fonts.insert(key, f.clone());
+            return Some(f);
         }
         let face = harfrust::Font::new(data.clone(), index)?;
         let face = face.instance_builder().normalized_coords(loc.coords().iter().copied()).build();
@@ -1232,6 +1250,9 @@ impl State {
             hinting: Mutex::default(),
             plans: Mutex::default(),
         });
+        if system {
+            installed.fonts.insert(key.clone(), Arc::downgrade(&font));
+        }
         self.fonts.insert(key, font.clone());
         Some(font)
     }

@@ -8,6 +8,7 @@
 //! This needs no `unsafe` and no root registration: an untraced reference can only make the
 //! collector keep something too long, never free it too early.
 
+use crate::context::Realm;
 use crate::object::{Elems, Kind, ObjInner, Object, Slot};
 use crate::value::Value;
 use std::cell::{Cell, RefCell};
@@ -16,19 +17,25 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 use thin_vec::ThinVec;
 
-/// A heap-allocated variable captured by closures.
-pub struct VarCell {
-    v: Cell<Value>,
+/// Place in the collector's graph of something that is not registered, but found while tracing.
+#[derive(Default)]
+pub(crate) struct Found {
     /// Collection that saw it last, and its node there.
     epoch: Cell<u32>,
     node: Cell<u32>,
+}
+
+/// A heap-allocated variable captured by closures.
+pub struct VarCell {
+    v: Cell<Value>,
+    found: Found,
 }
 
 pub type CellRef = Rc<VarCell>;
 
 impl VarCell {
     pub fn new(v: Value) -> CellRef {
-        Rc::new(VarCell { v: Cell::new(v), epoch: Cell::new(0), node: Cell::new(0) })
+        Rc::new(VarCell { v: Cell::new(v), found: Found::default() })
     }
     #[inline]
     pub fn get(&self) -> Value {
@@ -267,8 +274,8 @@ impl Drop for ObjInner {
 /// Visits references held by a heap node. Implementors of `trace` must report each strong
 /// reference they own exactly once.
 ///
-/// Objects are nodes by registry entry, and the cells found on the way get the numbers after
-/// those. Tracing all objects once collects the edges between nodes, so that marking does not
+/// Objects are nodes by registry entry, and the cells and realms found on the way get the numbers
+/// after those. Tracing all objects once collects the edges between nodes, so that marking does not
 /// have to visit the objects again. Old objects are left out of a young collection: they count
 /// as alive, and their references to young objects show up in the reference counts.
 pub struct Tracer {
@@ -277,9 +284,31 @@ pub struct Tracer {
     epoch: u32,
     nodes: Vec<Node>,
     edges: Vec<u32>,
-    cells: Vec<CellRef>,
+    found: Vec<Unregistered>,
     work: Vec<u32>,
     marked_any: bool,
+}
+
+/// Heap nodes without an entry in the registry.
+#[derive(Clone)]
+enum Unregistered {
+    Cell(CellRef),
+    Realm(Rc<Realm>),
+}
+impl Unregistered {
+    fn trace(&self, t: &mut Tracer) {
+        match self {
+            Unregistered::Cell(c) => t.value(&c.get()),
+            Unregistered::Realm(r) => r.trace(t),
+        }
+    }
+    /// Empties garbage.
+    fn clear(&self) {
+        match self {
+            Unregistered::Cell(c) => c.set(Value::Undefined),
+            Unregistered::Realm(r) => r.clear(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -306,17 +335,26 @@ impl Tracer {
         self.reference(o.0.header.slot.get());
     }
     pub fn cell(&mut self, c: &CellRef) {
-        // Cells are not registered; they are discovered here.
-        if c.epoch.get() != self.epoch {
-            if self.marking {
-                return self.value(&c.get());
-            }
-            c.epoch.set(self.epoch);
-            c.node.set(self.nodes.len() as u32);
-            self.nodes.push(Node { outside: Rc::strong_count(c) as i32, ..Node::default() });
-            self.cells.push(c.clone());
+        self.unregistered(&c.found, Rc::strong_count(c), || Unregistered::Cell(c.clone()));
+    }
+    pub fn realm(&mut self, r: &Rc<Realm>) {
+        // The first realm of a context lives as long as that.
+        if r.secondary.get() {
+            self.unregistered(&r.found, Rc::strong_count(r), || Unregistered::Realm(r.clone()));
         }
-        self.reference(c.node.get());
+    }
+    #[inline]
+    fn unregistered(&mut self, found: &Found, count: usize, node: impl FnOnce() -> Unregistered) {
+        if found.epoch.get() != self.epoch {
+            if self.marking {
+                return node().trace(self);
+            }
+            found.epoch.set(self.epoch);
+            found.node.set(self.nodes.len() as u32);
+            self.nodes.push(Node { outside: count as i32, ..Node::default() });
+            self.found.push(node());
+        }
+        self.reference(found.node.get());
     }
     fn reference(&mut self, to: u32) {
         // Objects made during the collection have no node.
@@ -437,7 +475,7 @@ fn collect_some(all: bool) {
             epoch: h.epoch.get(),
             nodes: (0..r.all.len()).map(|i| Node { marked: old(i), ..Node::default() }).collect(),
             edges: Vec::new(),
-            cells: Vec::new(),
+            found: Vec::new(),
             work: Vec::new(),
             marked_any: false,
         };
@@ -453,15 +491,15 @@ fn collect_some(all: bool) {
         t
     });
     hosts.iter().for_each(|h| h.count(&mut t));
-    let first_cell = t.nodes.len() - t.cells.len();
+    let first_found = t.nodes.len() - t.found.len();
     let mut i = 0;
-    while let Some(c) = t.cells.get(i).cloned() {
-        t.node(first_cell + i, 0, |t| t.value(&c.get()));
+    while let Some(n) = t.found.get(i).cloned() {
+        t.node(first_found + i, 0, |t| n.trace(t));
         i += 1;
     }
 
     t.marking = true;
-    let cells = std::mem::take(&mut t.cells);
+    let found = std::mem::take(&mut t.found);
     for i in 0..t.nodes.len() {
         if t.nodes[i].outside > 0 {
             t.reference(i as u32);
@@ -480,19 +518,19 @@ fn collect_some(all: bool) {
         }
     }
     hosts.iter().for_each(|h| h.sweep(&t));
-    for (c, node) in cells.iter().zip(&t.nodes[first_cell..]) {
-        if !node.marked {
-            c.set(Value::Undefined);
-        }
-    }
     // Hold everything until all garbage is cleared, then let reference counts do the rest.
     let seen = objs.len();
     let dead: Vec<Object> = objs.into_iter().filter(|o| !t.is_marked(o)).collect();
+    for (n, node) in found.iter().zip(&t.nodes[first_found..]) {
+        if !node.marked {
+            n.clear();
+        }
+    }
     HEAP.with(|h| h.objects.borrow_mut().old.fill(true));
     for o in &dead {
         o.clear();
     }
-    drop(cells);
+    drop(found);
     let found = dead.len();
     drop(dead);
     crate::shape::sweep_shapes();

@@ -392,6 +392,7 @@ pub enum Rule {
         condition: Rc<ContainerCondition>,
         rules: Vec<Rule>,
     },
+    StartingStyle(Vec<Rule>),
     /// `@layer name { ... }`; the name is empty for anonymous layers.
     Layer {
         name: Str,
@@ -533,6 +534,7 @@ impl Rule {
         match self {
             Self::Style(StyleRule { rules, .. })
             | Self::Media { rules, .. }
+            | Self::StartingStyle(rules)
             | Self::Supports { rules, .. }
             | Self::Container { rules, .. }
             | Self::Layer { rules, .. } => Some(rules),
@@ -544,6 +546,7 @@ impl Rule {
         match self {
             Self::Style(StyleRule { rules, .. })
             | Self::Media { rules, .. }
+            | Self::StartingStyle(rules)
             | Self::Supports { rules, .. }
             | Self::Container { rules, .. }
             | Self::Layer { rules, .. } => Some(rules),
@@ -568,6 +571,7 @@ impl Rule {
                 format!("{} {{\n{style}{body}}}", r.selector_text())
             }
             Self::Media { query, rules } => block(format!("@media {}", query.css_text()), rules),
+            Self::StartingStyle(rules) => block("@starting-style".into(), rules),
             Self::Supports { condition, rules, .. } => block(format!("@supports {condition}"), rules),
             Self::Container { condition, rules } => block(format!("@container {}", condition.text), rules),
             Self::Layer { name, rules } => block(format!("@layer {name}").trim().to_owned(), rules),
@@ -741,6 +745,7 @@ struct BodyParser {
 }
 
 enum Prelude {
+    StartingStyle,
     Media(MediaQueryList),
     Supports(Str, bool),
     Container(ContainerCondition),
@@ -846,6 +851,7 @@ impl<'i> AtRuleParser<'i> for BodyParser {
 
     fn parse_prelude(&mut self, name: CowRcStr<'i>, p: &mut Parser<'i>) -> Result<Prelude, Err> {
         Ok(match &*name.to_ascii_lowercase() {
+            "starting-style" => Prelude::StartingStyle,
             "media" => Prelude::Media(MediaQueryList::parse_from(p)),
             "supports" => {
                 p.skip_whitespace();
@@ -902,6 +908,7 @@ impl<'i> AtRuleParser<'i> for BodyParser {
     fn parse_block(&mut self, prelude: Prelude, _: &ParserState, p: &mut Parser<'i>) -> Result<Item, Err> {
         let nested = self.nested;
         Ok(Item::Rule(match prelude {
+            Prelude::StartingStyle => Rule::StartingStyle(group(p, nested)),
             Prelude::Media(query) => Rule::Media { query, rules: group(p, nested) },
             Prelude::Supports(condition, matches) => Rule::Supports { condition, matches, rules: group(p, nested) },
             Prelude::Container(c) => Rule::Container { condition: Rc::new(c), rules: group(p, nested) },
@@ -1086,9 +1093,13 @@ fn supports_in_parens(p: &mut Parser) -> Res<bool> {
             while p.next().is_ok() {}
             Ok(ok)
         }),
-        Token::Function(_) => p.parse_nested_block(|p| {
-            while p.next().is_ok() {}
-            Ok(false)
+        Token::Function(f) => p.parse_nested_block(|p| {
+            let word = rest(p).to_ascii_lowercase();
+            Ok(match &*f.to_ascii_lowercase() {
+                "font-format" => matches!(&*word, "opentype" | "truetype" | "collection" | "woff" | "woff2"),
+                "font-tech" => matches!(&*word, "features-opentype" | "variations" | "color-colrv0" | "color-colrv1" | "color-sbix" | "color-cbdt"),
+                _ => false,
+            })
         }),
         _ => bad(),
     }

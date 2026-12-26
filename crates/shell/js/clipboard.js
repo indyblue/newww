@@ -38,6 +38,8 @@ module.exports = (io, nativeImage) => {
       if (data.bookmark !== undefined) items['text/x-moz-url'] = `${data.text ?? ''}\n${data.bookmark}`;
       set(items);
     },
+    /** Any text format by its MIME type. */
+    read: text,
     availableFormats: () => io.clipboardFormats(),
     has: (format) => io.clipboardFormats().includes(format),
     readBuffer: (format) => get(format) ?? Buffer.alloc(0),

@@ -98,6 +98,13 @@ test('old archives, electron, development packages', () => registry({
   assert.ok(!log.some((u) => u.includes('electron')));
   assert.equal(JSON.parse(read('package.json')).dependencies.electron, undefined);
 }));
+test('add -D', () => registry({ dep: { '1.0.0': {} }, tool: { '2.0.0': {} } }, async ({ add, read }) => {
+  await add('dep', 'tool');
+  await add('-D', 'tool');
+  const { dependencies, devDependencies } = JSON.parse(read('package.json'));
+  assert.deepEqual([dependencies, devDependencies], [{ dep: '^1.0.0' }, { tool: '^2.0.0' }]);
+  await assert.rejects(add('--global', 'dep'), /unknown option --global/);
+}));
 test('overrides', () => registry({
   app: { '1.0.0': { dependencies: { native: '^1.0.0', dep: '^1.0.0' } } }, native: { '1.0.0': {} }, dep: { '1.0.0': {}, '2.0.0': {} }, '@s/wasm': { '1.0.0': {}, '3.0.0': {} },
 }, async ({ dir, add, read, log }) => {

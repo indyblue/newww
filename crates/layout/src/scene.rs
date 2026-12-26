@@ -36,6 +36,8 @@ pub(crate) struct Geo {
     pub own: u32,
     pub inner: u32,
     pub scroll: (f32, f32),
+    /// How far `position: sticky` moved the box, already part of `x` and `y`.
+    pub stuck: (f32, f32),
     /// Painted through its stacking context's lists instead of in tree order.
     pub listed: bool,
     /// There are floats somewhere inside.
@@ -86,9 +88,15 @@ pub(crate) fn scroll_of(t: &Tree, doc: &Document, id: BoxId, viewport: (f32, f32
     if x == 0.0 && y == 0.0 {
         return (0.0, 0.0);
     }
-    let (mx, my) = ((b.d.scroll_w - w).max(0.0), (b.d.scroll_h - h).max(0.0));
-    let rtl = b.style.text.direction == Direction::Rtl;
-    (if rtl { x.clamp(-mx, 0.0) } else { x.clamp(0.0, mx) }, y.clamp(0.0, my))
+    let (rx, ry) = scroll_limits(t, id, w, h);
+    (x.clamp(rx.0, rx.1), y.clamp(ry.0, ry.1))
+}
+
+/// The smallest and largest scroll offsets on both axes, for a view of `w` by `h`.
+pub(crate) fn scroll_limits(t: &Tree, id: BoxId, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
+    let d = &t[id].d;
+    let (mx, my) = ((d.scroll_w - w).round().max(0.0), (d.scroll_h - h).round().max(0.0));
+    (if t.scrolls_left(id) { (-mx, 0.0) } else { (0.0, mx) }, (0.0, my))
 }
 
 fn clip_shape(r: RRect) -> ClipShape {
@@ -143,6 +151,7 @@ impl Scene {
             if b.is(Is::STICKY) {
                 let (dx, dy) = s.sticky(t, id, (g.x, g.y), scroller, viewport);
                 (g.x, g.y) = (g.x + dx, g.y + dy);
+                g.stuck = (dx, dy);
             }
             let mut own = if c == BoxId::ROOT && b.abspos() { 0 } else { cg.inner };
             if b.kind != Kind::Inline {
@@ -159,10 +168,16 @@ impl Scene {
             let (cx, cy) = b.clips();
             if cx || cy {
                 let r = Rect { x: g.x, y: g.y, w: b.d.w, h: b.d.h };
-                let mut p = geometry::rounded(&b.style, r).inset(b.d.border.top, b.d.border.right, b.d.border.bottom, b.d.border.left);
-                if matches!(b.kind, Kind::Replaced(_)) {
+                let l = &b.style.layout;
+                let beyond = if b.scrolls() || matches!(b.kind, Kind::Replaced(_) | Kind::Control(_)) { Default::default() } else { l.overflow_clip_margin };
+                let mut p = geometry::rounded(&b.style, r);
+                if beyond.edge != GeometryBox::BorderBox {
+                    p = p.inset(b.d.border.top, b.d.border.right, b.d.border.bottom, b.d.border.left);
+                }
+                if beyond.edge == GeometryBox::ContentBox || matches!(b.kind, Kind::Replaced(_)) {
                     p = p.inset(b.d.padding.top, b.d.padding.right, b.d.padding.bottom, b.d.padding.left);
                 }
+                p = p.outset(beyond.margin);
                 if !(cx && cy) {
                     const FAR: f32 = 1e5;
                     let mut r = p.rect;
@@ -273,13 +288,20 @@ impl Scene {
             Rect { x: 0.0, y: 0.0, w: viewport.0, h: viewport.1 }
         } else {
             let (g, d) = (self.geo[scroller.ix()], &t[scroller].d);
-            geometry::inset(Rect { x: g.x, y: g.y, w: d.w, h: d.h }, &d.border)
+            geometry::inset(Rect { x: g.x, y: g.y, w: d.w, h: d.h }, &d.border.plus(&d.padding))
         };
-        let (cg, cd) = (self.geo[b.container.ix()], &t[b.container].d);
+        let mut around = b.container;
+        // Parts of a table stay in the whole of it.
+        while matches!(t[around].kind, Kind::Row | Kind::RowGroup) {
+            around = t[around].container;
+        }
+        let (cg, cd) = (self.geo[around.ix()], &t[around].d);
         let mut area = geometry::inset(Rect { x: cg.x, y: cg.y, w: cd.w, h: cd.h }, &cd.border.plus(&cd.padding));
-        if b.container == scroller {
+        if around == scroller {
             // The whole scrolled content is available.
-            area = Rect { x: area.x - cg.scroll.0, y: area.y - cg.scroll.1, w: area.w.max(cd.scroll_w), h: area.h.max(cd.scroll_h) };
+            let w = area.w.max(cd.scroll_w);
+            let x = if t.scrolls_left(around) { area.right() - w } else { area.x };
+            area = Rect { x: x - cg.scroll.0, y: area.y - cg.scroll.1, w, h: area.h.max(cd.scroll_h) };
         }
         let axis = |pos: f32, size: f32, m0: f32, m1: f32, v0: f32, v1: f32, a0: f32, a1: f32, s: Option<f32>, e: Option<f32>| {
             let mut p = pos;
@@ -291,7 +313,13 @@ impl Scene {
             }
             p - pos
         };
-        let m = b.d.margin;
+        let (mut m, own) = (b.d.margin, &b.style.layout.margin);
+        // Automatic margins may shrink.
+        for (m, own) in [(&mut m.left, &own.left), (&mut m.right, &own.right), (&mut m.top, &own.top), (&mut m.bottom, &own.bottom)] {
+            if own.is_auto() {
+                *m = 0.0;
+            }
+        }
         (
             axis(at.0, b.d.w, m.left, m.right, view.x, view.right(), area.x, area.right(), i.left.resolve(view.w), i.right.resolve(view.w)),
             axis(at.1, b.d.h, m.top, m.bottom, view.y, view.bottom(), area.y, area.bottom(), i.top.resolve(view.h), i.bottom.resolve(view.h)),

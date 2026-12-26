@@ -3,6 +3,7 @@
 
 mod agree;
 pub mod builtin;
+mod cli;
 pub mod clone;
 mod child;
 pub mod cookies;
@@ -40,6 +41,7 @@ mod websocket;
 pub mod worker;
 mod zlib;
 
+pub use cli::node;
 pub use runtime::{eval, exit_code, install, install_node, require_from, run, run_main, run_preload, run_tests};
 
 fn native_init(name: &str) -> Option<builtin::NativeInit> {

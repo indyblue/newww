@@ -358,7 +358,7 @@ impl Painter<'_> {
             let track = (len - 2.0 * m - corner).max(0.0);
             let thumb = (track * view / total).max(24f32.min(track));
             let mut t = m + (track - thumb) * (at / (total - view)).clamp(0.0, 1.0);
-            if !v && style.text.direction == Direction::Rtl {
+            if !v && self.t.scrolls_left(id) {
                 t = m + track - thumb - (t - m);
             }
             let (tr, th) = if v {

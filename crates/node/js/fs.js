@@ -1,6 +1,8 @@
 'use strict';
 const n = native('fs');
-const { codedError, invalidArgType, invalidArgValue, outOfRange, checkFunction, checkInteger, checkSignal, AbortError } = require('internal/errors');
+const {
+  codedError, invalidArgType, invalidArgValue, outOfRange, checkBoolean, checkFunction, checkInteger, checkObject, checkOneOf, checkSignal, AbortError,
+} = require('internal/errors');
 const { Buffer } = require('buffer');
 const kFd = Symbol.for('newww.fs.fd');
 
@@ -37,7 +39,7 @@ function toPath(p, name = 'path') {
 }
 function toFlags(f, fallback = 'r') {
   f ??= fallback;
-  if (typeof f === 'number') return f;
+  if (typeof f === 'number') { checkInteger(f, 'flags', -(2 ** 31), 2 ** 31 - 1); return f; }
   const v = FLAGS[f];
   if (v === undefined) throw invalidArgValue('flags', f);
   return v;
@@ -58,7 +60,9 @@ function options(o, defaults) {
   if (typeof o === 'string') o = { encoding: o };
   else if (o == null || typeof o === 'function') o = {};
   else if (typeof o !== 'object') throw invalidArgType('options', ['string', 'Object'], o);
-  o = { ...defaults, ...o };
+  const given = o;
+  o = { ...defaults };
+  for (const k in given) if (given[k] !== undefined) o[k] = given[k]; // inherited ones too
   if (o.encoding != null && o.encoding !== 'buffer' && !Buffer.isEncoding(o.encoding)) throw invalidArgValue('encoding', o.encoding, 'is invalid encoding');
   checkSignal(o.signal);
   return o;
@@ -68,12 +72,15 @@ function toBytes(data, enc = 'utf8') {
   if (ArrayBuffer.isView(data)) return data instanceof Uint8Array ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   throw invalidArgType('data', ['string', 'Buffer', 'TypedArray', 'DataView'], data);
 }
-const toTime = (t, name) => {
+const toTime = (t, name = 'time') => {
   if (t instanceof Date) return t.getTime() / 1000;
   const s = typeof t === 'string' ? +t : typeof t === 'bigint' ? Number(t) : t;
-  if (typeof s !== 'number' || Number.isNaN(s)) throw invalidArgType(name, ['Date', 'Time in seconds'], t);
+  if (!Number.isFinite(s)) throw invalidArgType(name, ['Date', 'Time in seconds'], t);
   return s;
 };
+const smallMode = (m) => { if (m == null) return 0; checkInteger(m, 'mode', 0, 7); return m; };
+const toLength = (len = 0) => { checkInteger(len, 'len'); return Math.max(0, len); };
+const owner = (u, g) => { checkInteger(u, 'uid', -1, 2 ** 32 - 1); checkInteger(g, 'gid', -1, 2 ** 32 - 1); return [u, g]; };
 const asBuffer = (u8) => Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
 const decoder = (enc) => (enc && enc !== 'buffer' ? (b) => asBuffer(b).toString(enc) : asBuffer);
 const nameDecoder = (enc) => (enc === 'buffer' ? (s) => Buffer.from(s) : enc && enc !== 'utf8' ? (s) => Buffer.from(s).toString(enc) : (s) => s);
@@ -126,26 +133,43 @@ const stat = (op, arg) => (p, o) => {
   const quiet = o?.throwIfNoEntry === false;
   return [op, [arg(p)], (a) => (o?.bigint ? new BigIntStats(a) : new Stats(a)), quiet ? (e) => { if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return undefined; throw e; } : undefined];
 };
-/** Positions may be null, negative or a bigint. */
+/** Where to write: null or anything else that is no number is "where the file is". */
 const position = (p) => (p == null || typeof p === 'object' ? null : (p = Number(p), p >= 0 ? p : null));
-const viewOf = (b, name = 'buffer') => { if (!ArrayBuffer.isView(b)) throw invalidArgType(name, ['Buffer', 'TypedArray', 'DataView'], b); return new Uint8Array(b.buffer, b.byteOffset, b.byteLength); };
+/** Where to read; null and -1 are "where the file is". */
+function readPosition(p, length) {
+  if (p == null) return null;
+  if (typeof p === 'bigint') {
+    const max = 2n ** 63n - 1n - BigInt(length);
+    if (p < -1n || p > max) throw outOfRange('position', `>= -1 && <= ${max}`, p);
+  } else if (typeof p === 'number') checkInteger(p, 'position', -1);
+  else throw invalidArgType('position', ['integer', 'bigint'], p);
+  return p < 0 ? null : Number(p);
+}
+const viewOf = (b, types = ['Buffer', 'TypedArray', 'DataView']) => { if (!ArrayBuffer.isView(b)) throw invalidArgType('buffer', types, b); return new Uint8Array(b.buffer, b.byteOffset, b.byteLength); };
+const viewsOf = (list) => {
+  if (!Array.isArray(list) || !list.every((b) => ArrayBuffer.isView(b))) throw invalidArgType('buffers', ['ArrayBufferView[]'], list);
+  return list.map((b) => viewOf(b));
+};
 function readArgs(fd, buffer, offset, length, pos) {
-  if (buffer !== null && typeof buffer === 'object' && !ArrayBuffer.isView(buffer)) ({ buffer = Buffer.alloc(16384), offset, length, position: pos } = buffer);
-  else if (buffer === undefined) buffer = Buffer.alloc(16384);
+  fd = toFd(fd);
+  if (buffer != null && typeof buffer === 'object' && !ArrayBuffer.isView(buffer)) ({ buffer = Buffer.alloc(16384), offset, length, position: pos } = buffer);
+  else if (buffer == null) buffer = Buffer.alloc(16384);
   else if (offset !== null && typeof offset === 'object') ({ offset, length, position: pos } = offset);
   const view = viewOf(buffer);
   offset ??= 0;
   checkInteger(offset, 'offset', 0);
-  length ??= view.length - offset;
-  if (length < 0 || length > view.length - offset) throw outOfRange('length', `>= 0 && <= ${view.length - offset}`, length);
-  return ['read', [toFd(fd), length, position(pos)], (b) => { view.set(b, offset); return { bytesRead: b.length, buffer }; }];
+  length = length == null ? view.length - offset : length | 0;
+  if (length !== 0 && view.length === 0) throw invalidArgValue('buffer', buffer, 'is empty and cannot be written');
+  if (length < 0) throw outOfRange('length', '>= 0', length);
+  if (length > view.length - offset) throw outOfRange('length', `<= ${view.length - offset}`, length);
+  return ['read', [fd, length, readPosition(pos, length)], (b) => { view.set(b, offset); return { bytesRead: b.length, buffer }; }];
 }
 function writeArgs(fd, data, offset, length, pos) {
   fd = toFd(fd);
   // (fd, string, position, encoding)
   if (typeof data === 'string') return ['write', [fd, Buffer.from(data, length ?? 'utf8'), position(offset)], (bytesWritten) => ({ bytesWritten, buffer: data })];
   if (offset !== null && typeof offset === 'object') ({ offset, length, position: pos } = offset);
-  const view = viewOf(data);
+  const view = viewOf(data, ['string', 'Buffer', 'TypedArray', 'DataView']);
   offset ??= 0;
   checkInteger(offset, 'offset', 0, view.length);
   length ??= view.length - offset;
@@ -153,27 +177,30 @@ function writeArgs(fd, data, offset, length, pos) {
   return ['write', [fd, view.subarray(offset, offset + length), position(pos)], (bytesWritten) => ({ bytesWritten, buffer: data })];
 }
 const ops = {
-  access: (p, mode = 0) => ['access', [toPath(p), typeof mode === 'number' ? mode : 0]],
+  access: (p, mode) => ['access', [toPath(p), smallMode(mode)]],
   open: (p, flags, mode) => ['open', [toPath(p), toFlags(flags), toMode(mode, 0o666)]],
   close: (fd) => ['close', [toFd(fd)]],
   read: readArgs,
   write: writeArgs,
   readv(fd, buffers, pos) {
-    const views = buffers.map((b) => viewOf(b)), total = views.reduce((s, v) => s + v.length, 0);
+    const views = viewsOf(buffers), total = views.reduce((s, v) => s + v.length, 0);
     return ['read', [toFd(fd), total, position(pos)], (b) => {
       let at = 0;
       for (const v of views) { const part = b.subarray(at, at + v.length); v.set(part); at += part.length; }
       return { bytesRead: b.length, buffers };
     }];
   },
-  writev: (fd, buffers, pos) => ['write', [toFd(fd), Buffer.concat(buffers.map((b) => viewOf(b))), position(pos)], (bytesWritten) => ({ bytesWritten, buffers })],
+  writev: (fd, buffers, pos) => ['write', [toFd(fd), Buffer.concat(viewsOf(buffers)), position(pos)], (bytesWritten) => ({ bytesWritten, buffers })],
   readFile(p, o) {
     o = options(o);
-    return ['readFile', [isFd(p) ? toFd(p) : toPath(p), toFlags(o.flag)], decoder(o.encoding), undefined, o.signal];
+    return ['readFile', [isFd(p) ? toFd(p) : toPath(p), toFlags(o.flag)], decoder(o.encoding), (e) => {
+      throw e.code === 'EFBIG' ? codedError(RangeError, 'ERR_FS_FILE_TOO_LARGE', 'File size is greater than 2 GiB') : e;
+    }, o.signal];
   },
   writeFile(p, data, o) {
-    o = options(o);
-    return ['writeFile', [isFd(p) ? toFd(p) : toPath(p), toBytes(data, o.encoding), toFlags(o.flag, 'w'), toMode(o.mode, 0o666), !!o.flush], undefined, undefined, o.signal];
+    o = options(o, { flush: false });
+    checkBoolean(o.flush, 'options.flush');
+    return ['writeFile', [isFd(p) ? toFd(p) : toPath(p), toBytes(data, o.encoding), toFlags(o.flag, 'w'), toMode(o.mode, 0o666), o.flush], undefined, undefined, o.signal];
   },
   appendFile: (p, data, o) => ops.writeFile(p, data, options(o, { flag: 'a' })),
   stat: stat('stat', (p) => toPath(p)),
@@ -190,7 +217,8 @@ const ops = {
   },
   mkdir(p, o) {
     const { recursive = false, mode } = typeof o === 'object' && o !== null ? o : { mode: o };
-    return ['mkdir', [toPath(p), toMode(mode, 0o777), !!recursive]];
+    checkBoolean(recursive, 'options.recursive');
+    return ['mkdir', [toPath(p), toMode(mode, 0o777), recursive]];
   },
   mkdtemp(prefix, o) { return ['mkdtemp', [toPath(prefix, 'prefix')], nameDecoder(options(o).encoding)]; },
   rmdir: (p, o) => (o?.recursive ? ['rm', [toPath(p), true, false]] : ['rmdir', [toPath(p)]]),
@@ -200,21 +228,24 @@ const ops = {
   }],
   unlink: (p) => ['unlink', [toPath(p)]],
   rename: (a, b) => ['rename', [toPath(a, 'oldPath'), toPath(b, 'newPath')]],
-  copyFile: (a, b, mode = 0) => ['copyFile', [toPath(a, 'src'), toPath(b, 'dest'), typeof mode === 'number' ? mode : 0]],
+  copyFile: (a, b, mode) => ['copyFile', [toPath(a, 'src'), toPath(b, 'dest'), smallMode(mode)]],
   link: (a, b) => ['link', [toPath(a, 'existingPath'), toPath(b, 'newPath')]],
-  symlink: (target, p) => ['symlink', [toPath(target, 'target'), toPath(p)]],
+  symlink(target, p, type) {
+    if (type != null) checkOneOf(type, 'type', ['dir', 'file', 'junction']);
+    return ['symlink', [toPath(target, 'target'), toPath(p)]];
+  },
   readlink: (p, o) => ['readlink', [toPath(p)], nameDecoder(options(o).encoding)],
   realpath: (p, o) => ['realpath', [toPath(p)], nameDecoder(options(o).encoding)],
   chmod: (p, mode) => ['chmod', [toPath(p), toMode(mode)]],
   fchmod: (fd, mode) => ['fchmod', [toFd(fd), toMode(mode)]],
-  chown: (p, u, g) => ['chown', [toPath(p), u, g]],
-  lchown: (p, u, g) => ['lchown', [toPath(p), u, g]],
-  fchown: (fd, u, g) => ['fchown', [toFd(fd), u, g]],
+  chown: (p, u, g) => ['chown', [toPath(p), ...owner(u, g)]],
+  lchown: (p, u, g) => ['lchown', [toPath(p), ...owner(u, g)]],
+  fchown: (fd, u, g) => ['fchown', [toFd(fd), ...owner(u, g)]],
   utimes: (p, a, m) => ['utimes', [toPath(p), toTime(a, 'atime'), toTime(m, 'mtime')]],
   lutimes: (p, a, m) => ['lutimes', [toPath(p), toTime(a, 'atime'), toTime(m, 'mtime')]],
   futimes: (fd, a, m) => ['futimes', [toFd(fd), toTime(a, 'atime'), toTime(m, 'mtime')]],
-  truncate: (p, len) => (typeof p === 'number' ? ops.ftruncate(p, len) : ['truncate', [toPath(p), Math.max(0, len ?? 0)]]),
-  ftruncate: (fd, len) => ['ftruncate', [toFd(fd), Math.max(0, len ?? 0)]],
+  truncate: (p, len) => (typeof p === 'number' ? ops.ftruncate(p, len) : ['truncate', [toPath(p), toLength(len)]]),
+  ftruncate: (fd, len) => ['ftruncate', [toFd(fd), toLength(len)]],
   fsync: (fd) => ['fsync', [toFd(fd)]],
   fdatasync: (fd) => ['fdatasync', [toFd(fd)]],
 };
@@ -244,9 +275,11 @@ for (const [name, prepare] of Object.entries(ops)) {
   fs[name] = { [name](...args) {
     let i = args.length;
     while (i > 0 && args[i - 1] === undefined) i--;
-    const cb = args[i - 1];
+    let cb = args[i - 1];
+    if (typeof cb === 'function') i--;
+    const call = prepare(...args.slice(0, i));
+    if (name === 'close' && args.length < 2) cb = (e) => { if (e) throw e; };
     checkFunction(cb, 'cb');
-    const call = prepare(...args.slice(0, i - 1));
     runAsync(call, pair ? (e, r) => (e ? cb(e) : cb(null, r[pair[0]], r[pair[1]])) : call[0] === 'readdir' || call[2] ? cb : (e, r) => (e || r === undefined ? cb(e) : cb(null, r)));
   } }[name];
   if (pair) Object.defineProperty(fs[name], promisifyArgs, { value: pair });
@@ -271,49 +304,86 @@ class Dir {
   constructor(path, list) { this.path = path; this.#list = list; }
   #check() { if (this.#closed) throw codedError(Error, 'ERR_DIR_CLOSED', 'Directory handle was closed'); }
   readSync() { this.#check(); return this.#list.shift() ?? null; }
-  read(cb) { const p = (async () => this.readSync())(); if (!cb) return p; p.then((v) => cb(null, v), cb); return undefined; }
+  #async(f, cb) {
+    if (cb !== undefined) checkFunction(cb);
+    const p = (async () => f())();
+    if (!cb) return p;
+    p.then((v) => cb(null, v), cb);
+    return undefined;
+  }
+  read(cb) { return this.#async(() => this.readSync(), cb); }
   closeSync() { this.#check(); this.#closed = true; }
-  close(cb) { const p = (async () => this.closeSync())(); if (!cb) return p; p.then(() => cb(null), cb); return undefined; }
+  close(cb) { return this.#async(() => this.closeSync(), cb); }
   async *entries() { try { for (let e; (e = this.readSync());) yield e; } finally { if (!this.#closed) this.closeSync(); } }
   [Symbol.asyncIterator]() { return this.entries(); }
   async [Symbol.asyncDispose]() { if (!this.#closed) this.closeSync(); }
 }
-const dirOptions = (o) => ({ ...options(o), withFileTypes: true });
+const dirOptions = (o) => {
+  if (o && 'bufferSize' in o) checkInteger(o.bufferSize, 'options.bufferSize', 1, 2 ** 32 - 1);
+  return { ...options(o), withFileTypes: true };
+};
 fs.opendirSync = (p, o) => new Dir(toPath(p), fs.readdirSync(p, dirOptions(o)));
 fs.opendir = (p, o, cb = o) => { checkFunction(cb, 'cb'); fs.readdir(p, dirOptions(o), (e, l) => (e ? cb(e) : cb(null, new Dir(toPath(p), l)))); };
 
+const cpError = (code, message, why, path) => codedError(Error, code, `${message}: cp returned ${code.replace(/^ERR_FS_(CP_)?/, '')} (${why}) ${path}`, { syscall: 'cp', path });
+const cpInvalid = (why, to) => cpError('ERR_FS_CP_EINVAL', 'Invalid src or dest', why, to);
+const inside = (p, dir) => `${p}/`.startsWith(`${dir}/`);
+function cpOptions(o) {
+  if (o !== undefined) checkObject(o, 'options');
+  o = { dereference: false, errorOnExist: false, force: true, preserveTimestamps: false, recursive: false, verbatimSymlinks: false, mode: 0, ...o };
+  for (const k of ['dereference', 'errorOnExist', 'force', 'preserveTimestamps', 'recursive', 'verbatimSymlinks']) checkBoolean(o[k], `options.${k}`);
+  smallMode(o.mode);
+  if (o.filter !== undefined) checkFunction(o.filter, 'options.filter');
+  if (o.dereference && o.verbatimSymlinks) throw codedError(TypeError, 'ERR_INCOMPATIBLE_OPTION_PAIR', 'Option "dereference" cannot be used in combination with option "verbatimSymlinks"');
+  return o;
+}
 /** Copies a tree. Yields calls (and promises of the filter), so that one body serves both modes. */
-function* copyTree(from, to, o) {
+function* copyTree(from, to, o, top = true) {
   if (o.filter) { const ok = o.filter(from, to); if (!(ok && typeof ok.then === 'function' ? yield { promise: ok } : ok)) return; }
   const path = require('path');
   const s = yield (o.dereference ? ops.stat : ops.lstat)(from);
-  const d = yield ops.lstat(to, { throwIfNoEntry: false });
-  const fail = (code, message) => codedError(Error, code, `${message}: cp returned ${code.slice(7)} ${to}`, { syscall: 'cp', path: to });
-  if (d && d.ino === s.ino && d.dev === s.dev) throw codedError(Error, 'ERR_FS_CP_EINVAL', `Invalid src or dest: cp returned EINVAL (src and dest cannot be the same) ${to}`);
+  const d = yield (o.dereference ? ops.stat : ops.lstat)(to, { throwIfNoEntry: false });
+  const same = (x) => x && x.ino === s.ino && x.dev === s.dev;
+  if (same(d)) throw cpInvalid('src and dest cannot be the same', to);
   if (s.isDirectory()) {
-    if (!o.recursive) throw codedError(Error, 'ERR_FS_EISDIR', `Recursive option not enabled, cannot copy a directory: cp returned EISDIR (${from} is a directory (not copied)) ${from}`);
-    if (d && !d.isDirectory()) throw fail('ERR_FS_CP_DIR_TO_NON_DIR', 'Cannot overwrite non-directory with directory');
-    if (`${path.resolve(to)}/`.startsWith(`${path.resolve(from)}/`)) throw codedError(Error, 'ERR_FS_CP_EINVAL', `Invalid src or dest: cp returned EINVAL (cannot copy ${from} to a subdirectory of self ${to}) ${to}`);
+    if (d && !d.isDirectory()) throw cpError('ERR_FS_CP_DIR_TO_NON_DIR', 'Cannot overwrite non-directory with directory', `cannot overwrite non-directory ${to} with directory ${from}`, to);
+    // Neither below itself, nor below a link to itself.
+    let into = top && inside(path.resolve(to), path.resolve(from));
+    if (top) for (let p = path.dirname(path.resolve(to)); !into && p !== path.dirname(p); p = path.dirname(p)) into = same(yield ops.stat(p, { throwIfNoEntry: false }));
+    if (into) throw cpInvalid(`cannot copy ${from} to a subdirectory of self ${to}`, to);
+    if (!o.recursive) throw cpError('ERR_FS_EISDIR', 'Recursive option not enabled, cannot copy a directory', `${from} is a directory (not copied)`, from);
     if (!d) yield ops.mkdir(to, { recursive: true });
-    for (const name of yield ops.readdir(from)) yield* copyTree(path.join(from, name), path.join(to, name), o);
+    for (const name of yield ops.readdir(from)) yield* copyTree(path.join(from, name), path.join(to, name), o, false);
     if (!d) yield ops.chmod(to, s.mode & 0o7777);
-    return;
+  } else {
+    if (d?.isDirectory()) throw cpError('ERR_FS_CP_NON_DIR_TO_DIR', 'Cannot overwrite directory with non-directory', `cannot overwrite directory ${to} with non-directory ${from}`, to);
+    if (s.isSocket()) throw cpError('ERR_FS_CP_SOCKET', 'Cannot copy a socket file', `cannot copy a socket file: ${to}`, to);
+    if (s.isFIFO()) throw cpError('ERR_FS_CP_FIFO_PIPE', 'Cannot copy a FIFO pipe', `cannot copy a FIFO pipe: ${to}`, to);
+    if (!d) yield ops.mkdir(path.dirname(to), { recursive: true });
+    if (s.isSymbolicLink()) {
+      const link = yield ops.readlink(from), target = path.resolve(path.dirname(from), link);
+      if (d?.isSymbolicLink()) {
+        const old = path.resolve(path.dirname(to), yield ops.readlink(to));
+        if ((yield ops.stat(from, { throwIfNoEntry: false }))?.isDirectory()) {
+          if (inside(old, target)) throw cpInvalid(`cannot copy ${target} to a subdirectory of self ${old}`, to);
+          if (inside(target, old)) throw cpError('ERR_FS_CP_SYMLINK_TO_SUBDIRECTORY', 'Cannot overwrite symlink in subdirectory of self', `cannot overwrite ${old} with ${target}`, to);
+        }
+        yield ops.unlink(to);
+      }
+      yield ops.symlink(o.verbatimSymlinks ? link : target, to);
+      return;
+    }
+    if (d) {
+      if (!o.force) { if (o.errorOnExist) throw cpError('ERR_FS_CP_EEXIST', 'Target already exists', `${to} already exists`, to); return; }
+      yield ops.unlink(to);
+    }
+    yield ops.copyFile(from, to, o.mode);
   }
-  if (d?.isDirectory()) throw fail('ERR_FS_CP_NON_DIR_TO_DIR', 'Cannot overwrite directory with non-directory');
-  if (d) {
-    if (o.force === false) { if (o.errorOnExist) throw fail('ERR_FS_CP_EEXIST', 'Target already exists'); return; }
-    yield ops.unlink(to);
-  } else yield ops.mkdir(path.dirname(to), { recursive: true });
-  if (s.isSymbolicLink()) {
-    const target = yield ops.readlink(from);
-    yield ops.symlink(o.verbatimSymlinks ? target : path.resolve(path.dirname(from), target), to);
-    return;
-  }
-  yield ops.copyFile(from, to, o.mode ?? 0);
   if (o.preserveTimestamps) yield ops.utimes(to, s.atimeMs / 1000, s.mtimeMs / 1000);
 }
 fs.cpSync = (from, to, o) => {
-  const it = copyTree(toPath(from, 'src'), toPath(to, 'dest'), o ?? {});
+  o = cpOptions(o);
+  const it = copyTree(toPath(from, 'src'), toPath(to, 'dest'), o);
   for (let r = it.next(); !r.done;) {
     if (r.value.promise) throw codedError(TypeError, 'ERR_INVALID_RETURN_VALUE', 'Expected boolean to be returned from the "filter" function');
     let v, e;
@@ -321,15 +391,19 @@ fs.cpSync = (from, to, o) => {
     r = e ? it.throw(e.x) : it.next(v);
   }
 };
-async function cp(from, to, o) {
-  const it = copyTree(toPath(from, 'src'), toPath(to, 'dest'), o ?? {});
+const cp = async (from, to, o) => copyAsync(from, to, cpOptions(o));
+async function copyAsync(from, to, o) {
+  const it = copyTree(toPath(from, 'src'), toPath(to, 'dest'), o);
   for (let r = it.next(); !r.done;) {
     let v, e;
     try { v = await (r.value.promise ?? runPromise(r.value)); } catch (x) { e = { x }; }
     r = e ? it.throw(e.x) : it.next(v);
   }
 }
-fs.cp = (from, to, o, cb = o) => { checkFunction(cb, 'cb'); cp(from, to, typeof o === 'function' ? {} : o).then(() => cb(null), cb); };
+fs.cp = (from, to, o, cb = o) => {
+  checkFunction(cb, 'cb');
+  copyAsync(toPath(from, 'src'), toPath(to, 'dest'), cpOptions(o === cb ? undefined : o)).then(() => cb(null), cb);
+};
 
 // ---------------------------------------------------------------- watching
 
@@ -343,6 +417,8 @@ lazyClass('FSWatcher', () => {
     #id; #path; #timer;
     constructor(path, { recursive = false, persistent = true, encoding, signal } = {}) {
       super();
+      checkBoolean(persistent, 'options.persistent');
+      checkBoolean(recursive, 'options.recursive');
       this.#path = path;
       const name = nameDecoder(encoding), notify = (event, file) => this.emit('change', event, name(file));
       this.#id = n.watch(path, recursive, notify);
@@ -392,6 +468,7 @@ fs.watchFile = (p, o, listener = o) => {
     if (!persistent) w.timer.unref?.();
     w.ref = () => { w.timer.ref(); return w; };
     w.unref = () => { w.timer.unref(); return w; };
+    w.stop = () => { clearInterval(w.timer); statWatchers.delete(p); process.nextTick(() => w.emit('stop')); };
     statWatchers.set(p, w);
   }
   w.on('change', listener);
@@ -402,7 +479,7 @@ fs.unwatchFile = (p, listener) => {
   const w = statWatchers.get(p);
   if (!w) return;
   if (listener) w.off('change', listener); else w.removeAllListeners('change');
-  if (w.listenerCount('change') === 0) { clearInterval(w.timer); statWatchers.delete(p); }
+  if (w.listenerCount('change') === 0) w.stop();
 };
 fs.glob = (pattern, o, cb = o) => { (async () => { const out = []; for await (const f of fs.promises.glob(pattern, typeof o === 'function' ? {} : o)) out.push(f); return out; })().then((l) => cb(null, l), cb); };
 fs.globSync = (pattern, o) => require('internal/glob').globSync(pattern, o);
@@ -411,9 +488,10 @@ fs.globSync = (pattern, o) => require('internal/glob').globSync(pattern, o);
 
 for (const name of ['ReadStream', 'WriteStream']) lazyClass(name, () => require('internal/fs_streams')[name]);
 Object.defineProperties(fs, { FileReadStream: { get: () => fs.ReadStream, configurable: true }, FileWriteStream: { get: () => fs.WriteStream, configurable: true } });
-fs.createReadStream = (p, o) => new fs.ReadStream(p, o);
-fs.createWriteStream = (p, o) => new fs.WriteStream(p, o);
-Object.assign(fs, { Stats, BigIntStats, Dirent, Dir });
+// Some call these with `new`.
+fs.createReadStream = function createReadStream(p, o) { return new fs.ReadStream(p, o); };
+fs.createWriteStream = function createWriteStream(p, o) { return new fs.WriteStream(p, o); };
+Object.assign(fs, { Stats, BigIntStats, Dirent, Dir, _toUnixTimestamp: toTime });
 Object.defineProperty(fs, 'promises', { enumerable: true, configurable: true, get: () => require('fs/promises') });
 // For the other files of this module.
-Object.defineProperty(fs, Symbol.for('newww.fs'), { value: { ops, runPromise, cp, toPath, toFd, toFlags, toMode, options, Dir, kFd } });
+Object.defineProperty(fs, Symbol.for('newww.fs'), { value: { ops, runPromise, cp, toPath, toFd, toFlags, toMode, options, dirOptions, kFd } });

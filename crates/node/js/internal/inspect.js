@@ -10,6 +10,8 @@ const codes = {
   __proto__: null, reset: [0, 0], bold: [1, 22], dim: [2, 22], italic: [3, 23], underline: [4, 24], blink: [5, 25], inverse: [7, 27], hidden: [8, 28], strikethrough: [9, 29],
   black: [30, 39], red: [31, 39], green: [32, 39], yellow: [33, 39], blue: [34, 39], magenta: [35, 39], cyan: [36, 39], white: [37, 39],
   gray: [90, 39], grey: [90, 39], redBright: [91, 39], greenBright: [92, 39], yellowBright: [93, 39], blueBright: [94, 39], magentaBright: [95, 39], cyanBright: [96, 39], whiteBright: [97, 39],
+  bgGrey: [100, 49], blackBright: [90, 39], faint: [2, 22], doubleunderline: [21, 24], framed: [51, 54], overlined: [53, 55],
+  bgBlackBright: [100, 49], bgRedBright: [101, 49], bgGreenBright: [102, 49], bgYellowBright: [103, 49], bgBlueBright: [104, 49], bgMagentaBright: [105, 49], bgCyanBright: [106, 49], bgWhiteBright: [107, 49],
   bgBlack: [40, 49], bgRed: [41, 49], bgGreen: [42, 49], bgYellow: [43, 49], bgBlue: [44, 49], bgMagenta: [45, 49], bgCyan: [46, 49], bgWhite: [47, 49], bgGray: [100, 49],
 };
 const styles = {
@@ -38,7 +40,7 @@ function separated(s) {
   const [i, f] = s.split('.');
   return i.replace(/\B(?=(\d{3})+$)/g, '_') + (f === undefined ? '' : `.${f.replace(/(\d{3})(?=\d)/g, '$1_')}`);
 }
-const formatNumber = (n, ctx) => ctx.stylize(Object.is(n, -0) ? '-0' : ctx.numericSeparator && Number.isFinite(n) ? separated(`${n}`) : `${n}`, 'number');
+const formatNumber = (n, ctx) => ctx.stylize(Object.is(n, -0) ? '-0' : ctx.numericSeparator && Number.isFinite(n) && !`${n}`.includes('e') ? separated(`${n}`) : `${n}`, 'number');
 const formatBigInt = (n, ctx) => ctx.stylize(`${ctx.numericSeparator ? separated(`${n}`) : n}n`, 'bigint');
 
 function formatPrimitive(ctx, v, typed) {
@@ -88,7 +90,7 @@ function getKeys(v, ctx) {
   if (ctx.showHidden) return Reflect.ownKeys(v).filter((k) => !(Array.isArray(v) || ArrayBuffer.isView(v)) || !isIndex(k));
   let keys;
   // Module namespaces throw for uninitialized bindings.
-  try { keys = Object.keys(v); } catch { keys = Object.getOwnPropertyNames(v); }
+  try { keys = ArrayBuffer.isView(v) ? raw.namedKeys(v) : Object.keys(v); } catch { keys = Object.getOwnPropertyNames(v); }
   for (const s of Object.getOwnPropertySymbols(v)) if (Object.prototype.propertyIsEnumerable.call(v, s)) keys.push(s);
   return keys;
 }
@@ -240,6 +242,7 @@ function formatRaw(ctx, v, recurse, typed) {
   try {
     output = format(ctx, v, recurse);
     for (const k of keys) output.push(formatProperty(ctx, v, recurse, k, kind));
+    if (ctx.showHidden) output.push(...inherited(ctx, v, recurse, keys));
   } catch (e) {
     if (!(e instanceof RangeError)) throw e;
     ctx.seen.pop();
@@ -397,8 +400,22 @@ const formatKey = (ctx, k) =>
     : k === '__proto__' ? "['__proto__']"
       : /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(k) ? ctx.stylize(k, 'name') : ctx.stylize(quote(k), 'string');
 
-function formatProperty(ctx, v, recurse, key, kind) {
-  const d = Object.getOwnPropertyDescriptor(v, key) ?? { value: v[key], enumerable: true };
+/** What the user's own classes define besides methods. */
+function inherited(ctx, v, recurse, own) {
+  const out = [], seen = new Set(own);
+  for (let p = Object.getPrototypeOf(v), i = 0; p && i < 3; p = Object.getPrototypeOf(p), i++) {
+    const C = Object.getOwnPropertyDescriptor(p, 'constructor')?.value;
+    if (typeof C !== 'function' || globalThis[C.name] === C) break;
+    for (const k of Reflect.ownKeys(p)) {
+      const d = Object.getOwnPropertyDescriptor(p, k);
+      if (k === 'constructor' || seen.has(k) || typeof d.value === 'function') continue;
+      seen.add(k);
+      out.push(formatProperty(ctx, v, recurse, k, OBJECT, d));
+    }
+  }
+  return out;
+}
+function formatProperty(ctx, v, recurse, key, kind, d = Object.getOwnPropertyDescriptor(v, key) ?? { value: v[key], enumerable: true }) {
   let s, sep = ' ';
   if ('value' in d) {
     const diff = ctx.compact !== true || kind !== OBJECT ? 2 : 3;
@@ -517,7 +534,7 @@ Object.defineProperty(inspect, 'defaultOptions', {
 });
 
 function formatWithOptions(opts, ...args) {
-  const first = args[0];
+  const first = args[0], numbers = { stylize: plain, numericSeparator: opts?.numericSeparator ?? defaults.numericSeparator };
   let s = '', i = 0;
   if (typeof first === 'string') {
     if (args.length === 1) return first;
@@ -528,13 +545,13 @@ function formatWithOptions(opts, ...args) {
       const a = args[i++];
       switch (m) {
         case '%s':
-          if (typeof a === 'number') return Object.is(a, -0) ? '-0' : `${a}`;
-          if (typeof a === 'bigint') return `${a}n`;
+          if (typeof a === 'number') return formatNumber(a, numbers);
+          if (typeof a === 'bigint') return formatBigInt(a, numbers);
           if (typeof a !== 'object' || a === null) return String(a);
           return hasOwnToString(a) ? String(a) : inspect(a, { ...opts, depth: 0, colors: false, compact: 3 });
-        case '%d': return typeof a === 'bigint' ? `${a}n` : typeof a === 'symbol' ? 'NaN' : formatNumber(typeof a === 'object' ? NaN : Number(a), { stylize: plain });
-        case '%i': return typeof a === 'bigint' ? `${a}n` : typeof a === 'symbol' ? 'NaN' : formatNumber(typeof a === 'object' ? NaN : parseInt(a), { stylize: plain });
-        case '%f': return typeof a === 'symbol' ? 'NaN' : formatNumber(parseFloat(a), { stylize: plain });
+        case '%d': return typeof a === 'bigint' ? formatBigInt(a, numbers) : typeof a === 'symbol' ? 'NaN' : formatNumber(typeof a === 'object' ? NaN : Number(a), numbers);
+        case '%i': return typeof a === 'bigint' ? formatBigInt(a, numbers) : typeof a === 'symbol' ? 'NaN' : formatNumber(typeof a === 'object' ? NaN : parseInt(a), numbers);
+        case '%f': return typeof a === 'symbol' ? 'NaN' : formatNumber(parseFloat(a), numbers);
         case '%j':
           try { return JSON.stringify(a); } catch (e) { if (/circular|cyclic/i.test(e.message)) return '[Circular]'; throw e; }
         case '%o': return inspect(a, { ...opts, showHidden: true, showProxy: true, depth: 4 });
@@ -563,7 +580,7 @@ function hasOwnToString(o) {
 }
 
 // eslint-disable-next-line no-control-regex
-const stripColors = (s) => s.replace(/\x1b\[[\d;]*[A-Za-z]|\x1b\][^\x07]*\x07/g, '');
+const stripColors = (s) => s.replace(/\x1b\][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)|[\x1b\x9b][[\]()#;?]*(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]/g, '');
 /** Columns a string takes in a terminal. */
 function getStringWidth(s, strip = true) {
   if (strip) s = stripColors(s);

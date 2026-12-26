@@ -75,9 +75,10 @@ const PROVIDED = new Set(['electron']);
 const matchesPlatform = (list, own) => !list?.length || (!list.includes(`!${own}`) && (list.every((x) => x.startsWith('!')) || list.includes(own)));
 
 class Installer {
-  constructor(dir, { registry = process.env.NPM_CONFIG_REGISTRY || process.env.npm_config_registry || 'https://registry.npmjs.org/', log = () => {}, prod = false } = {}) {
+  constructor(dir, { registry = process.env.NPM_CONFIG_REGISTRY || process.env.npm_config_registry || 'https://registry.npmjs.org/', log = () => {}, prod = false, dev = false } = {}) {
     this.dir = path.resolve(dir);
     this.prod = prod;
+    this.dev = dev;
     this.registry = registry.endsWith('/') ? registry : `${registry}/`;
     this.log = log;
     this.meta = new Map();
@@ -275,13 +276,14 @@ class Installer {
     this.linkBins();
 
     if (added.length) {
-      const deps = { ...pkg.dependencies };
+      const [list, other] = this.dev ? ['devDependencies', 'dependencies'] : ['dependencies', 'devDependencies'];
+      const deps = { ...pkg[list] };
       for (const { name, range } of added) {
         const { version } = this.tree.get(`node_modules/${name}`);
         deps[name] = range === 'latest' || !semver.validRange(range) ? `^${version}` : range;
-        if (pkg.devDependencies) delete pkg.devDependencies[name];
+        if (pkg[other]) delete pkg[other][name];
       }
-      pkg.dependencies = Object.fromEntries(Object.entries(deps).sort(([a], [b]) => (a < b ? -1 : 1)));
+      pkg[list] = Object.fromEntries(Object.entries(deps).sort(([a], [b]) => (a < b ? -1 : 1)));
       fs.writeFileSync(file, `${JSON.stringify(pkg, null, /^[ \t]+/m.exec(text)?.[0] ?? 2)}\n`);
     }
     // Without the development packages, what is known about them stays for the next full install.

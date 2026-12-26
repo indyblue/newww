@@ -132,14 +132,24 @@ pub fn run_preload(ctx: &mut Context, argv: Vec<String>, files: &[PathBuf]) {
     }
 }
 
-/// Evaluates code as `node -e` does: a script with `require`.
+/// `require` for the current folder.
+pub(crate) fn require_here(ctx: &mut Context) -> JsResult<Value> {
+    let create = builtin::require_member(ctx, "module", "createRequire")?;
+    let here = std::env::current_dir().unwrap_or_default().join("[eval]");
+    ctx.call(&create, &Value::Undefined, &[here.to_string_lossy().into_owned().into()])
+}
+
+/// Evaluates code as `node -e` does: a script with `require`, or a module.
 pub fn eval(ctx: &mut Context, code: &str) {
     enter(ctx, |ctx| {
-        let create = builtin::require_member(ctx, "module", "createRequire")?;
-        let here = std::env::current_dir().unwrap_or_default().join("[eval]");
-        let r = ctx.call(&create, &Value::Undefined, &[here.to_string_lossy().into_owned().into()])?;
+        if crate::modules::only_esm(ctx, code.as_bytes(), "[eval]") {
+            return ctx.eval_module(code.as_bytes(), "[eval]").map(Value::from);
+        }
+        let r = require_here(ctx)?;
         let g = ctx.global();
         ctx.def(&g, "require", r, HIDDEN);
+        let define = builtin::require_member(ctx, "repl", "_defineModules")?;
+        ctx.call(&define, &Value::Undefined, &[g.into()])?;
         ctx.eval(code.as_bytes(), "[eval]")
     });
 }

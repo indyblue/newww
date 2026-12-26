@@ -57,9 +57,22 @@ Module._resolveFilename = function (request, parent, isMain, options) {
 // `node:` stays only where it was asked for or is required.
 const strip = (name) => { const plain = name.replace(/^node:/, ''); return Module.isBuiltin(plain) ? plain : name; };
 
+/** What `mock.module` puts in the place of modules, by file or name. */
+const mocks = new Map();
+/** `create(esm)` makes the stand-in for a module. Returns how to take it away again. */
+Module._mock = (specifier, from, create) => {
+  const name = strip(m.resolve(specifier, from, true));
+  if (mocks.has(name)) throw codedError(Error, 'ERR_INVALID_STATE', `Invalid state: Cannot mock '${specifier}'. The module is already mocked.`);
+  mocks.set(name, create(/\.[cm]?[jt]sx?$/.test(name) && m.isEsm(name, m.readFile(name))));
+  m.setMocks((name) => mocks.get(strip(name))?.resolve(), (id) => mocks.values().find((x) => id.startsWith(x.id)).import());
+  return () => mocks.delete(name);
+};
+
 Module._load = function (request, parent, isMain) {
-  if (request.startsWith('node:')) return m.requireBuiltin(m.resolve(request, '', false));
-  const filename = Module._resolveFilename(request, parent, isMain);
+  const builtin = request.startsWith('node:');
+  const filename = builtin ? strip(m.resolve(request, '', false)) : Module._resolveFilename(request, parent, isMain);
+  if (mocks.has(filename)) return mocks.get(filename).require();
+  if (builtin) return m.requireBuiltin(filename);
   const cached = Module._cache[filename];
   if (cached !== undefined) {
     if (parent && !parent.children.includes(cached)) parent.children.push(cached);

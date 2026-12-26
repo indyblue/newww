@@ -1,6 +1,6 @@
 'use strict';
 const { inspect, format, formatWithOptions, stripVTControlCharacters, codes } = require('internal/inspect');
-const { codedError, invalidArgType, invalidArgValue, checkFunction, checkString } = require('internal/errors');
+const { codedError, invalidArgType, invalidArgValue, outOfRange, checkBoolean, checkFunction, checkObject, checkString } = require('internal/errors');
 const types = require('util/types');
 const custom = Symbol.for('nodejs.util.promisify.custom');
 
@@ -32,24 +32,30 @@ function callbackify(f) {
   const g = function (...args) {
     const cb = args.pop();
     checkFunction(cb, 'last argument');
-    Reflect.apply(f, this, args).then((v) => process.nextTick(cb, null, v), (e) => {
-      process.nextTick(cb, e || codedError(Error, 'ERR_FALSY_VALUE_REJECTION', 'Promise was rejected with falsy value', { reason: e }));
+    const back = cb.bind(this);
+    Reflect.apply(f, this, args).then((v) => process.nextTick(back, null, v), (e) => {
+      process.nextTick(back, e || codedError(Error, 'ERR_FALSY_VALUE_REJECTION', 'Promise was rejected with falsy value', { reason: e }));
     });
   };
-  Object.setPrototypeOf(g, Object.getPrototypeOf(f));
-  return Object.defineProperties(g, { ...Object.getOwnPropertyDescriptors(f), length: { value: f.length + 1, configurable: true }, name: { value: `${f.name}Callbackified`, configurable: true } });
+  const own = Object.getOwnPropertyDescriptors(f);
+  // Both could be replaced by anything.
+  if (typeof own.length?.value === 'number') own.length.value++;
+  if (typeof own.name?.value === 'string') own.name.value += 'Callbackified';
+  return Object.defineProperties(g, own);
 }
 function inherits(C, Super) {
   if (typeof C !== 'function') throw invalidArgType('ctor', 'function', C);
-  if (typeof Super !== 'function') throw invalidArgType('superCtor', 'function', Super);
+  if (Super === null || Super === undefined) throw invalidArgType('superCtor', 'function', Super);
+  if (Super.prototype === undefined) throw invalidArgType('superCtor.prototype', 'Object', undefined);
   Object.defineProperty(C, 'super_', { value: Super, writable: true, configurable: true });
   Object.setPrototypeOf(C.prototype, Super.prototype);
 }
 const warned = new Set();
 function deprecate(f, msg, code) {
+  if (code !== undefined) checkString(code, 'code');
   let done = false;
   const g = function (...args) {
-    if (!done) {
+    if (!done && !process.noDeprecation) {
       done = true;
       if (!code || !warned.has(code)) { warned.add(code); process.emitWarning(msg, 'DeprecationWarning', code); }
     }
@@ -67,16 +73,66 @@ function debuglog(name, cb) {
   cb?.(log);
   return log;
 }
-function styleText(style, text, { validateStream = true, stream = process.stdout } = {}) {
-  checkString(text, 'text');
-  if (validateStream && (!stream?.isTTY || process.env.NO_COLOR)) return text;
-  let open = '', close = '';
-  for (const s of [].concat(style)) {
-    if (!codes[s]) throw invalidArgValue('format', s, `must be one of: ${Object.keys(codes).map((k) => `'${k}'`).join(', ')}`);
-    open += `\x1b[${codes[s][0]}m`;
-    close = `\x1b[${codes[s][1]}m${close}`;
+/** The codes that switch a style on and off. */
+function styleCodes(s) {
+  if (typeof s === 'string' && s[0] === '#') {
+    if (!/^#([\da-f]{3}){1,2}$/i.test(s)) throw invalidArgValue('format', s, 'must be a valid hex color (#RGB or #RRGGBB)');
+    const hex = s.length === 4 ? s.replace(/[^#]/g, '$&$&') : s;
+    return [`38;2;${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(';')}`, 39];
   }
-  return open + text + close;
+  if (typeof s !== 'string' || !codes[s]) throw invalidArgValue('format', s, `must be one of: ${Object.keys(codes).map((k) => `'${k}'`).join(', ')}`);
+  return codes[s];
+}
+function wantsColors(stream) {
+  const { FORCE_COLOR, NO_COLOR, NODE_DISABLE_COLORS } = process.env;
+  if (FORCE_COLOR !== undefined) return FORCE_COLOR !== '0' && FORCE_COLOR !== 'false';
+  return stream.isTTY && !NO_COLOR && !NODE_DISABLE_COLORS;
+}
+function styleText(style, text, options = {}) {
+  checkString(text, 'text');
+  checkObject(options, 'options');
+  const { validateStream = true, stream = process.stdout } = options;
+  checkBoolean(validateStream, 'options.validateStream');
+  if (validateStream && typeof stream?.write !== 'function') throw invalidArgType('stream', ['ReadableStream', 'WritableStream', 'Stream'], stream);
+  const all = [].concat(style).filter((s) => s !== 'none').map(styleCodes);
+  if (validateStream && !wantsColors(stream)) return text;
+  return all.reduceRight((text, [on, off]) => {
+    // A style that ends inside goes back to this one; bold and dim share their end, which has to stay.
+    const open = `\x1b[${on}m`, close = `\x1b[${off}m`;
+    const inner = text.replaceAll(close, (_, at) => (at + close.length === text.length ? close : off === 22 ? close + open : open));
+    return open + inner + close;
+  }, text);
+}
+
+function convertProcessSignalToExitCode(signal) {
+  const { signals } = require('os').constants;
+  if (typeof signal !== 'string' || !Object.hasOwn(signals, signal)) throw invalidArgValue('signalCode', signal, `must be one of: ${Object.keys(signals).map((s) => `'${s}'`).join(', ')}`);
+  return 128 + signals[signal];
+}
+function getSystemErrorMap() {
+  return new Map(Object.entries(require('os').constants.errno).map(([name, n]) => {
+    const [code, text] = native('os').errno(n);
+    return [-n, [name, code === name ? text : name]];
+  }));
+}
+/** The code and the text of a (negative) error number of the system. */
+function systemError(err) {
+  if (typeof err !== 'number') throw invalidArgType('err', 'number', err);
+  if (!(Number.isInteger(err) && err < 0)) throw outOfRange('err', 'a negative integer', err);
+  return getSystemErrorMap().get(err) ?? [`Unknown system error ${err}`, `Unknown system error ${err}`];
+}
+function _errnoException(err, syscall, detail) {
+  const [code] = systemError(err);
+  const e = Object.assign(new Error(`${syscall} ${code}${detail ? ` ${detail}` : ''}`), { errno: err, code, syscall });
+  Error.captureStackTrace(e, _errnoException);
+  return e;
+}
+function _exceptionWithHostPort(err, syscall, address, port, local) {
+  const e = _errnoException(err, syscall, `${port > 0 ? `${address}:${port}` : address ?? ''}${local ? ` - Local (${local})` : ''}`);
+  Error.captureStackTrace(e, _exceptionWithHostPort);
+  e.address = address;
+  if (port) e.port = port;
+  return e;
 }
 function parseArgs({ args = process.argv.slice(2), options = {}, strict = true, allowPositionals = !strict, allowNegative = false, tokens: wantTokens = false } = {}) {
   const values = Object.create(null), positionals = [], tokens = [];
@@ -126,7 +182,7 @@ function parseArgs({ args = process.argv.slice(2), options = {}, strict = true, 
   return wantTokens ? { values, positionals, tokens } : { values, positionals };
 }
 function parseEnv(text) {
-  const out = {};
+  const out = { __proto__: null };
   const re = /^\s*(?:export\s+)?([\w.-]+)\s*=[^\S\n]*("(?:\\"|[^"])*"|'[^']*'|`[^`]*`|[^#\n]*)?.*$/gm;
   for (const [, k, raw = ''] of text.replace(/\r\n?/g, '\n').matchAll(re)) {
     let v = raw.trim();
@@ -142,7 +198,12 @@ module.exports = {
   isDeepStrictEqual: (a, b) => require('internal/deep_equal').equal(a, b, true),
   isArray: Array.isArray,
   toUSVString: (s) => String(s).toWellFormed(),
-  getSystemErrorName: (n) => Object.entries(require('os').constants.errno).find(([, v]) => v === -n)?.[0],
+  isPartialDeepStrictEqual: (a, b) => require('internal/deep_equal').partial(a, b),
+  getSystemErrorName: (err) => systemError(err)[0], getSystemErrorMessage: (err) => systemError(err)[1],
+  getSystemErrorMap, _errnoException, _exceptionWithHostPort, convertProcessSignalToExitCode,
+  _extend(target, source) {
+    return source !== null && typeof source === 'object' ? Object.assign(target, source) : target;
+  },
   aborted(signal, resource) {
     return signal.aborted ? Promise.resolve() : new Promise((r) => signal.addEventListener('abort', () => r(), { once: true }));
   },

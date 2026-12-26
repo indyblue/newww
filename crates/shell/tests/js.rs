@@ -95,3 +95,28 @@ fn monitor() {
         run("examples/monitor/test.js", "examples/monitor");
     }
 }
+
+/// `newww check` without TypeScript, and with a stand-in that shows what it is asked to check.
+#[test]
+fn check() {
+    let dir = std::env::temp_dir().join(format!("newww-check-{}", std::process::id()));
+    let ts = dir.join("node_modules/typescript");
+    std::fs::create_dir_all(ts.join("lib")).unwrap();
+    let run = |version: &str| {
+        std::fs::write(ts.join("package.json"), format!(r#"{{ "version": "{version}", "type": "module" }}"#)).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_newww")).arg("check").arg(&dir).output().unwrap();
+        (out.status.code(), String::from_utf8([out.stdout, out.stderr].concat()).unwrap())
+    };
+    let (code, text) = run("6.0.0");
+    assert!(code == Some(1) && text.contains("newww add -D typescript"), "{text}");
+
+    std::fs::write(dir.join("index.js"), "").unwrap();
+    std::fs::write(ts.join("lib/getExePath.js"), "export default ({ path }) => path.join(import.meta.dirname, 'tsc');").unwrap();
+    let tsc = ts.join("lib/tsc");
+    std::fs::write(&tsc, "#!/bin/sh\ncat \"$2\"\nexit 2\n").unwrap();
+    std::fs::set_permissions(&tsc, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (code, text) = run("7.1.0");
+    assert!(code == Some(2) && text.contains("index.js\"") && text.contains("newww.d.ts\""), "{text}");
+    assert_eq!(std::fs::read_dir(dir.join("node_modules")).unwrap().count(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}

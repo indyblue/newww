@@ -565,10 +565,9 @@ impl Context {
                     return Ok(true);
                 }
             }
-            (Kind::Host(h), _) if d.is_data() => {
+            (Kind::Host(h), _) => {
                 if let Some(e) = h.exotic()
-                    && let Some(v) = &d.value
-                    && let Some(r) = e.set(self, o, key, v)?
+                    && let Some(r) = e.define(self, o, key, &d)?
                 {
                     return Ok(r);
                 }

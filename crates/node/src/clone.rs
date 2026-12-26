@@ -566,7 +566,7 @@ impl<'a> In<'a> {
     fn str(&mut self) -> Option<Str> {
         let n = self.number()?;
         Some(if n & 1 == 1 {
-            self.take((n >> 1).checked_mul(2)?)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+            self.take((n >> 1).checked_mul(2)?)?.as_chunks().0.iter().copied().map(u16::from_le_bytes).collect()
         } else {
             self.take(n >> 1)?.iter().map(|&b| b as u16).collect()
         })

@@ -401,7 +401,7 @@ fn report_intersections(s: &Rc<Shared>, ctx: &mut Context, o: &Object, i: &Inter
             for n in doc.flat_ancestors(id).skip(1).take_while(|&n| Some(n) != root) {
                 // Boxes that can scroll clip what is in them.
                 let (size, c) = (l.scroll_size(doc, n), l.client_box(doc, n));
-                if scrolls(n) && (l.scroll_range(doc, n) != (0.0, 0.0) || size.0 > c.w && size.1 > c.h) {
+                if scrolls(n) && (l.scroll_range(doc, n, true) != Default::default() || size.0 > c.w && size.1 > c.h) {
                     visible = visible.and_then(|v| intersect(v, clip_of(n)));
                 }
             }

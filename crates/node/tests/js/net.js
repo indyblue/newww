@@ -115,16 +115,34 @@ test('tls', async () => {
   assert.deepEqual(seen, ['localhost', 'a']);
 
   // Unknown authority, wrong name, and not caring.
-  const failed = once(server, 'tlsClientError');
   const [e] = await once(tls.connect({ port, host: 'localhost' }), 'error');
   assert.equal(e.code, 'UNABLE_TO_VERIFY_LEAF_SIGNATURE');
-  await failed;
   const [wrong] = await once(tls.connect({ port, host: '127.0.0.1', servername: 'example.org', ca: pem('ca.pem') }), 'error');
   assert.equal(wrong.code, 'ERR_TLS_CERT_ALTNAME_INVALID');
   const lax = tls.connect({ port, host: '127.0.0.1', rejectUnauthorized: false, ALPNProtocols: ['a'] });
   lax.end('ok');
   assert.equal(await text(lax), 'ok');
   assert.equal(lax.authorized, false);
+  assert.equal(lax.authorizationError, 'UNABLE_TO_VERIFY_LEAF_SIGNATURE');
+  // What was written is not sent to the wrong server.
+  const received = [];
+  server.on('secureConnection', (s) => s.on('data', (b) => received.push(b)));
+  const early = tls.connect({ port, host: '127.0.0.1', servername: 'example.org', ca: pem('ca.pem') });
+  early.write('secret', () => {});
+  await once(early, 'close').catch(() => {});
+  const own = tls.connect({ port, host: '127.0.0.1', ca: pem('ca.pem'), checkServerIdentity: (host, cert) => { seen.push(host, cert.subject.CN); } });
+  own.end('mine');
+  assert.equal(await text(own), 'mine');
+  assert.equal(String(received), 'mine');
+
+  // Inside another stream than a socket.
+  const { Duplex } = require('stream');
+  const raw = net.connect(port, '127.0.0.1');
+  const around = new Duplex({ read() { raw.resume(); }, write(b, enc, cb) { raw.write(b, cb); }, final(cb) { raw.end(cb); } });
+  raw.on('data', (b) => { if (!around.push(b)) raw.pause(); }).on('end', () => around.push(null));
+  const inside = tls.connect({ socket: around, servername: 'localhost', ca: pem('ca.pem') });
+  inside.end(big);
+  assert.equal(await text(inside), big);
 
   // Upgrading a plain socket.
   const plain = net.connect(port, '127.0.0.1');
@@ -132,5 +150,52 @@ test('tls', async () => {
   const up = tls.connect({ socket: plain, servername: 'localhost', ca: pem('ca.pem') });
   up.end('upgraded');
   assert.equal(await text(up), 'upgraded');
+  await closed(server);
+});
+test('resets, own addresses, block lists and connecting again', async () => {
+  const blockList = new net.BlockList();
+  blockList.addAddress('127.0.0.3');
+  const server = net.createServer({ blockList }, (s) => s.on('error', (e) => server.emit('reset', e)).end('x'));
+  const { port } = await listen(server, 0, '127.0.0.1');
+  const c = net.connect({ port, host: '127.0.0.1', localAddress: '127.0.0.2' });
+  await once(c, 'connect');
+  assert.equal(c.localAddress, '127.0.0.2');
+  assert.equal(await text(c), 'x');
+  c.connect({ port, host: '127.0.0.1' });
+  assert.equal(await text(c), 'x');
+  const dropped = net.connect({ port, host: '127.0.0.1', localAddress: '127.0.0.3' });
+  await Promise.all([once(server, 'drop'), once(dropped.on('error', () => {}), 'close')]);
+  await closed(server);
+
+  const waiting = net.createServer((s) => s.on('error', (e) => waiting.emit('reset', e)));
+  const address = await listen(waiting, 0, '127.0.0.1');
+  const r = net.connect(address.port, '127.0.0.1');
+  await Promise.all([once(waiting, 'connection'), once(r, 'connect')]);
+  const reset = once(waiting, 'reset');
+  r.resetAndDestroy();
+  assert.equal((await reset)[0].code, 'ECONNRESET');
+  await closed(waiting);
+});
+test('certificates', async () => {
+  const { X509Certificate } = require('node:crypto');
+  const leaf = new X509Certificate(pem('cert.pem')), ca = new X509Certificate(pem('ca.pem'));
+  assert.equal(leaf.checkIssued(ca), true);
+  assert.equal(leaf.verify(ca.publicKey), true);
+  assert.equal(leaf.verify(leaf.publicKey), false);
+  assert.equal(leaf.checkHost('localhost'), 'localhost');
+  assert.equal(leaf.checkHost('example.org'), undefined);
+  assert.equal(new X509Certificate(leaf.raw).toString(), leaf.toString());
+  const cert = { subject: { CN: 'a.org' }, subjectaltname: 'DNS:*.b.org, IP Address:1.2.3.4' };
+  assert.equal(tls.checkServerIdentity('x.b.org', cert), undefined);
+  assert.equal(tls.checkServerIdentity('1.2.3.4', cert), undefined);
+  for (const host of ['b.org', 'x.y.b.org', 'a.org', '1.2.3.5']) assert.equal(tls.checkServerIdentity(host, cert).code, 'ERR_TLS_CERT_ALTNAME_INVALID');
+
+  // Clients that show who they are.
+  const own = { cert: pem('cert.pem'), key: pem('key.pem') };
+  const server = tls.createServer({ ...own, ca: pem('ca.pem'), requestCert: true, rejectUnauthorized: false }, (s) => s.end(`${s.authorized} ${s.getPeerCertificate().subject?.CN}`));
+  const { port } = await listen(server, 0, '127.0.0.1');
+  const ask = async (options) => text(tls.connect({ port, host: 'localhost', ca: pem('ca.pem'), ...options }));
+  assert.equal(await ask(own), `true ${leaf.toLegacyObject().subject.CN}`);
+  assert.equal(await ask({}), 'false undefined');
   await closed(server);
 });

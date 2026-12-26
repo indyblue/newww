@@ -3,6 +3,9 @@ const assert = require('assert'), os = require('os'), util = require('util');
 const { spawn, spawnSync, exec, execFile, execSync, execFileSync } = require('child_process');
 const node = (code, options) => spawnSync(process.execPath, ['-e', code], { encoding: 'utf8', ...options });
 
+test('modules as an argument', () => {
+  assert.strictEqual(node('import fs from "fs"; await null; console.log(typeof fs.statSync, typeof require)').stdout, 'function undefined\n');
+});
 test('process', () => {
   assert.strictEqual(Object.prototype.toString.call(process), '[object process]');
   assert.match(process.version, /^v\d+\.\d+\.\d+$/);

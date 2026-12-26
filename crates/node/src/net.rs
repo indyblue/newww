@@ -2,12 +2,14 @@
 //! there too. The JS side is `js/net.js` and `js/tls.js`.
 
 use crate::event_loop::{EventLoop, Pending, Sender, enter};
-use crate::tls;
+use crate::tls::{self, Check};
 use crate::util::{bytes_arg, errno_name, functions, io_error, string_arg, uint8_array, with_bytes};
 use mio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 use nw_js::{ALL, Args, Context, Host, I, JsResult, Object, Value};
 use rustls::Connection;
+use rustls::pki_types::ServerName;
+use socket2::{Domain, SockRef, TcpKeepalive, Type};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr};
@@ -15,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
 
 /// A connected socket's stream.
 enum Stream {
@@ -99,8 +102,18 @@ struct Secure {
     protocol: &'static str,
     cipher: String,
     server_name: Option<String>,
-    certificate: Option<Vec<u8>>,
+    /// The chain of the other side, its own certificate first.
+    certificates: Vec<Vec<u8>>,
+    /// What is wrong with it: a code and a text.
+    problem: Option<(&'static str, String)>,
 }
+/// Settings of a server, or of the client side of one connection.
+#[derive(Clone)]
+enum TlsConfig {
+    Server(Arc<rustls::ServerConfig>, Option<Check>),
+    Client(Arc<rustls::ClientConfig>, Check, ServerName<'static>),
+}
+impl Host for TlsConfig {}
 
 enum Command {
     Connect(Stream, Sender<Event>),
@@ -109,8 +122,14 @@ enum Command {
     Write(Vec<u8>),
     Shutdown,
     Read(bool),
-    Tls(Box<Connection>),
+    Tls(Box<Connection>, Option<Check>),
+    /// The certificate of the server is fine.
+    Proceed,
     NoDelay(bool),
+    /// On or off, with the seconds of silence before the first probe (0: as the system has it).
+    KeepAlive(bool, u32),
+    /// Closing is to tell the other side that something went wrong.
+    Reset,
     /// Answers when it is done.
     Close(SyncSender<()>),
 }
@@ -119,6 +138,9 @@ struct Socket {
     io: Stream,
     tx: Sender<Event>,
     tls: Option<Box<Connection>>,
+    check: Option<Check>,
+    /// Nothing is sent, not even the end of the handshake, until JS has looked at the certificate.
+    held: bool,
     out: VecDeque<Vec<u8>>,
     /// How much of the first chunk in `out` is written.
     written: usize,
@@ -144,6 +166,8 @@ impl Socket {
             io,
             tx,
             tls: None,
+            check: None,
+            held: false,
             out: VecDeque::new(),
             written: 0,
             in_tls: 0,
@@ -185,6 +209,9 @@ impl Socket {
     }
 
     fn write(&mut self) -> io::Result<()> {
+        if self.held {
+            return Ok(());
+        }
         let mut done = 0;
         if let Some(tls) = &mut self.tls {
             for b in self.out.drain(..) {
@@ -280,7 +307,8 @@ impl Socket {
         };
         if !self.secure && !tls.is_handshaking() {
             self.secure = true;
-            self.tx.send(Event::Secure(secure(tls)));
+            self.held = matches!(**tls, Connection::Client(_));
+            self.tx.send(Event::Secure(secure(tls, self.check.as_ref())));
         }
         let mut left = state.plaintext_bytes_to_read();
         while left > 0 {
@@ -302,7 +330,8 @@ impl Socket {
         Ok(())
     }
 }
-fn secure(c: &Connection) -> Secure {
+fn secure(c: &Connection, check: Option<&Check>) -> Secure {
+    let chain = c.peer_certificates().unwrap_or_default();
     Secure {
         alpn: c.alpn_protocol().map(<[u8]>::to_vec),
         protocol: match c.protocol_version() {
@@ -314,7 +343,8 @@ fn secure(c: &Connection) -> Secure {
             Connection::Server(s) => s.server_name().map(ToString::to_string),
             Connection::Client(_) => None,
         },
-        certificate: c.peer_certificates().and_then(|l| l.first()).map(|c| c.to_vec()),
+        certificates: chain.iter().map(|c| c.to_vec()).collect(),
+        problem: check.and_then(|c| c.run(chain).err()).map(|e| (tls_code(&e), e.to_string())),
     }
 }
 /// Node's (that is, OpenSSL's) names for what can be wrong with a certificate.
@@ -324,9 +354,8 @@ fn tls_code(e: &rustls::Error) -> &'static str {
         rustls::Error::InvalidCertificate(c) => match c {
             C::Expired | C::ExpiredContext { .. } => "CERT_HAS_EXPIRED",
             C::NotValidYet | C::NotValidYetContext { .. } => "CERT_NOT_YET_VALID",
-            C::NotValidForName | C::NotValidForNameContext { .. } => "ERR_TLS_CERT_ALTNAME_INVALID",
             C::UnknownIssuer => "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-            C::Revoked => "CERT_REVOKED",
+            C::InvalidPurpose | C::InvalidPurposeContext { .. } => "INVALID_PURPOSE",
             _ => "CERT_REJECTED",
         },
         rustls::Error::AlertReceived(_) => "ERR_SSL_ALERT",
@@ -377,7 +406,7 @@ fn serve(mut poll: Poll) {
     // Sockets to look at, whether or not the system has news about them.
     let mut busy: Vec<usize> = Vec::new();
     loop {
-        let timeout = (!busy.is_empty()).then_some(std::time::Duration::ZERO);
+        let timeout = (!busy.is_empty()).then_some(Duration::ZERO);
         match poll.poll(&mut events, timeout) {
             Err(e) if e.kind() != io::ErrorKind::Interrupted => return,
             _ => {}
@@ -450,9 +479,9 @@ fn command(poll: &Poll, entries: &mut HashMap<usize, Entry>, id: usize, c: Comma
             r.map_err(|e| (e, tx))
         }
         Command::Close(done) => {
-            // Closing right after `end` still has to say goodbye.
+            // What was written before closing is sent, as far as the system takes it now.
             if let Some(Entry::Socket(s)) = entries.get_mut(&id)
-                && s.shutdown.is_some()
+                && !s.connecting
             {
                 let _ = s.write();
             }
@@ -467,13 +496,30 @@ fn command(poll: &Poll, entries: &mut HashMap<usize, Entry>, id: usize, c: Comma
                     Command::Write(b) => s.out.push_back(b),
                     Command::Shutdown => s.shutdown = s.shutdown.or(Some(false)),
                     Command::Read(on) => s.reading = on,
-                    Command::Tls(mut t) => {
+                    Command::Tls(mut t, check) => {
                         t.set_buffer_limit(None);
                         s.tls = Some(t);
+                        s.check = check;
                     }
+                    Command::Proceed => s.held = false,
                     Command::NoDelay(on) => {
                         if let Stream::Tcp(t) = &s.io {
                             let _ = t.set_nodelay(on);
+                        }
+                    }
+                    Command::KeepAlive(on, secs) => {
+                        if let Stream::Tcp(t) = &s.io {
+                            let sock = SockRef::from(t);
+                            let _ = if on && secs > 0 {
+                                sock.set_tcp_keepalive(&TcpKeepalive::new().with_time(Duration::from_secs(secs.into())))
+                            } else {
+                                sock.set_keepalive(on)
+                            };
+                        }
+                    }
+                    Command::Reset => {
+                        if let Stream::Tcp(t) = &s.io {
+                            let _ = SockRef::from(t).set_linger(Some(Duration::ZERO));
                         }
                     }
                     _ => {}
@@ -550,8 +596,13 @@ fn event(ctx: &mut Context, cb: &Value, e: Event) -> JsResult<Vec<Value>> {
             ctx.def(&o, "protocol", s.protocol, ALL);
             ctx.def(&o, "cipher", s.cipher, ALL);
             ctx.def(&o, "servername", s.server_name, ALL);
-            let cert = s.certificate.map_or(Value::Undefined, |c| uint8_array(ctx, c));
-            ctx.def(&o, "certificate", cert, ALL);
+            let chain = s.certificates.into_iter().map(|c| uint8_array(ctx, c)).collect();
+            let chain = ctx.new_array(chain);
+            ctx.def(&o, "certificates", chain, ALL);
+            if let Some((code, text)) = s.problem {
+                let e = crate::util::coded_error(ctx, code, &text);
+                ctx.def(&o, "problem", e, ALL);
+            }
             vec!["secure".into(), o.into()]
         }
         Event::Data(b) => vec!["data".into(), uint8_array(ctx, b)],
@@ -579,8 +630,6 @@ fn handle<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a Handle> {
     }
 }
 
-struct ServerConfig(Arc<rustls::ServerConfig>);
-impl Host for ServerConfig {}
 
 /// Bytes of an optional property holding PEM text: a string, a buffer, or an array of them.
 fn pem(ctx: &mut Context, o: &Object, name: &str) -> JsResult<Option<Vec<u8>>> {
@@ -612,12 +661,22 @@ fn tls_error(ctx: &mut Context, e: &io::Error) -> Value {
 
 pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
     Ok(functions(ctx, &[
-        // (address, port, callback)
+        // (address, port, callback, own address?, own port?)
         ("connect", 3, |ctx, _, args| {
             let (ip, port) = (string_arg(ctx, args.at(0))?, ctx.to_u32(args.at(1))? as u16);
             let addr = address(ctx, &ip, port)?;
+            let own = if args.at(3).is_nullish() {
+                None
+            } else {
+                let (ip, port) = (string_arg(ctx, args.at(3))?, ctx.to_u32(args.at(4))? as u16);
+                Some(address(ctx, &ip, port)?)
+            };
             let id = start(ctx)?;
-            let s = TcpStream::connect(addr).map_err(|e| io_error(ctx, &e, "connect", None))?;
+            let s = match own {
+                Some(own) => connect_from(own, addr),
+                None => TcpStream::connect(addr),
+            };
+            let s = s.map_err(|e| io_error(ctx, &e, "connect", None))?;
             Ok(open(ctx, id, args.at(2).clone(), |tx| Command::Connect(Stream::Tcp(s), tx)))
         }),
         ("connectPath", 2, |ctx, _, args| {
@@ -661,6 +720,16 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             send(handle(ctx, args.at(0))?.id, Command::NoDelay(args.at(1).truthy()));
             Ok(Value::Undefined)
         }),
+        ("setKeepAlive", 3, |ctx, _, args| {
+            let secs = ctx.to_u32(args.at(2))?;
+            send(handle(ctx, args.at(0))?.id, Command::KeepAlive(args.at(1).truthy(), secs));
+            Ok(Value::Undefined)
+        }),
+        // To be followed by `close`.
+        ("reset", 1, |ctx, _, args| {
+            send(handle(ctx, args.at(0))?.id, Command::Reset);
+            Ok(Value::Undefined)
+        }),
         ("setRef", 2, |ctx, _, args| {
             let l = EventLoop::of(ctx);
             handle(ctx, args.at(0))?.pending.set_ref(&l, args.at(1).truthy());
@@ -679,40 +748,65 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             l.close(h.channel);
             Ok(Value::Undefined)
         }),
-        // ({ cert, key, ALPNProtocols }) -> settings for `startTls`
-        ("tlsServer", 1, |ctx, _, args| {
+        // ({ ca, cert, key, ALPNProtocols, only: the only TLS version, requestCert }, name of the server (for a client))
+        // -> settings for `startTls`
+        ("tlsConfig", 2, |ctx, _, args| {
             let Value::Object(o) = args.at(0) else { return Err(ctx.type_error("options expected")) };
-            let (Some(cert), Some(key)) = (pem(ctx, o, "cert")?, pem(ctx, o, "key")?) else {
-                return Err(ctx.type_error("cert and key are required"));
+            let only = match ctx.get(o, "only")? {
+                Value::Undefined => None,
+                v if &*string_arg(ctx, &v)? == "TLSv1.2" => Some(&rustls::version::TLS12),
+                _ => Some(&rustls::version::TLS13),
             };
-            let alpn = alpn(ctx, o)?;
-            match tls::server(&cert, &key, alpn) {
-                Ok(c) => Ok(ctx.new_host(ServerConfig(c), ctx.intr(I::ObjectP)).into()),
+            let options = tls::Options {
+                ca: pem(ctx, o, "ca")?,
+                identity: pem(ctx, o, "cert")?.zip(pem(ctx, o, "key")?),
+                alpn: alpn(ctx, o)?,
+                request_cert: ctx.get(o, "requestCert")?.truthy(),
+                only,
+            };
+            let config = if args.at(1).is_nullish() {
+                tls::server(&options).map(|(c, check)| TlsConfig::Server(c, check))
+            } else {
+                let name = string_arg(ctx, args.at(1))?;
+                tls::client(&options, &name).and_then(|(c, check)| Ok(TlsConfig::Client(c, check, tls::server_name(&name)?)))
+            };
+            match config {
+                Ok(c) => Ok(ctx.new_host(c, ctx.intr(I::ObjectP)).into()),
                 Err(e) => Err(tls_error(ctx, &e)),
             }
         }),
-        // (handle, settings of tlsServer | { servername, ca, cert, key, ALPNProtocols, insecure })
+        // (handle, settings)
         ("startTls", 2, |ctx, _, args| {
             let id = handle(ctx, args.at(0))?.id;
-            let Value::Object(o) = args.at(1) else { return Err(ctx.type_error("options expected")) };
-            let conn = match o.host::<ServerConfig>() {
-                Some(c) => rustls::ServerConnection::new(c.0.clone()).map(Connection::Server).map_err(tls::invalid),
-                None => {
-                    let insecure = ctx.get(o, "insecure")?.truthy();
-                    let identity = pem(ctx, o, "cert")?.zip(pem(ctx, o, "key")?);
-                    let options = tls::ClientOptions { ca: pem(ctx, o, "ca")?, insecure, identity, alpn: alpn(ctx, o)? };
-                    let name = ctx.get(o, "servername")?;
-                    let name = string_arg(ctx, &name)?;
-                    let plain = options.ca.is_none() && !insecure && options.identity.is_none() && options.alpn.is_empty();
-                    let config = if plain { tls::default_client() } else { tls::client(&options) };
-                    config.and_then(|c| rustls::ClientConnection::new(c, tls::server_name(&name)?).map_err(tls::invalid)).map(Connection::Client)
-                }
+            let conn = match args.at(1).as_object().and_then(|o| o.host::<TlsConfig>()).cloned() {
+                Some(TlsConfig::Server(c, check)) => rustls::ServerConnection::new(c).map(|c| (c.into(), check)),
+                Some(TlsConfig::Client(c, check, name)) => rustls::ClientConnection::new(c, name).map(|c| (c.into(), Some(check))),
+                None => return Err(ctx.type_error("not TLS settings")),
             };
             match conn {
-                Ok(c) => send(id, Command::Tls(Box::new(c))),
-                Err(e) => return Err(tls_error(ctx, &e)),
+                Ok((c, check)) => send(id, Command::Tls(Box::new(c), check)),
+                Err(e) => return Err(tls_error(ctx, &tls::invalid(e))),
             }
             Ok(Value::Undefined)
+        }),
+        ("proceed", 1, |ctx, _, args| {
+            send(handle(ctx, args.at(0))?.id, Command::Proceed);
+            Ok(Value::Undefined)
+        }),
+        // The certificate authorities trusted by default.
+        ("rootCertificates", 0, |ctx, _, _| {
+            let list = webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().map(|c| uint8_array(ctx, c.to_vec())).collect();
+            Ok(ctx.new_array(list).into())
+        }),
+        // Two connected sockets: (callback of the first, callback of the second) -> [handle, handle]
+        ("pair", 2, |ctx, _, args| {
+            let (a, b) = UnixStream::pair().map_err(|e| io_error(ctx, &e, "socketpair", None))?;
+            let mut ends = Vec::new();
+            for (s, cb) in [(a, args.at(0)), (b, args.at(1))] {
+                let id = start(ctx)?;
+                ends.push(open(ctx, id, cb.clone(), |tx| Command::Adopt(Stream::Unix(s), tx)));
+            }
+            Ok(ctx.new_array(ends).into())
         }),
         // (host, callback(error, [address, ...])) with IPv6 and IPv4 alternating
         ("lookup", 2, |ctx, _, args| {
@@ -744,7 +838,8 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
         // 4, 6 or 0
         ("isIP", 1, |ctx, _, args| {
             let s = string_arg(ctx, args.at(0))?;
-            let s = s.split_once('%').map_or(s.as_str(), |x| x.0);
+            // Only IPv6 addresses may name an interface.
+            let s = s.split_once('%').filter(|x| x.0.contains(':') && !x.1.is_empty()).map_or(s.as_str(), |x| x.0);
             Ok(match s.parse::<std::net::IpAddr>() {
                 Ok(std::net::IpAddr::V4(_)) => 4,
                 Ok(_) => 6,
@@ -753,6 +848,15 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             .into())
         }),
     ]))
+}
+fn connect_from(own: SocketAddr, to: SocketAddr) -> io::Result<TcpStream> {
+    let s = socket2::Socket::new(Domain::for_address(to), Type::STREAM, None)?;
+    s.set_nonblocking(true)?;
+    s.bind(&own.into())?;
+    match s.connect(&to.into()) {
+        Err(e) if e.raw_os_error() != Some(nix::errno::Errno::EINPROGRESS as i32) => Err(e),
+        _ => Ok(TcpStream::from_std(s.into())),
+    }
 }
 /// A leading zero byte means a name outside of the file system, which only Linux has.
 fn unix_connect(path: &str) -> io::Result<UnixStream> {

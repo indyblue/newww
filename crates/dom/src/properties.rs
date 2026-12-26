@@ -125,6 +125,7 @@ longhands! {
     OverflowWrap "overflow-wrap" text.overflow_wrap: K<crate::values::OverflowWrap>;
     LineBreak "line-break" text.line_break: K<crate::values::LineBreak>;
     Hyphens "hyphens" text.hyphens: K<crate::values::Hyphens>;
+    HyphenateCharacter "hyphenate-character" text.hyphenate_character: K<crate::values::HyphenateCharacter>;
     TabSize "tab-size" text.tab_size: K<crate::values::TabSize>;
     TextOrientation "text-orientation" text.orientation: K<crate::values::TextOrientation>;
     TextShadow "text-shadow" text.shadow: Shadows<false>;
@@ -202,7 +203,11 @@ longhands! {
     PaddingBottom "padding-bottom" layout.padding.bottom: PosLp;
     PaddingLeft "padding-left" layout.padding.left: PosLp;
     VerticalAlign "vertical-align" layout.vertical_align: K<crate::values::VerticalAlign>;
+    OverflowClipMargin "overflow-clip-margin" layout.overflow_clip_margin: K<crate::values::OverflowClipMargin>;
     Contain "contain" layout.contain: K<crate::values::Contain>;
+    ContainIntrinsicWidth "contain-intrinsic-width" layout.contain_intrinsic_width: K<crate::values::ContainIntrinsicSize>;
+    ContainIntrinsicHeight "contain-intrinsic-height" layout.contain_intrinsic_height: K<crate::values::ContainIntrinsicSize>;
+    ContentVisibility "content-visibility" layout.content_visibility: K<crate::values::ContentVisibility>;
     ContainerType "container-type" layout.container_type: K<crate::values::ContainerType>;
     ContainerName "container-name" layout.container_name: Names;
     ObjectFit "object-fit" layout.object_fit: K<crate::values::ObjectFit>;
@@ -217,12 +222,12 @@ longhands! {
     FlexShrink "flex-shrink" flex.shrink: PosNum;
     FlexBasis "flex-basis" flex.basis: SizeBasis;
     Order "order" flex.order: K<i32>;
-    AlignContent "align-content" flex.align_content: Aligned<crate::values::AlignContent>;
-    JustifyContent "justify-content" flex.justify_content: Aligned<crate::values::AlignContent>;
-    AlignItems "align-items" flex.align_items: Aligned<crate::values::AlignItems>;
-    JustifyItems "justify-items" flex.justify_items: Aligned<crate::values::AlignItems>;
-    AlignSelf "align-self" flex.align_self: Aligned<crate::values::AlignItems>;
-    JustifySelf "justify-self" flex.justify_self: Aligned<crate::values::AlignItems>;
+    AlignContent "align-content" flex.align_content: K<Aligned<crate::values::AlignContent>>;
+    JustifyContent "justify-content" flex.justify_content: K<Aligned<crate::values::AlignContent>>;
+    AlignItems "align-items" flex.align_items: K<Aligned<crate::values::AlignItems>>;
+    JustifyItems "justify-items" flex.justify_items: K<Aligned<crate::values::AlignItems>>;
+    AlignSelf "align-self" flex.align_self: K<Aligned<crate::values::AlignItems>>;
+    JustifySelf "justify-self" flex.justify_self: K<Aligned<crate::values::AlignItems>>;
     RowGap "row-gap" flex.row_gap: NormalOr<PosLp>;
     ColumnGap "column-gap" flex.column_gap: NormalOr<PosLp>;
     GridTemplateRows "grid-template-rows" flex.template_rows: Shared<K<TrackList>>;
@@ -496,6 +501,7 @@ const LOGICAL: &[LogicalGroup] = &[
     axes!("inline-size", "block-size", Width Height),
     axes!("min-inline-size", "min-block-size", MinWidth MinHeight),
     axes!("max-inline-size", "max-block-size", MaxWidth MaxHeight),
+    axes!("contain-intrinsic-inline-size", "contain-intrinsic-block-size", ContainIntrinsicWidth ContainIntrinsicHeight),
     axes!("overflow-inline", "overflow-block", OverflowX OverflowY),
     axes!("overscroll-behavior-inline", "overscroll-behavior-block", OverscrollBehaviorX OverscrollBehaviorY),
     LogicalGroup {

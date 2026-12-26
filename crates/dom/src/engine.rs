@@ -461,15 +461,40 @@ impl StyleEngine {
     fn load_imports(&mut self, sheet: &mut StyleSheet, base: &str, depth: u32) {
         for rule in &mut sheet.rules {
             let Rule::Import(import) = rule else { continue };
-            if import.sheet.is_none() && import.supported && depth < 16 {
-                let url = join_url(base, &import.url);
-                if let Some(css) = self.load(&url) {
-                    let mut inner = self.parse(&css, &url, sheet.origin);
-                    self.load_imports(&mut inner, &url, depth + 1);
-                    import.sheet = Some(Box::new(inner));
+            if !import.supported || depth >= 16 {
+                continue;
+            }
+            let url = join_url(base, &import.url);
+            if import.sheet.is_none() {
+                import.sheet = self.load(&url).map(|css| Box::new(self.parse(&css, &url, sheet.origin)));
+            }
+            if let Some(inner) = &mut import.sheet {
+                self.load_imports(inner, &url, depth + 1);
+            }
+        }
+    }
+
+    /// Addresses of the sheets that an element's sheet imports and that are not here.
+    pub fn missing_imports(&self, owner: NodeId) -> Vec<String> {
+        fn add(sheet: &StyleSheet, base: &str, depth: u32, out: &mut Vec<String>) {
+            for rule in &sheet.rules {
+                if let Rule::Import(i) = rule
+                    && i.supported
+                    && depth < 16
+                {
+                    let url = join_url(base, &i.url);
+                    match &i.sheet {
+                        Some(s) => add(s, &url, depth + 1, out),
+                        None => out.push(url),
+                    }
                 }
             }
         }
+        let mut out = Vec::new();
+        if let Some(s) = self.sheets.iter().find(|s| s.owner == Some(owner)) {
+            add(&s.sheet, s.sheet.href.as_deref().unwrap_or(&self.document_base), 0, &mut out);
+        }
+        out
     }
 
     /// Sync with the `<style>` and `<link>` elements, reusing sheets whose source is unchanged.
@@ -575,7 +600,9 @@ impl StyleEngine {
         // Imports may have been provided since.
         let mut sheets = std::mem::take(&mut self.sheets);
         for s in sheets.iter_mut().filter(|s| s.tree == Some(root) || s.tree.is_none()) {
-            let pending = |r: &Rule| matches!(r, Rule::Import(i) if i.sheet.is_none() && i.supported);
+            fn pending(r: &Rule) -> bool {
+                matches!(r, Rule::Import(i) if i.supported && i.sheet.as_ref().is_none_or(|s| s.rules.iter().any(pending)))
+            }
             if s.sheet.rules.iter().any(pending) {
                 let from = s.sheet.href.as_ref().map_or(base.clone(), |h| h.to_string());
                 self.load_imports(Rc::make_mut(&mut s.sheet), &from, 0);
@@ -646,12 +673,6 @@ impl StyleEngine {
             }
         }
         self.animations.running()
-    }
-
-    /// What the next `update` starts, starts at `now`. Without this it starts at the last `tick`,
-    /// which may be long ago.
-    pub fn set_now(&mut self, now: f64) {
-        self.animations.set_now(now);
     }
 
     /// Lets keyframes with offsets in `0..=1` act on an element, as `Element.animate` does.
@@ -913,7 +934,7 @@ impl StyleEngine {
         let input = Subject { doc, id, root, pseudo: None, parent, containers };
         let base = match &old {
             Some(o) if need == Need::Animate => o.base.clone(),
-            _ => self.base(&input, &matched, None),
+            _ => self.base(&input, &matched, None, false),
         };
         let style = self.animate(&input, target, need, old.as_ref().map(|o| (&*o.base, &o.style)), &base, &matched);
         let mut damage = match &old {
@@ -978,7 +999,7 @@ impl StyleEngine {
             let parent_same = old_style.as_ref().is_some_and(|o| Rc::ptr_eq(o, &style));
             let base = match &old {
                 Some(o) if need == Need::Animate && parent_same => o.base.clone(),
-                _ => self.base(&input, &matched, None),
+                _ => self.base(&input, &matched, None, false),
             };
             let target = AnimationTarget { node: id, pseudo: Some(which) };
             let pseudo_style = self.animate(&input, target, need, old.as_ref().map(|o| (&*o.base, &o.style)), &base, &matched);
@@ -999,13 +1020,16 @@ impl StyleEngine {
         damage
     }
 
-    /// Cascade without animations. `vars` overrides custom properties.
-    fn base(&mut self, s: &Subject, matched: &Rc<[u32]>, vars: Option<&[(Str, Str)]>) -> Rc<Base> {
+    /// Cascade without animations. `vars` overrides custom properties, `starting` lets
+    /// `@starting-style` count.
+    fn base(&mut self, s: &Subject, matched: &Rc<[u32]>, vars: Option<&[(Str, Str)]>, starting: bool) -> Rc<Base> {
         let rules = self.rules.clone();
+        let rule = |r: u32| &rules.rules[r as usize];
         // Drop rules whose container query does not hold.
-        let conditional = |&r: &u32| !rules.rules[r as usize].containers.is_empty();
+        let conditional = |&r: &u32| !rule(r).containers.is_empty() || rule(r).starting;
         let matched = if matched.iter().any(conditional) {
-            matched.iter().copied().filter(|&r| rules.rules[r as usize].containers.iter().all(|c| s.satisfies(c))).collect()
+            let holds = |&r: &u32| rule(r).containers.iter().all(|c| s.satisfies(c)) && (starting || !rule(r).starting);
+            matched.iter().copied().filter(holds).collect()
         } else {
             matched.clone()
         };
@@ -1114,23 +1138,34 @@ impl StyleEngine {
         let rules = self.rules.clone();
         let mut style = base.style.clone();
         let hidden = style.layout.display == Display::None;
-        let active = if hidden {
-            self.animations.remove_pseudo(target);
+        // What was not visible has nothing to transition from but `@starting-style`.
+        let shown = old.filter(|o| o.1.layout.display != Display::None);
+        let mut active = if hidden && shown.is_none() {
             false
         } else if need == Need::Animate {
             self.animations.is_animated(target)
         } else {
+            let starting = |&r: &u32| rules.rules[r as usize].starting;
+            let from = match shown {
+                Some(o) => Some(o.0.style.clone()),
+                None if matched.iter().any(starting) => Some(self.base(s, matched, None, true).style.clone()),
+                None => None,
+            };
             self.animations.restyle(&Update {
                 target,
-                old: old.map(|o| &*o.0.style),
+                old: from.as_deref(),
                 base: &base.style,
                 keyframes: &|name| rules.keyframes(s.doc, s.id, name).cloned(),
                 properties: &rules.properties,
             })
         };
+        if hidden && !self.animations.delays_hiding(target) {
+            self.animations.remove_pseudo(target);
+            active = false;
+        }
         if active {
             let vars = self.animations.custom_values(target, &base.style, &rules.properties);
-            let recomputed = if vars.is_empty() { base.clone() } else { self.base(s, matched, Some(&vars)) };
+            let recomputed = if vars.is_empty() { base.clone() } else { self.base(s, matched, Some(&vars), false) };
             let env = self.env(s);
             let Self { animations, cascader, media, .. } = self;
             style = animations.apply(target, &recomputed.style, &base.important, &mut |block| {
@@ -1355,14 +1390,14 @@ impl StyleEngine {
         for n in chain.into_iter().rev() {
             let matched = matcher.run(&rules, doc, n, None);
             let subject = Subject { doc, id: n, root: Some(n) == root, pseudo: None, parent: &style, containers: &[] };
-            style = self.base(&subject, &matched, None).style.clone();
+            style = self.base(&subject, &matched, None, false).style.clone();
         }
         let Some(which) = pseudo else { return style };
         if let Some(p) = self.data(id).and_then(|d| d.pseudos.iter().find(|p| p.which == which)) {
             return p.style.clone();
         }
         let matched = matcher.run(&rules, doc, id, pseudo);
-        self.base(&Subject { doc, id, root: false, pseudo, parent: &style, containers: &[] }, &matched, None).style.clone()
+        self.base(&Subject { doc, id, root: false, pseudo, parent: &style, containers: &[] }, &matched, None, false).style.clone()
     }
 }
 
@@ -1398,7 +1433,7 @@ fn diff(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> Damage {
     let mut raise = |d: Damage| damage = damage.max(d);
     if a.layout != b.layout {
         let (x, y) = (&a.layout, &b.layout);
-        let boxes = |l: &crate::style::BoxStyle| (l.display, l.position, l.float);
+        let boxes = |l: &crate::style::BoxStyle| (l.display, l.position, l.float, l.content_visibility);
         raise(if boxes(x) != boxes(y) {
             Damage::Rebuild
         } else if differs_beyond!(x, y; z_index, object_fit, object_position) {

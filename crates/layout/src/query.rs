@@ -23,7 +23,6 @@ pub struct Used {
     pub margin: [f32; 4],
     pub border: [f32; 4],
     pub padding: [f32; 4],
-    pub tracks: Option<crate::boxes::Tracks>,
 }
 
 /// An element inside an inline `<svg>`.
@@ -296,13 +295,14 @@ impl LayoutEngine {
     }
 
     /// Border box in document coordinates, without transforms.
-    fn page_rect(&self, id: BoxId) -> Rect {
+    fn page_rect(&self, s: &Scene, id: BoxId) -> Rect {
         let (mut x, mut y) = (0.0, 0.0);
         let mut at = id;
         while at != BoxId::ROOT {
             let b = &self.tree[at];
-            x += b.d.x + b.d.rel.0;
-            y += b.d.y + b.d.rel.1;
+            let stuck = s.geo[at.ix()].stuck;
+            x += b.d.x + b.d.rel.0 + stuck.0;
+            y += b.d.y + b.d.rel.1 + stuck.1;
             at = b.container;
         }
         Rect { x, y, w: self.tree[id].d.w, h: self.tree[id].d.h }
@@ -333,11 +333,12 @@ impl LayoutEngine {
     /// `offsetLeft`, `offsetTop`, `offsetWidth`, `offsetHeight`.
     pub fn offset_box(&self, doc: &Document, node: NodeId) -> Rect {
         let Some(&id) = self.tree.by_node.get(&node) else { return Rect::default() };
-        let mut r = self.page_rect(id);
+        let s = self.scene(doc);
+        let mut r = self.page_rect(&s, id);
         if let Some(p) = self.offset_parent(doc, node).filter(|p| Some(*p) != doc.body())
             && let Some(&p) = self.tree.by_node.get(&p)
         {
-            let q = self.page_rect(p);
+            let q = self.page_rect(&s, p);
             let b = &self.tree[p].d.border;
             (r.x, r.y) = (r.x - q.x - b.left, r.y - q.y - b.top);
         }
@@ -369,21 +370,43 @@ impl LayoutEngine {
         id.map_or((0.0, 0.0), |i| self.scene(doc).geo[i.ix()].scroll)
     }
 
-    /// How far `node` can scroll by user input: (horizontal, vertical).
-    pub fn scroll_range(&self, doc: &Document, node: NodeId) -> (f32, f32) {
+    /// The smallest and largest offsets that `node` scrolls to by user input or by scripts:
+    /// (horizontal, vertical).
+    pub fn scroll_range(&self, doc: &Document, node: NodeId, user: bool) -> ((f32, f32), (f32, f32)) {
         let root = Some(node) == doc.document_element();
         let id = if root { Some(BoxId::ROOT) } else { self.tree.by_node.get(&node).copied() };
-        let Some(b) = id.map(|i| &self.tree[i]) else { return (0.0, 0.0) };
+        let Some(id) = id else { return Default::default() };
+        let b = &self.tree[id];
         let (ox, oy) = if root { self.tree.viewport_overflow } else { (b.style.layout.overflow_x, b.style.layout.overflow_y) };
-        let ok = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
+        let ok = |o| matches!(o, Overflow::Auto | Overflow::Scroll) || !user && o == Overflow::Hidden;
         let c = self.client_box(doc, node);
-        (if ok(ox) { (b.d.scroll_w - c.w).max(0.0) } else { 0.0 }, if ok(oy) { (b.d.scroll_h - c.h).max(0.0) } else { 0.0 })
+        let (x, y) = crate::scene::scroll_limits(&self.tree, id, c.w, c.h);
+        (if ok(ox) { x } else { (0.0, 0.0) }, if ok(oy) { y } else { (0.0, 0.0) })
+    }
+
+    /// `grid-template-columns` or `grid-template-rows` with the sizes the tracks of a grid have.
+    pub fn grid_tracks(&self, node: NodeId, columns: bool) -> Option<String> {
+        let grid = self.tree[*self.tree.by_node.get(&node)?].d.grid.as_ref()?;
+        let axis = if columns { &grid.columns } else { &grid.rows };
+        let mut out = String::new();
+        for i in 0..=axis.positions.len() {
+            let names = axis.names_for_line(i);
+            if !names.is_empty() {
+                out.push_str(&format!("[{}] ", names.join(" ")));
+            }
+            if let Some(p) = axis.positions.get(i) {
+                nw_dom::css::write_px(&mut out, p.end - p.start);
+                out.push(' ');
+            }
+        }
+        out.pop();
+        Some(if axis.positions.is_empty() { "none".into() } else { out })
     }
 
     pub fn used(&self, node: NodeId) -> Option<Used> {
         let b = &self.tree[*self.tree.by_node.get(&node)?];
         let e = |e: &Edges| [e.top, e.right, e.bottom, e.left];
-        Some(Used { width: b.d.w, height: b.d.h, margin: e(&b.d.margin), border: e(&b.d.border), padding: e(&b.d.padding), tracks: b.d.tracks.clone() })
+        Some(Used { width: b.d.w, height: b.d.h, margin: e(&b.d.margin), border: e(&b.d.border), padding: e(&b.d.padding) })
     }
 
     /// Scroll offsets, innermost first, that bring `rect` (in viewport coordinates, belonging to
@@ -419,8 +442,8 @@ impl LayoutEngine {
             let nearest = |a: f32, z: f32, v0: f32, v1: f32| if a < v0 { a - v0 } else if z > v1 { (z - v1).min(a - v0) } else { 0.0 };
             let (dx, dy) = (nearest(rect.x, rect.right(), view.x, view.right()), axis(rect.y, rect.bottom(), view.y, view.bottom()));
             let pad = if control { (b.d.padding.w(), b.d.padding.h()) } else { (0.0, 0.0) };
-            let (mx, my) = ((b.d.scroll_w - view.w - pad.0).max(0.0), (b.d.scroll_h - view.h - pad.1).max(0.0));
-            let (nx, ny) = ((g.scroll.0 + dx).clamp(0.0, mx), (g.scroll.1 + dy).clamp(0.0, my));
+            let (rx, ry) = crate::scene::scroll_limits(&self.tree, id, view.w + pad.0, view.h + pad.1);
+            let (nx, ny) = ((g.scroll.0 + dx).clamp(rx.0, rx.1), (g.scroll.1 + dy).clamp(ry.0, ry.1));
             if (nx, ny) != g.scroll {
                 out.push((n, nx, ny));
                 (rect.x, rect.y) = (rect.x - (nx - g.scroll.0), rect.y - (ny - g.scroll.1));

@@ -1,5 +1,7 @@
 // Type definitions for the `newww` module (also importable as `electron`).
 
+/// <reference types="node" />
+
 declare module 'newww' {
   import { EventEmitter } from 'events';
   import { Readable, Writable } from 'stream';
@@ -337,6 +339,7 @@ declare module 'newww' {
     on(event: 'will-navigate', listener: (event: Preventable, url: string) => void): this;
     on(event: 'console-message', listener: (event: { level: string; message: string }) => void): this;
     on(event: 'destroyed', listener: () => void): this;
+    on(event: string, listener: (...args: any[]) => void): this;
   }
   /** `Runtime`, `Debugger`, screenshots, PDF and input. Scripts from before `attach` can only be debugged after a reload. */
   export interface Debugger extends EventEmitter {
@@ -611,6 +614,8 @@ declare module 'newww' {
   }
   export const ipcMain: IpcMain;
 
+  export type MenuItemConstructorOptions = MenuItemOptions;
+  export type BrowserWindowConstructorOptions = BrowserWindowOptions;
   export interface MenuItemOptions {
     id?: string;
     label?: string;
@@ -630,6 +635,7 @@ declare module 'newww' {
   export class MenuItem {
     constructor(options: MenuItemOptions);
     id?: string;
+    click: () => void;
     label: string;
     enabled: boolean;
     visible: boolean;
@@ -864,6 +870,8 @@ declare module 'newww' {
     writeBookmark(title: string, url: string): void;
     /** Several forms of the same thing. What pastes it takes the one it likes best. */
     write(data: { text?: string; html?: string; rtf?: string; image?: NativeImage; bookmark?: string }): void;
+    /** Text of a format, by its MIME type. */
+    read(format: string): string;
     /** MIME types. */
     availableFormats(): string[];
     has(format: string): boolean;
@@ -902,6 +910,14 @@ declare module 'electron/renderer' {
 declare module 'electron/common' {
   export * from 'newww';
 }
+declare namespace NodeJS {
+  interface Process {
+    /** In scripts of `utilityProcess.fork`. */
+    parentPort: import('newww').ParentPort;
+    readonly resourcesPath: string;
+  }
+}
+
 // What pages can import besides scripts.
 declare module '*.css' {}
 declare module '*.svg' {

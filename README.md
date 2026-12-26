@@ -30,9 +30,10 @@ app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFi
 
 Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history, `examples/notebook` a process of its own for code that may never end.
 
-- `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `--prod` leaves out `devDependencies`, and `electron` is always skipped.
+- `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `-D` adds to `devDependencies` and `--prod` leaves them out, and `electron` is always skipped.
 - `overrides` in `package.json` replace packages wherever they are needed. Vite 6 works like this, in builds with `--features wasm`: `"overrides": { "rollup": "npm:@rollup/wasm-node@4" }`. Vite 8 needs a native addon.
-- `newww types` writes `newww.d.ts` for editors. To check types, `newww add typescript @types/node` and run `newww node_modules/typescript/bin/tsc -p .`, with `"types": ["node"]` in `tsconfig.json`.
+- `newww types` writes `newww.d.ts` for editors.
+- `newww check [folder]` checks types with the TypeScript 7 of the project (`newww add -D typescript @types/node`). It knows the types of `newww` by itself and uses the `tsconfig.json`. Without one it checks the main script, what that loads, and all `.ts` and `.tsx` files. It exits like `tsc`, and passes on further options for it.
 - `newww package <app>` makes a folder that runs on machines without newww.
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
@@ -63,6 +64,7 @@ Breakpoints, stepping, exceptions, variables and the console work. Elements, sty
 | `crates/transpile` | TypeScript and JSX through `oxc`, only with the `typescript` feature |
 | `crates/shell` | The `newww` program: windows, menus, dialogs, processes, command line |
 | `crates/test262` | Conformance test runner |
+| `crates/wpt` | Runner for the CSS tests of web-platform-tests, [results](crates/wpt/README.md) |
 
 Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context.
 
@@ -72,20 +74,30 @@ Main process and windows run on separate threads and talk through structured clo
 - Linux is the only system tried so far.
 - No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.
-- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. Find in page and the debugger do not look inside.
+- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools show their elements and requests, but the console and debugger do not look inside.
 - IndexedDB keeps a database in memory as a whole while it is open. `OffscreenCanvas` draws in 2D only.
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
 - `Intl` formats like `en-US`.
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
-- Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage and no `mock.module`, and contexts of `node:vm` (about 0.25 MB each) are freed only at the end. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
+- Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
 
 ## Conformance
 
 test262: 45,369 of 45,375 tests pass. 5,300 tests of `Intl`, `Temporal` and unfinished proposals are skipped.
 
+Node's own tests for the modules below: 1,466 of 2,483 pass (59%). 57 are skipped, and those of V8, of Node's insides and of unplanned modules are left out. A file with one failing check counts as failed, and the tests are those of Node's main branch, newer than the version 22 that we follow.
+
+| `assert` 3/13 | `buffer` 50/65 | `child_process` 80/104 | `crypto` 30/215 | `events` 31/37 | `fs` 285/360 |
+|---|---|---|---|---|---|
+| `http` 265/417 | `https` 37/70 | `net` 119/160 | `path` 8/17 | `process` 63/112 | `querystring` 3/5 |
+| `readline` 9/16 | `stream` 175/236 | `string_decoder` 3/4 | `timers` 43/48 | `tls` 73/238 | `url` 31/39 |
+| `util` 11/22 | `vm` 51/73 | `worker_threads` 68/128 | `zlib` 28/104 |  |  |
+
 ```sh
-scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS
+scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS, web-platform-tests, the tests of Node
 cargo run --release -p nw-test262 -- built-ins/Promise
+cargo build --release -p nw-node --examples         # Node's tests need bwrap
+target/release/examples/node_tests -v fs http
 ```
 
 ## `unsafe`

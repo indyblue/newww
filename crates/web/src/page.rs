@@ -265,7 +265,6 @@ pub struct Page {
     hooks: Rc<Embedder>,
     ctx: Context,
     s: Rc<Shared>,
-    media: MediaContext,
     focused: bool,
     title: (u64, String),
     cursor: String,
@@ -329,7 +328,7 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
         url,
         origin,
         site,
-        view: crate::view::State::new(nw_node::events::time_origin(&mut ctx), layout, media),
+        view: crate::view::State::new(layout, media),
         local_storage: Store::open(&mut ctx, storage),
         session_storage,
     };
@@ -375,7 +374,7 @@ impl Page {
             preload: s.hooks.frame_preload.clone(),
             frame_preload: s.hooks.frame_preload.clone(),
             worker_preload: s.hooks.worker_preload,
-            inspect: false,
+            inspect: s.devtools.get().is_some(),
         };
         let hooks = Rc::new(Embedder::new(&options, Some((outer, &s.hooks))));
         let mut page = Page::with(ctx.sibling(), options, hooks);
@@ -395,7 +394,6 @@ impl Page {
             hooks,
             ctx,
             s,
-            media,
             focused: true,
             title: Default::default(),
             cursor: "default".into(),
@@ -422,7 +420,7 @@ impl Page {
         self.focused
     }
     pub(crate) fn media(&self) -> MediaContext {
-        self.media
+        self.s.view.media.get()
     }
     pub(crate) fn caret(&self) -> Option<Rect> {
         self.caret
@@ -437,6 +435,7 @@ impl Page {
         if self.s.devtools.get().is_none() {
             crate::devtools::install(&mut self.ctx, &self.s);
         }
+        self.inspect_frames();
     }
     /// For requests from now on, and scripts of the next page.
     pub fn set_user_agent(&mut self, s: &str) {
@@ -545,7 +544,7 @@ impl Page {
         self.hooks.session.loaded(&url, entry);
         // Frames share symbols and the stack with the page around.
         let ctx = if self.hooks.outer.is_some() { self.ctx.sibling() } else { Context::new() };
-        let (ctx, s) = new_window(ctx, &self.options, &self.hooks, url, self.media);
+        let (ctx, s) = new_window(ctx, &self.options, &self.hooks, url, self.media());
         let old = std::mem::replace(&mut self.ctx, ctx);
         self.s = s;
         if self.hooks.reached.get() {
@@ -676,7 +675,7 @@ impl Page {
             Some(old) => old,
             None => return vec![],
         };
-        let (Some(painted), scale) = (&self.painted, self.media.scale) else { return vec![] };
+        let (Some(painted), scale) = (&self.painted, self.media().scale) else { return vec![] };
         let list = &painted.list;
         let all = canvas.rect();
         let damage = match &old {
@@ -727,7 +726,7 @@ impl Page {
             caret_visible: o.caret_visible,
             scrollbars: true,
             base: o.background,
-            dark: self.media.dark,
+            dark: self.media().dark,
             only: None,
             hidden: s.moving.borrow().clone(),
         };
@@ -735,10 +734,10 @@ impl Page {
         if let Some((x, y)) = drag {
             s.paint_drag(&mut list, (x as f32, y as f32));
         }
+        drop(doc);
         if let Some(d) = s.devtools.get() {
             d.draw(&s, &mut list);
         }
-        drop(doc);
         Some(self.painted.replace(Painted { list: Rc::new(list), from }))
     }
     /// Even while the caret is shown, odd while it is not.
@@ -936,13 +935,12 @@ impl Page {
     }
     /// Size in CSS px, and device pixels per CSS px.
     pub fn resize(&mut self, width: f32, height: f32, scale: f32) {
-        self.set_media(MediaContext { width, height, scale, ..self.media });
+        self.set_media(MediaContext { width, height, scale, ..self.media() });
     }
     pub fn set_dark(&mut self, dark: bool) {
-        self.set_media(MediaContext { dark, ..self.media });
+        self.set_media(MediaContext { dark, ..self.media() });
     }
     pub fn set_media(&mut self, media: MediaContext) {
-        self.media = media;
         self.s.set_media(media);
     }
     /// Position of the window and size of the screen, for scripts that ask.

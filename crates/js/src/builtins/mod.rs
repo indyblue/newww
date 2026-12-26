@@ -24,6 +24,7 @@ mod string;
 mod symbol;
 mod typedarray;
 mod tz;
+pub use tz::set_time_zone;
 mod weak;
 
 pub(crate) use atomics::AsyncWait;

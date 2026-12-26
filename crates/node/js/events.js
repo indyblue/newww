@@ -1,5 +1,5 @@
 'use strict';
-const { codedError, checkFunction, checkSignal, AbortError, outOfRange, invalidArgType } = require('internal/errors');
+const { codedError, checkBoolean, checkFunction, checkNumber, checkSignal, AbortError, invalidArgType } = require('internal/errors');
 const kCapture = Symbol('kCapture');
 const errorMonitor = Symbol('events.errorMonitor');
 const rejection = Symbol.for('nodejs.rejection');
@@ -12,16 +12,18 @@ EventEmitter.init = function (opts) {
     this._eventsCount = 0;
   }
   this._maxListeners ||= undefined;
-  if (opts?.captureRejections ?? EventEmitter.captureRejections) this[kCapture] = true;
+  if (opts?.captureRejections !== undefined) checkBoolean(opts.captureRejections, 'options.captureRejections');
+  if (opts?.captureRejections ?? captureAll) this[kCapture] = true;
 };
 const P = EventEmitter.prototype;
 P._events = undefined;
 P._eventsCount = 0;
 P._maxListeners = undefined;
-EventEmitter.captureRejections = false;
+let captureAll = false;
+Object.defineProperty(EventEmitter, 'captureRejections', { enumerable: true, get: () => captureAll, set(v) { checkBoolean(v, 'EventEmitter.captureRejections'); captureAll = v; } });
 
-const count = (n) => { if (typeof n !== 'number' || n < 0 || Number.isNaN(n)) throw outOfRange('n', 'a non-negative number', n); return n; };
-P.setMaxListeners = function (n) { this._maxListeners = count(n); return this; };
+const count = (n, name = 'n') => { checkNumber(n, name, 0); return n; };
+P.setMaxListeners = function setMaxListeners(n) { this._maxListeners = count(n, 'setMaxListeners'); return this; };
 P.getMaxListeners = function () { return this._maxListeners ?? defaultMax; };
 
 P.emit = function emit(type, ...args) {
@@ -31,7 +33,9 @@ P.emit = function emit(type, ...args) {
     if (events?.error === undefined) {
       const e = args[0];
       if (e instanceof Error) throw e;
-      const err = codedError(Error, 'ERR_UNHANDLED_ERROR', `Unhandled error. (${typeof e === 'string' ? `'${e}'` : require('internal/inspect').inspect(e)})`);
+      let shown;
+      try { shown = require('internal/inspect').inspect(e); } catch { shown = String(e); }
+      const err = codedError(Error, 'ERR_UNHANDLED_ERROR', `Unhandled error. (${shown})`);
       err.context = e;
       throw err;
     }
@@ -67,10 +71,11 @@ function add(self, type, f, front) {
   const events = self._events, old = events[type];
   if (old === undefined) { events[type] = f; self._eventsCount++; return self; }
   const list = typeof old === 'function' ? (events[type] = front ? [f, old] : [old, f]) : (front ? old.unshift(f) : old.push(f), old);
-  const max = self.getMaxListeners();
+  // Objects can take over some of these functions without the others.
+  const max = self._maxListeners ?? defaultMax;
   if (max > 0 && list.length > max && !list.warned) {
     list.warned = true;
-    const w = new Error(`Possible EventEmitter memory leak detected. ${list.length} ${String(type)} listeners added to ${self.constructor?.name ?? 'emitter'}. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`);
+    const w = new Error(`Possible EventEmitter memory leak detected. ${list.length} ${String(type)} listeners added to ${require('internal/inspect').inspect(self, { depth: -1 })}. MaxListeners is ${max}. Use emitter.setMaxListeners() to increase limit`);
     w.name = 'MaxListenersExceededWarning';
     Object.assign(w, { emitter: self, type, count: list.length });
     process.emitWarning?.(w);
@@ -136,6 +141,8 @@ P.listenerCount = function (type, f) {
 };
 P.eventNames = function () { return this._eventsCount > 0 ? Reflect.ownKeys(this._events) : []; };
 
+const targetMax = new WeakMap();
+const targetListeners = native('inspect').listeners;
 const listen = (target, type, f, once) => {
   if (typeof target.on === 'function') { if (once) target.once(type, f); else target.on(type, f); }
   else if (typeof target.addEventListener === 'function') target.addEventListener(type, f, { once });
@@ -217,13 +224,32 @@ Object.assign(EventEmitter, {
   EventEmitter, once, on, errorMonitor, captureRejectionSymbol: rejection, EventEmitterAsyncResource,
   usingDomains: false,
   listenerCount: (e, type) => e.listenerCount(type),
-  getEventListeners: (e, type) => (typeof e.listeners === 'function' ? e.listeners(type) : []),
-  getMaxListeners: (e) => e.getMaxListeners?.() ?? defaultMax,
-  setMaxListeners(n = defaultMax, ...targets) { count(n); if (targets.length) for (const t of targets) t.setMaxListeners?.(n); else defaultMax = n; },
+  getEventListeners(e, type) {
+    if (typeof e?.listeners === 'function') return e.listeners(type);
+    if (e instanceof EventTarget) return targetListeners(e, type);
+    throw invalidArgType('emitter', ['EventEmitter', 'EventTarget'], e);
+  },
+  getMaxListeners(e) {
+    if (typeof e?.getMaxListeners === 'function') return e._maxListeners ?? defaultMax;
+    if (e instanceof EventTarget) return targetMax.get(e) ?? (e instanceof AbortSignal ? 0 : defaultMax);
+    throw invalidArgType('emitter', ['EventEmitter', 'EventTarget'], e);
+  },
+  setMaxListeners(n = defaultMax, ...targets) {
+    count(n, 'setMaxListeners');
+    if (!targets.length) defaultMax = n;
+    for (const t of targets) {
+      if (t instanceof EventTarget) targetMax.set(t, n);
+      else if (typeof t?.setMaxListeners === 'function') t.setMaxListeners(n);
+      else throw invalidArgType('eventTargets', ['EventEmitter', 'EventTarget'], t);
+    }
+  },
   addAbortListener(signal, f) {
-    if (signal.aborted) queueMicrotask(() => f());
+    checkSignal(signal, 'signal');
+    if (signal === undefined) throw invalidArgType('signal', 'AbortSignal', signal);
+    checkFunction(f, 'listener');
+    if (signal.aborted) queueMicrotask(() => f({ type: 'abort', target: signal, currentTarget: signal }));
     else signal.addEventListener('abort', f, { once: true });
     return { [Symbol.dispose]() { signal.removeEventListener('abort', f); } };
   },
 });
-Object.defineProperty(EventEmitter, 'defaultMaxListeners', { enumerable: true, get: () => defaultMax, set: (n) => { defaultMax = count(n); } });
+Object.defineProperty(EventEmitter, 'defaultMaxListeners', { enumerable: true, get: () => defaultMax, set: (n) => { defaultMax = count(n, 'defaultMaxListeners'); } });

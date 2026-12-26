@@ -178,9 +178,17 @@ fn overflow(o: Overflow) -> ts::Overflow {
     }
 }
 
-fn items(a: AlignItems) -> Option<ts::AlignItems> {
+fn safety(s: Safety) -> ts::AlignmentSafety {
+    match s {
+        Safety::Default => ts::AlignmentSafety::Default,
+        Safety::Safe => ts::AlignmentSafety::Safe,
+        Safety::Unsafe => ts::AlignmentSafety::Unsafe,
+    }
+}
+
+fn items(a: Aligned<AlignItems>) -> Option<ts::AlignItems> {
     use ts::AlignItems as T;
-    Some(match a {
+    let to = match a.to {
         AlignItems::Auto => return None,
         AlignItems::Normal => T::NORMAL,
         AlignItems::Stretch => T::STRETCH,
@@ -193,12 +201,13 @@ fn items(a: AlignItems) -> Option<ts::AlignItems> {
         AlignItems::Center => T::CENTER,
         AlignItems::Baseline => T::BASELINE,
         AlignItems::LastBaseline => T::END,
-    })
+    };
+    Some(T { safety: safety(a.safety), ..to })
 }
 
-fn content(a: AlignContent) -> ts::AlignContent {
+fn content(a: Aligned<AlignContent>) -> ts::AlignContent {
     use ts::AlignContent as T;
-    match a {
+    let to = match a.to {
         AlignContent::Normal => T::NORMAL,
         AlignContent::Start | AlignContent::Left | AlignContent::Baseline => T::START,
         AlignContent::End | AlignContent::Right | AlignContent::LastBaseline => T::END,
@@ -209,7 +218,8 @@ fn content(a: AlignContent) -> ts::AlignContent {
         AlignContent::SpaceBetween => T::SPACE_BETWEEN,
         AlignContent::SpaceAround => T::SPACE_AROUND,
         AlignContent::SpaceEvenly => T::SPACE_EVENLY,
-    }
+    };
+    T { safety: safety(a.safety), ..to }
 }
 
 fn min_track(b: &TrackBreadth, c: &Calcs) -> ts::MinTrackSizingFunction {
@@ -385,12 +395,29 @@ pub(crate) fn taffy_style(b: &LBox, c: &Calcs) -> Box<Style> {
     Box::new(out)
 }
 
+/// The size of the content of a box with size containment, no matter what is in it.
+pub(crate) fn contained(b: &LBox) -> (Option<f32>, Option<f32>) {
+    let l = &b.style.layout;
+    let c = l.containment();
+    if !c.intersects(Contain::SIZE | Contain::INLINE_SIZE) || matches!(b.kind, Kind::Inline | Kind::Row | Kind::RowGroup | Kind::Col | Kind::ColGroup | Kind::Cell | Kind::Caption) {
+        return (None, None);
+    }
+    let size = |v: &ContainIntrinsicSize| v.length.unwrap_or(0.0);
+    (Some(size(&l.contain_intrinsic_width)), c.contains(Contain::SIZE).then(|| size(&l.contain_intrinsic_height)))
+}
+
 /// Preferred width / height ratio.
 pub(crate) fn ratio(b: &LBox) -> Option<f32> {
     let a = &b.style.layout.aspect_ratio;
-    let natural = matches!(b.kind, Kind::Replaced(_)).then_some(b.natural.ratio).flatten();
+    let natural = matches!(b.kind, Kind::Replaced(_)).then_some(b.natural.ratio).flatten().filter(|_| contained(b).0.is_none());
     let own = a.ratio.filter(|r| r.0 > 0.0 && r.1 > 0.0).map(|r| r.0 / r.1);
-    if a.auto { natural.or(own) } else { own }
+    if a.auto { natural.or(own) } else { own.or(natural) }
+}
+
+/// Whether the ratio is that of the border box. With `auto` it is always that of the content.
+pub(crate) fn ratio_of_border_box(b: &LBox) -> bool {
+    let l = &b.style.layout;
+    l.box_sizing == BoxSizing::BorderBox && !l.aspect_ratio.auto
 }
 
 pub(crate) fn border_edges(style: &ComputedStyle) -> Edges {

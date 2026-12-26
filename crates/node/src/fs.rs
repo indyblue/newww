@@ -8,7 +8,7 @@ use nix::sys::stat::{Mode, UtimensatFlags, utimensat};
 use nix::sys::time::TimeSpec;
 use nix::unistd::AccessFlags;
 use nw_js::{Args, Context, JsResult, Object, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
@@ -166,22 +166,22 @@ fn dirent_type(t: fs::FileType) -> u8 {
         () => 0,
     }
 }
-fn read_dir(dir: &Path, prefix: &str, recursive: bool, out: &mut Vec<(String, u8)>) -> io::Result<()> {
-    let mut list = Vec::new();
-    for e in fs::read_dir(dir)? {
-        let e = e?;
-        let ty = e.file_type().map_or(0, dirent_type);
-        list.push((e.file_name().to_string_lossy().into_owned(), ty));
-    }
-    list.sort();
-    for (name, ty) in list {
-        let full = format!("{prefix}{name}");
-        out.push((full.clone(), ty));
-        if recursive && ty == 2 {
-            read_dir(&dir.join(&name), &format!("{full}/"), true, out)?;
+/// Names and types, a directory at a time.
+fn read_dir(dir: &Path, recursive: bool) -> io::Result<Vec<(String, u8)>> {
+    let mut out = Vec::new();
+    let mut queue = VecDeque::from([String::new()]);
+    while let Some(prefix) = queue.pop_front() {
+        let from = out.len();
+        for e in fs::read_dir(dir.join(&prefix))? {
+            let e = e?;
+            out.push((format!("{prefix}{}", e.file_name().to_string_lossy()), e.file_type().map_or(0, dirent_type)));
+        }
+        out[from..].sort();
+        if recursive {
+            queue.extend(out[from..].iter().filter(|(_, ty)| *ty == 2).map(|(name, _)| format!("{name}/")));
         }
     }
-    Ok(())
+    Ok(out)
 }
 fn mkdir(a: &List) -> io::Result<Out> {
     let p = a.path(0);
@@ -299,8 +299,12 @@ fn op(name: &str) -> Option<(&'static str, Op)> {
         // (path or fd, flags)
         "readFile" => ("open", |a| {
             let f = target(a, a.num(1) as i32, 0o666)?;
-            if f.metadata()?.is_dir() {
+            let m = f.metadata()?;
+            if m.is_dir() {
                 return Err(nix::errno::Errno::EISDIR.into());
+            }
+            if m.len() > i32::MAX as u64 {
+                return Err(nix::errno::Errno::EFBIG.into());
             }
             let mut out = Vec::new();
             (&*f).read_to_end(&mut out)?;
@@ -323,16 +327,8 @@ fn op(name: &str) -> Option<(&'static str, Op)> {
             Ok(Out::Nums(vec![0.0, s.fragment_size() as f64, s.blocks() as f64, s.blocks_free() as f64, s.blocks_available() as f64, s.files() as f64, s.files_free() as f64]))
         }),
         // (path, recursive)
-        "readdir" => ("scandir", |a| {
-            let mut out = Vec::new();
-            read_dir(a.path(0), "", a.flag(1), &mut out)?;
-            Ok(Out::Names(out.into_iter().map(|e| e.0).collect()))
-        }),
-        "readdirTypes" => ("scandir", |a| {
-            let mut out = Vec::new();
-            read_dir(a.path(0), "", a.flag(1), &mut out)?;
-            Ok(Out::Entries(out))
-        }),
+        "readdir" => ("scandir", |a| Ok(Out::Names(read_dir(a.path(0), a.flag(1))?.into_iter().map(|e| e.0).collect()))),
+        "readdirTypes" => ("scandir", |a| Ok(Out::Entries(read_dir(a.path(0), a.flag(1))?))),
         // (path, mode, recursive)
         "mkdir" => ("mkdir", mkdir),
         "mkdtemp" => ("mkdtemp", mkdtemp),
@@ -404,9 +400,13 @@ impl Call {
     fn run(self) -> Done {
         (self.run)(&self.args).map_err(|e| {
             let (path, dest) = paths(&self.name, &self.args);
-            // Opening worked when it turns out to be a directory; reading does not.
-            let syscall = if self.name == "readFile" && e.kind() == io::ErrorKind::IsADirectory { "read" } else { self.syscall };
-            (e, syscall, path.filter(|_| syscall != "read"), dest)
+            // Opening worked when it turns out to be a directory or the disk is full.
+            let syscall = match (self.name.as_str(), e.kind()) {
+                ("readFile", io::ErrorKind::IsADirectory) => "read",
+                ("writeFile", io::ErrorKind::StorageFull) => "write",
+                _ => self.syscall,
+            };
+            (e, syscall, path.filter(|_| !matches!(syscall, "read" | "write")), dest)
         })
     }
 }
