@@ -90,3 +90,4 @@ function table(data, columns) {
 
 module.exports = createConsole(write);
 Object.defineProperty(module.exports, 'createConsole', { value: createConsole });
+Object.defineProperty(module.exports, 'Console', { configurable: true, get: () => require('console').Console, set(value) { Object.defineProperty(module.exports, 'Console', { value, writable: true, configurable: true }); } });

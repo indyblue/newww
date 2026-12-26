@@ -145,3 +145,22 @@ test('performance', async () => {
   assert.strictEqual((await seen)[0].name, 'm');
   assert.strictEqual(performance.getEntriesByType('mark').length, 1);
 });
+test('Error.prepareStackTrace, console.Console and modules that are only stubs', () => {
+  const { prepareStackTrace: before } = Error;
+  Error.prepareStackTrace = (e, sites) => sites;
+  const own = {};
+  Error.captureStackTrace(own);
+  const [site] = own.stack, [other] = (function named() { return new Error('x').stack; })();
+  Error.prepareStackTrace = before;
+  assert.equal(site.getFileName(), __filename);
+  assert.equal(typeof site.getLineNumber(), 'number');
+  assert.equal(other.getFunctionName(), 'named');
+  assert.equal(typeof new Error('x').stack, 'string');
+  let out = '';
+  const stream = { write(s) { out += s; } }, c = new console.Console(stream, stream);
+  c.log('a %d', 1);
+  c.error('b');
+  assert.equal(out, 'a 1\nb\n');
+  assert.equal(require('node:http2').constants.HTTP2_HEADER_PATH, ':path');
+  for (const m of ['cluster', 'dgram', 'inspector', 'trace_events', 'console']) assert.ok(require(`node:${m}`));
+});

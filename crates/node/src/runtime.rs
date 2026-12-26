@@ -44,6 +44,12 @@ fn add_node(ctx: &mut Context, argv: Vec<String>) {
     lazy_property(ctx, &g, "process", "process", true);
     lazy_property(ctx, &g, "Buffer", "buffer", false);
     ctx.def(&g, "global", &g, HIDDEN);
+    if let Ok(Value::Object(error)) = ctx.get(&g, "Error") {
+        ctx.accessor(&error, "prepareStackTrace", Some(|_, _, _| Ok(Value::Undefined)), Some(|ctx, _, args| {
+            let install = builtin::require_member(ctx, "internal/stack", "install")?;
+            ctx.call(&install, &Value::Undefined, &args[..1.min(args.len())])
+        }), HIDDEN);
+    }
 }
 
 /// Starts a script like `node file.js` does, as CommonJS or ES module. An error counts as
