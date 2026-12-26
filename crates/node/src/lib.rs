@@ -22,6 +22,7 @@ pub mod ports;
 pub mod process;
 mod runtime;
 pub mod tls;
+pub mod blob_urls;
 pub mod url;
 pub mod util;
 pub mod web_api;
@@ -34,6 +35,7 @@ pub use runtime::{eval, exit_code, install, install_node, require_from, run, run
 
 fn native_init(name: &str) -> Option<builtin::NativeInit> {
     Some(match name {
+        "blob_urls" => blob_urls::native,
         "child" => child::native,
         "console" => web_api::console_native,
         "crypto" => crypto::native,

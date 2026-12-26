@@ -120,16 +120,16 @@ function decodeForm(bytes, type) {
   return form;
 }
 
-const urls = new Map();
+const urls = native('blob_urls');
 function createObjectURL(blob) {
   if (!(blob instanceof Blob)) throw new TypeError('The argument must be a Blob');
   const id = `blob:nodedata:${crypto.randomUUID()}`;
-  urls.set(id, blob);
+  urls.add(id, bytesOf(blob), blob.type);
   return id;
 }
 module.exports = {
   Blob, File, FormData, toBytes, concat, bytesOf, encodeForm, decodeForm, createObjectURL,
-  revokeObjectURL: (id) => { urls.delete(String(id)); },
-  resolveObjectURL: (id) => urls.get(String(id)),
+  revokeObjectURL: (id) => { urls.remove(String(id)); },
+  resolveObjectURL: (id) => { const b = urls.get(String(id)); return b && new Blob([b[0]], { type: b[1] }); },
   formEntries() { throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'."); },
 };
