@@ -9,7 +9,7 @@ use crate::bytecode::*;
 use crate::ic::Ic;
 use crate::lower::target_mut;
 use crate::string::JsStr;
-use crate::value::Value;
+use crate::value::{JsType, Value};
 use nw_syntax::ast::*;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;

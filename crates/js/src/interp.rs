@@ -16,7 +16,7 @@ use crate::generator::GeneratorData;
 use crate::heap::{CellRef, Tracer, VarCell};
 use crate::object::*;
 use crate::string::JsStr;
-use crate::value::{JsResult, Value};
+use crate::value::{JsResult, JsType, Value};
 use std::cmp::Ordering;
 use std::rc::Rc;
 
@@ -247,6 +247,8 @@ impl Context {
     }
     /// Calls with arguments that are not in registers yet.
     fn enter_args(&mut self, o: &Object, c: &Closure, args: &[Value], this: &Value) -> JsResult<Value> {
+        // Simple functions cannot see arguments without a parameter.
+        let args = if c.code.is_simple { &args[..args.len().min(c.code.nparams as usize)] } else { args };
         self.with_registers(ARGS + args.len().max(c.code.frame_size as usize), |ctx, regs| {
             regs[0].store(this.clone());
             regs[ARGS..].iter_mut().zip(args).for_each(|(r, a)| r.store(a.clone()));
@@ -921,6 +923,9 @@ impl Context {
                             let r = !truthy!(a);
                             reg!(d).store(Value::bool(r));
                         }
+                        Op::TypeIsR(d, a, t) => {
+                            type_is_register(regs, d, a, t, callee.code.first_temp);
+                        }
                         Op::IncR(d, a) => step!(d, a, checked_add, 1),
                         Op::DecR(d, a) => step!(d, a, checked_sub, -1),
                         Op::PostIncR(old, new, a) => post_step!(old, new, a, checked_add, 1),
@@ -1046,6 +1051,12 @@ fn strict_eq_registers(regs: &mut [Value], a: u16, b: u16, first_temp: u16) -> b
     release_temp(regs, a, first_temp);
     release_temp(regs, b, first_temp);
     r
+}
+#[inline(never)]
+fn type_is_register(regs: &mut [Value], d: u16, a: u16, t: JsType, first_temp: u16) {
+    let r = regs[a as usize].js_type() == t;
+    release_temp(regs, a, first_temp);
+    regs[d as usize].store(Value::bool(r));
 }
 #[inline(always)]
 fn release_temp(regs: &mut [Value], r: u16, first_temp: u16) {

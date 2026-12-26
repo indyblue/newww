@@ -5,7 +5,7 @@ use crate::atom::Atom;
 use crate::ic::Ic;
 use crate::shape::Shape;
 use crate::string::JsStr;
-use crate::value::Value;
+use crate::value::{JsType, Value};
 use nw_syntax::ast::Span;
 use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
@@ -83,6 +83,7 @@ pub(crate) enum Op {
     StrictEqR(u16, u16, u16),
     StrictNeR(u16, u16, u16),
     NotR(u16, u16),
+    TypeIsR(u16, u16, JsType),
     IncR(u16, u16),
     DecR(u16, u16),
     /// Old value as a number, new value, operand
@@ -357,6 +358,8 @@ pub(crate) enum Op {
     Not,
     BitNot,
     TypeOf,
+    /// `typeof x === "..."`
+    TypeIs(JsType),
     Inc,
     Dec,
     /// [v -> old new] with old converted to a numeric

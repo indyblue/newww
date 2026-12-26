@@ -86,7 +86,7 @@ fn flow(op: Op, literals: &[ObjectLit]) -> Flow {
         Op::BitAnd | Op::BitOr | Op::BitXor | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Eq | Op::Ne => next(2, 1),
         Op::StrictEq | Op::StrictNe | Op::In | Op::InstanceOf | Op::CtorResult | Op::AddResource(_) => next(2, 1),
         Op::AsyncIterClose => next(2, 1),
-        Op::Neg | Op::Plus | Op::Not | Op::BitNot | Op::TypeOf | Op::Inc | Op::Dec | Op::ToStr => next(1, 1),
+        Op::Neg | Op::Plus | Op::Not | Op::BitNot | Op::TypeOf | Op::TypeIs(_) | Op::Inc | Op::Dec | Op::ToStr => next(1, 1),
         Op::ToObjectOp | Op::CheckNotNullish | Op::CheckThis | Op::ForInStart | Op::Await | Op::DelegateYield => next(1, 1),
         Op::Jump(_) | Op::Loop(_) => Flow { next: None, jump: Some((0, 0)) },
         Op::JumpIf(_) | Op::JumpIfNot(_) => both((1, 0), (1, 0)),
@@ -455,6 +455,7 @@ impl Lowering {
                 | Op::StrictEqR(d, ..)
                 | Op::StrictNeR(d, ..)
                 | Op::NotR(d, _)
+                | Op::TypeIsR(d, ..)
                 | Op::IncR(d, _)
                 | Op::DecR(d, _)
                 | Op::PostIncR(_, d, _)
@@ -518,7 +519,7 @@ impl Lowering {
             }
         }
     }
-    fn unary(&mut self, op: fn(u16, u16) -> Op) {
+    fn unary(&mut self, op: impl Fn(u16, u16) -> Op) {
         let n = self.stack.len();
         let a = self.operand(n - 1);
         self.emit(op(self.temp(n - 1), a));
@@ -711,6 +712,7 @@ impl Lowering {
             Op::StrictEq => self.binary(Op::StrictEqR),
             Op::StrictNe => self.binary(Op::StrictNeR),
             Op::Not => self.unary(Op::NotR),
+            Op::TypeIs(t) => self.unary(|d, a| Op::TypeIsR(d, a, t)),
             Op::Inc => self.unary(Op::IncR),
             Op::Dec => self.unary(Op::DecR),
             Op::PostInc | Op::PostDec => {

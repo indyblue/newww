@@ -8,7 +8,7 @@ use crate::heap::VarCell;
 use crate::interp::*;
 use crate::object::*;
 use crate::shape::*;
-use crate::value::Value;
+use crate::value::{JsType, Value};
 use std::rc::Rc;
 
 /// What to do after an instruction.
@@ -598,15 +598,15 @@ impl Context {
                 stack.push(v);
             }
             Op::TypeOf => {
-                let k = match top!().type_of() {
-                    "undefined" => K::undefined,
-                    "object" => K::object,
-                    "boolean" => K::boolean,
-                    "number" => K::number,
-                    "string" => K::string,
-                    "symbol" => K::symbol,
-                    "bigint" => K::bigint,
-                    _ => K::function,
+                let k = match top!().js_type() {
+                    JsType::Undefined => K::undefined,
+                    JsType::Object => K::object,
+                    JsType::Boolean => K::boolean,
+                    JsType::Number => K::number,
+                    JsType::String => K::string,
+                    JsType::Symbol => K::symbol,
+                    JsType::BigInt => K::bigint,
+                    JsType::Function => K::function,
                 };
                 *top!() = Value::String(self.atom(k).as_str().clone());
             }

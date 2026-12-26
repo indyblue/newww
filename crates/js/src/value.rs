@@ -70,6 +70,47 @@ impl Clone for Value {
     }
 }
 
+/// A result of `typeof`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum JsType {
+    Undefined,
+    Object,
+    Boolean,
+    Number,
+    String,
+    Symbol,
+    BigInt,
+    Function,
+}
+
+impl JsType {
+    const ALL: [JsType; 8] = [
+        JsType::Undefined,
+        JsType::Object,
+        JsType::Boolean,
+        JsType::Number,
+        JsType::String,
+        JsType::Symbol,
+        JsType::BigInt,
+        JsType::Function,
+    ];
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            JsType::Undefined => "undefined",
+            JsType::Object => "object",
+            JsType::Boolean => "boolean",
+            JsType::Number => "number",
+            JsType::String => "string",
+            JsType::Symbol => "symbol",
+            JsType::BigInt => "bigint",
+            JsType::Function => "function",
+        }
+    }
+    pub(crate) fn from_name(s: &[u16]) -> Option<JsType> {
+        JsType::ALL.into_iter().find(|t| t.name().encode_utf16().eq(s.iter().copied()))
+    }
+}
+
 impl Value {
     #[inline(never)]
     fn clone_other(&self) -> Value {
@@ -222,17 +263,20 @@ impl Value {
     }
     /// `typeof`.
     pub fn type_of(&self) -> &'static str {
+        self.js_type().name()
+    }
+    pub(crate) fn js_type(&self) -> JsType {
         match self {
-            Value::Undefined | Value::Uninit => "undefined",
-            Value::Null => "object",
-            Value::Bool(_) => "boolean",
-            Value::Int(_) | Value::Float(_) => "number",
-            Value::String(_) => "string",
-            Value::Symbol(_) => "symbol",
-            Value::BigInt(_) => "bigint",
-            Value::Object(o) if o.is_htmldda() => "undefined",
-            Value::Object(o) if o.is_callable() => "function",
-            Value::Object(_) => "object",
+            Value::Undefined | Value::Uninit => JsType::Undefined,
+            Value::Null => JsType::Object,
+            Value::Bool(_) => JsType::Boolean,
+            Value::Int(_) | Value::Float(_) => JsType::Number,
+            Value::String(_) => JsType::String,
+            Value::Symbol(_) => JsType::Symbol,
+            Value::BigInt(_) => JsType::BigInt,
+            Value::Object(o) if o.is_htmldda() => JsType::Undefined,
+            Value::Object(o) if o.is_callable() => JsType::Function,
+            Value::Object(_) => JsType::Object,
         }
     }
     /// `===`.

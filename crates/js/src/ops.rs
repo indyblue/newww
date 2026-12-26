@@ -336,6 +336,11 @@ impl Context {
         Err(self.type_error(&format!("Cannot {what} private member {name} from an object whose class did not declare it")))
     }
     pub(crate) fn get_private(&mut self, o: &Value, name: &Value) -> JsResult<Value> {
+        if let Value::Object(ob) = o
+            && let Some(Slot::Value(v)) = ob.raw_get(&private_key(name)).map(|p| p.slot)
+        {
+            return Ok(v);
+        }
         match self.private_slot(o, name, false)?.1.slot {
             Slot::Value(v) => Ok(v),
             Slot::Accessor(a) => match &a.get {

@@ -1112,6 +1112,7 @@ impl Compiler<'_> {
             Some(Op::Ge) => Op::JumpNotGe(target),
             Some(Op::StrictEq) => Op::JumpNotStrictEq(target),
             Some(Op::StrictNe) => Op::JumpNotStrictNe(target),
+            Some(Op::Not) => Op::JumpIf(target),
             _ => {
                 self.emit(Op::JumpIfNot(target));
                 return Ok(());
@@ -1330,6 +1331,18 @@ impl Compiler<'_> {
         }
         self.expr(cur)?;
         for (op, b, pos) in spine.into_iter().rev() {
+            if let ExprKind::String(s) = &b.kind
+                && let Some(t) = JsType::from_name(s)
+                && matches!(op, BinaryOp::Eq | BinaryOp::StrictEq | BinaryOp::Ne | BinaryOp::StrictNe)
+                && self.last_op() == Some(Op::TypeOf)
+            {
+                self.f().ops.pop();
+                self.emit(Op::TypeIs(t));
+                if matches!(op, BinaryOp::Ne | BinaryOp::StrictNe) {
+                    self.emit(Op::Not);
+                }
+                continue;
+            }
             self.expr(b)?;
             self.mark(pos);
             self.binary_op(op);
