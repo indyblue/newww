@@ -86,6 +86,7 @@ impl NodeHost {
 pub struct Protos {
     pub text: Object,
     pub comment: Object,
+    pub instruction: Object,
     pub fragment: Object,
     pub shadow: Object,
     pub doctype: Object,
@@ -229,6 +230,7 @@ impl Shared {
         let proto = match &doc.node(id).kind {
             NodeKind::Text(_) => &p.text,
             NodeKind::Comment(_) => &p.comment,
+            NodeKind::Instruction(..) => &p.instruction,
             NodeKind::Fragment { .. } => &p.fragment,
             NodeKind::Shadow(_) => &p.shadow,
             NodeKind::Doctype(_) => &p.doctype,

@@ -76,6 +76,7 @@ fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     let protos = shared::Protos {
         text: proto("Text"),
         comment: proto("Comment"),
+        instruction: proto("ProcessingInstruction"),
         fragment: proto("DocumentFragment"),
         shadow: proto("ShadowRoot"),
         doctype: proto("DocumentType"),

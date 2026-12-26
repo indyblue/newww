@@ -33,6 +33,7 @@ pub fn node_type(doc: &Document, id: NodeId) -> u32 {
     match doc.node(id).kind {
         NodeKind::Element(_) => 1,
         NodeKind::Text(_) => 3,
+        NodeKind::Instruction(..) => 7,
         NodeKind::Comment(_) => 8,
         NodeKind::Document => 9,
         NodeKind::Doctype(_) => 10,
@@ -53,6 +54,7 @@ fn node_name(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(match &doc.node(h.id).kind {
         NodeKind::Element(_) => js_str(&tag_name(&doc, h.id)),
         NodeKind::Text(_) => js_str("#text"),
+        NodeKind::Instruction(target, _) => js_str(target),
         NodeKind::Comment(_) => js_str("#comment"),
         NodeKind::Document => js_str("#document"),
         NodeKind::Fragment { .. } | NodeKind::Shadow(_) => js_str("#document-fragment"),
@@ -346,6 +348,7 @@ pub fn equal(doc: &Document, a: NodeId, b: NodeId) -> bool {
         }
         (NodeKind::Text(x), NodeKind::Text(y)) | (NodeKind::Comment(x), NodeKind::Comment(y)) => x == y,
         (NodeKind::Doctype(x), NodeKind::Doctype(y)) => x == y,
+        (NodeKind::Instruction(t, x), NodeKind::Instruction(u, y)) => t == u && x == y,
         (NodeKind::Document, NodeKind::Document) | (NodeKind::Fragment { .. }, NodeKind::Fragment { .. }) => true,
         _ => false,
     };
@@ -733,7 +736,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, event_target: (&Object, &Object)
     methods(ctx, &text.1, &[("splitText", 1, split_text)]);
     class(ctx, "CDATASection", Some((&text.0, &text.1)), 0, illegal);
     let comment = class(ctx, "Comment", Some(data), 0, new_comment);
-    class(ctx, "ProcessingInstruction", Some(data), 0, illegal);
+    let instruction = class(ctx, "ProcessingInstruction", Some(data), 0, illegal);
+    getters(ctx, &instruction.1, &[("target", node_name)]);
 
     let fragment = class(ctx, "DocumentFragment", Some(parent), 0, new_fragment);
     parent_node_mixin(ctx, &fragment.1);
@@ -751,7 +755,13 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, event_target: (&Object, &Object)
     );
     child_node_mixin(ctx, &doctype.1);
     let mut classes = s.classes.borrow_mut();
-    for (name, proto) in [("Text", text.1), ("Comment", comment.1), ("DocumentFragment", fragment.1), ("DocumentType", doctype.1)] {
+    for (name, proto) in [
+        ("Text", text.1),
+        ("Comment", comment.1),
+        ("ProcessingInstruction", instruction.1),
+        ("DocumentFragment", fragment.1),
+        ("DocumentType", doctype.1),
+    ] {
         classes.insert(name, proto);
     }
     drop(classes);
