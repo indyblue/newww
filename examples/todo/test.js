@@ -171,6 +171,34 @@ async function run(win) {
   console.log('ok statistics');
   stats.close();
 
+  const notes = await appears('browser-window-created', () => key('e', 'control'));
+  const write = async (text) => {
+    for (const keyCode of text) notes.webContents.sendInputEvent({ type: 'char', keyCode });
+    await notes.webContents.settle();
+  };
+  const press = async (keyCode, ...modifiers) => {
+    for (const type of ['keyDown', 'keyUp']) notes.webContents.sendInputEvent({ type, keyCode, modifiers });
+    await notes.webContents.settle();
+  };
+  // By now the page has what was saved, which is nothing.
+  await notes.webContents.executeJavaScript('notes.load()');
+  await press('b', 'control');
+  await write('Pack');
+  await press('b', 'control');
+  await write(' the bags, then pack the car');
+  await press('f', 'control');
+  await write('pack');
+  assert.strictEqual(await notes.webContents.executeJavaScript('count.dataset.count'), '1 of 2');
+  if (process.env.SHOTS) fs.writeFileSync(path.join(process.env.SHOTS, 'notes.png'), (await notes.capturePage()).toPNG());
+  await press('Escape');
+  const closed = new Promise((resolve) => notes.once('closed', resolve));
+  notes.close();
+  await closed;
+  const file = path.join(dir, 'notes.html');
+  while (!fs.existsSync(file)) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.match(fs.readFileSync(file, 'utf8'), /<b>Pack<\/b> the bags/);
+  console.log('ok notes');
+
   // Another device, played by this script.
   const shareItem = Menu.getApplicationMenu().items[0].submenu.items.find((i) => i.label.startsWith('Share'));
   const message = await appears('dialog-created', () => void shareItem.click());

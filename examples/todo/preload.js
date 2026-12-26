@@ -17,3 +17,10 @@ contextBridge.exposeInMainWorld('store', {
   onCommand: (callback) => subscribe('command', callback),
   onChange: (callback) => subscribe('change', callback),
 });
+contextBridge.exposeInMainWorld('notes', {
+  load: () => ipcRenderer.invoke('load-notes'),
+  save: (html) => ipcRenderer.send('save-notes', html),
+  /** Resolves to `{ matches, activeMatchOrdinal }`. */
+  find: (text, options) => ipcRenderer.invoke('find', text, options),
+  stopFind: () => ipcRenderer.send('stop-find'),
+});

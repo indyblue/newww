@@ -5,6 +5,7 @@ use crate::bind::*;
 use crate::desktop::{DragKind, FileRequest, Notification};
 use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 use crate::frame::{Frame, Outer, Routing};
+use crate::landing::{ABORTED, Reply};
 use crate::shared::*;
 use crate::storage::Store;
 use crate::url::Url;
@@ -33,6 +34,10 @@ pub trait Shell {
             Some(path) => std::fs::read(path).map_err(|e| e.to_string()),
             None => Err("unsupported URL scheme".into()),
         }
+    }
+    /// Whether to leave a page whose `beforeunload` handler asked to stay.
+    fn leave_anyway(&self) -> bool {
+        false
     }
     fn alert(&self, _text: &str) {}
     fn confirm(&self, _text: &str) -> bool {
@@ -151,7 +156,7 @@ struct Landing {
     ticket: u32,
     url: String,
     entry: Option<usize>,
-    result: Result<(Vec<u8>, String), String>,
+    result: Result<Reply, String>,
 }
 impl Embedder {
     fn new(options: &Options, outer: Option<(Outer, &Embedder)>) -> Embedder {
@@ -235,6 +240,7 @@ pub struct Page {
     /// When the caret last moved; it blinks from then on.
     caret_moved: Instant,
     painted: Option<Painted>,
+    status: u16,
     ticket: u32,
     routing: Routing,
     /// Contexts of former documents that scripts of the page around may still use.
@@ -350,6 +356,7 @@ impl Page {
             caret_moved: Instant::now(),
             painted: None,
             ticket: 0,
+            status: 200,
             routing: Routing::default(),
             retired: VecDeque::new(),
             closed: false,
@@ -401,7 +408,18 @@ impl Page {
     pub fn clear_history(&self) {
         self.hooks.session.forget();
     }
+    /// Fires `beforeunload`. Returns whether the page may go.
+    pub fn may_leave(&mut self) -> bool {
+        let free = self.task(|ctx, _| {
+            let (g, init) = (ctx.global(), EventInit { cancelable: true, ..Default::default() });
+            fire(ctx, &g, "BeforeUnloadEvent", "beforeunload", init, &[])
+        });
+        free || self.hooks.shell.leave_anyway()
+    }
     fn load_entry(&mut self, url: &str, entry: Option<usize>) {
+        if !self.may_leave() {
+            return self.hooks.emit(Event::LoadFailed { url: url.to_owned(), reason: ABORTED.into() });
+        }
         self.ticket += 1;
         let ticket = self.ticket;
         let landing = move |url: String, result| Landing { ticket, url, entry, result };
@@ -409,25 +427,37 @@ impl Page {
             let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent.clone(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
-                move || crate::loader::read_remote(&u, &agent),
+                move || Reply::remote(&u, &agent),
                 move |_, r| {
                     hooks.landed.replace(Some(landing(url, r)));
                 },
             );
             return;
         }
-        let html = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
-        self.land(landing(url.to_owned(), html.map(|h| (h, url.to_owned()))));
+        let body = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
+        self.land(landing(url.to_owned(), body.map(|b| Reply::local(url, b))));
     }
     fn land(&mut self, l: Landing) {
         match l.result {
             _ if l.ticket != self.ticket => {}
-            Ok((html, url)) => self.show(&crate::loader::decode(&html), &url, l.entry),
+            Ok(reply) => match reply.html() {
+                Some(html) => {
+                    self.show(&html, &reply.url, l.entry);
+                    self.status = reply.status;
+                }
+                None => {
+                    self.hooks.emit(Event::Download { url: reply.url, filename: String::new(), content: None });
+                    self.hooks.emit(Event::LoadFailed { url: l.url, reason: ABORTED.into() });
+                }
+            },
             Err(reason) => self.hooks.emit(Event::LoadFailed { url: l.url, reason }),
         }
     }
     /// Replaces the page with the given source.
     pub fn load_html(&mut self, html: &str, base_url: &str) {
+        if !self.may_leave() {
+            return self.hooks.emit(Event::LoadFailed { url: base_url.to_owned(), reason: ABORTED.into() });
+        }
         self.ticket += 1;
         self.show(html, base_url, None);
     }
@@ -437,6 +467,7 @@ impl Page {
             return;
         };
         self.unload();
+        self.status = 200;
         self.hooks.session.loaded(&url, entry);
         // Frames share symbols and the stack with the page around.
         let ctx = if self.hooks.outer.is_some() { self.ctx.sibling() } else { Context::new() };
@@ -489,6 +520,10 @@ impl Page {
     }
     pub fn url(&self) -> String {
         self.s.location.href()
+    }
+    /// The answer of the server the page came from; 200 for others.
+    pub fn status(&self) -> u16 {
+        self.status
     }
     pub fn title(&self) -> &str {
         &self.title.1

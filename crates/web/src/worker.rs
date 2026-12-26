@@ -37,6 +37,8 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let navigator = ctx.get(&g, "navigator")?;
     let language = opt(ctx, &navigator, "language")?;
     let (language, title) = (string(ctx, &language)?, name.clone());
+    // A page may take the URL back as soon as the worker is made.
+    let blob = nw_node::blob_urls::get(&url);
     let thread = Thread::spawn(&title, move |ctx| {
         web_api::install(ctx);
         nw_node::events::install_global(ctx);
@@ -56,7 +58,11 @@ pub fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
             errors.send((format!("Uncaught {}", text.lines().next().unwrap_or_default()), file.to_owned(), line, col));
         });
         let (to, ua) = (page.clone(), agent.clone());
+        let own = url.clone();
         ctx.set_data(Rc::new(Reader(Box::new(move |url| {
+            if let Some(b) = blob.as_ref().filter(|_| url == own) {
+                return Ok(b.0.to_vec());
+            }
             if let Some(r) = crate::loader::fetch_here(url, &ua) {
                 return r;
             }

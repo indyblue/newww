@@ -690,3 +690,12 @@ fn forced_states_stay() {
     doc.set_hovered(None);
     assert_eq!(find(&doc, "p:hover"), None);
 }
+
+#[test]
+fn quirks_mode_tables() {
+    let body = "<style>body { font: italic 20px/2 serif }</style><center><table><tr><td id=c>x</table></center>";
+    let old = Page::new(body);
+    assert_eq!([old.get("#c", "text-align"), old.get("#c", "font-size"), old.get("#c", "font-style")], ["start", "16px", "normal"]);
+    let new = Page::new(&format!("<!doctype html>{body}"));
+    assert_eq!([new.get("#c", "text-align"), new.get("#c", "font-size"), new.get("#c", "font-style")], ["-webkit-center", "20px", "italic"]);
+}

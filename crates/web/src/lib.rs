@@ -20,6 +20,7 @@ mod frame;
 mod html;
 mod images;
 mod input;
+mod landing;
 mod layout;
 mod loader;
 mod location;

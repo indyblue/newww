@@ -96,7 +96,7 @@ pub fn notification_event(ctx: &mut Context, s: &Rc<Shared>, id: u32, clicked: b
 }
 
 /// A type by extension, for the few that pages look at.
-fn mime(path: &Path) -> &'static str {
+pub fn mime(path: &Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase().as_str() {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",

@@ -23,9 +23,9 @@ const PARTS: &[(&str, &str, &str)] = &[
         "DOMPointReadOnly DOMPoint DOMMatrixReadOnly DOMMatrix WebKitCSSMatrix SVGMatrix SVGPoint DOMQuad",
     ),
     ("net", include_str!("js/net.js"), "fetch XMLHttpRequest XMLHttpRequestUpload XMLHttpRequestEventTarget"),
-    ("platform", include_str!("js/platform.js"), "ViewTransition PermissionStatus"),
+    ("platform", include_str!("js/platform.js"), "ViewTransition PermissionStatus TextTrack TextTrackList TimeRanges"),
     ("shadow", include_str!("js/shadow.js"), "ElementInternals CustomStateSet"),
-    ("svg", include_str!("js/svg.js"), "SVGLength SVGTransform SVGTransformList"),
+    ("svg", include_str!("js/svg.js"), "SVGAnimatedString SVGAnimatedLength SVGAnimatedRect SVGAnimatedTransformList SVGLength SVGTransform SVGTransformList"),
     ("worker", include_str!("js/worker.js"), "Worker"),
     ("worker_scope", include_str!("js/worker_scope.js"), ""),
     ("xpath", include_str!("js/xpath.js"), "XPathEvaluator XPathExpression XPathResult"),
@@ -230,6 +230,10 @@ const NATIVE: Methods = &[
     }),
     ("request", 5, request),
     ("startWorker", 4, crate::worker::start),
+    ("loadTimes", 0, |ctx, _, _| {
+        let times = ctx.data::<Shared>().map(|s| s.loading.times.borrow().iter().map(|&t| t.into()).collect());
+        Ok(ctx.new_array(times.unwrap_or_default()).into())
+    }),
     ("closeWorker", 0, |ctx, _, _| {
         nw_node::event_loop::EventLoop::of(ctx).stop();
         Ok(U)
