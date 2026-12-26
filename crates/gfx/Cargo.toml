@@ -8,3 +8,18 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+tiny-skia-path = "0.12"
+skrifa = "0.50"
+harfrust = "0.16"
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap"] }
+fontconfig-parser = { version = "0.5", default-features = false }
+unicode-bidi = { version = "0.3", default-features = false, features = ["std", "hardcoded-data"] }
+unicode-segmentation = "1"
+unicode-script = "0.5"
+png = "0.18"
+zune-jpeg = { version = "0.5", default-features = false, features = ["std", "x86", "neon"] }
+gif = { version = "0.14", default-features = false, features = ["std"] }
+image-webp = "0.2"
+wuff = "0.2"
+bytemuck = "1"
+roxmltree = "0.21"
