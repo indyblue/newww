@@ -434,7 +434,7 @@ impl Shared {
         let src = {
             let doc = self.doc();
             let e = doc.element(id)?;
-            e.attr("src").filter(|_| script_kind(e.attr("type")) == Some(Kind::Classic))?.to_owned()
+            e.attr("src").filter(|s| !s.trim().is_empty() && script_kind(e.attr("type")) == Some(Kind::Classic))?.to_owned()
         };
         Some(self.resolve_url(&src))
     }
@@ -454,6 +454,7 @@ impl Shared {
         let page = self.location.href();
         let known = self.loading.inline.borrow().get(&id).cloned();
         let ready = match (src, known) {
+            (Some(src), _) if src.trim().is_empty() => return Ready::Yes,
             (Some(src), _) => ctx.module_ready(&self.resolve_url(&src), &page),
             (None, Some(name)) => ctx.module_ready(&name, &page),
             (None, None) if text.is_empty() => return Ready::Yes,
@@ -506,11 +507,11 @@ impl Shared {
         self.parsed_handlers(ctx, root);
     }
 
-    /// Runs a script unless it ran before. External scripts are loaded first.
     /// Whether scripts are allowed; a `sandbox` may forbid them.
     pub fn runs_scripts(&self) -> bool {
         self.hooks.outer.as_ref().is_none_or(|o| o.allows("allow-scripts"))
     }
+    /// Runs a script unless it ran before. External scripts are loaded first.
     fn run_script(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
         let (kind, src, text) = {
             let doc = self.doc();
@@ -520,6 +521,9 @@ impl Shared {
         };
         if !self.runs_scripts() || src.is_none() && text.is_empty() || !self.loading.started.borrow_mut().insert(id) {
             return;
+        }
+        if src.as_ref().is_some_and(|s| s.trim().is_empty()) {
+            return fire_later(ctx, self, id, "error");
         }
         let page = self.location.href();
         let (url, code) = match src {
