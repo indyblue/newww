@@ -276,8 +276,8 @@ impl Window {
                     height: num("height"),
                     margins: std::array::from_fn(margin),
                     scale: num("scale"),
-                    title: String::new(),
                     pages: o.get("pages").list().iter().map(|r| (page(r, 0), page(r, 1))).collect(),
+                    ..Default::default()
                 };
                 let pdf = self.page.pdf(options, o.get("printBackground").bool() == Some(true));
                 respond(answer, Ok(Data::Bytes(pdf)));

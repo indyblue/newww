@@ -609,18 +609,31 @@ impl Layouter<'_> {
         let (mut min, mut max) = (0f32, 0f32);
         // Current unbreakable unit, current line, and the hanging space at its end.
         let (mut unit, mut line, mut hang, mut floats) = (indent, indent, 0f32, 0f32);
-        for p in &c.pieces {
+        // What the unit and the line show while they are in the first line, if that differs: the
+        // smallest width breaks after the first unit.
+        let first = self.first_line(id, &c);
+        let first = first.as_ref().map(|f| &*f.content);
+        let (mut unit_first, mut line_first) = (first, first);
+        for (i, p) in c.pieces.iter().enumerate() {
             let (mut w, mut trail) = (0.0, 0.0);
+            // The same in the unit.
+            let mut in_unit = None;
             match p.kind {
                 ItemKind::Text => {
-                    trail = c.width(p.ws, p.end);
-                    w = c.width(p.start, p.end);
+                    let size = |c: &InlineContent| {
+                        let p = &c.pieces[i];
+                        (c.width(p.start, p.end), c.width(p.ws, p.end))
+                    };
+                    (w, trail) = size(line_first.unwrap_or(&c));
+                    if first.is_some() {
+                        in_unit = Some(size(unit_first.unwrap_or(&c)));
+                    }
                     if p.emergency && !matches!(self.t[boxes[p.bx as usize]].style.text.overflow_wrap, OverflowWrap::BreakWord) {
                         for (i, g) in c.text[p.start as usize..p.ws as usize].grapheme_indices(true) {
                             let s = p.start + i as u32;
                             min = min.max(c.width(s, s + g.len() as u32));
                         }
-                        unit = 0.0;
+                        (unit, unit_first) = (0.0, None);
                         line += w;
                         hang = trail;
                         max = max.max(line - hang);
@@ -637,7 +650,7 @@ impl Layouter<'_> {
                     min = min.max(unit);
                     max = max.max(line);
                     if p.brk != Brk::No {
-                        unit = 0.0;
+                        (unit, unit_first) = (0.0, None);
                     }
                     continue;
                 }
@@ -646,6 +659,7 @@ impl Layouter<'_> {
                     min = min.max(a);
                     max = max.max(b);
                     (unit, line, hang) = (0.0, 0.0, 0.0);
+                    (unit_first, line_first) = (None, None);
                     continue;
                 }
                 ItemKind::Float => {
@@ -656,17 +670,19 @@ impl Layouter<'_> {
                 }
                 _ => {}
             }
-            unit += w;
+            let (unit_w, unit_trail) = in_unit.unwrap_or((w, trail));
+            unit += unit_w;
             line += w;
             if w > 0.0 {
                 hang = trail;
             }
-            min = min.max(unit - trail);
+            min = min.max(unit - unit_trail);
             max = max.max(line - hang);
-            match p.brk {
-                Brk::Allow => unit = 0.0,
-                Brk::Must => (unit, line, hang) = (0.0, 0.0, 0.0),
-                Brk::No => {}
+            if p.brk != Brk::No {
+                (unit, unit_first) = (0.0, None);
+            }
+            if p.brk == Brk::Must {
+                (line, hang, line_first) = (0.0, 0.0, None);
             }
         }
         // Avoid wrapping from rounding when the result comes back as the available width.

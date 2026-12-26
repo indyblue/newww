@@ -964,6 +964,11 @@ impl Shared {
             options.margins = margins;
             (media.width, media.height) = options.content_size();
         }
+        if page.first.iter().any(Option::is_some) {
+            let mut first = options.margins;
+            first.iter_mut().zip(page.first).for_each(|(m, css)| *m = css.unwrap_or(*m));
+            options.first_margins = Some(first).filter(|m| m[0] + m[2] < options.height);
+        }
         let mut css = "*,::before,::after{transition:none!important}".to_owned();
         if !backgrounds {
             css += "*,::before,::after{background:none!important}";

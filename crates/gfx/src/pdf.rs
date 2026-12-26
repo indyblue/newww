@@ -29,6 +29,8 @@ pub struct PdfOptions {
     pub height: f32,
     /// Top, right, bottom, left.
     pub margins: [f32; 4],
+    /// Those of the first page, if they differ. Its content is as wide as that of the others.
+    pub first_margins: Option<[f32; 4]>,
     pub scale: f32,
     pub title: String,
     /// Pages to keep, counted from 1; empty for all.
@@ -38,14 +40,16 @@ pub struct PdfOptions {
 impl Default for PdfOptions {
     fn default() -> Self {
         // US Letter with margins of 1 cm.
-        Self { width: 816.0, height: 1056.0, margins: [37.8; 4], scale: 1.0, title: String::new(), pages: vec![] }
+        Self { width: 816.0, height: 1056.0, margins: [37.8; 4], first_margins: None, scale: 1.0, title: String::new(), pages: vec![] }
     }
 }
 
 impl PdfOptions {
     /// The size of the area content can use, in the content's own pixels.
     pub fn content_size(&self) -> (f32, f32) {
-        let [t, r, b, l] = self.margins;
+        self.size_within(self.margins)
+    }
+    fn size_within(&self, [t, r, b, l]: [f32; 4]) -> (f32, f32) {
         (((self.width - l - r) / self.scale).max(1.0), ((self.height - t - b) / self.scale).max(1.0))
     }
 }
@@ -63,16 +67,18 @@ pub struct PageBreaks {
 pub fn to_pdf(list: &DisplayList, content: (f32, f32), breaks: &PageBreaks, links: &[(Rect, String)], options: &PdfOptions) -> Vec<u8> {
     let (wide, high) = options.content_size();
     let fit = (wide / content.0.max(1.0)).min(1.0);
-    let (scale, high) = (options.scale * fit * PT, high / fit);
+    let first = options.first_margins.unwrap_or(options.margins);
+    let (scale, high, first_high) = (options.scale * fit * PT, high / fit, options.size_within(first).1 / fit);
     let prep = list.prepare(&Affine::IDENTITY);
     let mut pdf = Pdf { list, prep, objects: vec![vec![]; 4], fonts: HashMap::new(), images: HashMap::new(), alphas: vec![], xobjects: vec![], type3: vec![], page: Rect::default() };
     let mut pages = Vec::new();
-    for (i, (y0, y1)) in split(list, &pdf.prep, breaks, content.1, high).into_iter().enumerate() {
+    for (i, (y0, y1)) in split(list, &pdf.prep, breaks, content.1, high, first_high).into_iter().enumerate() {
         if !options.pages.is_empty() && !options.pages.iter().any(|(a, b)| (*a..=*b).contains(&(i + 1))) {
             continue;
         }
         pdf.page = Rect::from_edges(0.0, y0, content.0.max(wide / fit), y1);
-        let m = Affine::new(scale, 0.0, 0.0, -scale, options.margins[3] * PT, (options.height - options.margins[0]) * PT + y0 * scale);
+        let margins = if i == 0 { first } else { options.margins };
+        let m = Affine::new(scale, 0.0, 0.0, -scale, margins[3] * PT, (options.height - margins[0]) * PT + y0 * scale);
         let mut out = Out::default();
         out.matrix(&m);
         out.rect(&pdf.page);
@@ -91,8 +97,9 @@ pub fn to_pdf(list: &DisplayList, content: (f32, f32), breaks: &PageBreaks, link
     pdf.finish(&pages, &options.title)
 }
 
-/// Where each page starts and ends. Lines of text, pictures and small boxes stay whole.
-fn split(list: &DisplayList, prep: &Prepared, breaks: &PageBreaks, height: f32, page: f32) -> Vec<(f32, f32)> {
+/// Where each page starts and ends. Lines of text, pictures and small boxes stay whole. The first
+/// page may be of another height than the others.
+fn split(list: &DisplayList, prep: &Prepared, breaks: &PageBreaks, height: f32, page: f32, first: f32) -> Vec<(f32, f32)> {
     let asked: Vec<(f32, f32)> = breaks.whole.iter().copied().filter(|(a, b)| b - a <= page).collect();
     let mut whole = asked.clone();
     for (c, b) in list.cmds.iter().zip(&prep.bounds) {
@@ -116,6 +123,7 @@ fn split(list: &DisplayList, prep: &Prepared, breaks: &PageBreaks, height: f32, 
     let mut out = Vec::new();
     let mut y = 0.0;
     loop {
+        let page = if out.is_empty() { first } else { page };
         let forced = breaks.forced.iter().copied().filter(|f| *f > y + 1.0 && *f < height - 0.5).reduce(f32::min);
         let end = forced.unwrap_or(height.max(y + 1.0));
         let cut = if end - y <= page + 0.5 {
@@ -698,10 +706,10 @@ mod tests {
             l.fill_rect(Rect::new(0.0, i as f32 * 60.0 + 1.0, 50.0, 50.0), Color::BLACK);
         }
         let prep = l.prepare(&Affine::IDENTITY);
-        assert_eq!(split(&l, &prep, &PageBreaks::default(), 600.0, 250.0), [(0.0, 240.0), (240.0, 480.0), (480.0, 600.0)]);
+        assert_eq!(split(&l, &prep, &PageBreaks::default(), 600.0, 250.0, 250.0), [(0.0, 240.0), (240.0, 480.0), (480.0, 600.0)]);
         // The range from 300 is too long to stay whole.
         let breaks = PageBreaks { forced: vec![0.0, 60.0, 600.0], whole: vec![(120.0, 360.0), (300.0, 590.0)] };
-        assert_eq!(split(&l, &prep, &breaks, 600.0, 250.0), [(0.0, 60.0), (60.0, 120.0), (120.0, 360.0), (360.0, 600.0)]);
+        assert_eq!(split(&l, &prep, &breaks, 600.0, 250.0, 250.0), [(0.0, 60.0), (60.0, 120.0), (120.0, 360.0), (360.0, 600.0)]);
     }
 
     #[test]

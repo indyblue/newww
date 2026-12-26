@@ -40,6 +40,10 @@ pub fn is_text_control(e: &Element) -> bool {
 fn has_selection(e: &Element) -> bool {
     e.is("textarea") || e.is("input") && matches!(control_type(e), "text" | "search" | "tel" | "url" | "password")
 }
+/// Whether the user can read the value as it is.
+pub fn shows_value(e: &Element) -> bool {
+    e.is("textarea") || e.is("input") && matches!(control_type(e), "text" | "search" | "tel" | "url" | "email" | "number" | "submit" | "reset" | "button")
+}
 /// Whether the value is separate from the `value` attribute.
 fn has_live_value(e: &Element) -> bool {
     !(e.is("input") && matches!(control_type(e), "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio"))

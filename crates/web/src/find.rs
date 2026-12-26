@@ -96,7 +96,15 @@ fn matches(doc: &Document, styles: &StyleEngine, needle: &[char], match_case: bo
         }
         let Some(e) = doc.element(id) else { continue };
         let Some(style) = styles.style_of(id) else { continue };
-        if style.layout.display == Display::None || e.form().is_some() {
+        if style.layout.display == Display::None {
+            continue;
+        }
+        if e.is("input") || e.is("textarea") || e.is("select") {
+            run.search(needle, &mut out);
+            if crate::forms::shows_value(e) && style.inherited.visibility == Visibility::Visible {
+                run.push(id, &doc.value(id), match_case);
+                run.search(needle, &mut out);
+            }
             continue;
         }
         if !matches!(style.layout.display, Display::Inline | Display::Contents) || e.is("br") {
@@ -180,7 +188,15 @@ impl Page {
         s.hooks.request_frame();
         let old = s.search.take();
         if let Some(m) = old.filter(|_| select).and_then(|f| f.matches.get(f.active).copied()) {
-            self.task(|ctx, s| s.select(ctx, m.start, m.end));
+            self.task(|ctx, s| {
+                let id = m.start.0;
+                if s.doc().element(id).is_some_and(crate::forms::is_text_control) {
+                    s.set_focus(ctx, Some(id), false);
+                    s.doc_mut().set_selection(id, m.start.1, m.end.1, nw_dom::SelectionDirection::None);
+                } else if s.doc().node(id).is_text() {
+                    s.select(ctx, m.start, m.end);
+                }
+            });
         }
     }
 }

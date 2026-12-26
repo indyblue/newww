@@ -710,6 +710,13 @@ fn pages_on_paper() {
     assert!(text.contains("/Count 3"), "{text}");
     assert!(text.contains("MediaBox[0 0 595.28 419.53]"));
     assert_eq!(string(&mut page, "const r = document.styleSheets[0].cssRules[0]; r.constructor.name + r.type"), "CSSPageRule6");
+
+    // The first page has room for all, with the margins of the others it needs a second one.
+    for (first, count) in [("", 2), ("@page :first { margin: 0 }", 1)] {
+        page.load_html(&format!("<style>@page {{ margin: 100px }} {first} body {{ margin: 0 }} p {{ height: 150px; margin: 0; background: red }}</style><p></p><p></p>"), "file:///");
+        let pdf = page.pdf(nw_gfx::PdfOptions { width: 400.0, height: 400.0, ..Default::default() }, true);
+        assert!(String::from_utf8_lossy(&pdf).contains(&format!("/Count {count}")), "{first}");
+    }
 }
 
 /// One canvas pixel per device pixel, as charts do it.
@@ -836,6 +843,23 @@ fn finds_text() {
     page.stop_find(true);
     let v = page.eval("getSelection() + '|' + (scrollY > 1000)").ok().unwrap();
     assert_eq!(page.context().to_string(&v).ok().unwrap().to_string(), "sh😀|true");
+
+    // The values of controls, in order with the text around them.
+    page.load_html(
+        "<p>ab<input id=i value='x abc'>c</p><textarea id=t>first\nsecond Abc</textarea><input type=password value=abc><select><option>abc</select><input type=button value=abc><p>abc",
+        "file:///find.html",
+    );
+    page.turn();
+    let (one, two) = (page.find("abc", true, false), page.find("abc", true, false));
+    assert_eq!((one.matches, one.active, two.active), (4, 1, 2));
+    assert!(one.area.w > 10.0 && two.area.y > one.area.y + 10.0, "{one:?} {two:?}");
+    let mut canvas = nw_gfx::Canvas::new(400, 300);
+    page.frame(&mut canvas, true);
+    let at = |canvas: &nw_gfx::Canvas, r: nw_gfx::Rect| canvas.data[(r.y as usize + 1) * 400 + r.x as usize + 1] & 0xFFFFFF;
+    assert_eq!((at(&canvas, one.area), at(&canvas, two.area)), (0x3BEBFF, 0x3296FF));
+    page.stop_find(true);
+    let v = page.eval("document.activeElement.id + t.selectionStart + '-' + t.selectionEnd").ok().unwrap();
+    assert_eq!(page.context().to_string(&v).ok().unwrap().to_string(), "t13-16");
 }
 
 #[test]

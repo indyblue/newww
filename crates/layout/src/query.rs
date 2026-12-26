@@ -452,11 +452,7 @@ impl LayoutEngine {
 
     /// Rects covering a stretch of text, one or more per line.
     pub fn range_rects(&self, doc: &Document, range: &TextRange) -> Vec<Rect> {
-        let mut parts: Vec<(NodeId, (u32, u32))> = if range.start.0 == range.end.0 && doc.element(range.start.0).is_some_and(|e| e.form().is_some()) {
-            vec![(range.start.0, (range.start.1, range.end.1))]
-        } else {
-            selected_text(doc, range).into_iter().collect()
-        };
+        let mut parts: Vec<(NodeId, (u32, u32))> = selected_text(doc, range).into_iter().collect();
         parts.sort_by(|a, b| doc.compare_order(a.0, b.0).unwrap_or(std::cmp::Ordering::Equal));
         let s = self.scene(doc);
         let mut out = Vec::new();

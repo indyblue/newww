@@ -667,7 +667,8 @@ impl Layouter<'_> {
             let style = self.t[c].style.clone();
             let m = self.margins(&style, w);
             let (lead, through) = self.leading(c, w);
-            let joined = pending.collapse_with_set(lead);
+            let around = if self.t[c].parent == id { (Margins::ZERO, Margins::ZERO) } else { self.wrapper_margins(id, c, w) };
+            let joined = pending.collapse_with_set(lead).collapse_with_set(around.0);
             let mut cy = if at_top { y } else { y + joined.resolve() };
             let mut cleared = false;
             if style.layout.clear != Clear::None {
@@ -741,7 +742,7 @@ impl Layouter<'_> {
             }
             y = cy + out.size.height;
             at_top = false;
-            pending = out.bottom_margin.collapse_with_margin(m.bottom);
+            pending = out.bottom_margin.collapse_with_margin(m.bottom).collapse_with_set(around.1);
         }
         self.t[id].children = kids;
         let mut trailing = Margins::ZERO;
