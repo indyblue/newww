@@ -163,8 +163,13 @@ fn dense<R>(o: &Object, len: usize, f: impl FnOnce(&[Value]) -> R) -> Option<R> 
 }
 
 /// Like [`dense`] with mutable access; `length` follows the vector. Requires that elements can
-/// be added and removed. `f` returns removed values so that they are dropped afterwards.
+/// be added and removed.
 fn dense_mut<R>(o: &Object, len: usize, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
+    dense_mut_gap(o, len, MAX_GAP, f)
+}
+
+/// `gap` limits how many missing elements at the end may be stored as holes.
+fn dense_mut_gap<R>(o: &Object, len: usize, gap: usize, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
     let Kind::Array(l) = o.kind() else { return None };
     if l.len.get() as usize != len || !l.writable.get() || o.has_flag(NOT_EXTENSIBLE) || !holes_are_plain(o) {
         return None;
@@ -172,7 +177,7 @@ fn dense_mut<R>(o: &Object, len: usize, f: impl FnOnce(&mut Vec<Value>) -> R) ->
     let mut d = o.0.d.borrow_mut();
     let Elems::Dense(v) = &mut d.elems else { return None };
     if v.len() != len {
-        if len - v.len() > MAX_GAP.max(v.len()) {
+        if len - v.len() > gap.max(v.len()) {
             return None;
         }
         v.resize(len, Value::Uninit);
@@ -257,7 +262,10 @@ fn new_array_len(ctx: &mut Context, elems: Vec<Value>, len: usize) -> JsResult<O
 /// returns, so it is built as a vector.
 enum Out {
     Vec(Vec<Value>),
-    Object(Object),
+    /// What a vector turns into when the elements are too far apart.
+    Sparse(Object),
+    /// Made by a constructor chosen by the script.
+    Custom(Object),
 }
 
 impl Out {
@@ -277,21 +285,28 @@ impl Out {
             }
             Out::Vec(out) => {
                 let a = ctx.new_array(std::mem::take(out));
-                *self = Out::Object(a);
+                *self = Out::Sparse(a);
                 self.set(ctx, i, v)
             }
-            Out::Object(a) => ctx.create_data_or_throw(a, i, v),
+            Out::Sparse(a) | Out::Custom(a) => ctx.create_data_or_throw(a, i, v),
         }
     }
     /// The result, after setting its `length`.
     fn finish(self, ctx: &mut Context, len: usize) -> JsResult<Value> {
         Ok(match self {
             Out::Vec(v) => new_array_len(ctx, v, len)?.into(),
-            Out::Object(a) => {
+            Out::Sparse(a) | Out::Custom(a) => {
                 ctx.put(&a, K::length, len)?;
                 a.into()
             }
         })
+    }
+    /// Like `finish`, but leaves the length of a custom object alone.
+    fn finish_elems(self, ctx: &mut Context, len: usize) -> JsResult<Value> {
+        match self {
+            Out::Custom(a) => Ok(a.into()),
+            v => v.finish(ctx, len),
+        }
     }
 }
 
@@ -331,7 +346,7 @@ fn species_create(ctx: &mut Context, o: &Object, len: usize) -> JsResult<Out> {
 
 fn construct_out(ctx: &mut Context, c: &Object, args: &[Value]) -> JsResult<Out> {
     match ctx.construct(c, args, None)? {
-        Value::Object(o) => Ok(Out::Object(o)),
+        Value::Object(o) => Ok(Out::Custom(o)),
         _ => Err(ctx.type_error("Constructor returned a non-object")),
     }
 }
@@ -589,12 +604,7 @@ fn map(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         out.set(ctx, k, v)?;
         k += 1;
     }
-    match out {
-        // `map` does not set the length of a species result.
-        Out::Object(a) if !a.is_array() || a.array_len() == Some(len as u32) => Ok(a.into()),
-        Out::Object(a) => Ok(a.into()),
-        v => v.finish(ctx, len),
-    }
+    out.finish_elems(ctx, len)
 }
 
 fn filter(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -610,10 +620,7 @@ fn filter(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
         }
         k += 1;
     }
-    match out {
-        Out::Object(a) => Ok(a.into()),
-        v => v.finish(ctx, n),
-    }
+    out.finish_elems(ctx, n)
 }
 
 fn reduce(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -687,10 +694,7 @@ fn flat(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let depth = if args.at(0).is_undefined() { 1.0 } else { ctx.to_integer(args.at(0))? };
     let mut out = species_create(ctx, &o, 0)?;
     let n = flatten(ctx, &mut out, &o, len, 0, depth, None)?;
-    match out {
-        Out::Object(a) => Ok(a.into()),
-        v => v.finish(ctx, n),
-    }
+    out.finish_elems(ctx, n)
 }
 
 fn flat_map(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
@@ -698,10 +702,7 @@ fn flat_map(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> 
     callback(ctx, args.at(0))?;
     let mut out = species_create(ctx, &o, 0)?;
     let n = flatten(ctx, &mut out, &o, len, 0, 1.0, Some((args.at(0), args.at(1))))?;
-    match out {
-        Out::Object(a) => Ok(a.into()),
-        v => v.finish(ctx, n),
-    }
+    out.finish_elems(ctx, n)
 }
 
 // ------------------------------------------------------------ strings
@@ -898,18 +899,9 @@ fn fill(ctx: &mut Context, this: &Value, args: &[Value]) -> JsResult<Value> {
     let start = relative(ctx, args.at(1), len, 0)?;
     let end = relative(ctx, args.at(2), len, len)?;
     let x = args.at(0);
-    if start == 0 && end == len && len <= 1 << 24 {
-        // `new Array(n).fill(x)`: give the elements storage first.
-        if let (Some(n), Elems::Dense(v)) = (o.array_len(), &mut o.0.d.borrow_mut().elems)
-            && n as usize == len
-        {
-            v.reserve_exact(len.saturating_sub(v.len()));
-            if !o.has_flag(NOT_EXTENSIBLE) && v.is_empty() && holes_are_plain_unborrowed(ctx, &o) {
-                v.resize(len, Value::Uninit);
-            }
-        }
-    }
-    let done = dense_mut(&o, len, |v| {
+    // `new Array(n).fill(x)` stores all elements anyway.
+    let gap = if start == 0 && end == len { 1 << 26 } else { MAX_GAP };
+    let done = dense_mut_gap(&o, len, gap, |v| {
         if start < end {
             v[start..end].fill(x.clone());
         }

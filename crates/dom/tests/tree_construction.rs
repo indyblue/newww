@@ -124,7 +124,8 @@ fn html5lib_tree_construction() {
         eprintln!("skipped: no tree-construction tests found, see NW_TREE_TESTS");
         return;
     };
-    let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "dat")).collect();
+    let mut files: Vec<_> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "dat")).collect();
     files.sort();
     let (mut passed, mut failed) = (0, 0);
     for file in files {
