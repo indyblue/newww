@@ -7,6 +7,7 @@
 pub mod atom;
 pub mod builtins;
 mod bytecode;
+mod cold;
 mod compiler;
 pub mod context;
 pub mod convert;
@@ -17,6 +18,7 @@ mod generator;
 pub mod heap;
 mod interp;
 pub mod iter;
+mod lower;
 pub mod module;
 pub mod object;
 mod ops;

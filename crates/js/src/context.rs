@@ -207,7 +207,8 @@ pub(crate) type Job = Box<dyn FnOnce(&mut Context) -> JsResult<()>>;
 /// One active call, for stack traces.
 pub(crate) struct Activation {
     pub code: Rc<FunctionCode>,
-    pub pc: u32,
+    /// `Context::pc` before the call
+    pub caller_pc: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -228,6 +229,10 @@ pub struct Context {
     symbols: Rc<[Atom]>,
     pub(crate) jobs: VecDeque<Job>,
     pub(crate) activations: Vec<Activation>,
+    /// After the instruction of the innermost activation that last called out of the main loop.
+    pub(crate) pc: u32,
+    /// Value going with an `End`.
+    pub(crate) passed: Value,
     /// Lowest stack address JS may reach.
     stack_limit: usize,
     pub(crate) symbol_registry: HashMap<JsStr, Atom>,
@@ -244,7 +249,7 @@ pub struct Context {
     /// Pending `Atomics.waitAsync` calls.
     pub(crate) async_waits: Vec<crate::builtins::AsyncWait>,
     pub(crate) terminated: bool,
-    pub(crate) stack_pool: Vec<Vec<Value>>,
+    pub(crate) stack_pool: Vec<Box<[Value]>>,
     pub(crate) async_ids: Cell<u64>,
     data: HashMap<TypeId, Rc<dyn Any>>,
     /// Every realm made here, to take apart at the end.
@@ -276,6 +281,8 @@ impl Context {
             symbols,
             jobs: VecDeque::new(),
             activations: Vec::new(),
+            pc: 0,
+            passed: Value::Undefined,
             stack_limit: 0,
             symbol_registry: HashMap::new(),
             kept_alive: Vec::new(),
@@ -336,6 +343,15 @@ impl Context {
         let r = f(self);
         self.realm = old;
         r
+    }
+
+    /// Active calls, innermost first, each with the index of its current instruction.
+    pub(crate) fn active_calls(&self) -> impl Iterator<Item = (&Rc<FunctionCode>, usize)> {
+        let mut pc = self.pc;
+        self.activations.iter().rev().map(move |a| {
+            let at = std::mem::replace(&mut pc, a.caller_pc);
+            (&a.code, at.saturating_sub(1) as usize)
+        })
     }
 
     /// Stack bytes JS may use, counted from the caller's frame.

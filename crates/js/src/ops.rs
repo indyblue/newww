@@ -268,32 +268,31 @@ impl Context {
         Ok(())
     }
 
+    /// Elements of arrays, typed arrays and strings
     #[inline]
-    pub(crate) fn get_index(&mut self, o: &Value, k: &Value) -> JsResult<Value> {
+    pub(crate) fn fast_index(o: &Value, k: &Value) -> Option<Value> {
         if let Value::Int(i @ 0..) = k {
             let i = *i as usize;
             match o {
                 Value::Object(ob) => {
                     if let Kind::TypedArray(t) = ob.kind() {
-                        if let Some(v) = t.get(i) {
-                            return Ok(v);
-                        }
+                        return t.get(i);
                     } else if !ob.has_flag(INDEX_EXOTIC)
                         && let Elems::Dense(e) = &ob.0.d.borrow().elems
                         && let Some(v) = e.get(i)
                         && !v.is_uninit()
                     {
-                        return Ok(v.clone());
+                        return Some(v.clone());
                     }
                 }
-                Value::String(s) if i < s.len() => return Ok(Value::String(JsStr::from_unit(s.at(i)))),
+                Value::String(s) if i < s.len() => return Some(Value::String(JsStr::from_unit(s.at(i)))),
                 _ => {}
             }
         }
-        self.get_index_slow(o, k)
+        None
     }
     #[inline(never)]
-    fn get_index_slow(&mut self, o: &Value, k: &Value) -> JsResult<Value> {
+    pub(crate) fn get_index(&mut self, o: &Value, k: &Value) -> JsResult<Value> {
         if o.is_nullish() {
             let k = match k {
                 Value::String(s) => s.to_string(),

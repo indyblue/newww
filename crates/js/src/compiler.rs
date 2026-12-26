@@ -6,6 +6,7 @@
 
 use crate::atom::Atom;
 use crate::bytecode::*;
+use crate::lower::target_mut;
 use crate::string::JsStr;
 use crate::value::Value;
 use nw_syntax::ast::*;
@@ -844,7 +845,7 @@ impl Compiler<'_> {
                 }
             }
         }
-        let mut code = self.finish(JsStr::empty(), 0, Span { start: 0, end: self.source.text.len() as u32 });
+        let mut code = self.finish(JsStr::empty(), 0, Span { start: 0, end: self.source.text.len() as u32 })?;
         // `finish` leaves slot numbers behind for exactly this purpose.
         code.1.sort();
         code.0.module_cells = cells.into_iter().map(|(n, b)| (n, code.2[b as usize])).collect();
@@ -965,7 +966,7 @@ impl Compiler<'_> {
             Some(n) => n,
             None => func.name.as_ref().map_or_else(JsStr::empty, |n| JsStr::from(&**n)),
         };
-        let (mut code, _, _) = self.finish(fname, func.length, func.span);
+        let (mut code, _, _) = self.finish(fname, func.length, func.span)?;
         code.is_class = matches!(func.kind, FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor);
         code.is_ctor = code.is_class || (func.kind == FunctionKind::Normal && !func.is_async && !func.is_generator);
         code.has_prototype = !code.is_class && (code.is_ctor || func.is_generator);
@@ -1022,7 +1023,7 @@ impl Compiler<'_> {
         if !func.simple_params {
             for (i, p) in func.params.iter().enumerate() {
                 self.mark(p.target.pos);
-                self.emit(Op::GetLoc(i as u32));
+                self.emit(Op::GetLoc(FIRST_PARAM + i as u32));
                 if let Some(d) = &p.default {
                     self.default_value(d, &p.target)?;
                 }
@@ -1110,25 +1111,25 @@ impl Compiler<'_> {
 
     /// Rewrites binding ids and labels, and builds the final code. Also returns captured
     /// bindings and the slot of every binding.
-    fn finish(&mut self, name: JsStr, length: u32, span: Span) -> (FunctionCode, Vec<u32>, Vec<u32>) {
+    fn finish(&mut self, name: JsStr, length: u32, span: Span) -> Res<(FunctionCode, Vec<u32>, Vec<u32>)> {
         let mut f = self.funcs.pop().unwrap_or_default();
-        let mut nlocals = f.nparams;
+        let mut nvars = FIRST_PARAM + f.nparams;
         let mut ncells = 0;
         for b in &mut f.bindings {
             b.slot = if b.captured {
                 ncells += 1;
                 ncells - 1
             } else if let BindKind::Param(i) = b.kind {
-                i
+                FIRST_PARAM + i
             } else {
-                nlocals += 1;
-                nlocals - 1
+                nvars += 1;
+                nvars - 1
             };
         }
         let mut pro: Vec<Op> = Vec::new();
         for b in &f.bindings {
             if let (BindKind::Param(i), true) = (b.kind, b.captured) {
-                pro.push(Op::ParamToCell(i as u16, b.slot));
+                pro.push(Op::ParamToCell((FIRST_PARAM + i) as u16, b.slot));
             }
         }
         let special = [Op::This, Op::PushNewTarget, Op::PushHome, Op::PushFunc];
@@ -1201,65 +1202,20 @@ impl Compiler<'_> {
         for op in pro {
             lower(op, &mut out);
         }
-        let mut targets = vec![false; f.ops.len() + 1];
-        f.labels.iter().filter(|l| **l != u32::MAX).for_each(|l| targets[*l as usize] = true);
-        let mut barrier = out.len();
         let mut map: Vec<u32> = Vec::with_capacity(f.ops.len() + 1);
         for op in &f.ops {
-            if targets[map.len()] {
-                barrier = out.len();
-            }
-            let start = out.len();
+            map.push(out.len() as u32);
             lower(*op, &mut out);
-            if out.len() == start + 1 && start > barrier && fuse(&mut out) {
-                map.push(start as u32 - 1);
-            } else {
-                map.push(start as u32);
-            }
         }
         map.push(out.len() as u32);
-        let to = |l: u32| map[f.labels[l as usize] as usize];
         for op in &mut out {
-            match op {
-                Op::Jump(l)
-                | Op::JumpNotLtInt(_, l)
-                | Op::JumpNotStrictEqInt(_, l)
-                | Op::Loop(l)
-                | Op::JumpIf(l)
-                | Op::JumpIfNot(l)
-                | Op::JumpNotLt(l)
-                | Op::JumpNotLe(l)
-                | Op::JumpNotGt(l)
-                | Op::JumpNotGe(l)
-                | Op::JumpNotStrictEq(l)
-                | Op::JumpNotStrictNe(l)
-                | Op::JumpIfKeep(l)
-                | Op::JumpIfNotKeep(l)
-                | Op::JumpIfNotNullishKeep(l)
-                | Op::JumpIfDefinedKeep(l)
-                | Op::OptJump { jump: l, .. }
-                | Op::PushHandler { target: l, .. }
-                | Op::Gosub(l)
-                | Op::ForInNext(l)
-                | Op::ForOfNext(l)
-                | Op::IterUnwrap(l)
-                | Op::Yield(l)
-                | Op::DelegateCall { jump: l, .. }
-                | Op::DelegateCheck(l)
-                | Op::DisposeNext(l)
-                | Op::WithGet { jump: l, .. }
-                | Op::VarGet { jump: l, .. }
-                | Op::WithCall { jump: l, .. }
-                | Op::VarCall { jump: l, .. }
-                | Op::WithRef { jump: l, .. }
-                | Op::VarRef { jump: l, .. }
-                | Op::PutRef { jump: l, .. }
-                | Op::GetRef { jump: l, .. }
-                | Op::WithDelete { jump: l, .. }
-                | Op::VarDelete { jump: l, .. } => *l = to(*l),
-                _ => {}
+            if let Some(l) = target_mut(op) {
+                *l = map[f.labels[*l as usize] as usize];
             }
         }
+        let Some(lowered) = crate::lower::lower(&out, nvars, &f.literals) else {
+            return Err("too many variables in a function".into());
+        };
         let fix = |c: &mut Capture| {
             if let Capture::Local(b) = c {
                 *b = binds[*b as usize].slot;
@@ -1281,11 +1237,15 @@ impl Compiler<'_> {
             Box::new([]) as Box<[_]>
         };
         let uses_args = out.iter().any(|o| matches!(o, Op::Arguments | Op::MappedArguments | Op::Rest(_)));
-        let uses_this = out.iter().any(|o| matches!(o, Op::This | Op::GetThisField(_)));
+        let uses_this = out.contains(&Op::This);
+        let uses_new_target = out.contains(&Op::PushNewTarget);
         let code = FunctionCode {
             uses_args,
             uses_this,
-            ops: out.into(),
+            uses_new_target,
+            ops: lowered.ops.into(),
+            info: lowered.info.into(),
+            handlers: lowered.handlers.into(),
             consts: f.consts.into(),
             atoms: f.atoms.into(),
             ics: f
@@ -1303,7 +1263,8 @@ impl Compiler<'_> {
             module_cells: Vec::new(),
             nparams: f.nparams,
             mapped,
-            nlocals,
+            first_temp: nvars as u16,
+            frame_size: lowered.frame_size,
             ncells,
             name,
             length,
@@ -1316,43 +1277,13 @@ impl Compiler<'_> {
             has_prototype: false,
             source: self.source.clone(),
             span,
-            lines: f.lines.iter().map(|&(pc, pos)| (map[pc as usize], pos)).collect(),
+            lines: f.lines.iter().map(|&(pc, pos)| (lowered.map[map[pc as usize] as usize], pos)).collect(),
         };
-        (code, captured, slots)
+        Ok((code, captured, slots))
     }
 }
 
 include!("compiler_code.rs");
-
-/// Merges the last two instructions if there is a combined form.
-fn fuse(out: &mut Vec<Op>) -> bool {
-    let [.., a, b] = out[..] else { return false };
-    let short = |i: u32| u16::try_from(i).ok();
-    let op = match (a, b) {
-        (Op::GetLoc(a), Op::GetLoc(b)) => short(a).map(|a| Op::GetLoc2(a, b)),
-        (Op::GetLoc(a), Op::GetField(b)) => short(a).map(|a| Op::GetLocField(a, b)),
-        (Op::GetLoc2(a, b), Op::GetField(c)) => {
-            if let Some(b) = short(b) {
-                let n = out.len();
-                out[n - 2] = Op::GetLoc(a as u32);
-                out[n - 1] = Op::GetLocField(b, c);
-            }
-            None
-        }
-        (Op::This, Op::GetField(i)) => Some(Op::GetThisField(i)),
-        (Op::Int(i), Op::Add) => Some(Op::AddInt(i)),
-        (Op::Int(i), Op::Sub) => Some(Op::SubInt(i)),
-        (Op::Int(i), Op::JumpNotLt(l)) => i16::try_from(i).ok().map(|i| Op::JumpNotLtInt(i, l)),
-        (Op::Int(i), Op::JumpNotStrictEq(l)) => i16::try_from(i).ok().map(|i| Op::JumpNotStrictEqInt(i, l)),
-        _ => None,
-    };
-    let Some(op) = op else { return false };
-    out.pop();
-    if let Some(last) = out.last_mut() {
-        *last = op;
-    }
-    true
-}
 
 /// True when `name` is only var-scoped through Annex B block functions.
 fn is_annex_b_only(body: &[Stmt], name: &str) -> bool {

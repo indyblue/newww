@@ -86,18 +86,38 @@ impl Value {
             Value::Uninit => Value::Uninit,
         }
     }
-    /// Drops the value, skipping the call for types that own nothing.
     #[inline(always)]
-    pub(crate) fn discard(self) {
-        if let Value::String(_) | Value::Symbol(_) | Value::BigInt(_) | Value::Object(_) = self {
-            drop(self);
-        } else {
-            std::mem::forget(self);
-        }
+    fn owns_heap(&self) -> bool {
+        matches!(self, Value::String(_) | Value::Symbol(_) | Value::BigInt(_) | Value::Object(_))
     }
+    /// Assignment, skipping the call when the old value owns nothing.
     #[inline(always)]
     pub(crate) fn store(&mut self, v: Value) {
-        std::mem::replace(self, v).discard();
+        if self.owns_heap() {
+            self.store_over_heap(v);
+        } else {
+            std::mem::forget(std::mem::replace(self, v));
+        }
+    }
+    #[inline(never)]
+    fn store_over_heap(&mut self, v: Value) {
+        *self = v;
+    }
+    /// Same for an integer, which usually replaces one.
+    #[inline(always)]
+    pub(crate) fn store_int(&mut self, i: i32) {
+        if let Value::Int(n) = self {
+            *n = i as i64;
+        } else {
+            self.store(Value::int(i));
+        }
+    }
+    /// Drops what a register holds.
+    #[inline(always)]
+    pub(crate) fn release(&mut self) {
+        if self.owns_heap() {
+            *self = Value::Undefined;
+        }
     }
     pub const TRUE: Value = Value::Bool(Bool::True);
     pub const FALSE: Value = Value::Bool(Bool::False);

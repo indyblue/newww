@@ -354,7 +354,7 @@ impl Context {
             });
         }
         let func = self.make_closure(code, imports.into(), None);
-        let mut frame = self.new_frame(code, Value::Undefined, Vec::new(), Value::Undefined);
+        let mut frame = self.new_frame(code, Value::Undefined, Vec::new());
         frame.state.cells = m.cells.clone();
         // Runs up to `ModuleBody`: creates functions and dead zones.
         self.resume_frame(&func, &mut frame, Resume::Next, Value::Undefined, true)?;
