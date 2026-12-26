@@ -8,7 +8,7 @@ use crate::pixel::BlendMode;
 use crate::raster::FillRule;
 use crate::text::GlyphRun;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 use tiny_skia_path::{Path, Stroke};
 
@@ -223,9 +223,7 @@ impl DisplayList {
                 v.push(top.hash);
             }
             let hash = |h: u64, v: u64| {
-                let mut s = crate::font::FastHash.build_hasher();
-                (h, v).hash(&mut s);
-                s.finish()
+                crate::font::FastHash.hash_one((h, v))
             };
             let hash_rect = |b: IRect| ((b.x0 as u64) << 48) ^ ((b.y0 as u64) << 32) ^ ((b.x1 as u64) << 16) ^ b.y1 as u64;
             match c {
@@ -267,9 +265,7 @@ impl DisplayList {
                     }
                     let mut h = hash(top.hash ^ 5, (l.opacity.to_bits() as u64) << 8 | l.blend as u64);
                     if ctx.is_some() && !(l.filters.is_empty() && l.backdrop.is_empty() && l.mask.is_empty()) {
-                        let mut s = crate::font::FastHash.build_hasher();
-                        format!("{:?}{:?}{:?}", l.filters, l.backdrop, l.mask).hash(&mut s);
-                        h = hash(h, s.finish());
+                        h = hash(h, crate::font::FastHash.hash_one(format!("{:?}{:?}{:?}", l.filters, l.backdrop, l.mask)));
                     }
                     // Content outside the clip can blur into it.
                     let clip = top.clip.outset(ext);

@@ -9,6 +9,7 @@ pub mod paint;
 pub mod pixel;
 pub mod raster;
 pub mod render;
+pub mod svg;
 pub mod text;
 
 pub use blur::Filter;
@@ -21,4 +22,5 @@ pub use pixel::BlendMode;
 pub use raster::FillRule;
 pub use render::{Canvas, render};
 pub use text::{GlyphRun, PosGlyph, ShapedGlyph, ShapedRun, shape, shape_line};
-pub use tiny_skia_path::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Stroke, StrokeDash};
+pub use svg::{Svg, SvgNode, SvgPaint, SvgStyle};
+pub use tiny_skia_path::{LineCap, LineJoin, Path, PathBuilder, PathSegment, Stroke, StrokeDash, Transform as PathTransform};

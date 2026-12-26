@@ -41,15 +41,15 @@ pub fn fill_over(dst: &mut [u32], src: u32) {
     for (i, v) in s.iter_mut().enumerate() {
         *v = (src >> (8 * (i % 4)) & 0xff) as u16;
     }
-    let mut chunks = dst.chunks_exact_mut(4);
-    for c in &mut chunks {
+    let (chunks, rest) = dst.as_chunks_mut::<4>();
+    for c in chunks {
         let b: &mut [u8] = bytemuck::cast_slice_mut(c);
         for i in 0..16 {
             let t = b[i] as u16 * ia + 128;
             b[i] = (((t + (t >> 8)) >> 8) + s[i]) as u8;
         }
     }
-    for d in chunks.into_remainder() {
+    for d in rest {
         *d = over(*d, src);
     }
 }

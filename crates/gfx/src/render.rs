@@ -870,7 +870,7 @@ impl<'l, 'a> Renderer<'l, 'a> {
                 ring(self, &b, inner, color);
             }
             BorderStyle::Groove | BorderStyle::Ridge | BorderStyle::Inset | BorderStyle::Outset => {
-                let dark = Color::rgba(color.r / 2, color.g / 2, color.b / 2, color.a);
+                let (color, dark) = relief(color);
                 let mid = part(0.5);
                 let top_dark = matches!(style, BorderStyle::Groove | BorderStyle::Inset);
                 for (region, first) in [([true, false, false, true], true), ([false, true, true, false], false)] {
@@ -1330,4 +1330,18 @@ fn inset_shadow(own: &RRect, hole: &RRect, sigma: f32, b: &mut Blit) {
         }
         b.cov(y, r.x0, &buf);
     }
+}
+
+/// Light and dark edge colors for relief borders, computed as Chrome does.
+fn relief(c: Color) -> (Color, Color) {
+    let max = c.r.max(c.g).max(c.b) as f32 / 255.0;
+    let scale = |k: f32| {
+        let f = |v: u8| (v as f32 * k + 0.5) as u8;
+        Color::rgba(f(c.r), f(c.g), f(c.b), c.a)
+    };
+    let dark = if max >= 1.0 && c.r == c.g && c.g == c.b { Color::rgba(84, 84, 84, c.a) } else { scale(((max - 0.33) / max.max(0.01)).max(0.0)) };
+    let light = if max == 0.0 { Color::rgba(84, 84, 84, c.a) } else { scale((max + 0.33).min(1.0) / max) };
+    let lin = |v: u8| ((v as f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+    let lum = |c: Color| 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+    (if (lum(c) + 0.05) / (lum(dark) + 0.05) < 1.75 { light } else { c }, dark)
 }
