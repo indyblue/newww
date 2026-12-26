@@ -52,9 +52,14 @@ async function load(type, input, init) {
   return w ? watched(w, req) : transfer(req);
 }
 async function fetch(input, init) { return load('Fetch', input, init); }
+// Adds what servers hear about the page.
+function introduce(headers, url, method, policy = '') {
+  const own = native.introduce(url, method, policy);
+  for (let i = 0; i < own.length; i += 2) if (!headers.has(own[i])) headers.set(own[i], own[i + 1]);
+}
 async function transfer(req) {
   if (/^https?:/.test(req.url)) {
-    if (!req.headers.has('user-agent')) req.headers.set('user-agent', navigator.userAgent);
+    introduce(req.headers, req.url, req.method, req.referrer === '' ? 'no-referrer' : req.referrerPolicy);
     try { return await node.fetch(req); } catch (e) { throw req.signal.aborted ? req.signal.reason : failed(e); }
   }
   if (/^(data|blob):/.test(req.url)) return node.fetch(req);
@@ -137,6 +142,7 @@ class XMLHttpRequest extends XMLHttpRequestEventTarget {
   }
   #sync(body) {
     const w = watch('XHR', this.#url, this.#method, this.#headers, body !== null);
+    introduce(this.#headers, this.#url, this.#method);
     const [status, statusText, headers, url, bytes] = native.request(this.#method, this.#url, [...this.#headers].flat(), body, this.#credentials || new URL(this.#url).origin === location.origin) ?? [];
     if (status === undefined) w?.failed('net::ERR_FAILED');
     if (status === undefined) { this.#error = true; this.#state = 4; throw new DOMException(`Failed to load '${this.#url}'.`, 'NetworkError'); }

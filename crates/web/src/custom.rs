@@ -171,21 +171,26 @@ impl Shared {
 
     /// Runs after nodes were inserted.
     pub fn inserted(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId]) {
-        let mut scripts = Vec::new();
+        let all: Vec<_> = {
+            let doc = self.doc();
+            let roots = nodes.iter().copied().filter(|&n| doc.is_connected(n));
+            roots.flat_map(|root| std::iter::once(root).chain(doc.composed_descendants(root))).collect()
+        };
+        self.elements_inserted(ctx, &all, true);
+    }
+    /// The page's parser takes care of scripts itself.
+    pub fn elements_inserted(self: &Rc<Self>, ctx: &mut Context, nodes: &[NodeId], scripts: bool) {
+        let mut resources = Vec::new();
         let mut customs = Vec::new();
         {
             let doc = self.doc();
             let custom = !self.custom.is_empty();
-            for &root in nodes.iter().filter(|&&n| doc.is_connected(n)) {
-                for id in std::iter::once(root).chain(doc.composed_descendants(root)) {
-                    if let Some(e) = doc.element(id) {
-                        if ["script", "img", "link", "style", "iframe", "audio", "video", "source"].iter().any(|t| e.is(t)) {
-                            scripts.push(id);
-                        }
-                        if custom && (e.local_name().contains('-') || e.has_attr("is")) {
-                            customs.push(id);
-                        }
-                    }
+            for (id, e) in nodes.iter().filter_map(|&n| Some((n, doc.element(n)?))) {
+                if scripts && e.is("script") || ["img", "link", "style", "iframe", "audio", "video", "source"].iter().any(|t| e.is(t)) {
+                    resources.push(id);
+                }
+                if custom && (e.local_name().contains('-') || e.has_attr("is")) {
+                    customs.push(id);
                 }
             }
         }
@@ -196,7 +201,7 @@ impl Shared {
             }
             crate::shadow::update_form_state(ctx, self, id);
         }
-        for id in scripts {
+        for id in resources {
             self.resource_inserted(ctx, id);
         }
     }
@@ -254,6 +259,11 @@ impl Shared {
         if name.ns.is_empty() {
             if name.local.starts_with("on") {
                 self.handler_attribute(ctx, id, &name.local, new);
+            } else if &*name.local == "open" && old.is_some() != new.is_some() && self.doc().element(id).is_some_and(|e| e.is("details")) {
+                self.toggled(ctx, id, new.is_some());
+                if new.is_some() {
+                    self.close_other_details(ctx, id);
+                }
             } else if matches!(&*name.local, "src" | "srcset" | "sizes" | "loading" | "media" | "type" | "srcdoc" | "controls" | "loop") {
                 let tag = self.doc().element(id).map(|e| e.local_name().to_string()).unwrap_or_default();
                 match &*tag {
@@ -267,6 +277,21 @@ impl Shared {
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+impl Shared {
+    /// Only one `<details>` of a name is open at a time.
+    fn close_other_details(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
+        let others: Vec<_> = {
+            let doc = self.doc();
+            let Some(name) = doc.attr(id, "name").filter(|n| !n.is_empty()) else { return };
+            let same = |&n: &NodeId| n != id && doc.element(n).is_some_and(|e| e.is("details") && e.has_attr("open") && e.attr("name") == Some(name));
+            doc.descendants(doc.root_of(id)).filter(same).collect()
+        };
+        for n in others {
+            self.set_attr(ctx, n, "open", None);
         }
     }
 }

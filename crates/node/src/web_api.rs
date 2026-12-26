@@ -365,7 +365,7 @@ pub fn install(ctx: &mut Context) {
         ("clearInterval", 1, clear_timer),
         ("clearImmediate", 1, clear_immediate),
         ("queueMicrotask", 1, |ctx, _, args| {
-            let f = callback(ctx, args, 1)?;
+            let f = callback(ctx, args, args.len())?;
             ctx.enqueue_job(f);
             Ok(Value::Undefined)
         }),
@@ -375,7 +375,8 @@ pub fn install(ctx: &mut Context) {
             Ok(Value::Undefined)
         }),
     ]);
-    let p = ctx.new_object();
+    let proto = events::event_target_proto(ctx);
+    let p = ctx.new_object_with_proto(Some(proto));
     let start = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
     let origin = start - events::now(ctx);
     ctx.def(&p, "timeOrigin", origin, nw_js::ENUMERABLE);

@@ -103,6 +103,7 @@ impl Document {
             state: ElementState::empty(),
             form: None,
             scroll: (0.0, 0.0),
+            script_started: false,
             inline_style: None,
             selector_flags: Default::default(),
         })));
@@ -508,12 +509,16 @@ impl Document {
                 }
                 let id_attr = e.id.clone().filter(|_| !shadow);
                 let inner = e.shadow;
+                let auto = e.is("bdi") || e.has_attr("dir");
                 slots |= e.name.local == local_name!("slot");
                 if matches!(e.name.local, local_name!("style") | local_name!("link") | local_name!("base")) {
                     self.track.sheets_changed.insert(tree);
                 }
                 if let Some(key) = id_attr {
                     self.index_id(id, &key, connected);
+                }
+                if auto {
+                    self.note_auto_dir(id);
                 }
                 if let Some(root) = inner {
                     self.connect_shadow(root, connected);
@@ -541,6 +546,7 @@ impl Document {
         self.track.style_changes.push(StyleChange::Children(parent));
         self.mark_boxes_dirty(parent);
         self.sheet_content_changed(parent);
+        self.auto_dir_changed(parent);
         if let Some(root) = self.shadow_root(parent) {
             self.slots_changed(root);
         }
@@ -582,8 +588,10 @@ impl Document {
                 let (name, attrs, form, content) = (e.name.clone(), e.attrs.clone(), e.form.clone(), e.template_content);
                 let shadow = e.shadow.and_then(|r| Some((r, self.as_shadow(r)?.options))).filter(|s| s.1.clonable);
                 let state = e.state & (ElementState::CHECKED | ElementState::CHECKED_DIRTY | ElementState::INDETERMINATE);
+                let started = e.script_started;
                 let copy = self.create_element_with(name, attrs);
                 let el = self.element_mut(copy);
+                el.script_started = started;
                 el.form = form;
                 el.state = state;
                 if let (true, Some(from), Some(to)) = (deep, content, self.element(copy).unwrap().template_content) {
@@ -611,6 +619,19 @@ impl Document {
         }
     }
 
+    /// Whether a script may not run (again).
+    pub fn script_started(&self, id: NodeId) -> bool {
+        self.element(id).is_some_and(|e| e.script_started)
+    }
+    /// Returns what it was.
+    pub fn set_script_started(&mut self, id: NodeId, started: bool) -> bool {
+        self.try_element_mut(id).is_some_and(|e| std::mem::replace(&mut e.script_started, started))
+    }
+    /// Scripts at and below a node, those in shadow trees included.
+    pub fn scripts(&self, id: NodeId) -> Vec<NodeId> {
+        std::iter::once(id).chain(self.composed_descendants(id)).filter(|&n| self.element(n).is_some_and(|e| e.is("script"))).collect()
+    }
+
     /// `document.adoptNode` / `importNode` from a node of another arena: deep copy into this one.
     pub fn import_from(&mut self, other: &Document, id: NodeId) -> NodeId {
         let copy = match &other.node(id).kind {
@@ -618,6 +639,7 @@ impl Document {
                 let copy = self.create_element_with(e.name.clone(), e.attrs.clone());
                 let el = self.element_mut(copy);
                 el.form = e.form.clone();
+                el.script_started = e.script_started;
                 if let (Some(from), Some(to)) = (e.template_content, el.template_content) {
                     for c in other.children(from) {
                         let c = self.import_from(other, c);
@@ -673,6 +695,72 @@ impl Document {
             }
             self.mark_layout_dirty(id);
             self.sheet_content_changed(parent);
+            self.auto_dir_changed(parent);
+        }
+    }
+
+    /// The parser added to a text node.
+    pub(crate) fn text_grew(&mut self, id: NodeId) {
+        if self.is_connected(id) {
+            self.mark_layout_dirty(id);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Direction
+
+    /// Whether an element's `dir` makes it right to left (`:dir(rtl)`), its own or an inherited one.
+    pub fn is_rtl(&self, id: NodeId) -> bool {
+        self.composed_ancestors(id).find_map(|n| self.own_dir(n).map(|d| d.unwrap_or_else(|| self.auto_rtl(n)))).unwrap_or(false)
+    }
+
+    /// `Some(None)` for `auto`, `Some(Some(true))` for right to left.
+    fn own_dir(&self, id: NodeId) -> Option<Option<bool>> {
+        let e = self.element(id)?;
+        match e.attr("dir") {
+            Some(d) if d.eq_ignore_ascii_case("rtl") => Some(Some(true)),
+            Some(d) if d.eq_ignore_ascii_case("ltr") => Some(Some(false)),
+            Some(d) if d.eq_ignore_ascii_case("auto") => Some(None),
+            _ => e.is("bdi").then_some(None),
+        }
+    }
+
+    /// Whether the first letter with a direction in an element's text or value is written right to left.
+    fn auto_rtl(&self, id: NodeId) -> bool {
+        use unicode_bidi::BidiClass::{AL, L, R};
+        let first = |text: &str| text.chars().map(unicode_bidi::bidi_class).find(|c| matches!(c, L | R | AL)).map(|c| c != L);
+        if self.element(id).is_some_and(|e| e.is("input") || e.is("textarea")) {
+            return first(&self.value(id)).unwrap_or(false);
+        }
+        let mut next = self.node(id).first_child;
+        while let Some(n) = next {
+            if let Some(rtl) = self.node(n).as_text().and_then(first) {
+                return rtl;
+            }
+            let skip = self.own_dir(n).is_some() || self.element(n).is_some_and(|e| matches!(&**e.local_name(), "script" | "style" | "textarea"));
+            next = if skip { self.next_skipping_children(id, n) } else { self.next_in(id, n) };
+        }
+        false
+    }
+
+    /// Text or a value at `id` changed: the closest `dir=auto` may have turned around.
+    fn auto_dir_changed(&mut self, id: NodeId) {
+        if self.auto_dirs.is_empty() {
+            return;
+        }
+        let Some(n) = self.ancestors_or_self(id).find(|n| self.auto_dirs.contains_key(n)) else { return };
+        let rtl = self.auto_rtl(n);
+        if self.auto_dirs.insert(n, rtl) != Some(rtl) {
+            self.track.style_changes.push(StyleChange::Attr(n, local_name!("dir")));
+        }
+    }
+
+    /// Take note of whether an element of the document has `dir=auto`.
+    fn note_auto_dir(&mut self, id: NodeId) {
+        if self.is_connected(id) && self.own_dir(id) == Some(None) {
+            self.auto_dirs.insert(id, self.auto_rtl(id));
+        } else {
+            self.auto_dirs.remove(&id);
         }
     }
 
@@ -804,6 +892,7 @@ impl Document {
                     }
                 }
             }
+            local_name!("dir") => self.note_auto_dir(id),
             local_name!("class") => {
                 let mut new: Vec<Atom> = Vec::new();
                 for c in value.unwrap_or("").split_ascii_whitespace() {
@@ -832,6 +921,13 @@ impl Document {
                 let relevant = if name.local == local_name!("checked") { e.is("input") } else { e.is("option") };
                 if relevant && !e.state.contains(ElementState::CHECKED_DIRTY) {
                     self.set_state(id, ElementState::CHECKED, value.is_some());
+                    let single = |n: &NodeId| self.element(*n).is_some_and(|e| e.is("select") && !e.has_attr("multiple"));
+                    let select = self.ancestors_or_self(id).find(single).filter(|_| value.is_some());
+                    if let Some(select) = select {
+                        for o in self.options(select).into_iter().filter(|&o| o != id) {
+                            self.set_state(o, ElementState::CHECKED, false);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1030,7 +1126,9 @@ impl Document {
         if let Some(form) = self.attr(id, "form") {
             return self.element_by_id_near(id, form).filter(|&f| self.element(f).unwrap().is("form"));
         }
-        self.ancestors_or_self(id).skip(1).find(|&n| self.element(n).is_some_and(|e| e.is("form")))
+        let around = self.ancestors_or_self(id).skip(1).find(|&n| self.element(n).is_some_and(|e| e.is("form")));
+        let parsed = || self.parsed_forms.get(&id).copied().filter(|&f| self.get(f).is_some() && self.root_of(f) == self.root_of(id));
+        around.or_else(parsed)
     }
 
     /// Current value of an input, textarea, select or option.
@@ -1056,31 +1154,46 @@ impl Document {
         self.elements_below(select, |e| e.is("option"))
     }
 
-    /// The selected option, or the first enabled one for a drop-down.
-    pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+    /// At most one unless there may be several. A drop-down selects its first enabled option by itself.
+    pub fn selected_options(&self, select: NodeId) -> Vec<NodeId> {
+        let Some(e) = self.element(select) else { return Vec::new() };
         let options = self.options(select);
-        let selected = options.iter().rev().find(|&&o| self.element(o).unwrap().state.contains(ElementState::CHECKED));
-        if selected.is_some() || self.element(select)?.has_attr("multiple") {
-            return selected.copied();
+        let mut selected = options.iter().copied().filter(|&o| self.element(o).unwrap().state.contains(ElementState::CHECKED));
+        if e.has_attr("multiple") {
+            return selected.collect();
         }
-        options.iter().find(|&&o| !self.element(o).unwrap().has_attr("disabled")).copied()
+        let blank = !is_drop_down(e) || e.form.as_ref().is_some_and(|f| f.dirty);
+        let first = || options.iter().copied().find(|&o| !blank && !self.is_disabled(o));
+        selected.next_back().or_else(first).into_iter().collect()
+    }
+    pub fn selected_option(&self, select: NodeId) -> Option<NodeId> {
+        self.selected_options(select).first().copied()
+    }
+    /// Makes one option of a `<select>` the only selected one, or none.
+    pub fn select_option(&mut self, select: NodeId, option: Option<NodeId>) {
+        for o in self.options(select) {
+            self.set_checked(o, Some(o) == option);
+        }
+        self.element_mut(select).form.get_or_insert_default().dirty = option.is_none();
+        self.mark_boxes_dirty(select);
+    }
+    /// The first option if it only says that something is to be chosen.
+    pub fn is_placeholder(&self, select: NodeId, option: NodeId) -> bool {
+        let single = self.element(select).is_some_and(|e| !e.has_attr("multiple") && is_drop_down(e));
+        single && self.options(select).first() == Some(&option) && self.value(option).is_empty() && self.parent(option) == Some(select)
     }
 
     /// Set a control's value and mark it dirty. The caret moves to the end if it changed.
     pub fn set_value(&mut self, id: NodeId, value: &str) {
         if self.element(id).is_some_and(|e| e.is("select")) {
-            for o in self.options(id) {
-                let on = self.value(o) == value;
-                self.set_checked(o, on);
-            }
-            self.mark_boxes_dirty(id);
-            return;
+            let option = self.options(id).into_iter().find(|&o| self.value(o) == value);
+            return self.select_option(id, option);
         }
         let old = self.value(id);
         let form = self.element_mut(id).form.get_or_insert_default();
-        form.dirty = true;
-        if old != value || form.value != value {
-            form.value = value.to_owned();
+        (form.dirty, form.edited) = (true, false);
+        form.value = value.to_owned();
+        if old != value {
             let end = value.encode_utf16().count() as u32;
             (form.selection_start, form.selection_end) = (end, end);
             form.selection_direction = SelectionDirection::None;
@@ -1090,6 +1203,15 @@ impl Document {
                 self.track.style_changes.push(StyleChange::Attr(id, local_name!("placeholder")));
             }
             self.mark_boxes_dirty(id);
+            self.auto_dir_changed(id);
+        }
+    }
+
+    /// [`Self::set_value`] for what the user typed.
+    pub fn edit_value(&mut self, id: NodeId, value: &str) {
+        self.set_value(id, value);
+        if let Some(f) = &mut self.element_mut(id).form {
+            f.edited = true;
         }
     }
 
@@ -1101,6 +1223,7 @@ impl Document {
         self.set_state(id, ElementState::CHECKED_DIRTY | ElementState::INDETERMINATE, false);
         self.set_state(id, ElementState::CHECKED, checked);
         self.mark_boxes_dirty(id);
+        self.auto_dir_changed(id);
     }
 
     /// Selection offsets in UTF-16 code units, clamped to the value.
@@ -1335,6 +1458,11 @@ impl Document {
     pub fn node_count(&self) -> usize {
         self.slots.len() - self.free.len()
     }
+}
+
+/// Whether a `<select>` shows one option at a time.
+fn is_drop_down(e: &Element) -> bool {
+    e.attr("size").and_then(|s| s.trim().parse::<u32>().ok()).is_none_or(|n| n <= 1)
 }
 
 /// Attributes that layout reads directly rather than through CSS.

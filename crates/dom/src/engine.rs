@@ -338,6 +338,9 @@ impl StyleEngine {
         std::mem::take(&mut self.missing)
     }
 
+    pub fn has_sheet(&self, url: &str) -> bool {
+        self.provided.contains_key(url)
+    }
     pub fn provide_sheet(&mut self, url: &str, css: &str) {
         self.provided.insert(url.to_owned(), css.to_owned());
         self.sheets_dirty = true;

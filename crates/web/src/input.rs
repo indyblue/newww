@@ -970,31 +970,10 @@ impl Shared {
 
 /// `stepUp`/`stepDown` by `n` steps. Returns whether the value changed.
 pub fn step_number(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, n: f64) -> bool {
-    let old = s.value(id);
-    let new = {
-        let doc = s.doc();
-        let e = doc.element(id).unwrap();
-        let get = |name: &str| e.attr(name).and_then(|v| v.trim().parse::<f64>().ok());
-        let range = control_type(e) == "range";
-        let step = get("step").filter(|s| *s > 0.0).unwrap_or(1.0);
-        let min = get("min").or(range.then_some(0.0));
-        let max = get("max").or(range.then_some(100.0));
-        let base = min.unwrap_or(0.0);
-        let v = old.parse::<f64>().unwrap_or(0.0);
-        let k = (v - base) / step;
-        // From between two steps, go to the next one.
-        let k = if (k - k.round()).abs() < 1e-9 { k.round() + n } else if n > 0.0 { k.floor() + n } else { k.ceil() + n };
-        let mut v = base + k * step;
-        if let Some(m) = max.filter(|&m| v > m) {
-            v = base + ((m - base) / step).floor() * step;
-        }
-        if let Some(m) = min {
-            v = v.max(m);
-        }
-        nw_js::convert::number_to_string((v * 1e9).round() / 1e9)
-    };
-    let _ = s.set_value(ctx, id, new.clone());
-    new != old
+    let limits = crate::fields::limits(s.doc().element(id).unwrap());
+    let old = crate::fields::parse(limits.ty, &s.value(id)).unwrap_or(0.0);
+    let Some(new) = limits.stepped(old, n) else { return false };
+    s.set_value(ctx, id, crate::fields::format(limits.ty, new)).is_ok()
 }
 pub fn step_by_user(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, n: f64) -> bool {
     if step_number(ctx, s, id, n) {

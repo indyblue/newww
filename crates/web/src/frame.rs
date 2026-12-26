@@ -628,26 +628,8 @@ impl Page {
     }
 }
 
-/// `document.open()`, `write()` and `close()` on the finished document of a frame. The text is
-/// shown at the end, or soon if nobody closes it.
-pub fn write(s: &Rc<Shared>, html: &str) {
-    let first = {
-        let mut written = s.loading.written.borrow_mut();
-        let first = written.is_none();
-        written.get_or_insert_default().push_str(html);
-        first
-    };
-    if first {
-        let s = s.clone();
-        let event_loop = s.resources.event_loop.clone();
-        event_loop.add_timer(Duration::ZERO, false, move |ctx| {
-            close(ctx, &s);
-            Ok(())
-        });
-    }
-}
-pub fn close(ctx: &mut Context, s: &Rc<Shared>) {
-    let Some(html) = s.loading.written.take() else { return };
+/// `document.open()` on the finished document of a frame.
+pub fn open(ctx: &mut Context, s: &Rc<Shared>) {
     let (root, old) = {
         let doc = s.doc();
         (doc.root(), doc.children(doc.root()).collect::<Vec<_>>())
@@ -656,5 +638,6 @@ pub fn close(ctx: &mut Context, s: &Rc<Shared>) {
     s.touch(ctx);
     s.removed(ctx, &old);
     s.loading.restart();
-    s.load_html(ctx, &html, false);
+    s.loading.open.set(true);
+    s.load_html(ctx, "", false);
 }

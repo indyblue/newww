@@ -661,10 +661,13 @@ fn insert_adjacent_html(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     if let Some(r) = elsewhere(ctx, this, args, insert_adjacent_html) {
         return r;
     }
-    insert_adjacent(ctx, this, args, |ctx, h, parent, v| {
+    let done = insert_adjacent(ctx, this, args, |ctx, h, parent, v| {
         let html = string(ctx, v)?;
         Ok(h.s.fragment(ctx, parent, &html, false))
     })?;
+    if done.is_null() {
+        return Err(exception(ctx, "NoModificationAllowedError", "The element has no parent."));
+    }
     Ok(U)
 }
 fn insert_adjacent_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {

@@ -324,6 +324,7 @@ impl<'a> Painter<'a> {
             return;
         }
         if self.point(state).is_some_and(|(x, y)| shape.contains(x, y))
+            && !self.doc.flat_ancestors(b.node).any(|n| self.doc.attr(n, "inert").is_some())
             && let Some(p) = &mut self.probe
         {
             p.hit = Some((id, text, None));

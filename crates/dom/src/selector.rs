@@ -551,10 +551,7 @@ impl selectors::Element for El<'_> {
                 })
             }
             PseudoClass::Custom(n) => e.custom_states.as_ref().is_some_and(|l| l.contains(n)),
-            PseudoClass::Dir(rtl) => {
-                let dir = self.doc.composed_ancestors(self.id).find_map(|n| self.doc.attr(n, "dir"));
-                dir.is_some_and(|d| d.eq_ignore_ascii_case("rtl")) == *rtl
-            }
+            PseudoClass::Dir(rtl) => self.doc.is_rtl(self.id) == *rtl,
             PseudoClass::Always(_) => true,
             PseudoClass::Never(_) => false,
         }

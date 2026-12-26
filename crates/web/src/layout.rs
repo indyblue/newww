@@ -137,14 +137,14 @@ impl Resources {
     /// Reads the bytes unless they are here and makes a picture of them.
     fn decode(&self, url: &str, file: Option<String>, bytes: Option<Result<Arc<Vec<u8>>, String>>) {
         let request = if bytes.is_none() { self.hooks.request_begins(url, "Image") } else { None };
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
+        let (url, client) = (url.to_owned(), self.hooks.client());
         let u = url.clone();
         self.event_loop.spawn_blocking(
             move || {
                 let (answer, bytes) = match bytes {
                     Some(b) => (None, b),
                     None => {
-                        let r = read_remote(&u, &agent);
+                        let r = read_remote(&u, &client);
                         let bytes = r.as_ref().map_err(String::clone).and_then(|r| Ok(Arc::new(r.content()?.to_vec())));
                         (Some(r), bytes)
                     }
@@ -242,9 +242,9 @@ impl nw_layout::Resources for Resources {
         }
         self.font_files.borrow_mut().insert(absolute.clone(), None);
         let request = self.hooks.request_begins(&absolute, "Font");
-        let (url, agent) = (absolute.clone(), self.hooks.user_agent());
+        let (url, client) = (absolute.clone(), self.hooks.client());
         self.event_loop.spawn_blocking(
-            move || read_remote(&absolute, &agent),
+            move || read_remote(&absolute, &client),
             move |ctx, r| {
                 let Some(s) = ctx.data::<Shared>() else { return };
                 s.hooks.request_ends(request, r.as_ref());

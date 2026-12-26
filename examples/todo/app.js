@@ -10,6 +10,23 @@ const html = htm.bind(h);
 const update = (todo, values) => ({ ...todo, ...values, ...('done' in values && { completed: values.done ? Date.now() : undefined }) });
 const create = (text) => ({ id: crypto.randomUUID(), text, done: false, priority: 0, created: Date.now() });
 
+/** What a todo becomes by a change: one that repeats leaves its next one behind when it gets done. */
+function change(todo, values) {
+  const changed = update(todo, values);
+  if (!values.done || todo.done || !todo.repeat) return [changed];
+  const next = { ...create(todo.text), priority: todo.priority, repeat: todo.repeat, due: nextDue(todo) };
+  return [next, { ...changed, repeat: undefined }];
+}
+/** The next date after today. Months count from the first date: the 31st stays that after a shorter month. */
+function nextDue({ due, repeat: { every, from } }) {
+  const start = Temporal.PlainDate.from(from);
+  const last = due > day() ? due : day();
+  for (let n = start.until(last, { largestUnit: every })[every]; ; n++) {
+    const date = start.add({ [every]: n }).toString();
+    if (date > last) return date;
+  }
+}
+
 function reduce(todos, action) {
   switch (action.type) {
     case 'load':
@@ -17,7 +34,7 @@ function reduce(todos, action) {
     case 'add':
       return [...action.texts.map(create), ...todos];
     case 'change':
-      return todos.map((t) => (t.id === action.id ? update(t, action.with) : t));
+      return todos.flatMap((t) => (t.id === action.id ? change(t, action.with) : t));
     case 'remove':
       return todos.filter((t) => t.id !== action.id);
     case 'insert':
@@ -26,7 +43,7 @@ function reduce(todos, action) {
       return todos.filter((t) => !t.done);
     case 'toggle-all': {
       const done = todos.some((t) => !t.done);
-      return todos.map((t) => (t.done === done ? t : update(t, { done })));
+      return todos.flatMap((t) => (t.done === done ? t : change(t, { done })));
     }
     case 'move': {
       const from = todos.findIndex((t) => t.id === action.id);
@@ -45,6 +62,9 @@ const FILTERS = {
   done: { label: 'Done', test: (t) => t.done, empty: 'Nothing finished yet.' },
 };
 const PRIORITIES = ['No priority', 'Low', 'Medium', 'High'];
+
+/** Units of `Temporal`. */
+const REPEATS = { days: 'Every day', weeks: 'Every week', months: 'Every month' };
 
 const DAY = 864e5;
 /** Local date as YYYY-MM-DD, some days from now. */
@@ -110,6 +130,7 @@ const Todo = memo(({ todo, dispatch, onRemove, dragging, setDragging }) => {
   }, [editing]);
 
   const change = (values) => dispatch({ type: 'change', id: todo.id, with: values });
+  const plan = (due, every) => change({ due, repeat: due && every ? { every, from: due } : undefined });
   const commit = () => {
     if (draft?.trim()) change({ text: draft.trim() });
     setDraft(null);
@@ -123,7 +144,8 @@ const Todo = memo(({ todo, dispatch, onRemove, dragging, setDragging }) => {
     const picked = await store.menu(todo);
     if (picked === 'edit') setDraft(todo.text);
     else if (picked === 'remove') onRemove(todo);
-    else if (picked?.due !== undefined) change({ due: picked.due === null ? undefined : day(picked.due) });
+    else if (picked?.due !== undefined) plan(picked.due === null ? undefined : day(picked.due), todo.repeat?.every);
+    else if (picked?.repeat !== undefined) plan(todo.due ?? day(), picked.repeat);
     else if (picked) change(picked);
   };
   const classes = ['todo', todo.done && 'done', dragging === todo.id && 'dragging'].filter(Boolean).join(' ');
@@ -138,7 +160,7 @@ const Todo = memo(({ todo, dispatch, onRemove, dragging, setDragging }) => {
     ${editing
       ? html`<input class="edit" ref=${input} value=${draft} onInput=${(e) => setDraft(e.target.value)} onBlur=${commit} onKeyDown=${onKeyDown} />`
       : html`<span class="text" onDblClick=${() => setDraft(todo.text)}>${todo.text}</span>`}
-    ${todo.due && html`<span class=${!todo.done && todo.due < day() ? 'due late' : 'due'}>${dueLabel(todo.due)}</span>`}
+    ${todo.due && html`<span class=${!todo.done && todo.due < day() ? 'due late' : 'due'} title=${REPEATS[todo.repeat?.every]}>${todo.repeat && '↻ '}${dueLabel(todo.due)}</span>`}
     <button
       class="priority p${todo.priority}"
       title=${PRIORITIES[todo.priority]}

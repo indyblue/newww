@@ -39,27 +39,41 @@ fn kind(s: &Shared, id: NodeId) -> Option<&'static str> {
     })
 }
 
+fn toggle_event(ctx: &mut Context, o: &Object, name: &str, old: bool, new: bool) -> bool {
+    let state = |open: bool| js_str(if open { "open" } else { "closed" });
+    let init = EventInit { cancelable: new && name == "beforetoggle", ..Default::default() };
+    fire(ctx, o, "ToggleEvent", name, init, &[("oldState", state(old)), ("newState", state(new))])
+}
+
 impl Shared {
     fn is_popover_open(&self, id: NodeId) -> bool {
         self.doc().element(id).is_some_and(|e| e.state().contains(ElementState::POPOVER_OPEN))
     }
-    fn toggle_event(self: &Rc<Self>, ctx: &mut Context, id: NodeId, name: &str, open: bool) -> bool {
-        let state = |open: bool| js_str(if open { "open" } else { "closed" });
-        let init = EventInit { cancelable: open && name == "beforetoggle", ..Default::default() };
-        fire(ctx, &self.wrap(id), "ToggleEvent", name, init, &[("oldState", state(!open)), ("newState", state(open))])
+    /// Fires `beforetoggle` at a popover or dialog. Returns whether it may open.
+    pub fn before_toggle(self: &Rc<Self>, ctx: &mut Context, id: NodeId, open: bool) -> bool {
+        toggle_event(ctx, &self.wrap(id), "beforetoggle", !open, open)
     }
-    fn toggled(self: &Rc<Self>, ctx: &mut Context, id: NodeId, open: bool) {
-        let (s, o) = (self.clone(), self.wrap(id));
+    /// Fires `toggle` soon, once for everything that happens until then.
+    pub fn toggled(self: &Rc<Self>, ctx: &mut Context, id: NodeId, open: bool) {
+        let o = self.wrap(id);
+        let Some(h) = o.host::<NodeHost>() else { return };
+        let before = h.extra().toggling;
+        h.extra().toggling = Some((before.map_or(!open, |b| b.0), open));
+        if before.is_some() {
+            return;
+        }
+        let o = o.clone();
         nw_node::event_loop::EventLoop::of(ctx).add_timer(std::time::Duration::ZERO, false, move |ctx| {
-            if let Some(h) = node_of(&(&o).into()) {
-                s.toggle_event(ctx, h.id, "toggle", open);
+            let states = o.host::<NodeHost>().and_then(|h| h.extra().toggling.take());
+            if let Some((old, new)) = states {
+                toggle_event(ctx, &o, "toggle", old, new);
             }
             Ok(())
         });
     }
 
     fn show_popover(self: &Rc<Self>, ctx: &mut Context, id: NodeId, invoker: Option<NodeId>) -> bool {
-        if !self.toggle_event(ctx, id, "beforetoggle", true) {
+        if !self.before_toggle(ctx, id, true) {
             return false;
         }
         let ready = |s: &Self| kind(s, id).filter(|_| s.doc().is_connected(id) && !s.is_popover_open(id));
@@ -91,7 +105,7 @@ impl Shared {
         if auto {
             self.hide_popovers(ctx, Some(id));
         }
-        self.toggle_event(ctx, id, "beforetoggle", false);
+        self.before_toggle(ctx, id, false);
         let at = self.popovers.borrow().iter().position(|p| p.id == id);
         let Some(at) = at else { return };
         let p = self.popovers.borrow_mut().remove(at);

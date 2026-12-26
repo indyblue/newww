@@ -253,28 +253,31 @@ fn active_element(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(node_value(&h.s, found))
 }
 
-fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+fn write(ctx: &mut Context, this: &Value, args: &[Value], new_line: bool) -> R {
     let h = this_document(ctx, this)?;
     let mut html = String::new();
     for a in args {
         html.push_str(&string(ctx, a)?);
     }
-    if h.s.hooks.outer.is_some() && h.id == h.s.doc().root() && (h.s.loading.is_loaded() || h.s.loading.written.borrow().is_some()) {
-        crate::frame::write(&h.s, &html);
+    if new_line {
+        html.push('\n');
+    }
+    if h.s.hooks.outer.is_some() && h.id == h.s.doc().root() && h.s.loading.is_loaded() {
+        crate::frame::open(ctx, &h.s);
+    }
+    if h.id != h.s.doc().root() || h.s.write_source(ctx, &html) {
         return Ok(U);
     }
-    // While loading, text goes where the running script is; the parser is already done.
-    let current = h.s.loading.current_script.get().filter(|&c| h.s.doc().is_connected(c));
-    let place = match current {
-        Some(script) => {
-            let doc = h.s.doc();
-            doc.parent(script).map(|p| (p, doc.node(script).next_sibling()))
-        }
-        None => h.s.doc().body().map(|b| (b, None)),
-    };
-    if let Some((parent, before)) = place {
-        let f = h.s.fragment(ctx, parent, &html, false);
-        h.s.insert(ctx, parent, f, before)?;
+    // Browsers ignore this from scripts that did not stop the parser.
+    let current = h.s.loading.current_script.get();
+    if current.is_some_and(|c| h.s.doc().attr(c, "src").is_some()) {
+        return Ok(U);
+    }
+    // Instead of replacing the page, which nobody wants.
+    let body = h.s.doc().body();
+    if let Some(body) = body {
+        let f = h.s.fragment(ctx, body, &html, false);
+        h.s.insert(ctx, body, f, None)?;
     }
     Ok(U)
 }
@@ -409,6 +412,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
         Ok(s.wrap_with(id, proto, false).into())
     });
     let p = &document.1;
+    crate::script::members(ctx, p, "platform", "", "lastModified");
     parent_node_mixin(ctx, p);
     crate::node::unscopables(ctx, p, "append prepend replaceChildren");
     getters(
@@ -445,7 +449,11 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("URL", document_url),
             ("documentURI", document_url),
             ("domain", |ctx, this, _| Ok(js_str(this_document(ctx, this)?.s.location.url.borrow().host.as_deref().unwrap_or("")))),
-            ("referrer", |_, _, _| Ok(js_str(""))),
+            ("referrer", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                let referrer = h.s.loading.referrer.borrow();
+                Ok(js_str(if h.id == h.s.doc().root() { &referrer } else { "" }))
+            }),
             ("compatMode", |ctx, this, _| {
                 let h = this_document(ctx, this)?;
                 Ok(js_str(if h.s.info(h.id).quirks { "BackCompat" } else { "CSS1Compat" }))
@@ -576,18 +584,17 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("getElementById", 1, by_id),
             ("getElementsByName", 1, by_name),
             ("hasFocus", 0, |ctx, this, _| Ok(this_document(ctx, this)?.s.view.focused.get().into())),
-            ("write", 0, write),
-            ("writeln", 0, write),
+            ("write", 0, |ctx, this, args| write(ctx, this, args, false)),
+            ("writeln", 0, |ctx, this, args| write(ctx, this, args, true)),
             ("open", 0, |ctx, this, _| {
                 let s = this_document(ctx, this)?.s.clone();
                 if s.hooks.outer.is_some() && s.loading.is_loaded() {
-                    crate::frame::write(&s, "");
+                    crate::frame::open(ctx, &s);
                 }
                 Ok(this.clone())
             }),
             ("close", 0, |ctx, this, _| {
-                let s = this_document(ctx, this)?.s.clone();
-                crate::frame::close(ctx, &s);
+                this_document(ctx, this)?.s.clone().close_source(ctx);
                 Ok(U)
             }),
             ("execCommand", 1, exec_command),

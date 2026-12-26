@@ -15,6 +15,8 @@ struct Parser<'a> {
     entities: FxHashMap<String, String>,
     expanded: usize,
 }
+/// Namespaces declared on an element, by prefix.
+type Declared<'a> = Vec<(Option<&'a str>, Namespace)>;
 type Parsed<T> = Result<T, String>;
 
 fn is_name_start(c: char) -> bool {
@@ -218,7 +220,7 @@ impl<'a> Parser<'a> {
             self.until("?>")?;
         }
         // Open elements, each with its name as written and the namespaces declared on it.
-        let mut open: Vec<(NodeId, &str, Vec<(Option<&str>, Namespace)>)> = Vec::new();
+        let mut open: Vec<(NodeId, &str, Declared)> = Vec::new();
         let mut done = false;
         while !self.rest().is_empty() {
             let parent = open.last().map_or(root, |o| o.0);

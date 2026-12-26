@@ -808,6 +808,7 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
                 };
                 let context = context.unwrap_or(start);
                 let f = s.fragment(ctx, context, &html, false);
+                s.set_scripts_started(f, false);
                 Ok(s.wrap(f).into())
             }),
             ("getBoundingClientRect", 0, |ctx, this, _| {

@@ -53,9 +53,7 @@ impl Query {
             Query::Matching(f) => doc.descendants(owner).filter(|&n| doc.node(n).is_element() && f(doc, n)).collect(),
             Query::ChildMatching(f) => doc.child_elements(owner).filter(|&n| f(doc, n)).collect(),
             Query::Options => doc.options(owner),
-            Query::SelectedOptions => {
-                doc.options(owner).into_iter().filter(|&o| doc.element(o).unwrap().state().contains(ElementState::CHECKED)).collect()
-            }
+            Query::SelectedOptions => doc.selected_options(owner),
             Query::Controls => crate::forms::controls(doc, owner),
             Query::ControlsNamed(name) => crate::forms::controls(doc, owner).into_iter().filter(|&n| crate::forms::is_named(doc, n, name)).collect(),
             Query::Labels => crate::forms::labels(doc, owner),
