@@ -40,6 +40,8 @@ pub enum PageEvent {
     Console(&'static str, String),
     Navigate(String),
     Open(String, String),
+    /// URL, suggested file name, and content and type if it is a blob.
+    Download(String, String, Data),
     /// Channel, arguments, and the id of the call when an answer is expected.
     Message(String, Message, Option<u64>),
     Close,
@@ -409,6 +411,10 @@ impl Page {
                     PageEvent::Console(name, text)
                 }
                 Event::Navigate(n) => PageEvent::Navigate(n.url),
+                Event::Download { url, filename, content } => {
+                    let content = content.map_or(Data::Null, |(bytes, ty)| Data::List(vec![Data::Bytes(bytes.to_vec()), ty.into()]));
+                    PageEvent::Download(url, filename, content)
+                }
                 Event::Open { url, target, .. } => PageEvent::Open(url, target),
                 Event::Close => PageEvent::Close,
                 Event::Print => PageEvent::Print,
