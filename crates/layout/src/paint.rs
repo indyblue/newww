@@ -991,7 +991,7 @@ impl<'a> Painter<'a> {
                 outer = self.block_decorations(id);
             }
             if let Some(s) = first.filter(|_| self.probe.is_none() && self.shown(b)) {
-                self.decoration(s, &mut outer);
+                self.decoration(s, s.font.size, &mut outer);
                 let texts = frags.iter().filter(|f| matches!(f.kind, FragKind::Text { .. }));
                 let (y0, y1) = texts.fold((f32::MAX, f32::MIN), |(a, z), f| (a.min(f.y), z.max(f.y + f.h)));
                 if y1 > y0 {
@@ -1161,12 +1161,12 @@ impl<'a> Painter<'a> {
         self.border(style, &f, 0b0101 | (right as u8) << 1 | (left as u8) << 3);
     }
 
-    fn decoration(&self, style: &ComputedStyle, out: &mut Vec<Decoration>) {
+    /// `size` is the font size of the inline box or block the lines are drawn for.
+    fn decoration(&self, style: &ComputedStyle, size: f32, out: &mut Vec<Decoration>) {
         let m = &style.misc;
         if m.decoration_line.is_empty() {
             return;
         }
-        let size = style.font.size;
         let thickness = match &m.decoration_thickness {
             TextDecorationThickness::Length(l) => l.resolve(size),
             _ => size / 10.0,
@@ -1186,9 +1186,10 @@ impl<'a> Painter<'a> {
     /// Decorations that a block container inherits from itself and its block ancestors.
     fn block_decorations(&self, mut id: BoxId) -> Vec<Decoration> {
         let mut out = Vec::new();
+        let size = self.t[id].style.font.size;
         loop {
             let b = &self.t[id];
-            self.decoration(&b.style, &mut out);
+            self.decoration(&b.style, size, &mut out);
             if id == BoxId::ROOT || b.inline_level && b.kind != Kind::Inline || !b.in_flow() {
                 return out;
             }
@@ -1204,7 +1205,8 @@ impl<'a> Painter<'a> {
         let mut p = b.parent;
         if bx != id {
             while p != id && p != BoxId::ROOT && self.t[p].kind == Kind::Inline {
-                self.decoration(&self.t[p].style, &mut decos);
+                let style = &self.t[p].style;
+                self.decoration(style, style.font.size, &mut decos);
                 p = self.t[p].parent;
             }
         }

@@ -77,6 +77,17 @@ fn blocks_inside_padded_inlines() {
 }
 
 #[test]
+fn margins_collapse_through_inlines() {
+    let p = Page::new(
+        "<div id=a><a> <i><p id=b style='margin:10px 0 20px;height:5px'></p></i></a></div><div id=c><b><div id=d><p id=e style='margin:30px 0;height:5px'></p></div></b></div>
+         <div id=f>x<b><p id=g style='margin:7px 0 9px;height:5px'></p></b>y</div>",
+    );
+    assert_eq!((p.rect("a"), p.rect("b")), ((0.0, 10.0, 400.0, 5.0), (0.0, 10.0, 400.0, 5.0)));
+    assert_eq!((p.rect("c"), p.rect("d"), p.rect("e")), ((0.0, 45.0, 400.0, 5.0), (0.0, 45.0, 400.0, 5.0), (0.0, 45.0, 400.0, 5.0)));
+    assert_eq!((p.rect("f"), p.rect("g")), ((0.0, 80.0, 400.0, 61.0), (0.0, 107.0, 400.0, 5.0)));
+}
+
+#[test]
 fn pictures_fill_grid_tracks() {
     for (style, h, below) in [("width:100%;height:100%;min-height:0", 150.0, 185.0), ("width:100%;min-height:0", 210.0, 185.0), ("width:100%;height:100%", 210.0, 245.0)] {
         let p = Page::new(&format!("<div style='width:140px;height:220px;display:grid;grid-template-rows:auto 1fr auto;gap:5px'><i style='height:30px'></i><canvas id=c width=160 height=240 style='{style}'></canvas><i id=p style='height:30px'></i></div>"));
