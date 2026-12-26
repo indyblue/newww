@@ -1261,6 +1261,7 @@ dependencies = [
  "nw-web",
  "softbuffer",
  "winit",
+ "x11rb",
 ]
 
 [[package]]
@@ -1401,6 +1402,7 @@ dependencies = [
 name = "nw-layout"
 version = "0.1.0"
 dependencies = [
+ "bitflags 2.13.2",
  "nw-dom",
  "nw-gfx",
  "rustc-hash",

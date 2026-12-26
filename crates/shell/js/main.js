@@ -82,9 +82,10 @@ class App extends EventEmitter {
   setPath(name, dir) {
     customPaths[name] = String(dir);
   }
+  // `app` instead of `this`, as in `click: app.quit`.
   quit() {
     if (quitting) return;
-    if (!emitCancelable(this, 'before-quit')) return;
+    if (!emitCancelable(app, 'before-quit')) return;
     quitting = true;
     for (const w of [...windows.values()]) w._internal ? w.destroy() : w.close();
     // A window can veto from its `close` event.
@@ -97,7 +98,7 @@ class App extends EventEmitter {
   }
   exit(code = 0) {
     for (const w of [...windows.values()]) w.destroy();
-    this.emit('quit', {}, code);
+    app.emit('quit', {}, code);
     if (relaunch) ui.relaunch(...relaunch);
     ui.quit();
     process.exit(code);
@@ -227,6 +228,10 @@ class WebContents extends EventEmitter {
     super();
     this.#win = win;
     this.id = win.id;
+    // The window waits for these listeners at every key, so it only does if there are any.
+    const watch = (name) => name === 'before-input-event' && queueMicrotask(() => this.isDestroyed() || this.#op('before-input', this.listenerCount(name) > 0));
+    this.on('newListener', watch);
+    this.on('removeListener', watch);
   }
   #op(name, ...args) {
     if (this.#win.isDestroyed()) throw new TypeError('Object has been destroyed');
@@ -367,6 +372,15 @@ class WebContents extends EventEmitter {
         app.emit('render-process-gone', {}, this, details);
         for (const l of this.#loads.splice(0)) l.reject(new Error('The window crashed'));
         this.#win.destroy();
+        break;
+      }
+      case 'before-input': {
+        let pass = true;
+        try {
+          pass = emitCancelable(this, 'before-input-event', args[0]);
+        } finally {
+          ui.answerSync(args[1], !pass);
+        }
         break;
       }
       case 'title':
@@ -795,12 +809,15 @@ ui.onEvent((id, name, ...args) => {
       app.emit('second-instance', {}, argv, cwd, data);
     } else if (name === 'theme') {
       nativeTheme._set(args[0]);
+    } else if (name === 'shortcut') {
+      shortcuts.get(args[0])?.();
     }
     return;
   }
   if (name === 'load') return load(args[0]).then((answer) => ui.answerSync(args[1], answer));
   const win = windows.get(id);
-  if (!win) return;
+  // Whoever waits must get an answer.
+  if (!win) return name === 'ipc-sync' ? ui.answerSync(args[2], ui.pack(null)) : name === 'before-input' && ui.answerSync(args[1], false);
   if (name === 'ipc-sync') onIpcSync(win, args[0], ui.unpack(args[1]), args[2]);
   else if (name === 'ipc') onIpc(win, args[0], ui.unpack(args[1]), args[2]);
   else win._event(name, args);
@@ -1009,8 +1026,21 @@ const clipboard = {
   clear: () => ui.clipboardWrite(''),
 };
 
-/** Shortcuts outside of the app's windows. Not supported, which Electron allows for: nothing gets registered. */
-const globalShortcut = { register: () => false, registerAll() {}, isRegistered: () => false, unregister() {}, unregisterAll() {} };
+const shortcuts = new Map();
+/** On X11 these work in all programs, elsewhere only in the app's own windows. */
+const globalShortcut = {
+  register(accelerator, callback) {
+    if (shortcuts.has(accelerator) || !ui.register(accelerator)) return false;
+    shortcuts.set(accelerator, callback);
+    return true;
+  },
+  registerAll: (list, callback) => list.forEach((a) => globalShortcut.register(a, callback)),
+  isRegistered: (accelerator) => shortcuts.has(accelerator),
+  unregister(accelerator) {
+    if (shortcuts.delete(accelerator)) ui.unregister(accelerator);
+  },
+  unregisterAll: () => [...shortcuts.keys()].forEach(globalShortcut.unregister),
+};
 
 
 function open(target) {
@@ -1033,34 +1063,37 @@ const shell = {
   beep: () => process.stdout.write('\x07'),
 };
 
-/** Shown by the desktop through `notify-send`. */
+/** Shown by the desktop. */
 class Notification extends EventEmitter {
-  #child;
+  #id;
+  #gone = false;
   constructor(options = {}) {
     super();
-    Object.assign(this, { title: '', body: '', silent: false, urgency: 'normal' }, options);
+    Object.assign(this, { title: '', body: '', silent: false, urgency: 'normal', actions: [] }, options);
   }
   static isSupported() {
     return process.platform === 'linux';
   }
-  show() {
-    const args = ['--app-name', app.name, '--urgency', this.urgency, '--action', 'default=Open'];
-    if (this.icon) args.push('--icon', imageFile(this.icon));
-    const failed = (why) => this.emit('failed', {}, String(why).trim());
-    const child = (this.#child = require('child_process').spawn('notify-send', [...args, '--', String(this.title), String(this.body)]));
-    let picked = '', problem = '';
-    child.stdout.on('data', (d) => (picked += d));
-    child.stderr.on('data', (d) => (problem += d));
-    child.on('error', (e) => failed(e.message));
-    child.on('spawn', () => this.emit('show', {}));
-    child.on('close', (code) => {
-      if (code) return failed(problem);
-      if (picked.trim() === 'default') this.emit('click', {});
+  /** Showing it again replaces it. */
+  async show() {
+    this.#gone = false;
+    const onAction = (key) => (key === 'default' ? this.emit('click', {}) : this.emit('action', {}, +key));
+    const onClose = () => {
+      this.#id = undefined;
       this.emit('close', {});
-    });
+    };
+    try {
+      this.#id = await require('newww/notifier').show(this, { id: this.#id, icon: imageFile(this.icon), onAction, onClose });
+    } catch (e) {
+      this.emit('failed', {}, e.message);
+      return;
+    }
+    this.emit('show', {});
+    if (this.#gone) this.close();
   }
   close() {
-    this.#child?.kill();
+    this.#gone = true;
+    if (this.#id !== undefined) require('newww/notifier').close(this.#id).catch(() => {});
   }
 }
 
@@ -1087,4 +1120,8 @@ module.exports = {
   screen,
   nativeTheme,
   Notification,
+  get Tray() {
+    return require('newww/tray').Tray;
+  },
 };
+require('newww/remote').serve(ipcMain, module.exports);

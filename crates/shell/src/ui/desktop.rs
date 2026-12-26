@@ -339,7 +339,8 @@ fn handle(w: &mut Window, at: &mut (f32, f32), e: WindowEvent) {
             let (dx, dy) = if w.modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
             w.wheel(at.0, at.1, -dx, -dy);
         }
-        WindowEvent::KeyboardInput { event, .. } => {
+        // Synthetic: keys that were down already when the window got the focus.
+        WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => {
             let k = Key { key: dom_key(&event.logical_key), code: dom_code(&event.physical_key), repeat: event.repeat, modifiers: w.modifiers };
             w.key(event.state == ElementState::Pressed, k);
         }

@@ -240,8 +240,7 @@ impl Context {
     fn to_string_slow(&mut self, v: &Value) -> JsResult<JsStr> {
         Ok(match v {
             Value::String(s) => s.clone(),
-            Value::Int(i @ 0..=9) => JsStr::from_unit(48 + *i as u16),
-            Value::Int(i) => JsStr::from(i.to_string()),
+            Value::Int(i) => JsStr::from(*i as i32),
             Value::Float(f) => number_to_js(f.get()),
             Value::Undefined | Value::Uninit => self.atom(K::undefined).as_str().clone(),
             Value::Null => JsStr::from("null"),

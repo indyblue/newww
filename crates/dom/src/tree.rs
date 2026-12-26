@@ -77,7 +77,7 @@ pub struct Doctype {
 
 bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct NodeFlags: u8 {
+    pub struct NodeFlags: u16 {
         /// In the main document tree.
         const CONNECTED = 1;
         /// This element's own style must be recomputed.
@@ -94,6 +94,8 @@ bitflags! {
         const BOXES_DIRTY = 64;
         /// Only the animated values on top of this element's style changed.
         const STYLE_ANIMATED = 128;
+        /// Something without geometry that boxes copy has changed: colors, checkedness.
+        const PAINT_DIRTY = 256;
     }
 
     /// State that selectors can match and that is not an attribute.
@@ -118,6 +120,11 @@ bitflags! {
         const MODAL = 4096;
         const POPOVER_OPEN = 8192;
     }
+}
+
+impl NodeFlags {
+    /// Set on every node whose boxes, or whose descendants' boxes, are out of date.
+    pub const LAYOUT_ANY: Self = Self::LAYOUT_DIRTY.union(Self::LAYOUT_DESCENDANT).union(Self::BOXES_DIRTY).union(Self::PAINT_DIRTY);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

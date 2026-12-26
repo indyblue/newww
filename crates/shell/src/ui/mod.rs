@@ -8,6 +8,8 @@ mod menu;
 mod page;
 mod window;
 
+pub use keys::{Accelerator, parse_accelerator};
+
 use crate::data::Data;
 use crate::main_process::{AppInfo, MainHandle};
 use std::sync::mpsc::{Receiver, Sender, channel};

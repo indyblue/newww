@@ -160,6 +160,16 @@ declare module 'newww' {
     | { type: 'mouseWheel'; x: number; y: number; deltaX?: number; deltaY?: number }
     | { type: 'keyDown' | 'keyUp' | 'char'; keyCode: string }
   );
+  export interface KeyInput {
+    type: 'keyDown' | 'keyUp';
+    key: string;
+    code: string;
+    isAutoRepeat: boolean;
+    shift: boolean;
+    control: boolean;
+    alt: boolean;
+    meta: boolean;
+  }
   export interface WebContents extends EventEmitter {
     readonly id: number;
     /** IPC from this window only. */
@@ -206,6 +216,8 @@ declare module 'newww' {
     on(event: 'did-fail-load', listener: (event: object, code: number, reason: string, url: string) => void): this;
     /** A bug in newww closed the window; the app goes on. */
     on(event: 'render-process-gone', listener: (event: object, details: { reason: 'crashed'; exitCode: number }) => void): this;
+    /** Before the page sees a key, unless prevented. */
+    on(event: 'before-input-event', listener: (event: Preventable, input: KeyInput) => void): this;
     on(event: 'will-navigate', listener: (event: Preventable, url: string) => void): this;
     on(event: 'console-message', listener: (event: { level: string; message: string }) => void): this;
     on(event: 'destroyed', listener: () => void): this;
@@ -245,8 +257,14 @@ declare module 'newww' {
     fetch: (typeof net)['fetch'];
   }
   export const session: { defaultSession: Session };
-  /** Not supported: `register` returns false. */
-  export const globalShortcut: { register(accelerator: string, callback: () => void): boolean; unregisterAll(): void };
+  /** On X11 these work in all programs, elsewhere only in the app's own windows. */
+  export const globalShortcut: {
+    /** False if another program has the keys. */
+    register(accelerator: string, callback: () => void): boolean;
+    isRegistered(accelerator: string): boolean;
+    unregister(accelerator: string): void;
+    unregisterAll(): void;
+  };
 
   export interface IpcMainEvent {
     readonly sender: WebContents;
@@ -347,7 +365,10 @@ declare module 'newww' {
     title?: string;
     body?: string;
     icon?: string;
+    silent?: boolean;
     urgency?: 'low' | 'normal' | 'critical';
+    timeoutType?: 'default' | 'never';
+    actions?: { type: 'button'; text: string }[];
   }
   export class Notification extends EventEmitter {
     constructor(options?: NotificationOptions);
@@ -355,7 +376,25 @@ declare module 'newww' {
     show(): void;
     close(): void;
     on(event: 'show' | 'click' | 'close', listener: () => void): this;
+    on(event: 'action', listener: (event: object, index: number) => void): this;
     on(event: 'failed', listener: (event: object, error: string) => void): this;
+  }
+  /** Icon in the desktop's tray. On a desktop without one it does nothing. */
+  export class Tray extends EventEmitter {
+    /** A path, or a picture such as `nativeImage` makes. Relative paths start at the app's folder. */
+    constructor(image: string | NativeImage);
+    setImage(image: string | NativeImage): void;
+    setToolTip(text: string): void;
+    setTitle(title: string): void;
+    getTitle(): string;
+    /** Opened by a right click, and by a left one if nobody listens for `click`. */
+    setContextMenu(menu: Menu | null): void;
+    destroy(): void;
+    isDestroyed(): boolean;
+    on(
+      event: 'click' | 'right-click' | 'middle-click',
+      listener: (event: object, bounds: Rectangle, position: { x: number; y: number }) => void,
+    ): this;
   }
   export interface Display {
     id: number;

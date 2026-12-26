@@ -180,8 +180,9 @@ async function run(win) {
   const inMini = (code) => mini.webContents.executeJavaScript(code);
   const open = await inMini('document.querySelectorAll("li").length');
   await inMini('document.querySelector("input").click()');
+  // The change goes from there to the main process, to the main window, and back.
+  while (!saved().todos[0].done || (await inMini('document.querySelectorAll("li").length')) === open) await new Promise((r) => setTimeout(r, 5));
   await step('mini', async () => {
-    assert.strictEqual(saved().todos[0].done, true);
     assert.strictEqual(await inMini('document.querySelector("header").textContent'), `${open - 1} open×`);
   });
   await inMini('document.querySelector("button").click()');

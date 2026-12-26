@@ -9,7 +9,7 @@ use std::rc::Rc;
 use taffy::style as ts;
 use taffy::style_helpers::TaffyAuto;
 
-/// `calc()` expressions seen by taffy during one layout pass.
+/// `calc()` expressions that taffy styles refer to.
 #[derive(Default)]
 pub(crate) struct Calcs(RefCell<Vec<Rc<Calc>>>);
 
@@ -18,6 +18,9 @@ impl Calcs {
         let mut v = self.0.borrow_mut();
         v.push(c.clone());
         ts::CalcHandle::from_bits((v.len() as u64) << 3)
+    }
+    pub fn len(&self) -> usize {
+        self.0.borrow().len()
     }
     pub fn resolve(&self, h: ts::CalcHandle, basis: f32) -> f32 {
         self.0.borrow()[(h.to_bits() >> 3) as usize - 1].resolve(basis)

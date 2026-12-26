@@ -22,13 +22,16 @@ pub fn install(ctx: &mut Context, argv: Vec<String>) {
 
 /// Adds `process`, `Buffer`, `global` and `require` to a window that has [`web_api::install`]
 /// already. Its other globals, module loader and error reporting stay as they are.
-pub fn install_node(ctx: &mut Context, argv: Vec<String>) {
+pub fn install_node(ctx: &mut Context, argv: Vec<String>, file: &Path) {
     add_node(ctx, argv);
     let g = ctx.global();
+    ctx.def(&g, "__filename", file.to_string_lossy().into_owned(), HIDDEN);
+    ctx.def(&g, "__dirname", file.parent().unwrap_or(file).to_string_lossy().into_owned(), HIDDEN);
     ctx.accessor(&g, "require", Some(|ctx, _, _| {
         let create = builtin::require_member(ctx, "module", "createRequire")?;
-        let here = std::env::current_dir().unwrap_or_default().join("[window]");
-        let r = ctx.call(&create, &Value::Undefined, &[here.to_string_lossy().into_owned().into()])?;
+        let g = ctx.global();
+        let here = ctx.get(&g, "__filename")?;
+        let r = ctx.call(&create, &Value::Undefined, &[here])?;
         let g = ctx.global();
         ctx.def(&g, "require", r.clone(), HIDDEN);
         Ok(r)
@@ -96,7 +99,7 @@ pub fn require_from(ctx: &mut Context, file: &Path) -> JsResult<Value> {
 /// Runs the preload script of a window that has [`web_api::install`]. It can use Node's modules
 /// and globals; the page cannot. An error is reported as uncaught.
 pub fn run_preload(ctx: &mut Context, argv: Vec<String>, file: &Path) {
-    install_node(ctx, argv);
+    install_node(ctx, argv, file);
     let run = builtin::require_member(ctx, "module", "_loadPrivate");
     let r = run.and_then(|f| ctx.call(&f, &Value::Undefined, &[file.to_string_lossy().into_owned().into()]));
     if let Err(e) = r {
@@ -104,7 +107,7 @@ pub fn run_preload(ctx: &mut Context, argv: Vec<String>, file: &Path) {
     }
     // Libraries also take these for a sign of Node.
     let g = ctx.global();
-    for name in ["require", "process", "Buffer", "global"] {
+    for name in ["require", "process", "Buffer", "global", "__filename", "__dirname"] {
         let _ = ctx.delete(&g, name);
     }
 }

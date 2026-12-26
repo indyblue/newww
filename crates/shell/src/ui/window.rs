@@ -101,6 +101,8 @@ pub struct Window {
     bar_auto_hide: bool,
     /// Alt is down and no other key was pressed since.
     alt_alone: bool,
+    /// The main process wants to see keys first.
+    before_input: bool,
     /// Without a frame, the page moves the window and we resize it.
     frame: bool,
     resizable: bool,
@@ -237,6 +239,7 @@ impl Window {
                 self.bar = (!items.is_empty()).then(|| Bar::new(items));
                 self.fit();
             }
+            "before-input" => self.before_input = flag,
             "menu-shown" => {
                 (self.bar_shown, self.bar_auto_hide) = (flag, a.at(1).bool() == Some(true));
                 self.close_menu();
@@ -437,6 +440,25 @@ impl Window {
         let alone = std::mem::replace(&mut self.alt_alone, down && k.key == "Alt");
         if alone && !down && k.key == "Alt" && self.bar_auto_hide {
             self.op("menu-shown", Data::List(vec![(!self.bar_shown).into(), true.into()]), None);
+        }
+        if down && let Some(name) = crate::shortcuts::find(k.modifiers, &k.key) {
+            return self.main.emit(0, "shortcut", vec![name.into()]);
+        }
+        if self.before_input {
+            let m = k.modifiers;
+            let input = map([
+                ("type", if down { "keyDown" } else { "keyUp" }.into()),
+                ("key", k.key.as_str().into()),
+                ("code", k.code.as_str().into()),
+                ("isAutoRepeat", k.repeat.into()),
+                ("shift", m.shift.into()),
+                ("control", m.ctrl.into()),
+                ("alt", m.alt.into()),
+                ("meta", m.meta.into()),
+            ]);
+            if let Some(Data::Bool(true)) = self.main.ask(self.id, "before-input", vec![input]) {
+                return;
+            }
         }
         if let Some((menu, purpose)) = &mut self.menu {
             if !down {
@@ -804,6 +826,7 @@ impl Windows {
             bar_shown: frame && !auto_hide,
             bar_auto_hide: frame && auto_hide,
             alt_alone: false,
+            before_input: false,
             frame,
             resizable: o.get("resizable").bool() != Some(false),
             pressed: None,
