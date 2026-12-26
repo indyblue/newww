@@ -228,7 +228,7 @@ fn exec_command(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
 fn parse_document(ctx: &mut Context, s: &Rc<Shared>, html: &str) -> NodeId {
     let id = s.doc_mut().create_document();
     s.doc_mut().parse_into(id, html, false);
-    s.scripts_already_started(id);
+    s.parsed(ctx, id);
     s.touch(ctx);
     id
 }
@@ -397,7 +397,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
             ("links", |ctx, this, _| live(ctx, this, |d, n| (is("a")(d, n) || is("area")(d, n)) && d.attr(n, "href").is_some())),
             ("fonts", |ctx, this, _| {
                 let h = this_document(ctx, this)?;
-                Ok(h.s.view.fonts.borrow().clone().into())
+                Ok(h.s.view.fonts.borrow().clone().map_or(Value::Null, Value::Object))
             }),
         ],
     );
@@ -546,4 +546,10 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
     classes.insert("Document", html.1);
     classes.insert("XMLDocument", xml.1);
     classes.insert("DOMImplementation", implementation.1);
+}
+
+/// Title of the main document.
+pub fn title_text(doc: &Document) -> String {
+    let text = title_element(doc, doc.root()).map(|t| doc.text_content(t)).unwrap_or_default();
+    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
 }

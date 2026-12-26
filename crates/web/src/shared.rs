@@ -1,17 +1,13 @@
 //! State of one window, and the wrappers that connect JS objects to DOM nodes.
 
 use crate::bind::*;
-use html5ever_names::*;
-use nw_dom::{Document, LocalName, NodeId, NodeKind};
+use crate::page::Embedder;
+use nw_dom::{Document, LocalName, NodeId, NodeKind, SheetId, StyleEngine, ns};
 use nw_js::heap::{HostRoots, Tracer};
 use nw_js::{Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
 use rustc_hash::FxHashMap;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::rc::Rc;
-
-mod html5ever_names {
-    pub use nw_dom::ns;
-}
 
 /// Payload of every node wrapper.
 pub struct NodeHost {
@@ -81,7 +77,6 @@ pub struct Protos {
     pub fragment: Object,
     pub doctype: Object,
     pub document: Object,
-    pub xml_document: Object,
     pub element: Object,
     pub html: Object,
     pub unknown: Object,
@@ -104,10 +99,35 @@ pub struct Shared {
     /// Bumped by every DOM mutation, for live collections.
     pub version: Cell<u64>,
     pub custom: crate::custom::Registry,
+    pub styles: RefCell<StyleEngine>,
+    /// Sheets from `adoptedStyleSheets`.
+    pub adopted: RefCell<Vec<SheetId>>,
+    pub hooks: Rc<Embedder>,
+    pub location: crate::location::Location,
+    pub loading: crate::loader::State,
+    pub view: crate::view::State,
+    pub input: crate::input::State,
+    pub history: RefCell<crate::editing::History>,
+    pub observers: crate::observe::State,
+    pub selection: crate::range::State,
+    pub local_storage: Rc<crate::storage::Store>,
+    pub cookies: RefCell<Vec<String>>,
+    /// Element named by the URL fragment.
+    pub target: Cell<Option<NodeId>>,
+    /// Modal dialogs, topmost last, and what had focus before each.
+    pub dialogs: RefCell<Vec<(NodeId, Option<NodeId>)>>,
+}
+
+/// What a window needs from outside.
+pub struct Setup {
+    pub hooks: Rc<Embedder>,
+    pub url: crate::url::Url,
+    pub view: crate::view::State,
+    pub local_storage: Rc<crate::storage::Store>,
 }
 
 impl Shared {
-    pub fn new(doc: Document) -> Rc<Shared> {
+    pub fn new(doc: Document, setup: Setup) -> Rc<Shared> {
         Rc::new(Shared {
             doc: Rc::new(RefCell::new(doc)),
             wrappers: RefCell::default(),
@@ -117,6 +137,20 @@ impl Shared {
             classes: RefCell::default(),
             version: Cell::new(1),
             custom: Default::default(),
+            styles: RefCell::new(StyleEngine::new()),
+            adopted: RefCell::default(),
+            hooks: setup.hooks,
+            location: crate::location::Location::new(setup.url),
+            loading: Default::default(),
+            view: setup.view,
+            input: Default::default(),
+            history: Default::default(),
+            observers: Default::default(),
+            selection: Default::default(),
+            local_storage: setup.local_storage,
+            cookies: RefCell::default(),
+            target: Cell::default(),
+            dialogs: RefCell::default(),
         })
     }
 
@@ -214,6 +248,11 @@ impl Shared {
         self.svg_tags.take();
         self.classes.take();
         self.custom.clear();
+        self.location.clear();
+        self.view.clear();
+        self.observers.clear();
+        self.selection.clear();
+        self.input.clear();
     }
 }
 

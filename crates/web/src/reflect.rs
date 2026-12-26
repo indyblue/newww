@@ -80,7 +80,7 @@ pub fn parse_int(s: &str) -> Option<i64> {
 }
 fn get_int(ctx: &mut Context, this: &Value, _: &[Value], data: &[Value]) -> R {
     let n = read(ctx, this, data)?.and_then(|v| parse_int(&v)).and_then(|n| i32::try_from(n).ok());
-    Ok(n.map_or_else(|| Value::num(data[1].as_f64().unwrap_or(0.0)), Value::Int))
+    Ok(n.map_or_else(|| data[1].clone(), Value::from))
 }
 fn get_float(ctx: &mut Context, this: &Value, _: &[Value], data: &[Value]) -> R {
     let n = read(ctx, this, data)?.and_then(|v| v.trim().parse::<f64>().ok()).filter(|n| n.is_finite());

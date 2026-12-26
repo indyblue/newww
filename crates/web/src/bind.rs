@@ -141,3 +141,9 @@ pub fn node_value(s: &Rc<Shared>, id: Option<NodeId>) -> Value {
 pub fn js_str(s: &str) -> Value {
     Value::String(JsStr::from(s))
 }
+/// `EventTarget`, as a parent for [`class`].
+pub fn event_target(ctx: &mut Context) -> (Object, Object) {
+    let proto = nw_node::events::event_target_proto(ctx);
+    let ctor = ctx.get(&proto, K::constructor).ok().and_then(|c| c.as_object().cloned());
+    (ctor.unwrap_or_else(|| proto.clone()), proto)
+}

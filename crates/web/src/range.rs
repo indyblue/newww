@@ -195,7 +195,7 @@ fn take(ctx: &mut Context, s: &Rc<Shared>, start: Point, end: Point, remove: boo
         let middle: Vec<_> = doc.children(common).skip(from as usize).take(to.saturating_sub(from) as usize).collect();
         (first, middle, last)
     };
-    let mut partial = |ctx: &mut Context, child: NodeId, start: Point, end: Point| -> JsResult<()> {
+    let partial = |ctx: &mut Context, child: NodeId, start: Point, end: Point| -> JsResult<()> {
         let copy = if s.doc().text(child).is_some() {
             cut(ctx, s, child, start.1, end.1, remove)
         } else {
@@ -277,6 +277,9 @@ impl Shared {
     fn anchor_focus(&self) -> Option<(Point, Point)> {
         let (a, b) = self.selected_range()?;
         Some(if self.selection.backward.get() { (b, a) } else { (a, b) })
+    }
+    pub fn anchor(&self) -> Option<Point> {
+        self.anchor_focus().map(|a| a.0)
     }
     pub fn select(self: &Rc<Self>, ctx: &mut Context, anchor: Point, focus: Point) {
         let backward = compare(&self.doc(), focus, anchor) == Some(Ordering::Less);
@@ -636,7 +639,7 @@ fn range_class(ctx: &mut Context, s: &Rc<Shared>) {
                 let doc = s.doc();
                 let before = compare(&doc, p, a) == Some(Ordering::Less);
                 let after = compare(&doc, p, b) == Some(Ordering::Greater);
-                Ok(Value::Int(if before { -1 } else { after as i32 }))
+                Ok(if before { -1 } else { after as i32 }.into())
             }),
             ("isPointInRange", 2, |ctx, this, args| {
                 let v = ctx.invoke(this, "comparePoint", args)?;

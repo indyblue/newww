@@ -301,7 +301,7 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
     }
     if let Some(p) = pattern
         && let Ok(re) = regexp(ctx, &p)
-        && let Ok(Value::Bool(false)) = ctx.invoke(&re, "test", &[js_str(&value)])
+        && ctx.invoke(&re, "test", &[js_str(&value)]).is_ok_and(|v| !v.truthy())
     {
         if out.is_empty() {
             message = "Please match the requested format.".into();
@@ -338,7 +338,8 @@ fn report(ctx: &mut Context, s: &Rc<Shared>, invalid: &[NodeId]) {
             s.set_focus(ctx, Some(first), true);
         }
         let message = check(ctx, s, first).1;
-        s.hooks.validation_message(first, &message);
+        let rect = s.with_layout(|l, doc| l.bounding_rect(doc, first));
+        s.hooks.emit(crate::page::Event::Invalid { control: first, rect, message });
     }
 }
 

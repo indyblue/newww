@@ -12,7 +12,6 @@ use std::rc::Rc;
 pub struct Definition {
     name: String,
     ctor: Object,
-    proto: Object,
     observed: Vec<String>,
     connected: Option<Object>,
     disconnected: Option<Object>,
@@ -226,7 +225,7 @@ fn define(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let Value::Object(proto) = ctx.get(&ctor, K::prototype)? else {
         return Err(ctx.type_error("The constructor has no prototype object"));
     };
-    let mut method = |ctx: &mut Context, name: &str| ctx.get_method(&(&proto).into(), name);
+    let method = |ctx: &mut Context, name: &str| ctx.get_method(&(&proto).into(), name);
     let connected = method(ctx, "connectedCallback")?;
     let disconnected = method(ctx, "disconnectedCallback")?;
     let attribute_changed = method(ctx, "attributeChangedCallback")?;
@@ -239,7 +238,7 @@ fn define(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
             }
         }
     }
-    let def = Definition { name: name.clone(), ctor: ctor.clone(), proto: proto.clone(), observed, connected, disconnected, attribute_changed };
+    let def = Definition { name: name.clone(), ctor: ctor.clone(), observed, connected, disconnected, attribute_changed };
     s.custom.by_name.borrow_mut().insert(name.clone(), Rc::new(def));
     let root = s.doc().root();
     let existing = s.doc().get_elements_by_tag_name(root, &name);

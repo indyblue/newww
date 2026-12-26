@@ -95,7 +95,7 @@ impl Shared {
 
     /// `hashchange`, `:target` and scrolling after a fragment navigation.
     fn fragment_changed(self: &Rc<Self>, ctx: &mut Context, old: &Url) {
-        self.apply_target(ctx);
+        self.apply_target();
         let new = self.location.href();
         let fields = [("oldURL", js_str(&old.href())), ("newURL", js_str(&new))];
         if old.fragment != self.location.url.borrow().fragment {
@@ -107,7 +107,7 @@ impl Shared {
         }
     }
     /// Marks and scrolls to the element the URL fragment names.
-    pub fn apply_target(self: &Rc<Self>, ctx: &mut Context) {
+    pub fn apply_target(&self) {
         let hash = self.location.url.borrow().fragment.clone().unwrap_or_default();
         let name = String::from_utf8_lossy(&crate::url::percent_decode(&hash)).into_owned();
         let target = if name.is_empty() { None } else { self.doc().get_element_by_id(&name) };
@@ -120,7 +120,7 @@ impl Shared {
         }
         drop(doc);
         if let Some(t) = target {
-            self.scroll_to_node(ctx, t, crate::view::Align::Start, crate::view::Align::Nearest);
+            self.scroll_to_node(t, crate::view::Align::Start);
         }
     }
 

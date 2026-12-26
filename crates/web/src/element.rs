@@ -55,7 +55,7 @@ impl Shared {
         let target = self.doc().element(id).and_then(|e| e.template_content()).unwrap_or(id);
         let old: Vec<_> = self.doc().children(target).collect();
         self.doc_mut().set_inner_html(id, html);
-        self.scripts_already_started(target);
+        self.parsed(ctx, target);
         self.touch(ctx);
         self.removed(ctx, &old);
         self.upgrade_children(ctx, target);
@@ -533,7 +533,7 @@ impl Shared {
     /// Parses HTML into a fragment as `innerHTML` on `context` would.
     pub fn fragment(self: &Rc<Self>, ctx: &mut Context, context: NodeId, html: &str) -> NodeId {
         let f = self.doc_mut().parse_fragment(context, html);
-        self.scripts_already_started(f);
+        self.parsed(ctx, f);
         self.touch(ctx);
         self.upgrade_children(ctx, f);
         f

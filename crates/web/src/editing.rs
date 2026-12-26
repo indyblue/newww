@@ -179,7 +179,7 @@ fn after_input(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, kind: &str, data: 
         ("view", ctx.global().into()),
     ];
     fire(ctx, &s.wrap(id), "InputEvent", "input", init, &fields);
-    s.reveal_caret(ctx, id);
+    s.reveal_caret(id);
 }
 
 /// Replaces `start..end` of the value on behalf of the user.
@@ -307,7 +307,7 @@ fn move_to(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, to: usize, extend: boo
         s.history.borrow_mut().last = None;
         s.doc_mut().set_selection(id, a, b, dir);
         s.selection_changed(ctx, Some(id));
-        s.reveal_caret(ctx, id);
+        s.reveal_caret(id);
     }
 }
 
@@ -365,14 +365,14 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, k: &Key) -> bool {
         "End" => u.len(),
         "ArrowUp" | "PageUp" if !multiline => 0,
         "ArrowDown" | "PageDown" if !multiline => u.len(),
-        "ArrowUp" => s.caret_vertical(ctx, id, caret as u32, -1.0).map_or_else(
+        "ArrowUp" => s.caret_vertical(id, caret as u32, -1.0).map_or_else(
             || {
                 let line = line_start(&u, caret);
                 if line == 0 { 0 } else { (line_start(&u, line - 1) + caret - line).min(line - 1) }
             },
             |c| c as usize,
         ),
-        "ArrowDown" => s.caret_vertical(ctx, id, caret as u32, 1.0).map_or_else(
+        "ArrowDown" => s.caret_vertical(id, caret as u32, 1.0).map_or_else(
             || {
                 let line = line_end(&u, caret);
                 if line == u.len() { line } else { (line + 1 + caret - line_start(&u, caret)).min(line_end(&u, line + 1)) }
@@ -457,7 +457,7 @@ fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
             true
         }
         "copy" | "cut" | "paste" => {
-            let pasted = if cmd == "paste" { s.hooks.clipboard_read() } else { None };
+            let pasted = (cmd == "paste").then(|| s.hooks.shell.clipboard_read());
             let transfer = new_transfer(ctx, s, pasted.as_deref());
             let init = EventInit { bubbles: true, cancelable: true, composed: true };
             let go = fire(ctx, &s.wrap(id), "ClipboardEvent", cmd, init, &[("clipboardData", (&transfer).into())]);
@@ -470,7 +470,7 @@ fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
             if go {
                 let text = selected_text(s, id);
                 if !text.is_empty() {
-                    s.hooks.clipboard_write(&text);
+                    s.hooks.shell.clipboard_write(&text);
                     if cmd == "cut" {
                         delete_selection(ctx, s, id, "deleteByCut");
                     }
@@ -478,7 +478,7 @@ fn run(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, cmd: &str) -> bool {
             } else if let Some(t) = transfer.host::<DataTransfer>() {
                 // The page supplied its own data.
                 if let Some((_, text)) = t.items.borrow().iter().find(|i| i.0 == "text/plain") {
-                    s.hooks.clipboard_write(text);
+                    s.hooks.shell.clipboard_write(text);
                 }
             }
             true

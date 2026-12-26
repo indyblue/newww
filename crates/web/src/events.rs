@@ -127,7 +127,7 @@ fn offset(ctx: &mut Context, this: &Value, field: &str) -> R {
     let v = ctx.get_v(this, field)?.as_f64().unwrap_or(0.0);
     let target = ctx.get_v(this, "target")?;
     let Some(h) = node_of(&target) else { return Ok(v.into()) };
-    let r = h.s.padding_box(ctx, h.id).unwrap_or_default();
+    let r = h.s.padding_box(h.id).unwrap_or_default();
     Ok((v - if field == "clientX" { r.x } else { r.y } as f64).into())
 }
 

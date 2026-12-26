@@ -3,6 +3,7 @@
 use crate::bind::*;
 use crate::forms::{BUBBLE, CANCELABLE, control_type, is_text_control};
 use crate::shared::*;
+use crate::view::Hit;
 use nw_dom::{Document, NodeId, SelectionDirection};
 use nw_js::{Context, Object, Value};
 use nw_node::events::{EventInit, fire};
@@ -77,6 +78,18 @@ pub struct State {
     /// The last focus change came from the keyboard.
     keyboard: Cell<bool>,
     pub composing: Cell<bool>,
+    /// Elements whose `click()` is running.
+    clicking: RefCell<Vec<NodeId>>,
+    /// Pressed with the space key.
+    space_down: Cell<Option<NodeId>>,
+    /// `pointerdown` was not canceled, so mouse events follow.
+    compat: Cell<bool>,
+    /// Fixed end of the page selection being made with the mouse.
+    page_anchor: Cell<Option<(NodeId, u32)>>,
+    /// Scrollbar being dragged: element, vertical, grab offset, scroll per pixel.
+    dragging: Cell<Option<(NodeId, bool, f64, f64)>>,
+    /// The pointer is over selectable text.
+    pub over_text: Cell<bool>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -190,7 +203,7 @@ impl Shared {
 
     /// Tab or Shift+Tab.
     pub fn move_focus(self: &Rc<Self>, ctx: &mut Context, back: bool) {
-        self.update_layout(ctx);
+        self.update_layout();
         let order = self.tab_order();
         if order.is_empty() {
             return;
@@ -210,7 +223,7 @@ impl Shared {
                 self.doc_mut().set_selection(id, 0, u32::MAX, SelectionDirection::None);
                 self.selection_changed(ctx, Some(id));
             }
-            self.scroll_to_node(ctx, id, crate::view::Align::Nearest, crate::view::Align::Nearest);
+            self.scroll_to_node(id, crate::view::Align::Nearest);
         }
     }
 }
@@ -251,10 +264,10 @@ fn pointer_fields(fields: &[(&'static str, Value)], pressed: bool) -> Vec<(&'sta
 
 /// `element.click()` and other clicks that no pointer made.
 pub fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
-    if s.clicking.borrow().contains(&id) {
+    if s.input.clicking.borrow().contains(&id) {
         return;
     }
-    s.clicking.borrow_mut().push(id);
+    s.input.clicking.borrow_mut().push(id);
     let m = s.input.modifiers.get();
     let fields = [
         ("view", ctx.global().into()),
@@ -265,7 +278,7 @@ pub fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
         ("metaKey", m.meta.into()),
     ];
     fire(ctx, &s.wrap(id), "PointerEvent", "click", COMPOSED, &fields);
-    s.clicking.borrow_mut().pop();
+    s.input.clicking.borrow_mut().pop();
 }
 
 fn button_number(b: MouseButton) -> (i32, u32) {
@@ -289,10 +302,15 @@ fn mouse_target(s: &Shared, hit: Option<NodeId>) -> Option<NodeId> {
 }
 
 /// Mouse input with the target already known. See `Window::dispatch_mouse`.
-pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers, hit: Option<NodeId>) {
+pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, modifiers: Modifiers, hit: Option<Hit>) {
     let old_pos = s.input.pos.replace((x, y));
     s.input.modifiers.set(modifiers);
-    let hit = if kind == MouseKind::Leave { None } else { mouse_target(s, hit) };
+    if scrollbar(s, kind, x, y, button, hit.as_ref()) {
+        return;
+    }
+    let text = hit.as_ref().and_then(|h| h.text);
+    s.input.over_text.set(text.is_some());
+    let hit = if kind == MouseKind::Leave { None } else { mouse_target(s, hit.map(|h| h.node)) };
     let captured = s.input.capture.get().filter(|&c| s.doc().get(c).is_some());
     let target = captured.or(hit);
     let (number, bit) = button_number(button);
@@ -324,6 +342,11 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
                 s.doc_mut().set_selection(control, anchor.min(at), anchor.max(at), dir);
                 s.selection_changed(ctx, Some(control));
             }
+            if let Some(anchor) = s.input.page_anchor.get().filter(|a| pressed && s.doc().get(a.0).is_some())
+                && let Some(at) = s.position_at(x, y, None)
+            {
+                s.select(ctx, anchor, at);
+            }
         }
         MouseKind::Down => {
             s.input.buttons.set(s.input.buttons.get() | bit);
@@ -339,22 +362,23 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
             }
             let f = mouse_fields(ctx, s, number, count);
             let compat = fire(ctx, &target, "PointerEvent", "pointerdown", COMPOSED, &pointer_fields(&f, true));
-            s.input_compat.set(compat);
+            s.input.compat.set(compat);
             let go = disabled || !compat || fire(ctx, &target, "MouseEvent", "mousedown", COMPOSED, &f);
             if go && !disabled && s.doc().get(id).is_some() {
                 press_default(ctx, s, id, x, y, count, button, modifiers);
             }
             if button == MouseButton::Right && s.doc().get(id).is_some() && fire(ctx, &target, "PointerEvent", "contextmenu", COMPOSED, &f) {
-                s.hooks.context_menu(x, y);
+                context_menu(s, id, x, y);
             }
         }
         MouseKind::Up => {
             s.input.buttons.set(s.input.buttons.get() & !bit);
             s.input.selecting.set(None);
+            s.input.page_anchor.set(None);
             let count = s.input.last_press.get().3.max(1);
             let f = mouse_fields(ctx, s, number, count);
             fire(ctx, &target, "PointerEvent", "pointerup", COMPOSED, &pointer_fields(&f, false));
-            if !disabled && s.input_compat.get() {
+            if !disabled && s.input.compat.get() {
                 fire(ctx, &target, "MouseEvent", "mouseup", COMPOSED, &f);
             }
             if s.input.buttons.get() == 0 {
@@ -436,6 +460,14 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
     };
     let text = focus.is_some_and(|f| s.doc().element(f).is_some_and(is_text_control));
     s.set_focus(ctx, focus, text);
+    if let Some(f) = focus.filter(|&f| button == MouseButton::Left && is_drop_down(&s.doc(), f)) {
+        open_select(s, f);
+        return;
+    }
+    if !text && button == MouseButton::Left {
+        select_text(ctx, s, id, x, y, count, m);
+        return;
+    }
     let Some(control) = focus.filter(|&f| text && button == MouseButton::Left && s.doc().focused() == Some(f)) else { return };
     let value = s.value(control);
     let at = s.caret_at(control, x, y).unwrap_or(utf16_len(&value) as u32);
@@ -455,6 +487,61 @@ fn press_default(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, 
     s.selection_changed(ctx, Some(control));
 }
 
+/// Starts selecting text of the page.
+fn select_text(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, x: f64, y: f64, count: u32, m: Modifiers) {
+    let host = {
+        let doc = s.doc();
+        doc.ancestors_or_self(id).filter(|&n| crate::editing::is_editable(&doc, n)).last()
+    };
+    let selectable = s.styles.borrow().style_of(id).is_none_or(|st| nw_dom::get_property_value(st, "user-select") != "none");
+    let Some(at) = s.position_at(x, y, host).filter(|_| selectable) else { return };
+    let text = s.doc().text(at.0).map(str::to_owned).unwrap_or_default();
+    let (start, end) = match count {
+        2 => crate::editing::word_at(&text, at.1),
+        c if c > 2 => (0, utf16_len(&text) as u32),
+        _ => (at.1, at.1),
+    };
+    let anchor = match s.anchor() {
+        Some(a) if m.shift => a,
+        _ => (at.0, start),
+    };
+    s.input.page_anchor.set(Some(anchor));
+    s.select(ctx, anchor, (at.0, end));
+}
+
+/// Dragging a scrollbar and clicking its track. Returns whether the event was used up.
+fn scrollbar(s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64, button: MouseButton, hit: Option<&Hit>) -> bool {
+    if let Some((id, vertical, grab, per_px)) = s.input.dragging.get() {
+        match kind {
+            MouseKind::Move if s.doc().get(id).is_some() => {
+                let to = (((if vertical { y } else { x }) - grab) * per_px) as f32;
+                let now = s.with_layout(|l, doc| l.scroll_offset(doc, id));
+                if vertical { s.scroll_node(id, now.0, to) } else { s.scroll_node(id, to, now.1) };
+            }
+            MouseKind::Up => s.input.dragging.set(None),
+            _ => {}
+        }
+        return true;
+    }
+    let Some((id, b)) = hit.and_then(|h| Some((h.node, h.scrollbar?))) else { return false };
+    if kind != MouseKind::Down || button != MouseButton::Left {
+        return kind != MouseKind::Move;
+    }
+    let (now, range, view) = s.with_layout(|l, doc| (l.scroll_offset(doc, id), l.scroll_range(doc, id), l.client_box(doc, id)));
+    let (at, max, page) = if b.vertical { (now.1, range.1, view.h) } else { (now.0, range.0, view.w) };
+    if b.at < b.thumb.0 || b.at > b.thumb.1 {
+        let to = if b.at < b.thumb.0 { at - page * 0.875 } else { at + page * 0.875 };
+        if b.vertical { s.scroll_node(id, now.0, to) } else { s.scroll_node(id, to, now.1) };
+        return true;
+    }
+    let free = (b.track - (b.thumb.1 - b.thumb.0)).max(1.0);
+    let per_px = (max / free) as f64;
+    let along = if b.vertical { y } else { x };
+    let grab = along - if per_px > 0.0 { at as f64 / per_px } else { 0.0 };
+    s.input.dragging.set(Some((id, b.vertical, grab, per_px)));
+    true
+}
+
 /// Scroll wheel input; positive deltas scroll down and right.
 pub fn wheel(ctx: &mut Context, s: &Rc<Shared>, x: f64, y: f64, dx: f64, dy: f64, modifiers: Modifiers, hit: Option<NodeId>) {
     s.input.pos.set((x, y));
@@ -464,7 +551,7 @@ pub fn wheel(ctx: &mut Context, s: &Rc<Shared>, x: f64, y: f64, dx: f64, dy: f64
     f.extend([("deltaX", dx.into()), ("deltaY", dy.into())]);
     if fire(ctx, &s.wrap(id), "WheelEvent", "wheel", COMPOSED, &f) && s.doc().get(id).is_some() {
         let (dx, dy) = if modifiers.shift && dx == 0.0 { (dy, 0.0) } else { (dx, dy) };
-        s.scroll_chain(ctx, id, dx as f32, dy as f32);
+        s.scroll_chain(id, dx as f32, dy as f32);
     }
 }
 
@@ -571,7 +658,7 @@ pub fn key(ctx: &mut Context, s: &Rc<Shared>, down: bool, k: &Key) -> bool {
     if !down {
         let go = fire(ctx, &target, "KeyboardEvent", "keyup", COMPOSED, &fields);
         // Space clicks on release.
-        if go && k.key == " " && s.space_down.take().is_some_and(|b| s.doc().focused() == Some(b)) {
+        if go && k.key == " " && s.input.space_down.take().is_some_and(|b| s.doc().focused() == Some(b)) {
             let id = s.doc().focused().unwrap();
             s.doc_mut().set_active(None);
             synthetic_click(ctx, s, id);
@@ -633,15 +720,18 @@ fn key_default(ctx: &mut Context, s: &Rc<Shared>, k: &Key) -> bool {
                 _ => return false,
             }
             return true;
+        } else if is_drop_down(&s.doc(), id) && (k.key == " " || m.alt && k.key == "ArrowDown") {
+            open_select(s, id);
+            return true;
         } else if k.key == " " && (matches!(name.as_str(), "button" | "summary") || name == "input" && ty != "range") {
-            s.space_down.set(Some(id));
+            s.input.space_down.set(Some(id));
             s.doc_mut().set_active(Some(id));
             return true;
         } else if let Some(step) = arrow(&k.key) {
             if ty == "radio" {
                 return move_radio(ctx, s, id, step);
             }
-            if name == "select" {
+            if name == "select" && !m.alt {
                 return move_option(ctx, s, id, step);
             }
             if ty == "range" {
@@ -651,7 +741,7 @@ fn key_default(ctx: &mut Context, s: &Rc<Shared>, k: &Key) -> bool {
             }
         }
     }
-    s.scroll_key(ctx, focused, k)
+    s.scroll_key(focused, k)
 }
 fn arrow(key: &str) -> Option<i64> {
     match key {
@@ -775,4 +865,62 @@ pub fn composition(ctx: &mut Context, s: &Rc<Shared>, kind: Composition, data: &
         crate::editing::insert(ctx, s, id, data, "insertCompositionText");
     }
     fire(ctx, &target, "CompositionEvent", ty, CANCELABLE, &[("data", js_str(data))]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Things the shell shows
+
+/// Asks for a menu with editing commands, or none if there is nothing to edit or copy.
+fn context_menu(s: &Rc<Shared>, id: NodeId, x: f64, y: f64) {
+    let (can_copy, can_edit) = {
+        let doc = s.doc();
+        let control = doc.ancestors_or_self(id).find(|&n| doc.element(n).is_some_and(is_text_control));
+        match control {
+            Some(c) => {
+                let e = doc.element(c).unwrap();
+                let (a, b, _) = crate::editing::selection(s, c);
+                (a != b && control_type(e) != "password", !e.has_attr("readonly") && !doc.is_disabled(c))
+            }
+            None => (s.selected_range().is_some_and(|(a, b)| a != b), crate::editing::is_editable(&doc, id)),
+        }
+    };
+    if can_copy || can_edit {
+        s.hooks.emit(crate::page::Event::EditMenu { x, y, can_copy, can_edit });
+    }
+}
+
+/// Asks for the drop-down of a `<select>`.
+fn open_select(s: &Rc<Shared>, id: NodeId) {
+    let rect = s.with_layout(|l, doc| l.bounding_rect(doc, id));
+    let doc = s.doc();
+    let options = doc.options(id);
+    let selected = doc.selected_option(id).and_then(|o| options.iter().position(|&x| x == o));
+    let options = options
+        .iter()
+        .map(|&o| {
+            let e = doc.element(o).unwrap();
+            let text = doc.text_content(o);
+            let label = e.attr("label").filter(|l| !l.is_empty()).unwrap_or(&text);
+            let group = doc.parent_element(o).and_then(|p| doc.element(p)).filter(|p| p.is("optgroup"));
+            crate::page::SelectOption {
+                label: label.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
+                enabled: !doc.is_disabled(o),
+                group: group.and_then(|g| g.attr("label")).map(str::to_owned),
+            }
+        })
+        .collect();
+    s.hooks.emit(crate::page::Event::Select { select: id, rect, options, selected });
+}
+/// Whether the control shows a drop-down rather than a list.
+fn is_drop_down(doc: &Document, id: NodeId) -> bool {
+    doc.element(id).is_some_and(|e| {
+        let size = e.attr("size").and_then(crate::reflect::parse_int).unwrap_or(0);
+        e.is("select") && !e.has_attr("multiple") && size <= 1
+    })
+}
+
+impl State {
+    pub fn clear(&self) {
+        self.committed.take();
+    }
 }

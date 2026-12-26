@@ -25,6 +25,24 @@ pub struct Used {
     pub padding: [f32; 4],
 }
 
+/// What a point landed on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    pub node: NodeId,
+    /// Text position, if the point is on text.
+    pub text: Option<(NodeId, u32)>,
+    pub scrollbar: Option<Scrollbar>,
+}
+/// The scrollbar under a point. Lengths are along the scrollbar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scrollbar {
+    pub vertical: bool,
+    /// Distance from the start of the track, and where the thumb begins and ends there.
+    pub at: f32,
+    pub thumb: (f32, f32),
+    pub track: f32,
+}
+
 /// Layout as scripts and input handling need it. Rects are in viewport coordinates. The
 /// defaults are those of a page that is never laid out.
 pub trait Layout {
@@ -37,7 +55,7 @@ pub trait Layout {
     fn works(&self) -> bool {
         false
     }
-    fn hit_test(&self, _doc: &Document, _styles: &StyleEngine, _x: f32, _y: f32) -> Option<NodeId> {
+    fn hit_test(&self, _doc: &Document, _styles: &StyleEngine, _x: f32, _y: f32) -> Option<Hit> {
         None
     }
     fn has_box(&self, _node: NodeId) -> bool {
@@ -176,7 +194,7 @@ impl Shared {
         f(&**self.view.layout.borrow(), &self.doc())
     }
 
-    pub fn hit_test(&self, x: f64, y: f64) -> Option<NodeId> {
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<Hit> {
         self.update_layout();
         self.view.layout.borrow().hit_test(&self.doc(), &self.styles.borrow(), x as f32, y as f32)
     }
@@ -526,7 +544,7 @@ pub fn from_point_mixin(ctx: &mut Context, proto: &Object) {
     fn hit(ctx: &mut Context, args: &[Value]) -> nw_js::JsResult<(Rc<Shared>, Option<NodeId>)> {
         let (x, y) = (num(ctx, args.at(0))?, num(ctx, args.at(1))?);
         let s = shared(ctx);
-        let id = s.hit_test(x, y);
+        let id = s.hit_test(x, y).map(|h| h.node);
         Ok((s, id))
     }
     methods(
@@ -657,9 +675,8 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
     );
     s.classes.borrow_mut().insert("DOMRect", rect.1);
 
-    let target = nw_node::events::event_target_proto(ctx);
-    let target_ctor = ctx.get(&target, "constructor").ok().and_then(|c| c.as_object().cloned()).unwrap_or_else(|| target.clone());
-    let query = class(ctx, "MediaQueryList", Some((&target_ctor, &target)), 0, illegal);
+    let target = event_target(ctx);
+    let query = class(ctx, "MediaQueryList", Some((&target.0, &target.1)), 0, illegal);
     getters(
         ctx,
         &query.1,
@@ -791,4 +808,37 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
             ("scrollBy", 0, |ctx, _, args| window_scroll(ctx, args, true)),
         ],
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// For the shell
+
+impl Shared {
+    /// Where the focused control or editor has its caret.
+    pub fn caret(&self) -> Option<Rect> {
+        let at = {
+            let doc = self.doc();
+            let id = doc.focused()?;
+            if doc.element(id).is_some_and(crate::forms::is_text_control) {
+                (id, crate::editing::selection(self, id).1)
+            } else if crate::editing::is_editable(&doc, id) {
+                self.selected_range()?.1
+            } else {
+                return None;
+            }
+        };
+        // Only as of the last layout; the next frame will tell the rest.
+        self.view.layout.borrow().caret_rect(&self.doc(), at)
+    }
+    /// CSS cursor under the pointer.
+    pub fn cursor(&self) -> String {
+        let doc = self.doc();
+        let Some(id) = doc.hovered() else { return "default".into() };
+        let styles = self.styles.borrow();
+        let Some(style) = styles.style_of(id) else { return "default".into() };
+        match nw_dom::get_property_value(style, "cursor") {
+            c if c == "auto" => if self.input.over_text.get() { "text" } else { "default" }.into(),
+            c => c,
+        }
+    }
 }

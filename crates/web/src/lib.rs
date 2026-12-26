@@ -1,1 +1,75 @@
+//! The DOM and other browser APIs for JavaScript. This is where the DOM tree, the JS engine and
+//! layout meet. A shell creates one [`Page`] per window.
 
+mod bind;
+mod collection;
+mod cssom;
+mod custom;
+mod document;
+mod editing;
+mod element;
+mod events;
+mod forms;
+mod html;
+mod input;
+mod loader;
+mod location;
+mod node;
+mod observe;
+mod page;
+mod range;
+mod reflect;
+mod shared;
+mod storage;
+mod style;
+mod url;
+mod view;
+mod window;
+
+pub use input::{Composition, Key, Modifiers, MouseButton, MouseKind};
+pub use page::{ConsoleLevel, Event, Navigation, Options, Page, SelectOption, Shell};
+pub use view::{Hit, Layout, NoLayout, Scrollbar, Used};
+
+use shared::Shared;
+use std::rc::Rc;
+
+/// Turns the global object of `ctx` into a window for `s`.
+fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
+    ctx.set_data(s.clone());
+    let roots: Rc<dyn nw_js::heap::HostRoots> = s.clone();
+    nw_js::heap::add_host_roots(&roots);
+    events::define(ctx);
+    let target = bind::event_target(ctx);
+    collection::setup(ctx, s);
+    editing::setup(ctx, s);
+    style::setup(ctx, s);
+    cssom::setup(ctx, s);
+    let node = node::setup(ctx, s, (&target.0, &target.1));
+    let element = element::setup(ctx, s, (&node.0, &node.1));
+    html::setup(ctx, s, (&element.0, &element.1));
+    document::setup(ctx, s, (&node.0, &node.1));
+    let proto = |name| s.proto(name);
+    let protos = shared::Protos {
+        text: proto("Text"),
+        comment: proto("Comment"),
+        fragment: proto("DocumentFragment"),
+        doctype: proto("DocumentType"),
+        document: proto("Document"),
+        element: element.1.clone(),
+        html: proto("HTMLElement"),
+        unknown: proto("HTMLUnknownElement"),
+        svg: proto("SVGElement"),
+        math: proto("MathMLElement"),
+    };
+    let _ = s.protos.set(protos);
+    forms::setup(ctx, s);
+    view::setup(ctx, s);
+    observe::setup(ctx, s);
+    range::setup(ctx, s);
+    storage::setup(ctx, s);
+    location::setup(ctx);
+    let _ = custom::setup(ctx);
+    window::setup(ctx, s, user_agent);
+    loader::setup(ctx, s);
+    nw_node::events::set_event_hooks(ctx, events::Hooks::new(s));
+}

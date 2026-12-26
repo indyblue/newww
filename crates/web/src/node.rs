@@ -146,6 +146,7 @@ impl Shared {
     /// Call after every DOM change.
     pub fn touch(self: &Rc<Self>, ctx: &mut Context) {
         self.version.set(self.version.get() + 1);
+        self.hooks.request_frame();
         crate::observe::queue_mutations(self, ctx);
     }
 

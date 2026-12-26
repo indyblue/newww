@@ -362,7 +362,7 @@ fn intersect(a: Rect, b: Rect) -> Option<Rect> {
 
 fn report_intersections(s: &Rc<Shared>, ctx: &mut Context, o: &Object, i: &Intersections, now: f64) {
     let targets: Vec<_> = i.targets.borrow().iter().map(|t| (t.0.clone(), t.1)).collect();
-    let root = i.root.as_ref().and_then(|r| node_of(&r.into())).map(|h| h.id);
+    let root = i.root.as_ref().and_then(|r| r.host::<NodeHost>()).map(|h| h.id);
     let media = s.view.media.get();
     for (node, last) in targets {
         let id = node_of(&(&node).into()).unwrap().id;

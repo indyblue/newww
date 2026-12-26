@@ -23,7 +23,7 @@ impl Store {
         let text = store.path.as_ref().and_then(|p| std::fs::read_to_string(p).ok());
         if let Some(text) = text
             && let Ok(Value::Object(o)) = json(ctx, "parse", &js_str(&text))
-            && let Ok(keys) = ctx.own_enumerable_keys(&o)
+            && let Ok(keys) = ctx.enumerable_keys(&o)
         {
             for k in keys {
                 if let Ok(v) = ctx.get(&o, k.clone())
