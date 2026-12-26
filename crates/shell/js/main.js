@@ -1,0 +1,881 @@
+// The `newww` module of the main process (also available as `electron`).
+'use strict';
+
+const EventEmitter = require('events');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const ui = native('ui');
+
+// ---------------------------------------------------------------- app
+
+const info = ui.appInfo(); // { path, name, version, packaged, headless }
+let ready = false;
+let quitting = false;
+let customPaths = {};
+let readyResolve;
+const readyPromise = new Promise((r) => (readyResolve = r));
+
+const xdg = (name, fallback) => process.env[name] || path.join(os.homedir(), fallback);
+
+class App extends EventEmitter {
+  name = info.name;
+  isPackaged = info.packaged;
+  whenReady() {
+    return readyPromise;
+  }
+  isReady() {
+    return ready;
+  }
+  getName() {
+    return this.name;
+  }
+  setName(name) {
+    this.name = String(name);
+  }
+  getVersion() {
+    return info.version;
+  }
+  getAppPath() {
+    return info.path;
+  }
+  getLocale() {
+    return (process.env.LANG || 'en-US').split('.')[0].replace('_', '-');
+  }
+  getPath(name) {
+    if (customPaths[name]) return customPaths[name];
+    const home = os.homedir();
+    switch (name) {
+      case 'home':
+        return home;
+      case 'appData':
+        return xdg('XDG_CONFIG_HOME', '.config');
+      case 'userData':
+      case 'sessionData': {
+        const dir = path.join(this.getPath('appData'), this.name);
+        fs.mkdirSync(dir, { recursive: true });
+        return dir;
+      }
+      case 'logs':
+        return path.join(this.getPath('userData'), 'logs');
+      case 'temp':
+        return os.tmpdir();
+      case 'exe':
+        return process.execPath;
+      case 'desktop':
+      case 'documents':
+      case 'downloads':
+      case 'music':
+      case 'pictures':
+      case 'videos':
+        return path.join(home, name[0].toUpperCase() + name.slice(1));
+      default:
+        throw new Error(`Failed to get '${name}' path`);
+    }
+  }
+  setPath(name, dir) {
+    customPaths[name] = String(dir);
+  }
+  quit() {
+    if (quitting) return;
+    if (!emitCancelable(this, 'before-quit')) return;
+    quitting = true;
+    for (const w of [...windows.values()]) w._internal ? w.destroy() : w.close();
+    // A window can veto from its `close` event.
+    if (windows.size) quitting = false;
+    else finishQuit();
+  }
+  exit(code = 0) {
+    for (const w of [...windows.values()]) w.destroy();
+    this.emit('quit', {}, code);
+    ui.quit();
+    process.exit(code);
+  }
+  focus() {
+    BrowserWindow.getAllWindows()[0]?.focus();
+  }
+  requestSingleInstanceLock() {
+    return true;
+  }
+  releaseSingleInstanceLock() {}
+  disableHardwareAcceleration() {}
+  setAppUserModelId() {}
+}
+
+function emitCancelable(target, name, ...args) {
+  const event = {
+    defaultPrevented: false,
+    preventDefault() {
+      this.defaultPrevented = true;
+    },
+  };
+  target.emit(name, event, ...args);
+  return !event.defaultPrevented;
+}
+function finishQuit() {
+  if (!emitCancelable(app, 'will-quit')) {
+    quitting = false;
+    return;
+  }
+  app.exit(0);
+}
+
+const app = new App();
+
+// ---------------------------------------------------------------- windows
+
+const windows = new Map();
+let nextId = 1;
+let focused = null;
+
+/** Picture from `capturePage`. */
+class NativeImage {
+  #png;
+  #size;
+  constructor(png, width, height) {
+    this.#png = png;
+    this.#size = { width, height };
+  }
+  toPNG() {
+    return Buffer.from(this.#png);
+  }
+  toDataURL() {
+    return 'data:image/png;base64,' + this.toPNG().toString('base64');
+  }
+  getSize() {
+    return { ...this.#size };
+  }
+  isEmpty() {
+    return !this.#size.width;
+  }
+}
+
+class WebContents extends EventEmitter {
+  #win;
+  #url = '';
+  #title = '';
+  #openHandler = null;
+  #loads = [];
+  ipc = new IpcMain();
+  constructor(win) {
+    super();
+    this.#win = win;
+    this.id = win.id;
+  }
+  #op(name, ...args) {
+    if (this.#win.isDestroyed()) throw new TypeError('Object has been destroyed');
+    return ui.op(this.id, name, ...args);
+  }
+  #ask(name, ...args) {
+    if (this.#win.isDestroyed()) return Promise.reject(new TypeError('Object has been destroyed'));
+    return ui.ask(this.id, name, ...args);
+  }
+  loadURL(url) {
+    return this.#load('load', String(url));
+  }
+  loadFile(file, options = {}) {
+    const url = require('url').pathToFileURL(path.resolve(info.path, String(file)));
+    if (options.query) for (const k in options.query) url.searchParams.set(k, options.query[k]);
+    if (options.search) url.search = options.search;
+    if (options.hash) url.hash = options.hash;
+    return this.loadURL(url.href);
+  }
+  loadHTML(html, base = require('url').pathToFileURL(info.path + '/').href) {
+    return this.#load('load-html', String(html), base);
+  }
+  #load(op, ...args) {
+    this.#op(op, ...args);
+    return new Promise((resolve, reject) => this.#loads.push({ resolve, reject }));
+  }
+  reload() {
+    this.#op('reload');
+  }
+  send(channel, ...args) {
+    this.#op('ipc', String(channel), ui.pack(args));
+  }
+  async executeJavaScript(code) {
+    return ui.unpack(await this.#ask('eval', String(code)));
+  }
+  async insertCSS(css) {
+    await this.#ask('insert-css', String(css));
+  }
+  sendInputEvent(event) {
+    this.#op('input', event);
+  }
+  insertText(text) {
+    return this.#ask('insert-text', String(text));
+  }
+  /** Resolves once pending work, animations' next frame and painting are done. */
+  settle() {
+    return this.#ask('settle');
+  }
+  async capturePage() {
+    const { png, width, height } = await this.#ask('capture');
+    return new NativeImage(png, width, height);
+  }
+  setZoomFactor(factor) {
+    this.zoomFactor = +factor;
+    this.#op('zoom', +factor);
+  }
+  getZoomFactor() {
+    return this.zoomFactor ?? 1;
+  }
+  getURL() {
+    return this.#url;
+  }
+  getTitle() {
+    return this.#title;
+  }
+  isDestroyed() {
+    return this.#win.isDestroyed();
+  }
+  setWindowOpenHandler(handler) {
+    this.#openHandler = handler;
+  }
+  forcefullyCrashRenderer() {
+    this.#op('crash');
+  }
+  openDevTools() {
+    console.warn('newww has no devtools; console output of windows goes to the terminal.');
+  }
+  closeDevTools() {}
+  isDevToolsOpened() {
+    return false;
+  }
+  _event(name, args) {
+    switch (name) {
+      case 'loaded': {
+        this.#url = args[0];
+        this.emit('dom-ready', {});
+        this.emit('did-finish-load', {});
+        for (const l of this.#loads.splice(0)) l.resolve();
+        break;
+      }
+      case 'load-failed': {
+        const e = new Error(`${args[1]} loading '${args[0]}'`);
+        this.emit('did-fail-load', {}, -2, args[1], args[0], true);
+        for (const l of this.#loads.splice(0)) l.reject(e);
+        break;
+      }
+      case 'crashed': {
+        const details = { reason: 'crashed', exitCode: 1 };
+        this.emit('render-process-gone', {}, details);
+        app.emit('render-process-gone', {}, this, details);
+        for (const l of this.#loads.splice(0)) l.reject(new Error('The window crashed'));
+        this.#win.destroy();
+        break;
+      }
+      case 'title':
+        this.#title = args[0];
+        if (emitCancelable(this.#win, 'page-title-updated', args[0])) this.#win.setTitle(args[0]);
+        this.emit('page-title-updated', {}, args[0]);
+        break;
+      case 'console':
+        this.emit('console-message', { level: args[0], message: args[1] }, args[0], args[1]);
+        break;
+      case 'navigate':
+        if (emitCancelable(this, 'will-navigate', args[0])) this.loadURL(args[0]).catch(() => {});
+        break;
+      case 'open': {
+        const answer = this.#openHandler?.({ url: args[0], frameName: args[1] }) ?? { action: 'allow' };
+        if (answer.action !== 'allow') break;
+        if (/^(https?|mailto):/.test(args[0])) shell.openExternal(args[0]);
+        else new BrowserWindow(answer.overrideBrowserWindowOptions ?? {}).loadURL(args[0]).catch(() => {});
+        break;
+      }
+    }
+  }
+}
+
+class BrowserWindow extends EventEmitter {
+  #state;
+  #title;
+  #menu;
+  #destroyed = false;
+  #wasReady = false;
+  constructor(options = {}) {
+    super();
+    if (!ready) throw new Error('Cannot create BrowserWindow before app is ready');
+    const web = options.webPreferences ?? {};
+    this.id = nextId++;
+    this.#title = String(options.title ?? app.name);
+    this.#state = {
+      x: options.x ?? 0,
+      y: options.y ?? 0,
+      width: options.width ?? 800,
+      height: options.height ?? 600,
+      visible: options.show !== false,
+      focused: false,
+      minimized: false,
+      maximized: false,
+      fullscreen: !!options.fullscreen,
+    };
+    this.webContents = new WebContents(this);
+    windows.set(this.id, this);
+    ui.op(this.id, 'create', {
+      ...options,
+      title: this.#title,
+      parent: options.parent?.id,
+      preload: web.preload && path.resolve(info.path, web.preload),
+      nodeIntegration: !!web.nodeIntegration,
+      zoomFactor: web.zoomFactor,
+      storage: path.join(app.getPath('userData'), 'Local Storage'),
+      webPreferences: undefined,
+    });
+    // Dialogs are windows too, but apps do not count them as theirs.
+    this._internal = !!options._internal;
+    if (applicationMenu && !options.parent && !this._internal) this.setMenu(applicationMenu);
+    app.emit(this._internal ? 'dialog-created' : 'browser-window-created', {}, this);
+  }
+  static getAllWindows() {
+    return [...windows.values()].filter((w) => !w._internal);
+  }
+  static getFocusedWindow() {
+    return focused;
+  }
+  static fromId(id) {
+    return windows.get(id) ?? null;
+  }
+  static fromWebContents(contents) {
+    return windows.get(contents.id) ?? null;
+  }
+  #op(name, ...args) {
+    if (this.#destroyed) throw new TypeError('Object has been destroyed');
+    ui.op(this.id, name, ...args);
+  }
+
+  loadURL(url) {
+    return this.webContents.loadURL(url);
+  }
+  loadFile(file, options) {
+    return this.webContents.loadFile(file, options);
+  }
+  loadHTML(html, base) {
+    return this.webContents.loadHTML(html, base);
+  }
+  reload() {
+    this.webContents.reload();
+  }
+  capturePage() {
+    return this.webContents.capturePage();
+  }
+
+  /** Asks the window to close; `close` handlers can prevent it. */
+  close() {
+    if (this.#destroyed) return;
+    if (emitCancelable(this, 'close')) this.destroy();
+  }
+  destroy() {
+    if (this.#destroyed) return;
+    ui.op(this.id, 'destroy');
+    this.#destroyed = true;
+    windows.delete(this.id);
+    if (focused === this) focused = null;
+    this.webContents.emit('destroyed');
+    this.emit('closed');
+    if (this._internal || quitting || BrowserWindow.getAllWindows().length) return;
+    if (app.listenerCount('window-all-closed')) app.emit('window-all-closed');
+    else app.quit();
+  }
+  isDestroyed() {
+    return this.#destroyed;
+  }
+
+  show() {
+    this.#op('show', true);
+  }
+  showInactive() {
+    this.#op('show', true);
+  }
+  hide() {
+    this.#op('show', false);
+  }
+  focus() {
+    this.#op('focus');
+  }
+  minimize() {
+    this.#op('minimize', true);
+  }
+  restore() {
+    this.#op('minimize', false);
+  }
+  maximize() {
+    this.#op('maximize', true);
+  }
+  unmaximize() {
+    this.#op('maximize', false);
+  }
+  setFullScreen(on) {
+    this.#op('fullscreen', !!on);
+  }
+  isVisible() {
+    return this.#state.visible;
+  }
+  isFocused() {
+    return this.#state.focused;
+  }
+  isMinimized() {
+    return this.#state.minimized;
+  }
+  isMaximized() {
+    return this.#state.maximized;
+  }
+  isFullScreen() {
+    return this.#state.fullscreen;
+  }
+  setTitle(title) {
+    this.#title = String(title);
+    this.#op('title', this.#title);
+  }
+  getTitle() {
+    return this.#title;
+  }
+  getBounds() {
+    const { x, y, width, height } = this.#state;
+    return { x, y, width, height };
+  }
+  getContentBounds() {
+    return this.getBounds();
+  }
+  getSize() {
+    return [this.#state.width, this.#state.height];
+  }
+  getContentSize() {
+    return this.getSize();
+  }
+  getPosition() {
+    return [this.#state.x, this.#state.y];
+  }
+  setBounds(b) {
+    if (b.width != null || b.height != null) {
+      this.setSize(b.width ?? this.#state.width, b.height ?? this.#state.height);
+    }
+    if (b.x != null || b.y != null) this.setPosition(b.x ?? this.#state.x, b.y ?? this.#state.y);
+  }
+  setSize(width, height) {
+    this.#op('size', +width, +height);
+  }
+  setContentSize(width, height) {
+    this.setSize(width, height);
+  }
+  setMinimumSize(width, height) {
+    this.#op('min-size', +width, +height);
+  }
+  setMaximumSize(width, height) {
+    this.#op('max-size', +width, +height);
+  }
+  setPosition(x, y) {
+    this.#op('position', +x, +y);
+  }
+  center() {
+    this.#op('center');
+  }
+  setResizable(on) {
+    this.#op('resizable', !!on);
+  }
+  setAlwaysOnTop(on) {
+    this.#op('on-top', !!on);
+  }
+  setBackgroundColor(color) {
+    this.#op('background', String(color));
+  }
+  setMenu(menu) {
+    this.#menu = menu ?? null;
+    this.#op('menu', menu ? menu._describe(this) : null);
+  }
+  removeMenu() {
+    this.setMenu(null);
+  }
+  setMenuBarVisibility(on) {
+    this.#op('menu', on && this.#menu ? this.#menu._describe(this) : null);
+  }
+
+  _event(name, args) {
+    switch (name) {
+      case 'state': {
+        const old = this.#state;
+        const now = (this.#state = { ...old, ...args[0] });
+        const flip = (key, on, off) => {
+          if (old[key] !== now[key]) this.emit(now[key] ? on : off);
+        };
+        if (old.width !== now.width || old.height !== now.height) this.emit('resize');
+        if (old.x !== now.x || old.y !== now.y) this.emit('move');
+        if (old.focused !== now.focused) {
+          if (now.focused) focused = this;
+          else if (focused === this) focused = null;
+          app.emit(now.focused ? 'browser-window-focus' : 'browser-window-blur', {}, this);
+        }
+        flip('focused', 'focus', 'blur');
+        flip('visible', 'show', 'hide');
+        flip('minimized', 'minimize', 'restore');
+        flip('maximized', 'maximize', 'unmaximize');
+        flip('fullscreen', 'enter-full-screen', 'leave-full-screen');
+        break;
+      }
+      case 'close':
+        this.close();
+        break;
+      case 'painted':
+        if (!this.#wasReady) {
+          this.#wasReady = true;
+          this.emit('ready-to-show');
+        }
+        break;
+      case 'menu':
+        this.#menu?._click(args[0], this);
+        break;
+      default:
+        this.webContents._event(name, args);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- IPC
+
+class IpcMain extends EventEmitter {
+  #handlers = new Map();
+  handle(channel, fn) {
+    if (this.#handlers.has(channel)) throw new Error(`Attempted to register a second handler for '${channel}'`);
+    if (typeof fn !== 'function') throw new TypeError('Expected handler to be a function');
+    this.#handlers.set(channel, fn);
+  }
+  handleOnce(channel, fn) {
+    this.handle(channel, (...args) => {
+      this.removeHandler(channel);
+      return fn(...args);
+    });
+  }
+  removeHandler(channel) {
+    this.#handlers.delete(channel);
+  }
+  _handler(channel) {
+    return this.#handlers.get(channel);
+  }
+}
+const ipcMain = new IpcMain();
+
+function onIpc(win, channel, args, call) {
+  const sender = win.webContents;
+  const event = { sender, senderId: sender.id, reply: (c, ...a) => sender.send(c, ...a) };
+  if (call == null) {
+    sender.ipc.emit(channel, event, ...args);
+    ipcMain.emit(channel, event, ...args);
+    return;
+  }
+  const answer = (ok, value) => {
+    if (win.isDestroyed()) return;
+    let data;
+    try {
+      data = ui.pack(value);
+    } catch (e) {
+      ok = false;
+      data = ui.pack(describeError(e));
+    }
+    ui.op(win.id, 'ipc-reply', call, ok, data);
+  };
+  const handler = sender.ipc._handler(channel) ?? ipcMain._handler(channel);
+  if (!handler) {
+    answer(false, { message: `No handler registered for '${channel}'` });
+    return;
+  }
+  new Promise((resolve) => resolve(handler(event, ...args))).then(
+    (v) => answer(true, v),
+    (e) => {
+      console.error(`Error occurred in handler for '${channel}':`, e);
+      answer(false, describeError(e));
+    },
+  );
+}
+const describeError = (e) => (e instanceof Error ? { name: e.name, message: e.message } : { message: String(e) });
+
+ui.onEvent((id, name, ...args) => {
+  if (id === 0) {
+    if (name === 'ready') {
+      ready = true;
+      Object.assign(displays, args[0]);
+      app.emit('will-finish-launching');
+      readyResolve();
+      app.emit('ready', {}, {});
+    } else if (name === 'theme') {
+      nativeTheme._set(args[0]);
+    }
+    return;
+  }
+  const win = windows.get(id);
+  if (!win) return;
+  if (name === 'ipc') onIpc(win, args[0], ui.unpack(args[1]), args[2]);
+  else win._event(name, args);
+});
+
+// ---------------------------------------------------------------- menus
+
+const isMac = process.platform === 'darwin';
+const ROLES = {
+  quit: ['Quit', 'CmdOrCtrl+Q', () => app.quit()],
+  close: ['Close Window', 'CmdOrCtrl+W', (w) => w?.close()],
+  minimize: ['Minimize', 'CmdOrCtrl+M', (w) => w?.minimize()],
+  reload: ['Reload', 'CmdOrCtrl+R', (w) => w?.reload()],
+  togglefullscreen: ['Toggle Full Screen', 'F11', (w) => w?.setFullScreen(!w.isFullScreen())],
+  resetzoom: ['Actual Size', 'CmdOrCtrl+0', (w) => w?.webContents.setZoomFactor(1)],
+  zoomin: ['Zoom In', 'CmdOrCtrl+Plus', (w) => w?.webContents.setZoomFactor(w.webContents.getZoomFactor() * 1.1)],
+  zoomout: ['Zoom Out', 'CmdOrCtrl+-', (w) => w?.webContents.setZoomFactor(w.webContents.getZoomFactor() / 1.1)],
+  about: ['About', null, () => dialog.showMessageBox({ message: `${app.name} ${app.getVersion()}` })],
+};
+// The window handles these itself; the keys already work there.
+const EDIT_ROLES = {
+  undo: ['Undo', 'CmdOrCtrl+Z'],
+  redo: ['Redo', 'CmdOrCtrl+Shift+Z'],
+  cut: ['Cut', 'CmdOrCtrl+X'],
+  copy: ['Copy', 'CmdOrCtrl+C'],
+  paste: ['Paste', 'CmdOrCtrl+V'],
+  delete: ['Delete', null],
+  selectall: ['Select All', 'CmdOrCtrl+A'],
+};
+const ROLE_MENUS = {
+  filemenu: { label: 'File', submenu: [{ role: isMac ? 'close' : 'quit' }] },
+  editmenu: {
+    label: 'Edit',
+    submenu: [
+      { role: 'undo' },
+      { role: 'redo' },
+      { type: 'separator' },
+      { role: 'cut' },
+      { role: 'copy' },
+      { role: 'paste' },
+      { role: 'delete' },
+      { role: 'selectall' },
+    ],
+  },
+  viewmenu: {
+    label: 'View',
+    submenu: [
+      { role: 'reload' },
+      { type: 'separator' },
+      { role: 'resetzoom' },
+      { role: 'zoomin' },
+      { role: 'zoomout' },
+      { type: 'separator' },
+      { role: 'togglefullscreen' },
+    ],
+  },
+  windowmenu: { label: 'Window', submenu: [{ role: 'minimize' }, { role: 'close' }] },
+};
+
+class MenuItem {
+  constructor(options) {
+    const role = options.role?.toLowerCase();
+    const known = ROLES[role] ?? EDIT_ROLES[role];
+    const menu = ROLE_MENUS[role];
+    this.id = options.id;
+    this.role = role;
+    this.label = options.label ?? known?.[0] ?? menu?.label ?? '';
+    this.accelerator = options.accelerator ?? known?.[1] ?? undefined;
+    const submenu = options.submenu ?? menu?.submenu;
+    this.submenu = submenu && (submenu instanceof Menu ? submenu : Menu.buildFromTemplate(submenu));
+    this.type = options.type ?? (this.submenu ? 'submenu' : 'normal');
+    this.enabled = options.enabled !== false;
+    this.visible = options.visible !== false;
+    this.checked = !!options.checked;
+    this.click = options.click;
+  }
+}
+
+class Menu {
+  items = [];
+  static buildFromTemplate(template) {
+    const menu = new Menu();
+    for (const item of template) menu.append(item instanceof MenuItem ? item : new MenuItem(item));
+    return menu;
+  }
+  static setApplicationMenu(menu) {
+    applicationMenu = menu;
+    for (const w of BrowserWindow.getAllWindows()) w.setMenu(menu);
+  }
+  static getApplicationMenu() {
+    return applicationMenu;
+  }
+  append(item) {
+    this.items.push(item);
+  }
+  insert(index, item) {
+    this.items.splice(index, 0, item);
+  }
+  getMenuItemById(id) {
+    for (const item of this.items) {
+      const found = item.id === id ? item : item.submenu?.getMenuItemById(id);
+      if (found) return found;
+    }
+    return null;
+  }
+  popup(options = {}) {
+    const win = options.window ?? focused ?? BrowserWindow.getAllWindows()[0];
+    if (!win) return;
+    ui.ask(win.id, 'popup', this._describe(win), options.x ?? null, options.y ?? null).then((picked) => {
+      if (picked != null) this._click(picked, win);
+      options.callback?.();
+    });
+  }
+  /** Plain data for the window; positions in the tree serve as ids. */
+  _describe(win, prefix = '') {
+    return this.items.flatMap((item, i) => {
+      if (!item.visible) return [];
+      const id = prefix + i;
+      return {
+        id,
+        type: item.type,
+        label: item.label,
+        accelerator: item.accelerator,
+        enabled: item.enabled,
+        checked: item.checked,
+        items: item.submenu?._describe(win, id + '.'),
+      };
+    });
+  }
+  _click(id, win) {
+    let menu = this;
+    let item;
+    for (const i of String(id).split('.')) {
+      item = menu.items[i];
+      menu = item?.submenu;
+    }
+    if (!item?.enabled) return;
+    if (item.type === 'checkbox') item.checked = !item.checked;
+    if (item.type === 'radio') {
+      const group = findSiblings(this, item) ?? [];
+      for (const x of group) if (x.type === 'radio') x.checked = x === item;
+    }
+    if (item.click) item.click(item, win, {});
+    else if (ROLES[item.role]) ROLES[item.role][2](win);
+    else if (EDIT_ROLES[item.role] && win) ui.op(win.id, 'edit', item.role);
+    if (item.type === 'checkbox' || item.type === 'radio') {
+      for (const w of BrowserWindow.getAllWindows()) w.setMenuBarVisibility(true);
+    }
+  }
+}
+let applicationMenu = null;
+
+function findSiblings(menu, item) {
+  if (menu.items.includes(item)) return menu.items;
+  for (const x of menu.items) {
+    const found = x.submenu && findSiblings(x.submenu, item);
+    if (found) return found;
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------- the rest
+
+const displays = { width: 1920, height: 1080, scaleFactor: 1 };
+const screen = Object.assign(new EventEmitter(), {
+  getPrimaryDisplay() {
+    const { width, height, scaleFactor } = displays;
+    const area = { x: 0, y: 0, width, height };
+    return { id: 1, scaleFactor, bounds: area, workArea: { ...area }, size: { width, height }, workAreaSize: { width, height } };
+  },
+  getAllDisplays() {
+    return [this.getPrimaryDisplay()];
+  },
+});
+
+const nativeTheme = Object.assign(new EventEmitter(), {
+  shouldUseDarkColors: false,
+  _source: 'system',
+  _system: false,
+  _set(dark) {
+    this._system = dark;
+    this._apply();
+  },
+  _apply() {
+    const dark = this._source === 'system' ? this._system : this._source === 'dark';
+    if (dark === this.shouldUseDarkColors) return;
+    this.shouldUseDarkColors = dark;
+    ui.op(0, 'theme', dark);
+    this.emit('updated');
+  },
+});
+Object.defineProperty(nativeTheme, 'themeSource', {
+  get() {
+    return this._source;
+  },
+  set(v) {
+    if (!['system', 'light', 'dark'].includes(v)) throw new TypeError(`Invalid theme source '${v}'`);
+    this._source = v;
+    this._apply();
+  },
+});
+
+const clipboard = {
+  readText: () => ui.clipboardRead(),
+  writeText: (text) => ui.clipboardWrite(String(text)),
+  clear: () => ui.clipboardWrite(''),
+};
+
+function open(target) {
+  const { spawn } = require('child_process');
+  const cmd = { darwin: 'open', win32: 'explorer' }[process.platform] ?? 'xdg-open';
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, [target], { stdio: 'ignore', detached: true });
+    child.on('error', reject);
+    child.on('spawn', resolve);
+    child.unref();
+  });
+}
+const shell = {
+  async openExternal(url) {
+    if (!/^(https?|mailto):/i.test(url)) throw new Error(`Refusing to open '${url}'`);
+    await open(url);
+  },
+  openPath: (p) => open(path.resolve(p)).then(() => '', (e) => e.message),
+  showItemInFolder: (p) => void open(path.dirname(path.resolve(p))).catch(() => {}),
+  beep: () => process.stdout.write('\x07'),
+};
+
+/** Shown by the desktop through `notify-send`. */
+class Notification extends EventEmitter {
+  #child;
+  constructor(options = {}) {
+    super();
+    Object.assign(this, { title: '', body: '', silent: false, urgency: 'normal' }, options);
+  }
+  static isSupported() {
+    return process.platform === 'linux';
+  }
+  show() {
+    const args = ['--app-name', app.name, '--urgency', this.urgency, '--action', 'default=Open'];
+    if (this.icon) args.push('--icon', String(this.icon));
+    const failed = (why) => this.emit('failed', {}, String(why).trim());
+    const child = (this.#child = require('child_process').spawn('notify-send', [...args, '--', String(this.title), String(this.body)]));
+    let picked = '', problem = '';
+    child.stdout.on('data', (d) => (picked += d));
+    child.stderr.on('data', (d) => (problem += d));
+    child.on('error', (e) => failed(e.message));
+    child.on('spawn', () => this.emit('show', {}));
+    child.on('close', (code) => {
+      if (code) return failed(problem);
+      if (picked.trim() === 'default') this.emit('click', {});
+      this.emit('close', {});
+    });
+  }
+  close() {
+    this.#child?.kill();
+  }
+}
+
+const dialog = {};
+for (const name of ['showMessageBox', 'showOpenDialog', 'showSaveDialog', 'showErrorBox']) {
+  dialog[name] = (...args) => require('newww/dialog')[name](...args);
+}
+
+module.exports = {
+  app,
+  BrowserWindow,
+  ipcMain,
+  Menu,
+  MenuItem,
+  dialog,
+  clipboard,
+  shell,
+  screen,
+  nativeTheme,
+  Notification,
+};

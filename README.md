@@ -1,0 +1,72 @@
+# newww
+
+Desktop apps from HTML, CSS and JavaScript, like Electron, but with everything written from scratch in Rust: the JavaScript engine, the Node-style runtime, the renderer and the shell. No Chromium, V8, Node or webview. It is a prototype.
+
+```sh
+cargo run -- examples/todo                          # the demo, in a window
+cargo run -- --shot todo.png examples/todo          # the same without a screen
+cargo run -- --headless --require examples/todo/test.js examples/todo   # its automated test
+cargo run -- script.js                              # a script, as with node
+cargo run -- --help
+```
+
+Needs only a Rust toolchain (`rust-toolchain.toml` picks the version) and, for windows, X11 or Wayland.
+
+## Writing an app
+
+An app is a folder with a `package.json` whose `main` is a script. `require('newww')` has the parts of Electron's API that most apps use; `require('electron')` is the same module.
+
+```js
+const { app, BrowserWindow } = require('newww');
+app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFile('index.html'));
+```
+
+- `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run.
+- `newww types` writes `newww.d.ts` for editors.
+- `newww package <app>` makes a folder that runs on machines without newww.
+- Without a build step, pages use native modules and import maps. See `examples/todo`.
+- `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
+
+## Parts
+
+| Crate | What it is |
+|---|---|
+| `crates/syntax`, `crates/js` | JavaScript engine after QuickJS's design: parser, bytecode, interpreter, reference counting with a cycle collector |
+| `crates/regexp` | Port of QuickJS's `libregexp` |
+| `crates/node` | Event loop, Node modules, web platform APIs without a DOM (fetch, WebSocket, streams, crypto) |
+| `crates/dom` | HTML parsing, DOM tree, CSS parsing and cascade, animations |
+| `crates/layout`, `crates/gfx` | Layout and text; painting, fonts, images, SVG |
+| `crates/web` | DOM bindings for scripts, events, forms, editing |
+| `crates/shell` | The `newww` program: windows, menus, dialogs, processes, command line |
+| `crates/test262` | Conformance test runner |
+
+Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context.
+
+## Limits
+
+- **For your own code only.** There is no sandbox. Do not open untrusted web pages.
+- Linux is the only system tried so far.
+- No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
+- No video, WebRTC, WebGL, accessibility tree, devtools or native addons.
+- `Intl` formats like `en-US`.
+
+## Conformance
+
+test262: 44,860 of 44,887 tests pass (99.9%). 5,788 tests of `Intl`, `Temporal` and unfinished proposals are skipped.
+
+```sh
+scripts/fetch-refs.sh                               # test262, html5lib-tests, QuickJS
+cargo run --release -p nw-test262 -- built-ins/Promise
+```
+
+## `unsafe`
+
+None in this repository; `unsafe_code` is denied for the whole workspace. Dependencies do use it.
+
+## Dependencies
+
+Crates do what is not the point of this project: `html5ever`, `cssparser` and `selectors` for parsing, `taffy` for flexbox and grid, `tiny-skia` for rasterizing, `skrifa` and friends for fonts, `rustls` for TLS, `winit` and `softbuffer` for windows. The only C code is in `ring`. See `AGENTS.md` for the rules.
+
+## License
+
+MIT. `crates/js` and `crates/regexp` contain code ported from [QuickJS](https://bellard.org/quickjs/), copyright Fabrice Bellard and Charlie Gordon; see `LICENSE-QUICKJS` there.

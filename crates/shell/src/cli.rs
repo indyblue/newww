@@ -1,0 +1,250 @@
+//! The command line.
+
+use crate::main_process::{self, AppInfo};
+use crate::ui;
+use nw_js::Context;
+use nw_node::event_loop;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::channel;
+
+const HELP: &str = "\
+newww - desktop apps from HTML, CSS and JavaScript
+
+  newww [options] <app>       run an app folder (package.json with \"main\"), a script or a page
+  newww add [packages]        install npm packages into ./node_modules (no scripts are run)
+  newww package <app> [dir]   make a folder that runs without newww installed
+  newww types [dir]           write the type definitions for the newww module
+
+Options:
+  --headless                  no windows on screen; pages render in memory
+  --shot <file.png>           save a picture of the first window once it settles, then quit
+  --size <width>x<height>     window size for pages
+  --require <file.js>         run a script in the main process before the app, e.g. a test
+  --help, --version
+";
+
+/// What the command line asks for.
+#[derive(Default)]
+struct Options {
+    headless: bool,
+    shot: Option<String>,
+    size: Option<(f64, f64)>,
+    require: Option<PathBuf>,
+    /// Script to run instead of an app.
+    script: Option<String>,
+}
+
+pub fn main() -> i32 {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(app) = packaged_app() {
+        return run(&app, true, &Options::default(), &args[1..]);
+    }
+    let mut o = Options::default();
+    let mut rest = args[1..].iter().map(String::as_str).enumerate();
+    while let Some((i, a)) = rest.next() {
+        match a {
+            "--help" | "-h" => print!("{HELP}"),
+            "--version" | "-v" => println!("{}", env!("CARGO_PKG_VERSION")),
+            "--headless" => {
+                o.headless = true;
+                continue;
+            }
+            "--shot" => {
+                o.shot = rest.next().map(|a| a.1.to_string());
+                o.headless = true;
+                continue;
+            }
+            "--size" => {
+                o.size = rest.next().and_then(|(_, s)| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                continue;
+            }
+            "--require" => {
+                o.require = rest.next().and_then(|a| Path::new(a.1).canonicalize().ok());
+                if o.require.is_none() {
+                    return fail("--require needs a script file");
+                }
+                continue;
+            }
+            "--ask" => return ask(&args[i + 2..]),
+            "add" => return add(&args[i + 2..]),
+            "package" => return crate::package::package(&args[i + 2..]),
+            "types" => return write_types(args.get(i + 2).map_or(".", String::as_str)),
+            _ if a.starts_with('-') => {
+                eprintln!("newww: unknown option {a}\n\n{HELP}");
+                return 2;
+            }
+            _ => return run(Path::new(a), false, &o, &args[i + 2..]),
+        }
+        return 0;
+    }
+    print!("{HELP}");
+    0
+}
+
+/// The app next to a packaged executable.
+fn packaged_app() -> Option<PathBuf> {
+    let app = std::env::current_exe().ok()?.parent()?.join("resources/app");
+    app.join("package.json").exists().then_some(app)
+}
+
+fn fail(message: impl std::fmt::Display) -> i32 {
+    eprintln!("newww: {message}");
+    1
+}
+
+/// Runs an app folder, script or page. The first thread becomes the UI, a second one runs the
+/// main process.
+fn run(target: &Path, packaged: bool, o: &Options, args: &[String]) -> i32 {
+    let Ok(target) = target.canonicalize() else { return fail(format!("cannot find '{}'", target.display())) };
+    let entry = match Entry::find(&target) {
+        _ if o.script.is_some() => Entry { name: "newww".into(), version: String::new(), script: None, page: None },
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let info = AppInfo {
+        path: if target.is_dir() { target.clone() } else { target.parent().unwrap_or(&target).to_path_buf() },
+        name: entry.name.clone(),
+        version: entry.version.clone(),
+        packaged,
+        headless: o.headless,
+    };
+    if o.headless {
+        crate::clipboard::use_private();
+    }
+    let mut argv = vec![std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned(), target.to_string_lossy().into_owned()];
+    argv.extend_from_slice(args);
+    let (handle, ui) = ui::channel_pair();
+    let (code_tx, code) = channel();
+    let prelude = prelude(&entry, o);
+    let before = o.require.clone();
+    let main = std::thread::Builder::new().name("main".into()).stack_size(64 << 20).spawn(move || {
+        let mut ctx = Context::new();
+        ctx.set_stack_size(56 << 20);
+        nw_node::install(&mut ctx, argv);
+        main_process::install(&mut ctx, handle.clone(), info);
+        if let Some(js) = prelude {
+            event_loop::enter(&mut ctx, |ctx| ctx.eval(js.as_bytes(), "newww:prelude"));
+        }
+        if let Some(file) = &before {
+            event_loop::enter(&mut ctx, |ctx| nw_node::require_from(ctx, file));
+        }
+        if let Some(script) = &entry.script {
+            nw_node::run_main(&mut ctx, script);
+        }
+        let _ = code_tx.send(nw_node::run(&mut ctx));
+        handle.quit();
+    });
+    if let Err(e) = main {
+        return fail(e);
+    }
+    ui.run();
+    crate::clipboard::close();
+    // `process.exit` and crashes end the process on their own.
+    code.recv().unwrap_or(0)
+}
+
+struct Entry {
+    name: String,
+    version: String,
+    script: Option<PathBuf>,
+    page: Option<PathBuf>,
+}
+
+impl Entry {
+    fn find(target: &Path) -> Result<Entry, String> {
+        let stem = target.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let mut e = Entry { name: stem, version: "0.0.0".into(), script: None, page: None };
+        if !target.is_dir() {
+            let page = target.extension().is_some_and(|x| x == "html" || x == "htm");
+            *(if page { &mut e.page } else { &mut e.script }) = Some(target.into());
+            return Ok(e);
+        }
+        let file = target.join("package.json");
+        let main = if file.exists() {
+            let text = std::fs::read(&file).map_err(|e| format!("cannot read {}: {e}", file.display()))?;
+            let mut ctx = Context::new();
+            let (name, version, main) = package_fields(&mut ctx, &text).map_err(|e| format!("{}: {e}", file.display()))?;
+            e.name = name.unwrap_or(e.name);
+            e.version = version.unwrap_or(e.version);
+            main
+        } else {
+            None
+        };
+        match main {
+            Some(m) if m.ends_with(".html") => e.page = Some(target.join(m)),
+            Some(m) => e.script = Some(target.join(m)),
+            None if target.join("index.js").exists() => e.script = Some(target.join("index.js")),
+            None if target.join("index.html").exists() => e.page = Some(target.join("index.html")),
+            None => return Err(format!("'{}' has no package.json, index.js or index.html", target.display())),
+        }
+        Ok(e)
+    }
+}
+
+type Fields = (Option<String>, Option<String>, Option<String>);
+
+fn package_fields(ctx: &mut Context, text: &[u8]) -> Result<Fields, String> {
+    let read = |ctx: &mut Context| {
+        let g = ctx.global();
+        let json = ctx.get(&g, "JSON")?;
+        let v = ctx.invoke(&json, "parse", &[nw_js::JsStr::from_wtf8(text).into()])?;
+        let mut field = |names: &[&str]| -> nw_js::JsResult<Option<String>> {
+            for n in names {
+                if let nw_js::Value::String(s) = ctx.get_v(&v, *n)? {
+                    return Ok(Some(s.to_string()));
+                }
+            }
+            Ok(None)
+        };
+        Ok((field(&["productName", "name"])?, field(&["version"])?, field(&["main"])?))
+    };
+    read(ctx).map_err(|e: nw_js::Value| ctx.describe_error(&e))
+}
+
+/// `alert`, `confirm` and `prompt` of a page, which wait for this process: `--ask kind text default`.
+/// Exits with 0 for OK and prints the text entered.
+fn ask(args: &[String]) -> i32 {
+    let [kind, text, default] = args else { return 2 };
+    let js = |s: &String| format!("{s:?}");
+    let script = format!("process.getBuiltinModule('newww/dialog').answer({}, {}, {})", js(kind), js(text), js(default));
+    run(&std::env::current_dir().unwrap_or_default(), false, &Options { script: Some(script), ..Default::default() }, &[])
+}
+
+/// Script run before the app: opens a bare page, and takes the picture for `--shot`.
+fn prelude(e: &Entry, o: &Options) -> Option<String> {
+    let mut js = o.script.clone().unwrap_or_default();
+    if let Some(page) = &e.page {
+        let (w, h) = o.size.unwrap_or((1024.0, 768.0));
+        js += &format!(
+            "app.whenReady().then(() => new BrowserWindow({{ width: {w}, height: {h}, title: {:?} }}).loadFile({:?}).catch((e) => {{ console.error(e.message); app.exit(1); }}));",
+            e.name,
+            page.to_string_lossy(),
+        );
+    }
+    if let Some(shot) = &o.shot {
+        js += &format!(
+            "app.once('browser-window-created', (_e, win) => win.webContents.once('did-finish-load', () => shoot(win).then(() => app.exit(0), (e) => {{ console.error(e); app.exit(1); }})));
+            async function shoot(win) {{
+                await win.webContents.settle();
+                require('fs').writeFileSync({shot:?}, (await win.capturePage()).toPNG());
+            }}",
+        );
+    }
+    (!js.is_empty()).then(|| format!("{{ const {{ app, BrowserWindow }} = process.getBuiltinModule('newww'); const require = process.getBuiltinModule; {js} }}"))
+}
+
+fn add(packages: &[String]) -> i32 {
+    let _ = packages;
+    fail("npm support is not built yet")
+}
+
+fn write_types(dir: &str) -> i32 {
+    let file = Path::new(dir).join("newww.d.ts");
+    match std::fs::write(&file, include_str!("../types/newww.d.ts")) {
+        Ok(()) => {
+            println!("wrote {}", file.display());
+            0
+        }
+        Err(e) => fail(format!("{}: {e}", file.display())),
+    }
+}

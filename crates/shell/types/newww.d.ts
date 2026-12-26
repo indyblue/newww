@@ -1,0 +1,325 @@
+// Type definitions for the `newww` module (also importable as `electron`).
+
+declare module 'newww' {
+  import { EventEmitter } from 'events';
+
+  export interface Rectangle {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
+  export interface Preventable {
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+  }
+
+  // ------------------------------------------------------------ main process
+
+  export interface App extends EventEmitter {
+    name: string;
+    readonly isPackaged: boolean;
+    whenReady(): Promise<void>;
+    isReady(): boolean;
+    quit(): void;
+    exit(code?: number): void;
+    focus(): void;
+    getName(): string;
+    setName(name: string): void;
+    getVersion(): string;
+    getAppPath(): string;
+    getLocale(): string;
+    /** `userData` is created when first asked for. */
+    getPath(name: PathName): string;
+    setPath(name: PathName, path: string): void;
+    on(event: 'ready' | 'window-all-closed' | 'will-finish-launching', listener: () => void): this;
+    on(event: 'before-quit' | 'will-quit', listener: (event: Preventable) => void): this;
+    on(event: 'quit', listener: (event: object, exitCode: number) => void): this;
+    /** Not in Electron: message boxes and file dialogs are windows too, so tests can drive them. */
+    on(event: 'dialog-created', listener: (event: object, window: BrowserWindow) => void): this;
+    on(
+      event: 'browser-window-created' | 'browser-window-focus' | 'browser-window-blur',
+      listener: (event: object, window: BrowserWindow) => void,
+    ): this;
+  }
+  export type PathName =
+    | 'home' | 'appData' | 'userData' | 'sessionData' | 'logs' | 'temp' | 'exe'
+    | 'desktop' | 'documents' | 'downloads' | 'music' | 'pictures' | 'videos';
+  export const app: App;
+
+  export interface WebPreferences {
+    /** Script that runs before the page's own, with access to `require`. */
+    preload?: string;
+    /** Gives the page itself `require` and `process`. Only for pages you wrote. */
+    nodeIntegration?: boolean;
+    zoomFactor?: number;
+  }
+  export interface BrowserWindowOptions extends Partial<Rectangle> {
+    minWidth?: number;
+    minHeight?: number;
+    maxWidth?: number;
+    maxHeight?: number;
+    title?: string;
+    /** Path of a PNG file. */
+    icon?: string;
+    show?: boolean;
+    frame?: boolean;
+    resizable?: boolean;
+    fullscreen?: boolean;
+    alwaysOnTop?: boolean;
+    transparent?: boolean;
+    /** `#rgb`, `#rrggbb` or `#aarrggbb`. */
+    backgroundColor?: string;
+    parent?: BrowserWindow;
+    webPreferences?: WebPreferences;
+  }
+  export class BrowserWindow extends EventEmitter {
+    constructor(options?: BrowserWindowOptions);
+    static getAllWindows(): BrowserWindow[];
+    static getFocusedWindow(): BrowserWindow | null;
+    static fromId(id: number): BrowserWindow | null;
+    static fromWebContents(contents: WebContents): BrowserWindow | null;
+
+    readonly id: number;
+    readonly webContents: WebContents;
+
+    /** Resolve when the page has loaded. */
+    loadFile(path: string, options?: { query?: Record<string, string>; search?: string; hash?: string }): Promise<void>;
+    loadURL(url: string): Promise<void>;
+    loadHTML(html: string, baseURL?: string): Promise<void>;
+    reload(): void;
+    capturePage(): Promise<NativeImage>;
+    forcefullyCrashRenderer(): void;
+
+    /** Asks the window to close; a `close` listener can prevent it. */
+    close(): void;
+    destroy(): void;
+    isDestroyed(): boolean;
+    show(): void;
+    hide(): void;
+    focus(): void;
+    minimize(): void;
+    restore(): void;
+    maximize(): void;
+    unmaximize(): void;
+    setFullScreen(on: boolean): void;
+    isVisible(): boolean;
+    isFocused(): boolean;
+    isMinimized(): boolean;
+    isMaximized(): boolean;
+    isFullScreen(): boolean;
+
+    setTitle(title: string): void;
+    getTitle(): string;
+    getBounds(): Rectangle;
+    setBounds(bounds: Partial<Rectangle>): void;
+    getSize(): [number, number];
+    setSize(width: number, height: number): void;
+    setMinimumSize(width: number, height: number): void;
+    setMaximumSize(width: number, height: number): void;
+    getPosition(): [number, number];
+    setPosition(x: number, y: number): void;
+    center(): void;
+    setResizable(on: boolean): void;
+    setAlwaysOnTop(on: boolean): void;
+    setBackgroundColor(color: string): void;
+    setMenu(menu: Menu | null): void;
+    removeMenu(): void;
+    setMenuBarVisibility(visible: boolean): void;
+
+    on(event: 'close', listener: (event: Preventable) => void): this;
+    on(event: 'page-title-updated', listener: (event: Preventable, title: string) => void): this;
+    on(
+      event:
+        | 'closed' | 'ready-to-show' | 'show' | 'hide' | 'focus' | 'blur' | 'resize' | 'move' | 'minimize'
+        | 'restore' | 'maximize' | 'unmaximize' | 'enter-full-screen' | 'leave-full-screen',
+      listener: () => void,
+    ): this;
+  }
+
+  export type InputEvent = { modifiers?: ('control' | 'shift' | 'alt' | 'meta')[] } & (
+    | { type: 'mouseDown' | 'mouseUp'; x: number; y: number; button?: 'left' | 'middle' | 'right' }
+    | { type: 'mouseMove' | 'mouseEnter' | 'mouseLeave'; x: number; y: number }
+    | { type: 'mouseWheel'; x: number; y: number; deltaX?: number; deltaY?: number }
+    | { type: 'keyDown' | 'keyUp' | 'char'; keyCode: string }
+  );
+  export interface WebContents extends EventEmitter {
+    readonly id: number;
+    /** IPC from this window only. */
+    readonly ipc: IpcMain;
+    loadFile: BrowserWindow['loadFile'];
+    loadURL: BrowserWindow['loadURL'];
+    loadHTML: BrowserWindow['loadHTML'];
+    reload(): void;
+    send(channel: string, ...args: any[]): void;
+    /** The result must be cloneable; promises are awaited. */
+    executeJavaScript(code: string): Promise<any>;
+    insertCSS(css: string): Promise<void>;
+    insertText(text: string): Promise<void>;
+    sendInputEvent(event: InputEvent): void;
+    /** Resolves once loading, pending work and painting are done. For tests. */
+    settle(): Promise<void>;
+    capturePage(): Promise<NativeImage>;
+    setZoomFactor(factor: number): void;
+    getZoomFactor(): number;
+    getURL(): string;
+    getTitle(): string;
+    isDestroyed(): boolean;
+    setWindowOpenHandler(
+      handler: (details: { url: string; frameName: string }) =>
+        | { action: 'deny' }
+        | { action: 'allow'; overrideBrowserWindowOptions?: BrowserWindowOptions },
+    ): void;
+    on(event: 'did-finish-load' | 'dom-ready', listener: (event: object) => void): this;
+    on(event: 'did-fail-load', listener: (event: object, code: number, reason: string, url: string) => void): this;
+    /** A bug in newww closed the window; the app goes on. */
+    on(event: 'render-process-gone', listener: (event: object, details: { reason: 'crashed'; exitCode: number }) => void): this;
+    on(event: 'will-navigate', listener: (event: Preventable, url: string) => void): this;
+    on(event: 'console-message', listener: (event: { level: string; message: string }) => void): this;
+    on(event: 'destroyed', listener: () => void): this;
+  }
+  export interface NativeImage {
+    toPNG(): Buffer;
+    toDataURL(): string;
+    getSize(): { width: number; height: number };
+    isEmpty(): boolean;
+  }
+
+  export interface IpcMainEvent {
+    readonly sender: WebContents;
+    readonly senderId: number;
+    reply(channel: string, ...args: any[]): void;
+  }
+  export interface IpcMain extends EventEmitter {
+    on(channel: string, listener: (event: IpcMainEvent, ...args: any[]) => void): this;
+    once(channel: string, listener: (event: IpcMainEvent, ...args: any[]) => void): this;
+    /** Answers `ipcRenderer.invoke`. */
+    handle(channel: string, listener: (event: IpcMainEvent, ...args: any[]) => any): void;
+    handleOnce(channel: string, listener: (event: IpcMainEvent, ...args: any[]) => any): void;
+    removeHandler(channel: string): void;
+  }
+  export const ipcMain: IpcMain;
+
+  export interface MenuItemOptions {
+    id?: string;
+    label?: string;
+    type?: 'normal' | 'separator' | 'submenu' | 'checkbox' | 'radio';
+    /** Such as `CmdOrCtrl+Shift+Z`. */
+    accelerator?: string;
+    enabled?: boolean;
+    visible?: boolean;
+    checked?: boolean;
+    submenu?: MenuItemOptions[] | Menu;
+    role?:
+      | 'quit' | 'close' | 'minimize' | 'reload' | 'toggleFullScreen' | 'resetZoom' | 'zoomIn' | 'zoomOut' | 'about'
+      | 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'delete' | 'selectAll'
+      | 'fileMenu' | 'editMenu' | 'viewMenu' | 'windowMenu';
+    click?: (item: MenuItem, window: BrowserWindow | undefined, event: object) => void;
+  }
+  export class MenuItem {
+    constructor(options: MenuItemOptions);
+    id?: string;
+    label: string;
+    enabled: boolean;
+    visible: boolean;
+    checked: boolean;
+    submenu?: Menu;
+  }
+  export class Menu {
+    items: MenuItem[];
+    static buildFromTemplate(template: (MenuItemOptions | MenuItem)[]): Menu;
+    static setApplicationMenu(menu: Menu | null): void;
+    static getApplicationMenu(): Menu | null;
+    append(item: MenuItem): void;
+    insert(index: number, item: MenuItem): void;
+    getMenuItemById(id: string): MenuItem | null;
+    /** Opens at the pointer unless a position is given. */
+    popup(options?: { window?: BrowserWindow; x?: number; y?: number; callback?: () => void }): void;
+  }
+
+  export interface MessageBoxOptions {
+    message: string;
+    detail?: string;
+    type?: 'none' | 'info' | 'question' | 'warning' | 'error';
+    title?: string;
+    buttons?: string[];
+    defaultId?: number;
+    cancelId?: number;
+    checkboxLabel?: string;
+    checkboxChecked?: boolean;
+  }
+  export interface FileDialogOptions {
+    title?: string;
+    defaultPath?: string;
+    buttonLabel?: string;
+    filters?: { name: string; extensions: string[] }[];
+  }
+  export interface OpenDialogOptions extends FileDialogOptions {
+    properties?: ('openFile' | 'openDirectory' | 'multiSelections' | 'showHiddenFiles')[];
+  }
+  type Dialog<O, R> = { (options: O): Promise<R>; (window: BrowserWindow, options: O): Promise<R> };
+  export const dialog: {
+    showMessageBox: Dialog<MessageBoxOptions, { response: number; checkboxChecked: boolean }>;
+    showOpenDialog: Dialog<OpenDialogOptions, { canceled: boolean; filePaths: string[] }>;
+    showSaveDialog: Dialog<FileDialogOptions, { canceled: boolean; filePath: string }>;
+    showErrorBox(title: string, content: string): void;
+  };
+
+  export const shell: {
+    /** http, https and mailto only. */
+    openExternal(url: string): Promise<void>;
+    /** Resolves to an error message, or an empty string. */
+    openPath(path: string): Promise<string>;
+    showItemInFolder(path: string): void;
+    beep(): void;
+  };
+  export interface NotificationOptions {
+    title?: string;
+    body?: string;
+    icon?: string;
+    urgency?: 'low' | 'normal' | 'critical';
+  }
+  export class Notification extends EventEmitter {
+    constructor(options?: NotificationOptions);
+    static isSupported(): boolean;
+    show(): void;
+    close(): void;
+    on(event: 'show' | 'click' | 'close', listener: () => void): this;
+    on(event: 'failed', listener: (event: object, error: string) => void): this;
+  }
+  export interface Display {
+    id: number;
+    scaleFactor: number;
+    bounds: Rectangle;
+    workArea: Rectangle;
+    size: { width: number; height: number };
+    workAreaSize: { width: number; height: number };
+  }
+  export const screen: EventEmitter & { getPrimaryDisplay(): Display; getAllDisplays(): Display[] };
+  export const nativeTheme: EventEmitter & {
+    readonly shouldUseDarkColors: boolean;
+    themeSource: 'system' | 'light' | 'dark';
+  };
+
+  // ------------------------------------------------------------ both sides
+
+  export const clipboard: { readText(): string; writeText(text: string): void };
+
+  // ------------------------------------------------------------ windows (preload scripts)
+
+  export const ipcRenderer: EventEmitter & {
+    send(channel: string, ...args: any[]): void;
+    invoke(channel: string, ...args: any[]): Promise<any>;
+    on(channel: string, listener: (event: object, ...args: any[]) => void): EventEmitter;
+    once(channel: string, listener: (event: object, ...args: any[]) => void): EventEmitter;
+  };
+  export const contextBridge: {
+    /** Defines a frozen global for the page. Preload and page share one JS context. */
+    exposeInMainWorld(key: string, api: any): void;
+  };
+  export const webFrame: { setZoomFactor(factor: number): void; getZoomFactor(): number };
+}
+
+declare module 'electron' {
+  export * from 'newww';
+}
