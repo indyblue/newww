@@ -8,3 +8,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+bitflags = "2"
+cssparser = "0.38"
+html5ever = "0.40"
+precomputed-hash = "0.1"
+rustc-hash = "2"
+selectors = "0.44"
+smallvec = "1"
