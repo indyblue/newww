@@ -32,7 +32,7 @@ function common(sepRe, sep, rootOf) {
       const root = rootOf(p).length, end = trimEnd(p, root);
       const i = lastSep(p, end);
       if (i < root) return root ? p.slice(0, root) : '.';
-      return i === 1 && sep === '/' ? '//' : p.slice(0, i);
+      return root && i === 1 && sep === '/' ? '//' : p.slice(0, i);
     },
     basename(p, suffix) {
       check(p, 'path');
