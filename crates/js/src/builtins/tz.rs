@@ -1,7 +1,7 @@
 //! Time zones from the system's TZif files (RFC 8536) and POSIX `TZ` rules.
 
 use super::date::{civil_from_days, days_from_civil};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -95,16 +95,8 @@ impl Zone {
         if let Some(z) = ZONES.with_borrow(|z| z.get(name).cloned()) {
             return Some(z);
         }
-        let z = Rc::new(Zone::offset_name(name).or_else(|| Zone::read(name)).or_else(|| {
-            // Capitalize each part, as in America/New_York.
-            let mut start = true;
-            let title = name.chars().map(|c| {
-                let r = if start { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() };
-                start = !c.is_ascii_alphabetic();
-                r
-            });
-            Zone::read(&title.collect::<String>()).or_else(|| Zone::read(&name.to_ascii_uppercase()))
-        })?);
+        let read = || Zone::read(name).or_else(|| Zone::read(&proper_name(name)?));
+        let z = Rc::new(Zone::offset_name(name).or_else(read)?);
         ZONES.with_borrow_mut(|m| m.insert(name.into(), z.clone()));
         Some(z)
     }
@@ -205,6 +197,25 @@ impl Zone {
         }
     }
 
+    /// The first change of the offset after `t`, or the last before it.
+    pub fn change(&self, t: i64, after: bool) -> Option<i64> {
+        let differs = |at: &i64| self.at(*at - 1).offset != self.at(*at).offset;
+        let last = self.transitions.last().map_or(i64::MIN, |t| t.0);
+        let by_rule = |year: i64| self.rule.iter().flat_map(move |r| r.changes(year)).filter(|&at| at > last);
+        let year_of = |t: i64| civil_from_days(t.div_euclid(86400)).0;
+        let year = year_of(t);
+        if after {
+            let mut listed = self.transitions.iter().map(|x| x.0).filter(|&at| at > t);
+            let from = if last > t { year_of(last) } else { year - 1 };
+            let mut later = (from..=from + 3).flat_map(by_rule).filter(|&at| at > t);
+            listed.find(differs).or_else(|| later.find(differs))
+        } else {
+            let mut listed = self.transitions.iter().rev().map(|x| x.0).filter(|&at| at < t);
+            let mut years = (year - 2..=year + 1).flat_map(by_rule).filter(|&at| at < t);
+            years.rfind(differs).or_else(|| listed.find(differs))
+        }
+    }
+
     /// Offset for a UTC time, both in milliseconds.
     pub fn offset_at(&self, t: f64) -> f64 {
         self.at((t / 1000.0).floor() as i64).offset as f64 * 1000.0
@@ -278,7 +289,51 @@ pub(super) fn gmt_name(offset: i32, long: bool) -> String {
     }
 }
 
+/// Names of the system's zones by their lower case, each with the zone it is another name of.
+fn names() -> Rc<HashMap<String, (String, String)>> {
+    thread_local! {
+        static NAMES: OnceCell<Rc<HashMap<String, (String, String)>>> = const { OnceCell::new() };
+    }
+    let read = || {
+        let file = |name: &str| std::fs::read_to_string(format!("{ZONE_DIR}{name}")).unwrap_or_default();
+        let mut all = HashMap::new();
+        for line in file("tzdata.zi").lines() {
+            let mut words = line.split(' ');
+            let (name, primary) = match (words.next(), words.next(), words.next()) {
+                (Some("Z"), Some(z), _) => (z, z),
+                (Some("L"), Some(z), Some(link)) => (link, z),
+                _ => continue,
+            };
+            let primary = if matches!(primary, "Etc/UTC" | "Etc/GMT") { "UTC" } else { primary };
+            all.insert(name.to_ascii_lowercase(), (name.to_string(), primary.to_string()));
+        }
+        // Every country has zones of its own, even where tzdata links them to a neighbour's.
+        for name in file("zone.tab").lines().filter(|l| !l.starts_with('#')).filter_map(|l| l.split('\t').nth(2)) {
+            all.insert(name.to_ascii_lowercase(), (name.to_string(), name.to_string()));
+        }
+        all.entry("utc".into()).or_insert_with(|| ("UTC".into(), "UTC".into()));
+        Rc::new(all)
+    };
+    NAMES.with(|n| n.get_or_init(read).clone())
+}
+/// A zone's name in its usual capitalization.
+pub(super) fn proper_name(name: &str) -> Option<String> {
+    Some(names().get(&name.to_ascii_lowercase())?.0.clone())
+}
+/// The current name of a zone.
+pub(super) fn primary_name(name: &str) -> Option<String> {
+    Some(names().get(&name.to_ascii_lowercase())?.1.clone())
+}
+
 impl Rule {
+    /// When summer time starts and ends in a year, in order.
+    fn changes(&self, year: i64) -> Vec<i64> {
+        let Some((dst, start, end)) = &self.dst else { return Vec::new() };
+        let mut v = vec![start.seconds(year) - self.std.offset as i64, end.seconds(year) - dst.offset as i64];
+        v.sort_unstable();
+        v
+    }
+
     fn at(&self, t: i64) -> &LocalType {
         let Some((dst, start, end)) = &self.dst else { return &self.std };
         let year = civil_from_days((t + self.std.offset as i64).div_euclid(86400)).0;

@@ -173,6 +173,15 @@ pub enum I {
     IntlSegmenterP,
     IntlSegmentsP,
     IntlSegmentIteratorP,
+    Temporal,
+    TemporalInstantP,
+    TemporalZonedDateTimeP,
+    TemporalPlainDateTimeP,
+    TemporalPlainDateP,
+    TemporalPlainTimeP,
+    TemporalPlainYearMonthP,
+    TemporalPlainMonthDayP,
+    TemporalDurationP,
     Count,
 }
 

@@ -1313,16 +1313,19 @@ fn date_options(ctx: &mut Context, this: &Value, _: &[Value]) -> JsResult<Value>
     Ok(record(ctx, list))
 }
 
-/// `toLocaleString` and its date-only and time-only variants.
+/// `toLocaleString` and its date-only and time-only variants. A `zone` goes before that of `opts`.
 pub(super) fn date_to_locale_string(
     ctx: &mut Context,
     t: f64,
     locales: &Value,
     opts: &Value,
-    date: bool,
-    time: bool,
+    parts: (bool, bool),
+    zone: Option<&str>,
 ) -> JsResult<Value> {
-    let f = DateFormat::new(ctx, locales, opts, (date, time), (date, time))?;
+    let mut f = DateFormat::new(ctx, locales, opts, parts, parts)?;
+    if let Some(z) = zone.and_then(Zone::named) {
+        f.zone = z;
+    }
     if t.is_nan() {
         return Ok("Invalid Date".into());
     }
