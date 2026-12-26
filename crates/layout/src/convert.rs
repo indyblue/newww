@@ -347,7 +347,16 @@ pub(crate) fn taffy_style(b: &LBox, c: &Calcs) -> Box<Style> {
         out.align_items = items(f.align_items).unwrap_or_default();
         out.justify_items = items(f.justify_items).unwrap_or_default();
         out.align_content = content(f.align_content);
-        out.justify_content = content(f.justify_content);
+        let column = b.kind == Kind::Flex && matches!(f.direction, FlexDirection::Column | FlexDirection::ColumnReverse);
+        let rtl = s.text.direction == Direction::Rtl;
+        let justify = f.justify_content;
+        let to = match justify.to {
+            AlignContent::Left | AlignContent::Right if column => AlignContent::Start,
+            AlignContent::Left if rtl => AlignContent::End,
+            AlignContent::Right if rtl => AlignContent::Start,
+            to => to,
+        };
+        out.justify_content = content(Aligned { to, ..justify });
     }
     if b.kind == Kind::Flex {
         out.flex_direction = match f.direction {

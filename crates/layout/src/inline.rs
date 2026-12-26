@@ -141,6 +141,11 @@ impl Lines {
     pub fn content<'a>(&'a self, line: usize, all: &'a InlineContent) -> &'a InlineContent {
         self.first.as_deref().filter(|_| line == 0).unwrap_or(all)
     }
+    /// The parts of an inline box, in order.
+    pub fn box_rects(&self, bx: u32) -> impl Iterator<Item = nw_gfx::Rect> {
+        let own = self.frags.iter().filter(move |f| f.bx == bx && matches!(f.kind, FragKind::Box { .. } | FragKind::Around));
+        own.map(|f| nw_gfx::Rect { x: f.x, y: f.y, w: f.w, h: f.h })
+    }
     pub fn frags(&self, l: &Line) -> &[Frag] {
         &self.frags[l.frags.start as usize..l.frags.end as usize]
     }
@@ -913,7 +918,17 @@ enum Fill {
     Float { p: usize, w: f32 },
 }
 
+/// How much of a cell an ellipsis leaves in sight.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    All,
+    /// Text up to here, this wide.
+    Until(u32, f32),
+    Nothing,
+}
+
 /// One entry of a line, in logical order.
+#[derive(Clone, Copy)]
 struct Cell {
     kind: ItemKind,
     bx: u32,
@@ -926,6 +941,7 @@ struct Cell {
     extra: f32,
     /// Edges at `Open`/`Close` really belong to this line.
     real: bool,
+    shown: Shown,
 }
 
 /// Vertical metrics of a box on a line; `shift` moves its baseline down.
@@ -1198,6 +1214,7 @@ impl Layouter<'_> {
         let n = c.pieces.len();
         let mut count = 0usize;
         let mut after_hard = false;
+        let mut clamped_at = None;
         while cur.p < n {
             if count == 1 && l.first.take().is_some() {
                 strut = strut_of(self, &style);
@@ -1269,6 +1286,7 @@ impl Layouter<'_> {
             }
             cur = end;
             if clamped {
+                clamped_at = Some(end);
                 if perform {
                     self.hide_rest(&mut l, end, &placed, y, height);
                 }
@@ -1278,17 +1296,16 @@ impl Layouter<'_> {
         let y = l.y;
         let trailing = if l.at_top { Margins::ZERO } else { l.above };
         if perform {
-            lines.h = y;
+            lines.h = match clamped_at {
+                Some(from) => self.rest(id, &mut l, from, &mut open, strut, height),
+                None => y,
+            };
             lines.measure();
             // Inline boxes get the bounds of their fragments, for geometry queries and as
             // containing blocks.
             for (i, &b) in boxes.iter().enumerate() {
                 if self.t[b].kind == Kind::Inline && self.t[b].in_flow() {
-                    let mut r: Option<nw_gfx::Rect> = None;
-                    for f in lines.frags.iter().filter(|f| f.bx == i as u32 && matches!(f.kind, FragKind::Box { .. } | FragKind::Around)) {
-                        let fr = nw_gfx::Rect { x: f.x, y: f.y, w: f.w, h: f.h };
-                        r = Some(r.map_or(fr, |r| r.union(&fr)));
-                    }
+                    let r = lines.box_rects(i as u32).reduce(|a, b| a.union(&b));
                     let off = self.content_offset;
                     let rel = self.relative_offset(b, width, height);
                     let style = self.t[b].style.clone();
@@ -1320,6 +1337,19 @@ impl Layouter<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// Where the lines end that a clamped block hides. They can be scrolled to.
+    fn rest(&mut self, id: BoxId, l: &mut LineCtx, mut cur: Cur, open: &mut Vec<u32>, strut: Vert, height: Option<f32>) -> f32 {
+        let placed = vec![true; l.c.pieces.len()];
+        while cur.p < placed.len()
+            && let Fill::Done { end, .. } = self.fill(l, cur, l.width, 0.0, height, false, &placed)
+        {
+            let lb = LineBox { y: l.here(), left: 0.0, right: l.width, indent: 0.0, hard: false };
+            self.line(id, l, cur, end, open, lb, strut, height, false, None, &mut Lines::default());
+            cur = end;
+        }
+        l.y
     }
 
     /// Did the line already end at an ordinary opportunity inside the content?
@@ -1359,7 +1389,7 @@ impl Layouter<'_> {
         let c = l.c;
         let boxes = l.boxes;
         let mut cells: Vec<Cell> = Vec::new();
-        let cell = |kind, bx, start, end, w, real| Cell { kind, bx, start, end, w, x: 0.0, level: 0, extra: 0.0, real };
+        let cell = |kind, bx, start, end, w, real| Cell { kind, bx, start, end, w, x: 0.0, level: 0, extra: 0.0, real, shown: Shown::All };
         for &b in open.iter() {
             cells.push(cell(ItemKind::Open, b, 0, 0, 0.0, false));
         }
@@ -1654,9 +1684,8 @@ impl Layouter<'_> {
         }
         let x1 = if rtl { x } else { x - hang + hyphen_w };
 
-        // Ellipsis: everything past the cut disappears.
+        // Ellipsis: everything past the cut disappears, except the first character or box.
         let mut dots = None;
-        let mut limit = f32::INFINITY;
         if let Some(force) = cut
             && (force || total + lb.indent > lb.right - lb.left + 0.5)
             && !rtl
@@ -1667,35 +1696,34 @@ impl Layouter<'_> {
                 _ => "\u{2026}".to_string(),
             };
             let shaped = nw_gfx::shape_line(self.fonts, &set, &mark, Some(false));
-            limit = (lb.right - shaped.1).max(lb.left);
+            let limit = (lb.right - shaped.1).max(lb.left);
             let mut at = lb.left + indent;
+            let mut first = true;
             for q in cells.iter_mut() {
-                if q.x + q.w <= limit + EPS {
+                let content = matches!(q.kind, ItemKind::Text | ItemKind::Atomic) && std::mem::replace(&mut first, false);
+                if q.x + q.w <= limit + EPS || content && q.kind == ItemKind::Atomic {
                     at = at.max(q.x + q.w);
                     continue;
                 }
-                if q.kind == ItemKind::Text && q.x < limit {
+                if q.kind == ItemKind::Text && (content || q.x < limit) {
                     let mut e = q.start;
                     for (k, g) in c.text[q.start as usize..q.end as usize].grapheme_indices(true) {
                         let b = q.start + (k + g.len()) as u32;
-                        if q.x + c.width(q.start, b) > limit + EPS {
+                        if q.x + c.width(q.start, b) > limit + EPS && !(content && k == 0) {
                             break;
                         }
                         e = b;
                     }
                     // No space before the dots.
                     let t = c.text[q.start as usize..e as usize].trim_end_matches(' ').len() as u32;
-                    q.end = q.start + t;
-                    q.w = c.width(q.start, q.end);
-                    at = at.max(q.x + q.w);
-                } else if q.kind != ItemKind::Close && q.kind != ItemKind::Open {
-                    q.w = -1.0;
+                    let w = c.width(q.start, q.start + t);
+                    q.shown = Shown::Until(q.start + t, w);
+                    at = at.max(q.x + w);
                 } else {
-                    q.w = 0.0;
-                    q.x = q.x.min(limit);
+                    q.shown = Shown::Nothing;
                 }
             }
-            dots = Some((at.min(limit), shaped));
+            dots = Some((at, shaped));
         }
 
         // Fragments: boxes first so that their backgrounds are below their content.
@@ -1739,7 +1767,7 @@ impl Layouter<'_> {
                     }
                     continue;
                 }
-                ItemKind::Text | ItemKind::Tab | ItemKind::Newline if q.w >= 0.0 => {
+                ItemKind::Text | ItemKind::Tab | ItemKind::Newline if q.shown != Shown::Nothing => {
                     let v = verts[i];
                     let (y, h, fb) = (base + v.shift - v.asc, v.asc + v.desc, base + v.shift);
                     if q.kind != ItemKind::Text {
@@ -1748,10 +1776,11 @@ impl Layouter<'_> {
                             bx: q.bx, x: q.x, y, w: q.w, h, base: fb,
                         });
                     } else {
-                        c.text_frags(q, y, h, fb, out);
+                        let (end, w) = if let Shown::Until(end, w) = q.shown { (end, w) } else { (q.end, q.w) };
+                        c.text_frags(&Cell { end, w, ..*q }, y, h, fb, out);
                     }
                 }
-                ItemKind::Atomic if q.w >= 0.0 => {
+                ItemKind::Atomic if q.shown != Shown::Nothing => {
                     let a = l.atoms[q.bx as usize].unwrap();
                     let v = verts[i];
                     let (ax, ay) = (q.x + a.margin.left, base + v.shift - a.base);
@@ -1773,7 +1802,6 @@ impl Layouter<'_> {
                 _ => {}
             }
             if !matches!(q.kind, ItemKind::Open)
-                && q.w >= 0.0
                 && let Some(p) = stack.last_mut()
             {
                 p.1 = p.1.min(q.x);
@@ -1794,7 +1822,6 @@ impl Layouter<'_> {
             extra_run(bx, runs, if rtl { x0 } else { x1 - w }, w, strut);
         }
         let _ = ends_with_br;
-        let x1 = if limit.is_finite() { lb.right.min(x1) } else { x1 };
         out.lines.push(Line { y: lb.y, h: height, x0, x1, frags: ff..out.frags.len() as u32 });
         Some(base)
     }

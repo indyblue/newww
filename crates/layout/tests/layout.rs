@@ -690,3 +690,35 @@ fn wrapped_inline_boxes_share_their_pictures() {
     assert!(dark(1).is_empty());
     assert!(dark(2).len() == 4 && dark(2)[0] > 20);
 }
+
+#[test]
+fn hidden_text_counts_for_scrolling() {
+    let long = "This is a long text here and more and more";
+    let p = Page::new(&format!(
+        "<style>div {{ width: 50px; overflow: hidden }}</style>
+         <div id=a style='text-overflow:ellipsis;white-space:nowrap'><span id=b>{long}</span></div>
+         <div id=c style='white-space:nowrap'><span id=d>{long}</span></div>
+         <div id=e style='display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2'>{long}</div>
+         <div id=f>{long}</div>"
+    ));
+    let size = |i: &str| p.engine.borrow().scroll_size(&p.doc, p.id(i));
+    assert_eq!((size("a"), p.rect("b").2), (size("c"), p.rect("d").2));
+    assert_eq!(size("e"), size("f"));
+    assert!(p.rect("e").3 < p.rect("f").3 / 2.0);
+}
+
+#[test]
+fn flex_items_with_sizes_of_their_own() {
+    let p = Page::new(
+        "<div style='display:flex;align-items:start'><canvas id=a width=20 height=20 style='width:30px;max-height:10px'></canvas><canvas id=b width=20 height=20 style='max-width:10px;height:30px'></canvas></div>
+         <div style='display:flex;width:50px'><div id=c style='display:table;width:10px;max-width:10px'><i style='display:block;width:100px'></i></div></div>",
+    );
+    assert_eq!(["a", "b"].map(|i| (p.rect(i).2, p.rect(i).3)), [(30.0, 10.0), (10.0, 30.0)]);
+    assert_eq!(p.rect("c").2, 100.0);
+}
+
+#[test]
+fn positioned_in_wrapped_inline_boxes() {
+    let p = Page::new("<div style='width:60px;font-size:10px'><i style='display:inline-block;width:40px'></i><span style='position:relative'><i style='display:inline-block;width:20px'></i><br><i style='display:inline-block;width:30px'></i><b id=a style='position:absolute;left:100%;width:5px'></b><b id=b style='position:absolute;left:0;width:5px'></b></span></div>");
+    assert_eq!((p.rect("a").0, p.rect("b").0), (40.0, 40.0));
+}

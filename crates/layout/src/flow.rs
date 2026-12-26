@@ -557,15 +557,16 @@ impl Layouter<'_> {
         }
     }
 
-    /// taffy does not know `min-width: min-content` and the like, so the items of a flex or grid
-    /// container get their size in pixels.
+    /// taffy does not know `min-width: min-content` and the like, nor that tables in flex boxes are
+    /// never narrower than their content, so these items get their size in pixels.
     fn content_limits(&mut self, id: BoxId, i: &LayoutInput) {
         for n in 0..self.t[id].children.len() {
             let c = self.t[id].children[n];
             let s = self.t[c].style.clone();
             let l = &s.layout;
             let limits = [&l.min_width, &l.max_width, &l.min_height, &l.max_height];
-            if !limits.iter().any(|v| v.is_intrinsic()) || self.t[c].abspos() || matches!(self.t[c].kind, Kind::Text(_)) {
+            let table = self.t[c].kind == Kind::Table && self.t[id].kind == Kind::Flex;
+            if !table && !limits.iter().any(|v| v.is_intrinsic()) || self.t[c].abspos() || matches!(self.t[c].kind, Kind::Text(_)) {
                 continue;
             }
             let (border, padding) = self.frame(id, 0.0);
@@ -577,7 +578,11 @@ impl Layouter<'_> {
                 Size::FitContent(limit) => Some(clamp(limit.as_ref().map_or(room.unwrap_or(max), |l| l.resolve(room.unwrap_or(0.0))), min, max)),
                 _ => None,
             };
-            let (min_w, max_w) = (width(&l.min_width), width(&l.max_width));
+            let (mut min_w, max_w) = (width(&l.min_width), width(&l.max_width));
+            if table {
+                let given = l.min_width.length().map_or(0.0, |v| v.resolve(room.unwrap_or(0.0)));
+                min_w = Some(min_w.unwrap_or(given).max(min));
+            }
             let height = limits[2..].iter().any(|v| v.is_intrinsic()).then(|| {
                 let w = room.map_or(max, |r| self.used_width(c, r, None, r, true));
                 self.compute(c, LayoutInput { sizing_mode: SizingMode::ContentSize, ..self.input(w, None, (w, None), false) }).size.height
@@ -914,7 +919,8 @@ impl Layouter<'_> {
             if first.is_none() {
                 first = out.baselines.first.map(|b| b + cy);
             }
-            if let Some(b) = out.baselines.last.or(out.baselines.first) {
+            // Tables have no last one if there is no line in them.
+            if let Some(b) = out.baselines.last.or(out.baselines.first.filter(|_| self.t[c].kind != Kind::Table)) {
                 last = Some(b + cy);
             }
             y = cy + out.size.height;
@@ -1083,6 +1089,18 @@ impl Layouter<'_> {
         }
     }
 
+    /// From the start of the first to the end of the last line of an inline box, relative to its
+    /// bounds. That is the containing block it forms.
+    fn inline_ends(&self, id: BoxId) -> Option<nw_gfx::Rect> {
+        let c = &self.t[self.t[id].container];
+        let bx = c.inline_boxes.iter().position(|b| *b == id)? as u32;
+        let rects: Vec<nw_gfx::Rect> = c.d.lines.as_ref()?.box_rects(bx).collect();
+        let bounds = rects.iter().copied().reduce(|a, b| a.union(&b))?;
+        let (a, b) = (rects.first()?, rects.last()?);
+        let (l, r) = if self.t[id].style.text.direction == Direction::Rtl { (b.x, a.right()) } else { (a.x, b.right()) };
+        Some(nw_gfx::Rect { x: l - bounds.x, y: a.y - bounds.y, w: r - l, h: b.bottom() - a.y })
+    }
+
     fn abspos(&mut self, id: BoxId) {
         let b = &self.t[id];
         let (cont, style) = (b.container, b.style.clone());
@@ -1097,7 +1115,8 @@ impl Layouter<'_> {
             (0.0, 0.0, self.viewport.0, self.viewport.1)
         } else {
             let d = &self.t[cont].d;
-            (d.border.left, d.border.top, d.w - d.border.w(), d.h - d.border.h())
+            let r = self.inline_ends(cont).unwrap_or(nw_gfx::Rect { x: 0.0, y: 0.0, w: d.w, h: d.h });
+            (r.x + d.border.left, r.y + d.border.top, (r.w - d.border.w()).max(0.0), (r.h - d.border.h()).max(0.0))
         };
         if let Some(grid) = &self.t[cont].d.grid {
             // The area that the grid lines of the box select, up to the padding edge where they are `auto`.
@@ -1351,7 +1370,12 @@ impl Layouter<'_> {
             // The height that follows from the width of a picture must not count as its minimum
             // contribution to a row if `min-height` says otherwise. We derive it ourselves when asked for the size.
             let l = &b.style.layout;
-            let grid = matches!(b.kind, Kind::Replaced(_)) && self.t[b.parent].kind == Kind::Grid;
+            let picture = matches!(b.kind, Kind::Replaced(_));
+            // With a ratio, limits of one side would also apply to a given size of the other.
+            if picture && self.t[b.parent].kind == Kind::Flex && [&l.width, &l.height].iter().any(|v| v.length().is_some()) {
+                s.aspect_ratio = None;
+            }
+            let grid = picture && self.t[b.parent].kind == Kind::Grid;
             if grid && !l.min_height.is_auto() && !l.width.is_auto() && !matches!(l.height, Size::Length(LengthPercentage::Px(_))) {
                 s.aspect_ratio = None;
             }
