@@ -91,6 +91,7 @@ async function mainProcess(url) {
   await c.send('Runtime.releaseObjectGroup', { objectGroup: 'test' });
   await assert.rejects(c.send('Runtime.getProperties', { objectId: point.objectId }), /Could not find object/);
   assert.equal(await c.value('await Promise.resolve(5)', { replMode: true }), 5);
+  assert.equal(await c.value('const awaited = await Promise.resolve(6); awaited', { replMode: true }), 6);
   const failed = await c.send('Runtime.evaluate', { expression: 'Promise.reject(new RangeError("no"))', awaitPromise: true });
   assert.match(failed.exceptionDetails.exception.description, /^RangeError: no/);
   // Evaluating while the user types must not change anything.
@@ -115,6 +116,17 @@ async function mainProcess(url) {
   const thrown = await c.event('Runtime.exceptionThrown');
   assert.match(thrown.exceptionDetails.exception.description, /^TypeError: on purpose\n\s+at .*main\.js:17:/);
   assert.equal(thrown.exceptionDetails.lineNumber, 16);
+
+  // Code from the console can pause too, also later.
+  await c.value('setTimeout(function t() { const here = 1; debugger; }, 1); 0');
+  p = await c.event('Debugger.paused');
+  assert.equal(place(p), 't:1');
+  assert.deepEqual(await scope(c, p.callFrames[0], 'local'), { here: 1 });
+  const { scriptSource: typed } = await c.send('Debugger.getScriptSource', { scriptId: p.callFrames[0].location.scriptId });
+  assert.match(typed, /^setTimeout/);
+  await c.send('Debugger.resume');
+  const { result: typedArray } = await c.send('Runtime.evaluate', { expression: 'new Uint8Array([1, 2])', generatePreview: true });
+  assert.deepEqual([typedArray.subtype, typedArray.description, typedArray.preview.properties.length], ['typedarray', 'Uint8Array(2)', 2]);
 
   // `pause` interrupts code that never ends.
   await c.value('globalThis.stop = false');

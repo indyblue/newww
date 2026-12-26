@@ -74,6 +74,23 @@ test('vm', () => {
   assert.deepEqual([box.x, box.y, vm.isContext(box), vm.isContext({})], [5, 42, true, false]);
   assert.equal(vm.runInContext('typeof process + typeof y', box), 'undefinednumber');
   assert.notEqual(vm.runInNewContext('Array'), Array);
+  // The sandbox stays connected with what the script left behind.
+  vm.runInContext('function look() { return [x, typeof later, this === globalThis]; } globalThis.made = 1; let hidden = 2; delete globalThis.y', box);
+  box.x = 7; box.later = true;
+  assert.deepEqual([...box.look.call()], [7, 'boolean', true]);
+  assert.deepEqual([box.made, 'hidden' in box, 'y' in box, vm.runInContext('hidden', box)], [1, false, false, 2]);
+  const inner = vm.runInContext('this', box);
+  inner.fromOutside = 3;
+  assert.equal(vm.runInContext('fromOutside', box) + box.fromOutside, 6);
+  box.self = box;
+  assert.ok(vm.runInContext('self === globalThis && globalThis.Array === Array && Object.keys(globalThis).includes("made")', box));
+  const proto = vm.createContext(Object.create({ inherited: 1, get computed() { return this.a + 1; } }, { a: { value: 4 } }));
+  assert.equal(vm.runInContext('inherited + computed + (typeof hasOwnProperty === "function" ? 0 : 1)', proto), 6);
+  assert.throws(() => vm.runInContext('"use strict"; nowhere = 1', proto), /nowhere is not defined/);
+  assert.equal(vm.compileFunction('return x + b', ['b'], { parsingContext: box })(1), 8);
+  const plain = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+  assert.equal(vm.runInContext('var q = 5; this', plain), plain);
+  assert.equal(plain.q, 5);
   globalThis.here = 1;
   assert.equal(new vm.Script('here + 1').runInThisContext(), 2);
   assert.throws(() => new vm.Script('a b'), SyntaxError);

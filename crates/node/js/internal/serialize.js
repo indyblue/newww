@@ -259,4 +259,27 @@ function deserialize(data) {
   r.header();
   return r.value();
 }
-module.exports = { serialize, deserialize };
+
+/** The parts of `serialize` for formats of one's own. Views and buffers are always written as `serialize` does. */
+class Serializer {
+  #w = new Writer();
+  writeHeader() { this.#w.byte(0xff); this.#w.varint(VERSION); }
+  writeValue(v) { this.#w.value(v); return true; }
+  writeUint32(v) { this.#w.varint(v >>> 0); }
+  writeUint64(high, low) { this.#w.varint((high >>> 0) * 2 ** 32 + (low >>> 0)); }
+  writeDouble(v) { this.#w.double(v); }
+  writeRawBytes(b) { this.#w.bytes(new Uint8Array(b.buffer, b.byteOffset, b.byteLength)); }
+  releaseBuffer() { const b = this.#w.done(); this.#w = new Writer(); return b; }
+}
+class Deserializer {
+  #r;
+  constructor(b) { this.buffer = b; this.#r = new Reader(Buffer.from(b.buffer, b.byteOffset, b.byteLength)); }
+  readHeader() { this.#r.header(); return true; }
+  readValue() { return this.#r.value(); }
+  getWireFormatVersion() { return VERSION; }
+  readUint32() { return this.#r.varint(); }
+  readUint64() { const v = this.#r.varint(); return [Math.floor(v / 2 ** 32), v >>> 0]; }
+  readDouble() { return this.#r.double(); }
+  readRawBytes(n) { return Buffer.from(this.#r.bytes(n)); }
+}
+module.exports = { serialize, deserialize, Serializer, Deserializer, DefaultSerializer: class DefaultSerializer extends Serializer {}, DefaultDeserializer: class DefaultDeserializer extends Deserializer {} };

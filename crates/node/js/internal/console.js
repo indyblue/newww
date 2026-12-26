@@ -1,6 +1,8 @@
 'use strict';
 const { write, now, stack } = native('console');
-const { formatWithOptions, inspect } = require('internal/inspect');
+// Loaded when something other than a string is printed: it is most of what a small script has to load.
+const inspect = (...args) => require('internal/inspect').inspect(...args);
+const formatWithOptions = (...args) => require('internal/inspect').formatWithOptions(...args);
 const DEBUG = 0, LOG = 1, INFO = 2, WARN = 3, ERROR = 4;
 
 /** Console on top of `print(level, text)`; `colors` as in util.inspect. */
@@ -11,7 +13,6 @@ function createConsole(print, options = {}) {
   const colors = () => (typeof options.colors === 'function' ? options.colors() : options.colors ?? false);
   const out = (level, text) => print(level, indent ? indent + text.replaceAll('\n', '\n' + indent) : text);
   const logger = (level) => (...args) => {
-    // Nearly every call; saves loading nothing but time.
     if (args.length === 1 && typeof args[0] === 'string') out(level, args[0]);
     else out(level, formatWithOptions({ colors: colors(), ...options.inspectOptions }, ...args));
   };

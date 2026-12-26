@@ -29,7 +29,7 @@ fn mix(h: u32) -> u64 {
 
 impl Atom {
     pub fn from_js(s: &JsStr) -> Atom {
-        if s.0.kind.get() == KIND_STRING_ATOM {
+        if s.kind() == KIND_STRING_ATOM {
             return Atom(s.clone());
         }
         let hash = s.hash();
@@ -38,14 +38,14 @@ impl Atom {
                 return a.clone();
             }
             // Symbols share the string type, so make sure to intern a plain copy.
-            let own = if s.0.kind.get() == 0 {
+            let own = if s.kind() == 0 {
                 s.flat();
                 s.clone()
             } else {
                 JsStr::from_utf16(&s.units())
             };
             own.hash();
-            own.0.kind.set(KIND_STRING_ATOM);
+            own.set_kind(KIND_STRING_ATOM);
             let a = Atom(own);
             t.insert_unique(mix(hash), a.clone(), |a| {
                 mix(a.0.hash())
@@ -59,10 +59,10 @@ impl Atom {
             Some(d) => JsStr::from_utf16(&d.units()),
             None => JsStr::from_latin1([]),
         };
-        let h = SYMBOL_HASH.get().wrapping_add(0x9E37_79B9) | 1;
+        let h = SYMBOL_HASH.get().wrapping_add(0x9E37_79B9) | 1 << KIND_BITS;
         SYMBOL_HASH.set(h.wrapping_add(2));
         s.set_hash(h);
-        s.0.kind.set(kind | if desc.is_none() { KIND_NO_DESC } else { 0 });
+        s.set_kind(kind | if desc.is_none() { KIND_NO_DESC } else { 0 });
         Atom(s)
     }
 
@@ -79,22 +79,22 @@ impl Atom {
 
     #[inline]
     pub fn is_symbol(&self) -> bool {
-        self.0.0.kind.get() & KIND_SYMBOL != 0
+        self.0.kind() & KIND_SYMBOL != 0
     }
     #[inline]
     pub fn is_private(&self) -> bool {
-        self.0.0.kind.get() & KIND_PRIVATE != 0
+        self.0.kind() & KIND_PRIVATE != 0
     }
     #[inline]
     pub fn is_string(&self) -> bool {
-        self.0.0.kind.get() == KIND_STRING_ATOM
+        self.0.kind() == KIND_STRING_ATOM
     }
     pub fn is_registered_symbol(&self) -> bool {
-        self.0.0.kind.get() & KIND_REGISTERED != 0
+        self.0.kind() & KIND_REGISTERED != 0
     }
     /// Symbol description; None when created without one.
     pub fn description(&self) -> Option<JsStr> {
-        (self.0.0.kind.get() & KIND_NO_DESC == 0).then(|| JsStr::from_utf16(&self.0.units()))
+        (self.0.kind() & KIND_NO_DESC == 0).then(|| JsStr::from_utf16(&self.0.units()))
     }
     /// The string of a string atom (or the raw text of a symbol description).
     #[inline]

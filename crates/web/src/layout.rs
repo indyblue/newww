@@ -1,6 +1,6 @@
 //! The real layout engine, and the images and fonts it draws.
 
-use crate::loader::{fetch, is_remote, read_remote};
+use crate::loader::{fetch_as, is_remote, read_remote};
 use crate::page::{ConsoleLevel, Embedder, Event};
 use crate::shared::Shared;
 use crate::url::Url;
@@ -125,7 +125,7 @@ impl Resources {
             }
             Some(Sprite::Here(b)) => Some(Ok(b.clone())),
             _ if is_remote(url) => None,
-            _ => Some(fetch(&self.hooks, url).map(Arc::new)),
+            _ => Some(fetch_as("Image", &self.hooks, url).map(Arc::new)),
         };
         if let Some(f) = file.as_ref().filter(|_| bytes.is_none()) {
             sprites.insert(f.clone(), Sprite::Loading(vec![]));
@@ -136,15 +136,26 @@ impl Resources {
     }
     /// Reads the bytes unless they are here and makes a picture of them.
     fn decode(&self, url: &str, file: Option<String>, bytes: Option<Result<Arc<Vec<u8>>, String>>) {
-        let (url, agent) = (url.to_owned(), self.hooks.user_agent.clone());
+        let request = if bytes.is_none() { self.hooks.request_begins(url, "Image") } else { None };
+        let (url, agent) = (url.to_owned(), self.hooks.user_agent());
         let u = url.clone();
         self.event_loop.spawn_blocking(
             move || {
-                let bytes = bytes.unwrap_or_else(|| read_remote(&u, &agent).map(|r| Arc::new(r.0)));
-                (bytes.clone().and_then(|b| decode(&b, u.split_once('#').map(|u| u.1))), bytes)
+                let (answer, bytes) = match bytes {
+                    Some(b) => (None, b),
+                    None => {
+                        let r = read_remote(&u, &agent);
+                        let bytes = r.as_ref().map_err(String::clone).and_then(|r| Ok(Arc::new(r.content()?.to_vec())));
+                        (Some(r), bytes)
+                    }
+                };
+                (answer, bytes.clone().and_then(|b| decode(&b, u.split_once('#').map(|u| u.1))), bytes)
             },
-            move |ctx, (r, bytes)| {
+            move |ctx, (answer, r, bytes)| {
                 let Some(s) = ctx.data::<Shared>() else { return };
+                if let Some(a) = answer {
+                    s.hooks.request_ends(request, a.as_ref());
+                }
                 if let Some(file) = file {
                     let kept = bytes.clone().map(Sprite::Here);
                     let old = match kept {
@@ -217,7 +228,7 @@ impl nw_layout::Resources for Resources {
     fn font(&self, url: &str) -> FontFile {
         let Some(absolute) = self.absolute(url) else { return FontFile::Missing };
         if !is_remote(&absolute) {
-            return fetch(&self.hooks, &absolute).map_or(FontFile::Missing, FontFile::Ready);
+            return fetch_as("Font", &self.hooks, &absolute).map_or(FontFile::Missing, FontFile::Ready);
         }
         // Several rules may share a file.
         match self.font_files.borrow().get(&absolute) {
@@ -227,11 +238,14 @@ impl nw_layout::Resources for Resources {
             None => {}
         }
         self.font_files.borrow_mut().insert(absolute.clone(), None);
-        let (url, agent) = (absolute.clone(), self.hooks.user_agent.clone());
+        let request = self.hooks.request_begins(&absolute, "Font");
+        let (url, agent) = (absolute.clone(), self.hooks.user_agent());
         self.event_loop.spawn_blocking(
-            move || read_remote(&absolute, &agent).map(|r| r.0),
+            move || read_remote(&absolute, &agent),
             move |ctx, r| {
                 let Some(s) = ctx.data::<Shared>() else { return };
+                s.hooks.request_ends(request, r.as_ref());
+                let r = r.and_then(crate::loader::Remote::into_content);
                 if let Err(e) = &r {
                     s.hooks.emit(Event::Console(ConsoleLevel::Error, format!("Failed to load {url}: {e}")));
                 }

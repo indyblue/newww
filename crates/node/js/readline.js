@@ -83,13 +83,12 @@ class Interface extends EventEmitter {
     else o.signal?.addEventListener('abort', () => this.close(), { once: true });
     this.#onEnd = () => { this.#flush(); this.close(); };
     this.input.on('error', (e) => this.emit('error', e));
-    if (this.terminal && typeof this.input.setRawMode === 'function') {
+    if (this.terminal) {
       emitKeypressEvents(this.input);
-      this.#onKey = (s, key) => this.#key(s, key);
+      this.#onKey = (s, key) => this._ttyWrite(s, key);
       this.input.on('keypress', this.#onKey);
-      this.input.setRawMode(true);
+      this.input.setRawMode?.(true);
     } else {
-      this.terminal &&= false;
       this.#onData = (d) => this.#data(typeof d === 'string' ? d : this.#decoder.write(d));
       this.input.on('data', this.#onData);
     }
@@ -108,14 +107,17 @@ class Interface extends EventEmitter {
   #onLine(line) {
     if (this.#question) { const q = this.#question; this.#question = null; this.#prompt = q.prompt; q.cb(line); } else this.emit('line', line);
   }
-  #key(s, key) {
+  // Not documented, but packages call these or put their own in place, as to hide a password.
+  _writeToOutput(s) { this.output?.write(s); }
+  clearLine() { this._writeToOutput('\r\n'); this.line = ''; this.cursor = 0; }
+  _ttyWrite(s, key) {
     const { name, ctrl, meta } = key, set = (line, cursor) => { this.line = line; this.cursor = cursor; this._refreshLine(); };
     const before = this.line.slice(0, this.cursor), after = this.line.slice(this.cursor);
     if (ctrl && name === 'c') { if (this.listenerCount('SIGINT') > 0) this.emit('SIGINT'); else { this.close(); process.kill(process.pid, 'SIGINT'); } return; }
     if (ctrl && name === 'd') { if (!this.line) this.close(); else set(before + after.slice(1), this.cursor); return; }
     if (name === 'return' || name === 'enter') {
       const { line } = this;
-      this.output?.write('\r\n');
+      this._writeToOutput('\r\n');
       if (line && this.historySize && this.history[0] !== line) { this.history.unshift(line); this.history.splice(this.historySize); this.emit('history', this.history); }
       this.line = ''; this.cursor = 0; this.#at = -1;
       this.#onLine(line);
@@ -160,7 +162,7 @@ class Interface extends EventEmitter {
   _refreshLine() {
     if (!this.terminal) return;
     cursorTo(this.output, 0);
-    this.output.write(this.#prompt + this.line);
+    this._writeToOutput(this.#prompt + this.line);
     clearLine(this.output, 1);
     cursorTo(this.output, getStringWidth(this.#prompt + this.line.slice(0, this.cursor)));
   }
@@ -185,14 +187,14 @@ class Interface extends EventEmitter {
   write(s, key) {
     if (this.closed) throw codedError(Error, 'ERR_USE_AFTER_CLOSE', 'readline was closed');
     if (this.paused) this.resume();
-    if (this.terminal) { if (key) this.#key(s, key); else for (const [c, k] of parseKeys(s)) this.#key(c, k); } else this.#data(String(s));
+    if (this.terminal) { if (key) this._ttyWrite(s, key); else for (const [c, k] of parseKeys(s)) this._ttyWrite(c, k); } else this.#data(String(s));
   }
   pause() { if (!this.paused) { this.input.pause(); this.paused = true; this.emit('pause'); } return this; }
   resume() { if (this.paused) { this.input.resume(); this.paused = false; this.emit('resume'); } return this; }
   close() {
     if (this.closed) return;
     this.pause();
-    if (this.#onKey) { this.input.removeListener('keypress', this.#onKey); this.input.setRawMode(false); }
+    if (this.#onKey) { this.input.removeListener('keypress', this.#onKey); this.input.setRawMode?.(false); }
     if (this.#onData) this.input.removeListener('data', this.#onData);
     this.input.removeListener('end', this.#onEnd);
     this.closed = true;

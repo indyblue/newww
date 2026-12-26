@@ -13,6 +13,7 @@ use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use thin_vec::{ThinVec, thin_vec};
 
 macro_rules! common_names {
     ($($name:ident $(= $text:literal)?),* $(,)?) => {
@@ -191,6 +192,18 @@ pub struct Realm {
 type Data = Rc<RefCell<HashMap<TypeId, Rc<dyn Any>>>>;
 
 impl Realm {
+    /// Makes `o`, which may have behaviour of its own, the global object. It gets the properties
+    /// of the old one.
+    pub fn set_global(&self, o: Object) {
+        let old = self.global();
+        for k in old.raw_keys() {
+            if let Some(p) = old.raw_get(&k) {
+                let this = matches!(&p.slot, Slot::Value(Value::Object(v)) if *v == old);
+                o.raw_put(&k, if this { Slot::Value(o.clone().into()) } else { p.slot }, p.flags);
+            }
+        }
+        self.global.replace(Some(o));
+    }
     /// Panics if the intrinsic has not been created; only possible during startup.
     pub fn intr(&self, i: I) -> Object {
         match &self.intrinsics.borrow()[i as usize] {
@@ -484,18 +497,21 @@ impl Context {
         Object::new(Kind::Ordinary, proto)
     }
     pub fn new_array(&self, elems: Vec<Value>) -> Object {
+        self.array_of(elems.into())
+    }
+    pub(crate) fn array_of(&self, elems: ThinVec<Value>) -> Object {
         let len = ArrayLen { len: Cell::new(elems.len() as u32), writable: Cell::new(true) };
         Object::with_layout(
             Kind::Array(len),
             Some(self.intr(I::ArrayP)),
             Shape::root(),
-            Vec::new(),
+            ThinVec::new(),
             elems,
         )
     }
     /// Host object with a class prototype.
     pub fn new_host(&self, host: impl Host, proto: Object) -> Object {
-        Object::new(Kind::Host(Box::new(host)), Some(proto))
+        Object::new_host(host, Some(proto))
     }
     /// `{ value, done }`
     pub fn iter_result(&self, value: Value, done: bool) -> Object {
@@ -511,18 +527,18 @@ impl Context {
             Kind::Ordinary,
             Some(self.intr(I::ObjectP)),
             SHAPE.with(|s| s.clone()),
-            vec![Slot::Value(value), Slot::Value(Value::bool(done))],
-            Vec::new(),
+            thin_vec![Slot::Value(value), Slot::Value(Value::bool(done))],
+            ThinVec::new(),
         )
     }
 
-    fn native(&self, f: NativeKind, data: Box<[Value]>, name: JsStr, len: u32) -> Object {
+    fn native(&self, f: NativeKind, data: Box<[Value]>, name: JsStr, length: u32) -> Object {
         Object::with_layout(
-            Kind::Native(Box::new(NativeFunc { f, data, realm: self.realm.clone() })),
+            Kind::Native(Box::new(NativeFunc { f, data, realm: self.realm.clone(), name, length })),
             Some(self.intr(I::FunctionP)),
             self.realm.fn_shapes[0].clone(),
-            vec![Slot::Value(Value::from(len)), Slot::Value(Value::String(name))],
-            Vec::new(),
+            ThinVec::new(),
+            ThinVec::new(),
         )
     }
     pub fn new_function(&self, name: &str, len: u32, f: NativeFn) -> Object {

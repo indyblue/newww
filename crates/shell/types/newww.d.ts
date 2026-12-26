@@ -2,6 +2,7 @@
 
 declare module 'newww' {
   import { EventEmitter } from 'events';
+  import { Readable, Writable } from 'stream';
 
   export interface Rectangle {
     x: number;
@@ -47,6 +48,7 @@ declare module 'newww' {
     on(event: 'before-quit' | 'will-quit', listener: (event: Preventable) => void): this;
     on(event: 'quit', listener: (event: object, exitCode: number) => void): this;
     /** Not in Electron: message boxes and file dialogs are windows too, so tests can drive them. */
+    on(event: 'web-contents-created', listener: (event: object, contents: WebContents) => void): this;
     on(event: 'dialog-created', listener: (event: object, window: BrowserWindow) => void): this;
     on(
       event: 'browser-window-created' | 'browser-window-focus' | 'browser-window-blur',
@@ -301,6 +303,12 @@ declare module 'newww' {
     delete(): void;
     selectAll(): void;
     readonly session: Session;
+    /** The DevTools protocol without `--inspect`. */
+    readonly debugger: Debugger;
+    readonly mainFrame: WebFrameMain;
+    /** For requests from now on and the next page. Pages start with `app.userAgentFallback`. */
+    setUserAgent(userAgent: string): void;
+    getUserAgent(): string;
     /** Closes the window as a bug in newww would, to test for that. */
     forcefullyCrashRenderer(): void;
     getURL(): string;
@@ -322,11 +330,38 @@ declare module 'newww' {
     on(event: 'context-menu', listener: (event: object, params: ContextMenuParams) => void): this;
     /** The address changed without another document, by `history.pushState()` or a fragment. */
     on(event: 'did-navigate-in-page', listener: (event: object, url: string, isMainFrame: boolean) => void): this;
+    on(event: 'did-start-navigation', listener: (event: { url: string }, url: string) => void): this;
+    on(event: 'did-create-window', listener: (window: BrowserWindow, details: { url: string; frameName: string }) => void): this;
+    on(event: 'ipc-message' | 'ipc-message-sync', listener: (event: IpcMainEvent, channel: string, ...args: any[]) => void): this;
     on(event: 'did-navigate', listener: (event: object, url: string) => void): this;
     on(event: 'will-navigate', listener: (event: Preventable, url: string) => void): this;
     on(event: 'console-message', listener: (event: { level: string; message: string }) => void): this;
     on(event: 'destroyed', listener: () => void): this;
   }
+  /** `Runtime`, `Debugger`, screenshots, PDF and input. Scripts from before `attach` can only be debugged after a reload. */
+  export interface Debugger extends EventEmitter {
+    attach(protocolVersion?: string): void;
+    detach(): void;
+    isAttached(): boolean;
+    sendCommand(method: string, params?: object): Promise<any>;
+    on(event: 'message', listener: (event: object, method: string, params: any, sessionId: string) => void): this;
+    on(event: 'detach', listener: (event: object, reason: string) => void): this;
+  }
+  /** The page itself; the frames in it are not listed. */
+  export interface WebFrameMain {
+    readonly url: string;
+    readonly origin: string;
+    readonly processId: number;
+    readonly routingId: number;
+    readonly ipc: IpcMain;
+    readonly top: WebFrameMain;
+    executeJavaScript(code: string): Promise<any>;
+    send(channel: string, ...args: any[]): void;
+    postMessage(channel: string, message: any, transfer?: MessagePortMain[]): void;
+    reload(): boolean;
+    isDestroyed(): boolean;
+  }
+  export const webFrameMain: { fromId(processId: number, routingId: number): WebFrameMain | undefined };
   export interface NavigationHistory {
     canGoBack(): boolean;
     canGoForward(): boolean;
@@ -364,6 +399,10 @@ declare module 'newww' {
   }
   export interface NativeImage {
     toPNG(): Buffer;
+    /** `quality` goes from 0 to 100. */
+    toJPEG(quality: number): Buffer;
+    /** Rows of BGRA pixels. */
+    toBitmap(): Buffer;
     toDataURL(): string;
     getSize(): { width: number; height: number };
     isEmpty(): boolean;
@@ -413,14 +452,14 @@ declare module 'newww' {
     port?: number;
     path?: string;
   }
-  export interface IncomingMessage extends import('stream').Readable {
+  export interface IncomingMessage extends Readable {
     statusCode: number;
     statusMessage: string;
     headers: Record<string, string | string[]>;
     rawHeaders: string[];
     httpVersion: string;
   }
-  export interface ClientRequest extends import('stream').Writable {
+  export interface ClientRequest extends Writable {
     setHeader(name: string, value: string): void;
     getHeader(name: string): string | undefined;
     removeHeader(name: string): void;
@@ -555,6 +594,7 @@ declare module 'newww' {
   export interface IpcMainEvent {
     readonly sender: WebContents;
     readonly senderId: number;
+    readonly senderFrame: WebFrameMain;
     /** From `ipcRenderer.postMessage`. */
     readonly ports: MessagePortMain[];
     reply(channel: string, ...args: any[]): void;
@@ -751,8 +791,8 @@ declare module 'newww' {
     /** Undefined before `spawn` and after `exit`. */
     readonly pid: number | undefined;
     /** With `stdio: 'pipe'`. */
-    readonly stdout: import('stream').Readable | null;
-    readonly stderr: import('stream').Readable | null;
+    readonly stdout: Readable | null;
+    readonly stderr: Readable | null;
     postMessage(message: any, transfer?: MessagePortMain[]): void;
     /** With SIGTERM. */
     kill(): boolean;
@@ -861,4 +901,50 @@ declare module 'electron/renderer' {
 }
 declare module 'electron/common' {
   export * from 'newww';
+}
+// What pages can import besides scripts.
+declare module '*.css' {}
+declare module '*.svg' {
+  const url: string;
+  export default url;
+}
+declare module '*.png' {
+  const url: string;
+  export default url;
+}
+declare module '*.jpg' {
+  const url: string;
+  export default url;
+}
+declare module '*.jpeg' {
+  const url: string;
+  export default url;
+}
+declare module '*.gif' {
+  const url: string;
+  export default url;
+}
+declare module '*.webp' {
+  const url: string;
+  export default url;
+}
+declare module '*.avif' {
+  const url: string;
+  export default url;
+}
+declare module '*.ico' {
+  const url: string;
+  export default url;
+}
+declare module '*.ttf' {
+  const url: string;
+  export default url;
+}
+declare module '*.woff' {
+  const url: string;
+  export default url;
+}
+declare module '*.woff2' {
+  const url: string;
+  export default url;
 }

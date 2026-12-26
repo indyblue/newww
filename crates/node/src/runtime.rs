@@ -60,7 +60,13 @@ fn add_node(ctx: &mut Context, argv: Vec<String>) {
 /// [`run`], or drive the event loop some other way.
 pub fn run_main(ctx: &mut Context, path: &Path) {
     let file = path.to_string_lossy().into_owned();
-    enter(ctx, |ctx| modules::run_main(ctx, &file));
+    enter(ctx, |ctx| {
+        // A child made by `fork` talks to its parent even if the script never mentions `process`.
+        if std::env::var_os("NEWWW_IPC").is_some() {
+            builtin::require(ctx, "process")?;
+        }
+        modules::run_main(ctx, &file)
+    });
 }
 /// Runs the event loop until nothing is left to do, with `beforeExit` and `exit` events.
 /// Returns the exit code.
@@ -87,6 +93,17 @@ pub(crate) fn run_loop(ctx: &mut Context) -> i32 {
 /// `process.exitCode`, or what a fatal error made of it.
 pub fn exit_code(ctx: &mut Context) -> i32 {
     process::process(ctx).exit_code.get()
+}
+
+/// Runs test files as `node --test args` does, each with this program and `options`.
+pub fn run_tests(ctx: &mut Context, args: &[String], options: &[&str]) {
+    enter(ctx, |ctx| {
+        let main = builtin::require_member(ctx, "internal/test_files", "main")?;
+        let args = args.iter().map(|a| a.as_str().into()).collect();
+        let options = options.iter().map(|a| (*a).into()).collect();
+        let args = [ctx.new_array(args).into(), ctx.new_array(options).into()];
+        ctx.call(&main, &Value::Undefined, &args)
+    });
 }
 
 /// `require(file)` from Rust: runs a file, such as a preload script, and returns its exports.

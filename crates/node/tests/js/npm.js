@@ -98,6 +98,20 @@ test('old archives, electron, development packages', () => registry({
   assert.ok(!log.some((u) => u.includes('electron')));
   assert.equal(JSON.parse(read('package.json')).dependencies.electron, undefined);
 }));
+test('overrides', () => registry({
+  app: { '1.0.0': { dependencies: { native: '^1.0.0', dep: '^1.0.0' } } }, native: { '1.0.0': {} }, dep: { '1.0.0': {}, '2.0.0': {} }, '@s/wasm': { '1.0.0': {}, '3.0.0': {} },
+}, async ({ dir, add, read, log }) => {
+  await add('app');
+  assert.match(read('node_modules/native/index.js'), /native@1/);
+  const pkg = JSON.parse(read('package.json'));
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ ...pkg, overrides: { native: 'npm:@s/wasm@1', dep: '2' } }));
+  const { stdout } = await add();
+  assert.match(stdout, /\+ @s\/wasm@1\.0\.0\n\+ dep@2\.0\.0/);
+  assert.match(read('node_modules/native/index.js'), /@s\/wasm@1/);
+  log.length = 0;
+  assert.match((await add()).stdout, /up to date/);
+  assert.deepEqual(log, []);
+}));
 test('refuses bad packages and leaves nothing behind', () => registry({
   good: { '1.0.0': {} }, junk: { '1.0.0': { junk: true } }, tampered: { '1.0.0': { broken: true } }, escaping: { '1.0.0': { files: { 'package/../../evil': 'x' } } },
 }, async ({ dir, add }) => {

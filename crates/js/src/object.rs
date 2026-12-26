@@ -15,6 +15,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use thin_vec::ThinVec;
 
 /// Reference to a JS object. Equality is identity.
 #[derive(Clone)]
@@ -61,8 +62,9 @@ pub enum Kind {
     TypedArray(Box<ViewData>),
     DataView(Box<ViewData>),
     Namespace(Rc<Module>),
-    /// Anything defined outside the core: collections, iterators, DOM nodes...
-    Host(Box<dyn Host>),
+    /// Anything defined outside the core: collections, iterators, DOM nodes... Boxed twice to keep
+    /// this enum, which every object has, to two words.
+    Host(Box<Box<dyn Host>>),
 }
 
 pub struct ArrayLen {
@@ -195,20 +197,33 @@ impl Desc {
 
 pub(crate) enum Elems {
     /// Values 0..len, all plain data properties. `Uninit` is a hole.
-    Dense(Vec<Value>),
+    Dense(ThinVec<Value>),
     Sparse(Box<BTreeMap<u32, Prop>>),
 }
 
 pub(crate) struct ObjData {
     pub shape: Rc<Shape>,
-    pub slots: Vec<Slot>,
+    /// As many as the shape has properties, or none yet; see `Object::fill`.
+    pub slots: ThinVec<Slot>,
     pub elems: Elems,
     pub proto: Option<Object>,
 }
 
+impl ObjData {
+    /// Grows in smaller steps than vectors do: most objects have few properties, and are many.
+    #[inline]
+    pub fn push_slot(&mut self, s: Slot) {
+        let n = self.slots.len();
+        if n == self.slots.capacity() {
+            self.slots.reserve_exact((n / 2).max(3));
+        }
+        self.slots.push(s);
+    }
+}
+
 impl Default for ObjData {
     fn default() -> ObjData {
-        ObjData { shape: Shape::root(), slots: Vec::new(), elems: Elems::Dense(Vec::new()), proto: None }
+        ObjData { shape: Shape::root(), slots: ThinVec::new(), elems: Elems::Dense(ThinVec::new()), proto: None }
     }
 }
 
@@ -233,15 +248,20 @@ impl std::fmt::Debug for Object {
 impl Object {
     /// New object of any kind. Prefer the constructors on `Context`.
     pub fn new(kind: Kind, proto: Option<Object>) -> Object {
-        Object::with_layout(kind, proto, Shape::root(), Vec::new(), Vec::new())
+        Object::with_layout(kind, proto, Shape::root(), ThinVec::new(), ThinVec::new())
+    }
+
+    /// New object with a payload of its own.
+    pub fn new_host(host: impl Host, proto: Option<Object>) -> Object {
+        Object::new(Kind::Host(Box::new(Box::new(host))), proto)
     }
 
     pub(crate) fn with_layout(
         kind: Kind,
         proto: Option<Object>,
         shape: Rc<Shape>,
-        slots: Vec<Slot>,
-        elems: Vec<Value>,
+        slots: ThinVec<Slot>,
+        elems: ThinVec<Value>,
     ) -> Object {
         let flags = match &kind {
             Kind::Proxy(_) | Kind::Namespace(_) | Kind::String(_) | Kind::TypedArray(_) => {
@@ -289,7 +309,7 @@ impl Object {
     #[inline]
     pub fn host<T: Host>(&self) -> Option<&T> {
         match &self.0.kind {
-            Kind::Host(h) => (h.as_ref() as &dyn Any).downcast_ref::<T>(),
+            Kind::Host(h) => (&***h as &dyn Any).downcast_ref::<T>(),
             _ => None,
         }
     }
@@ -344,8 +364,36 @@ impl Object {
         drop(old);
     }
 
+    /// Makes sure that there are slots. Most functions are never looked at, only called, so they
+    /// get those for `length`, `name` and `prototype` here.
+    #[inline]
+    pub(crate) fn fill(&self) {
+        if let Kind::Function(_) | Kind::Native(_) = &self.0.kind {
+            self.fill_function();
+        }
+    }
+    fn fill_function(&self) {
+        let d = &mut *self.0.d.borrow_mut();
+        if !d.slots.is_empty() || d.shape.props.is_empty() {
+            return;
+        }
+        let (length, name) = match &self.0.kind {
+            Kind::Function(f) => (f.code.length, &f.code.name),
+            Kind::Native(f) => (f.length, &f.name),
+            _ => return,
+        };
+        d.slots.reserve_exact(d.shape.props.len());
+        d.slots.push(Slot::Value(Value::from(length)));
+        d.slots.push(Slot::Value(Value::String(name.clone())));
+        if d.shape.props.len() > 2 {
+            // Created on first use; see `Context::materialize`.
+            d.slots.push(Slot::Value(Value::Uninit));
+        }
+    }
+
     /// Own property from ordinary storage, ignoring exotic behaviour.
     pub(crate) fn raw_get(&self, key: &PropKey) -> Option<Prop> {
+        self.fill();
         let d = self.0.d.borrow();
         match key {
             PropKey::Atom(a) => {
@@ -385,6 +433,7 @@ impl Object {
     /// Adds or replaces an own property in ordinary storage. No checks. Keeps an array's
     /// `length` above the index.
     pub(crate) fn raw_put(&self, key: &PropKey, slot: Slot, flags: u8) {
+        self.fill();
         let mut d = self.0.d.borrow_mut();
         let d = &mut *d;
         let old = match key {
@@ -395,7 +444,7 @@ impl Object {
                 }
                 None => {
                     Shape::add(&mut d.shape, a, flags);
-                    d.slots.push(slot);
+                    d.push_slot(slot);
                     None
                 }
             },
@@ -436,6 +485,7 @@ impl Object {
     }
 
     pub(crate) fn raw_delete(&self, key: &PropKey) {
+        self.fill();
         let mut d = self.0.d.borrow_mut();
         let d = &mut *d;
         match key {
@@ -557,7 +607,7 @@ impl Object {
 
     /// Like [`Object::with_dense`], but may change the elements; `length` follows the vector.
     /// Fails for arrays that are frozen, sealed, non-extensible or have a read-only length.
-    pub fn with_dense_mut<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
+    pub fn with_dense_mut<R>(&self, f: impl FnOnce(&mut ThinVec<Value>) -> R) -> Option<R> {
         let mut d = self.0.d.borrow_mut();
         match (&self.0.kind, &mut d.elems) {
             (Kind::Array(l), Elems::Dense(v))

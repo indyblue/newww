@@ -129,13 +129,20 @@ fn pages_break_where_asked() {
 
 #[test]
 fn columns_and_what_spans_them() {
-    let p = Page::new(
-        "<style>i{display:block;height:20px}</style><div id=c style='columns:2;column-gap:20px'><i id=a></i><i id=b></i><h1 id=h style='column-span:all;margin:5px 0;height:10px'></h1><i id=d></i><i id=e></i><i id=f></i></div>",
-    );
-    assert_eq!((p.rect("a"), p.rect("b")), ((0.0, 0.0, 190.0, 20.0), (210.0, 0.0, 190.0, 20.0)));
-    assert_eq!(p.rect("h"), (0.0, 25.0, 400.0, 10.0));
-    assert_eq!((p.rect("d"), p.rect("e"), p.rect("f")), ((0.0, 40.0, 190.0, 20.0), (0.0, 60.0, 190.0, 20.0), (210.0, 40.0, 190.0, 20.0)));
-    assert_eq!(p.rect("c"), (0.0, 0.0, 400.0, 80.0));
+    let check = |open: &str, close: &str| {
+        let p = Page::new(&format!(
+            "<style>i{{display:block;height:20px}}</style><div id=c style='columns:2;column-gap:20px;position:relative;left:7px;padding-top:3px'><i id=a></i>{open}<i id=b></i><h1 id=h style='column-span:all;margin:5px 0;height:10px'></h1><i id=d></i><i id=e></i>{close}<i id=f></i></div>"
+        ));
+        assert_eq!((p.rect("a"), p.rect("b")), ((7.0, 3.0, 190.0, 20.0), (217.0, 3.0, 190.0, 20.0)));
+        assert_eq!(p.rect("h"), (7.0, 28.0, 400.0, 10.0));
+        assert_eq!((p.rect("d"), p.rect("e"), p.rect("f")), ((7.0, 43.0, 190.0, 20.0), (7.0, 63.0, 190.0, 20.0), (217.0, 43.0, 190.0, 20.0)));
+        assert_eq!(p.rect("c"), (7.0, 0.0, 400.0, 83.0));
+        p
+    };
+    check("", "");
+    // Also from inside of plain blocks.
+    let p = check("<section id=s><div id=t>", "</div></section>");
+    assert_eq!((p.rect("s"), p.rect("t")), ((7.0, 3.0, 400.0, 80.0), (7.0, 3.0, 400.0, 80.0)));
 }
 
 #[test]
@@ -451,6 +458,15 @@ fn first_letter_and_line() {
     assert_eq!(c(9).y, c(0).y);
     assert_eq!(c(11).y, c(0).y + 20.0);
     near(c(12).x, w);
+
+    // Widths from the content know which line is the first.
+    let css = "<style>*{font:20px/20px monospace}p{width:max-content}p::first-line{letter-spacing:4px}.m{width:min-content}</style>";
+    let p = Page::new(&format!("{css}<p id=a>one two<p id=b>one<br>second one<p id=c class=m>aa bbbbb<p id=d class=m>bbbbb aa"));
+    let width = |id| p.rect(id).2;
+    near(width("a"), 7.0 * (w + 4.0));
+    near(width("b"), 10.0 * w);
+    near(width("c"), 5.0 * w);
+    near(width("d"), 5.0 * (w + 4.0));
 }
 
 #[test]

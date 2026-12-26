@@ -6,6 +6,7 @@ use crate::desktop::{DragKind, FileRequest, Notification};
 use crate::input::{Composition, Key, Modifiers, MouseButton, MouseKind};
 use crate::frame::{Frame, Outer, Routing};
 use crate::landing::{ABORTED, Reply};
+use crate::loader::Remote;
 use crate::shared::*;
 use crate::storage::Store;
 use crate::url::Url;
@@ -19,7 +20,7 @@ use nw_node::event_loop::{self, enter};
 use nw_node::events::{EventInit, fire};
 use rustc_hash::FxHashMap;
 pub use nw_node::web_api::ConsoleLevel;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -139,7 +140,7 @@ pub struct Embedder {
     pub shell: Rc<dyn Shell>,
     events: RefCell<Vec<Event>>,
     frame: Cell<bool>,
-    pub user_agent: String,
+    user_agent: RefCell<String>,
     pub session: Session,
     /// `sessionStorage` by origin, shared with frames.
     session_storage: Rc<RefCell<FxHashMap<String, Arc<Store>>>>,
@@ -156,6 +157,8 @@ pub struct Embedder {
     pub tab_out: Cell<Option<bool>>,
     /// A document that arrived from the network.
     landed: RefCell<Option<Landing>>,
+    /// If the page may be debugged.
+    pub network: OnceCell<crate::devtools::Network>,
 }
 struct Landing {
     /// To notice that the page was sent somewhere else meanwhile.
@@ -165,12 +168,15 @@ struct Landing {
     result: Result<Reply, String>,
 }
 impl Embedder {
+    pub fn user_agent(&self) -> String {
+        self.user_agent.borrow().clone()
+    }
     fn new(options: &Options, outer: Option<(Outer, &Embedder)>) -> Embedder {
         Embedder {
             shell: options.shell.clone(),
             events: RefCell::default(),
             frame: Cell::new(true),
-            user_agent: options.user_agent.clone(),
+            user_agent: options.user_agent.clone().into(),
             session: Session::default(),
             session_storage: outer.as_ref().map(|o| o.1.session_storage.clone()).unwrap_or_default(),
             storage: options.storage.clone(),
@@ -181,6 +187,16 @@ impl Embedder {
             wants_focus: Cell::default(),
             tab_out: Cell::default(),
             landed: RefCell::default(),
+            network: OnceCell::new(),
+        }
+    }
+    /// A request starts, which a debugger may want to know about.
+    pub fn request_begins(&self, url: &str, kind: &'static str) -> Option<crate::devtools::Request> {
+        self.network.get()?.begin(url, kind)
+    }
+    pub fn request_ends(&self, r: Option<crate::devtools::Request>, answer: Result<&Remote, &String>) {
+        if let Some(n) = self.network.get() {
+            n.end(r, answer);
         }
     }
     pub fn emit(&self, e: Event) {
@@ -316,6 +332,9 @@ fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Ur
     if let Some(outer) = hooks.outer.as_ref().and_then(|o| o.s.upgrade()) {
         s.resources.event_loop.wake_with(outer.resources.event_loop.handle());
     }
+    if options.inspect {
+        hooks.network.get_or_init(Default::default);
+    }
     crate::install(&mut ctx, &s, &options.user_agent);
     if options.inspect {
         crate::devtools::install(&mut ctx, &s);
@@ -345,7 +364,7 @@ impl Page {
             headless: s.view.layout.borrow().is_none(),
             media,
             storage: s.hooks.storage.clone(),
-            user_agent: s.hooks.user_agent.clone(),
+            user_agent: s.hooks.user_agent(),
             preload: s.hooks.frame_preload.clone(),
             frame_preload: s.hooks.frame_preload.clone(),
             inspect: false,
@@ -404,6 +423,19 @@ impl Page {
         &self.cursor
     }
 
+    /// Like [`Options::inspect`], from now on.
+    pub fn inspect(&mut self) {
+        self.options.inspect = true;
+        if self.s.devtools.get().is_none() {
+            crate::devtools::install(&mut self.ctx, &self.s);
+        }
+    }
+    /// For requests from now on, and scripts of the next page.
+    pub fn set_user_agent(&mut self, s: &str) {
+        self.hooks.user_agent.replace(s.into());
+        self.options.user_agent = s.into();
+    }
+
     // ------------------------------------------------------------------------------ loading
 
     /// Replaces the page with the one at `url`. The old one stays until a remote one is there.
@@ -447,18 +479,28 @@ impl Page {
         self.ticket += 1;
         let ticket = self.ticket;
         let landing = move |url: String, result| Landing { ticket, url, entry, result };
+        let request = self.hooks.request_begins(url, "Document");
         if crate::loader::is_remote(url) {
-            let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent.clone(), self.hooks.clone());
+            let (url, agent, hooks) = (url.to_owned(), self.hooks.user_agent(), self.hooks.clone());
             let u = url.clone();
             self.s.resources.event_loop.spawn_blocking(
                 move || Reply::remote(&u, &agent, post),
                 move |_, r| {
+                    let r = r.map(|(reply, head)| {
+                        if request.is_some() {
+                            hooks.request_ends(request, Ok(&Remote { head, url: reply.url.clone(), body: reply.body.clone() }));
+                        }
+                        reply
+                    });
                     hooks.landed.replace(Some(landing(url, r)));
                 },
             );
             return;
         }
         let body = if url.starts_with("about:") { Ok(vec![]) } else { crate::loader::fetch(&self.hooks, url) };
+        if let (Some(_), Ok(b)) = (&request, &body) {
+            self.hooks.request_ends(request, Ok(&Remote::local(url, b)));
+        }
         self.land(landing(url.to_owned(), body.map(|b| Reply::local(url, b))));
     }
     fn land(&mut self, l: Landing) {
@@ -990,6 +1032,11 @@ impl Shared {
         if margins[0] + margins[2] < options.height && margins[1] + margins[3] < options.width {
             options.margins = margins;
             (media.width, media.height) = options.content_size();
+        }
+        if page.first.iter().any(Option::is_some) {
+            let mut first = options.margins;
+            first.iter_mut().zip(page.first).for_each(|(m, css)| *m = css.unwrap_or(*m));
+            options.first_margins = Some(first).filter(|m| m[0] + m[2] < options.height);
         }
         let mut css = "*,::before,::after{transition:none!important}".to_owned();
         if !backgrounds {

@@ -5,6 +5,7 @@ use crate::ui;
 use nw_js::Context;
 use nw_inspect::{Inspector, TargetKind};
 use nw_node::event_loop;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 
@@ -12,7 +13,10 @@ const HELP: &str = "\
 newww - desktop apps from HTML, CSS and JavaScript
 
   newww [options] <app>       run an app folder (package.json with \"main\"), a script or a page
+  newww                       try out JavaScript, Node's modules and windows line by line
   newww -e <code>             run a line of JavaScript; -p also prints its value
+  newww --test [files]        run tests written with node:test, also those that open windows;
+                              more with newww --test --help
   newww add [packages]        install npm packages into ./node_modules (no scripts are run);
                               --prod leaves out devDependencies
   newww package <app> [dir]   make a folder that runs without newww installed
@@ -98,6 +102,7 @@ pub fn main() -> i32 {
             }
             "--ask" => return ask(&args[i + 2..]),
             "-e" | "-p" | "--eval" | "--print" => return evaluate(&args[i + 1..]),
+            "--test" => return test(&args[i + 2..]),
             "add" => return add(&args[i + 2..]),
             "package" => return crate::package::package(&args[i + 2..]),
             "types" => return write_types(args.get(i + 2).map_or(".", String::as_str)),
@@ -109,8 +114,22 @@ pub fn main() -> i32 {
         }
         return 0;
     }
-    print!("{HELP}");
-    0
+    interactive(&o)
+}
+
+/// Without an app: a console, or a script from a pipe.
+fn interactive(o: &Options) -> i32 {
+    let mut script = "require('repl')._main();".to_string();
+    if !std::io::stdin().is_terminal() {
+        let mut code = String::new();
+        let _ = std::io::stdin().read_to_string(&mut code);
+        if code.trim().is_empty() {
+            print!("{HELP}");
+            return 0;
+        }
+        script = format!("require('repl')._run({code:?});");
+    }
+    run(&std::env::current_dir().unwrap_or_default(), false, &Options { script: Some(script), headless: o.headless, ..Default::default() }, &[])
 }
 
 /// Runs a script without windows, like `node script.js args`.
@@ -154,6 +173,14 @@ fn evaluate(args: &[String]) -> i32 {
     nw_node::install(&mut ctx, argv);
     let print = args[0].contains('p');
     nw_node::eval(&mut ctx, &if print { format!("console.log((0, eval)({code:?}))") } else { code.clone() });
+    nw_node::run(&mut ctx)
+}
+
+/// Test files are apps of their own, without windows on screen.
+fn test(args: &[String]) -> i32 {
+    let mut ctx = Context::new();
+    nw_node::install(&mut ctx, vec![program()]);
+    nw_node::run_tests(&mut ctx, args, &["--headless"]);
     nw_node::run(&mut ctx)
 }
 
@@ -308,7 +335,7 @@ fn prelude(e: &Entry, dir: &Path, o: &Options) -> Option<String> {
     if let Some(page) = &e.page {
         let (w, h) = o.size.unwrap_or((1024.0, 768.0));
         js += &format!(
-            "app.whenReady().then(() => new BrowserWindow({{ width: {w}, height: {h}, title: {:?} }}).loadFile({:?}).catch((e) => {{ console.error(e.message); app.exit(1); }}));",
+            "const {{ app, BrowserWindow }} = require('newww'); app.whenReady().then(() => new BrowserWindow({{ width: {w}, height: {h}, title: {:?} }}).loadFile({:?}).catch((e) => {{ console.error(e.message); app.exit(1); }}));",
             e.name,
             page.to_string_lossy(),
         );
@@ -319,14 +346,14 @@ fn prelude(e: &Entry, dir: &Path, o: &Options) -> Option<String> {
     }
     if let Some(shot) = &o.shot {
         js += &format!(
-            "app.once('browser-window-created', (_e, win) => win.webContents.once('did-finish-load', () => shoot(win).then(() => app.exit(0), (e) => {{ console.error(e); app.exit(1); }})));
+            "require('newww').app.once('browser-window-created', (_e, win) => win.webContents.once('did-finish-load', () => shoot(win).then(() => 0, (e) => (console.error(e), 1)).then(require('newww').app.exit)));
             async function shoot(win) {{
                 await win.webContents.settle();
                 require('fs').writeFileSync({shot:?}, (await win.capturePage()).toPNG());
             }}",
         );
     }
-    (!js.is_empty()).then(|| format!("{{ const {{ app, BrowserWindow }} = process.getBuiltinModule('newww'); const require = process.getBuiltinModule; {js} }}"))
+    (!js.is_empty()).then(|| format!("{{ const require = process.getBuiltinModule; {js} }}"))
 }
 
 fn add(packages: &[String]) -> i32 {

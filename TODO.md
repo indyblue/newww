@@ -70,6 +70,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Running in a real window on the virtual desktop
 - [x] Notes in the todo app: rich text, find, saved when the window closes
 - [x] `examples/browser`: tabs with real websites, history, find, downloads
+- [x] `examples/notebook`: cells of JavaScript in a process of their own, plots, tables, completion
 
 ## 7. Checkpoint
 - [ ] Clean dev build in 60s or less (105s next to two other builds; time it on an idle machine)
@@ -80,8 +81,10 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 ## Later
 - [x] TypeScript/JSX via `oxc`, behind an off-by-default feature
 - [x] SQLite, behind an off-by-default feature
+- [x] `node:test` with `newww --test`, and a console (`newww` without arguments)
 - [x] Debugger: Chrome DevTools and VS Code attach through `--inspect`
 - [x] Elements panel (`DOM` and `CSS` domains), highlighting and picking elements, screenshots and screencast
+- [x] Network panel (requests, bodies, WebSocket messages), event listeners, local and session storage
 - [ ] Type checking (`check` command)
 - [ ] macOS and Windows testing
 

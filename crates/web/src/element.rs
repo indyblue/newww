@@ -206,7 +206,7 @@ impl Attr {
 }
 pub fn new_attr(s: &Rc<Shared>, name: QualName, owner: Option<Object>, value: String) -> Object {
     let a = Attr { s: s.clone(), name, owner: RefCell::new(owner), value: RefCell::new(value) };
-    Object::new(nw_js::Kind::Host(Box::new(a)), Some(s.proto("Attr")))
+    Object::new_host(a, Some(s.proto("Attr")))
 }
 fn this_attr<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a Attr> {
     v.as_object().and_then(|o| o.host::<Attr>()).ok_or_else(|| ctx.type_error("parameter is not of type 'Attr'"))
@@ -381,7 +381,7 @@ impl Exotic for ElementView {
 
 fn view(h: &NodeHost, this: &Value, kind: ViewKind, class: &str) -> Object {
     let v = ElementView { s: h.s.clone(), owner: this.as_object().unwrap().clone(), kind };
-    Object::new(nw_js::Kind::Host(Box::new(v)), Some(h.s.proto(class)))
+    Object::new_host(v, Some(h.s.proto(class)))
 }
 fn attributes(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;

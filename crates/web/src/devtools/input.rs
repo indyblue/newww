@@ -35,14 +35,14 @@ impl Devtools {
                 };
                 input::mouse_at(ctx, s, kind, x, y, button, modifiers);
             }
-            // `char` follows a `rawKeyDown`, which types already.
             "dispatchKeyEvent" if kind != "char" => {
                 let name = |n: &str| p[n].as_str().unwrap_or("").to_owned();
-                let key = Key { key: name("key"), code: name("code"), modifiers, repeat: p["autoRepeat"] == true };
+                let key = Key { key: name("key"), code: name("code"), modifiers, repeat: p["autoRepeat"] == true, silent: name("text").is_empty() };
                 input::key(ctx, s, kind != "keyUp", &key);
             }
-            "dispatchKeyEvent" => {}
-            "insertText" => match text(p, "text") {
+            // Enter and the like have done their work when pressed.
+            "dispatchKeyEvent" if p["text"].as_str().is_some_and(|t| t.starts_with(char::is_control)) => {}
+            "dispatchKeyEvent" | "insertText" => match text(p, "text") {
                 Ok(t) => input::text(ctx, s, t),
                 Err(e) => return Some(Err(e)),
             },

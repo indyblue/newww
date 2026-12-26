@@ -61,7 +61,7 @@ class File extends Blob {
 
 class FormData {
   #list = [];
-  constructor(form) { if (form !== undefined) for (const [k, v] of formEntries(form)) this.append(k, v); }
+  constructor(form, submitter) { if (form !== undefined) module.exports.formEntries(this, form, submitter); }
   static #entry(k, v, name) {
     if (v instanceof Blob) {
       if (!(v instanceof File) || name !== undefined) v = new File([v], name ?? 'blob', { type: v.type, lastModified: v.lastModified });
@@ -85,8 +85,6 @@ class FormData {
   [Symbol.iterator]() { return this.entries(); }
   get [Symbol.toStringTag]() { return 'FormData'; }
 }
-/** Hook for `new FormData(form)`: the DOM replaces `exports.formEntries`. */
-const formEntries = (form) => module.exports.formEntries(form);
 
 /** [bytes, content type] of a multipart body. */
 function encodeForm(form) {
@@ -133,5 +131,6 @@ module.exports = {
   Blob, File, FormData, revive: (bytes, type, name, lastModified) => (name === undefined ? new Blob([bytes], { type }) : new File([bytes], name, { type, lastModified })), toBytes, concat, bytesOf, encodeForm, decodeForm, createObjectURL,
   revokeObjectURL: (id) => { urls.remove(String(id)); },
   resolveObjectURL: (id) => { const b = urls.get(String(id)); return b && new Blob([b[0]], { type: b[1] }); },
+  /** Fills `new FormData(form, submitter)`; the DOM replaces it. */
   formEntries() { throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'."); },
 };

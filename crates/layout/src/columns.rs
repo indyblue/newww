@@ -35,16 +35,20 @@ struct Unit {
     line: Option<usize>,
     /// Starts a new column.
     forced: bool,
+    /// No line of a paragraph stands alone: this one stays with the one before if it can.
+    glued: bool,
 }
 
 /// Column index of every unit for columns of height `h`, unless more than `n` are needed.
 fn fill(units: &[Unit], h: f32, n: usize) -> Option<Vec<usize>> {
-    let (mut col, mut start) = (0, units.first()?.top);
+    let (mut col, mut start, mut first) = (0, units.first()?.top, 0);
     let mut out = Vec::with_capacity(units.len());
     for (i, u) in units.iter().enumerate() {
         if i > 0 && (u.forced || u.bottom - start > h + 0.01) {
             col += 1;
-            start = u.top;
+            let with = (first + 1..=i).rev().find(|&k| !units[k].glued).unwrap_or(i);
+            out[with..].fill(col);
+            (start, first) = (units[with].top, with);
             if col >= n {
                 return None;
             }
@@ -54,13 +58,83 @@ fn fill(units: &[Unit], h: f32, n: usize) -> Option<Vec<usize>> {
     Some(out)
 }
 
+/// What stands between and inside the columns of a container: its children, where a plain wrapper
+/// around an element across all columns counts as its own children.
+pub(crate) fn column_children(t: &Tree, id: BoxId) -> Vec<BoxId> {
+    let mut out = Vec::new();
+    for &k in &t[id].children {
+        if wraps_span(t, k) { out.extend(column_children(t, k)) } else { out.push(k) }
+    }
+    out
+}
+fn wraps_span(t: &Tree, id: BoxId) -> bool {
+    let (b, l) = (&t[id], &t[id].style.layout);
+    // Something with a frame or a width of its own stays in one column with all it has.
+    let plain = b.kind == Kind::Block && !b.ifc && b.in_flow() && !b.bfc_root() && b.marker.is_none() && l.width.is_auto() && l.height.is_auto() && {
+        let (p, m, w) = (&l.padding, &l.margin, &b.style.border.width);
+        let none = |v: &LengthPercentage| *v == LengthPercentage::Px(0.0);
+        none(&p.left) && none(&p.right) && none(&p.top) && none(&p.bottom) && w.left + w.right + w.top + w.bottom == 0.0 && [&m.left, &m.right].into_iter().all(|m| m.resolve(0.0) == Some(0.0))
+    };
+    plain && b.children.iter().any(|&k| t[k].spans_columns() || wraps_span(t, k))
+}
+
 impl Layouter<'_> {
+    /// The margins of the wrappers that `column_children` looked through, where a child begins or
+    /// ends them.
+    pub(crate) fn wrapper_margins(&self, id: BoxId, child: BoxId, w: f32) -> (Margins, Margins) {
+        let (mut top, mut bottom) = (Margins::ZERO, Margins::ZERO);
+        let (mut first, mut last, mut at) = (true, true, child);
+        while self.t[at].parent != id && self.t[at].parent != BoxId::ROOT && (first || last) {
+            let p = self.t[at].parent;
+            let flows = |k: &&BoxId| self.t[**k].in_flow();
+            first &= self.t[p].children.iter().find(flows) == Some(&at);
+            last &= self.t[p].children.iter().rev().find(flows) == Some(&at);
+            let m = self.margins(&self.t[p].style, w);
+            if first {
+                top = top.collapse_with_margin(m.top);
+            }
+            if last {
+                bottom = bottom.collapse_with_margin(m.bottom);
+            }
+            at = p;
+        }
+        (top, bottom)
+    }
+
+    /// Places the wrappers that `column_children` looked through around what is in them. Returns
+    /// the top and bottom of all.
+    fn place_wrappers(&mut self, id: BoxId, w: f32, h: Option<f32>, off: (f32, f32)) -> (f32, f32) {
+        let (mut top, mut bottom) = (f32::INFINITY, f32::NEG_INFINITY);
+        for k in self.t[id].children.clone() {
+            if wraps_span(self.t, k) {
+                let (a, z) = self.place_wrappers(k, w, h, off);
+                for c in self.t[k].children.clone() {
+                    let d = &mut self.t[c].d;
+                    (d.x, d.y) = (d.x - off.0, d.y - a);
+                    (d.static_x.start, d.static_x.end) = (d.static_x.start - off.0, d.static_x.end - off.0);
+                    (d.static_y.start, d.static_y.end) = (d.static_y.start - a, d.static_y.end - a);
+                }
+                let rel = self.relative_offset(k, w, h);
+                let d = &mut self.t[k].d;
+                d.cache.drop_full();
+                (d.x, d.y, d.w, d.h, d.rel, d.shift) = (off.0, a, w, z - a, rel, 0.0);
+                (d.margin, d.border, d.padding, d.lines) = (Edges::default(), Edges::default(), Edges::default(), None);
+            }
+            if self.t[k].in_flow() {
+                let d = &self.t[k].d;
+                (top, bottom) = (top.min(d.y), bottom.max(d.y + d.h));
+            }
+        }
+        if top > bottom { (off.1, off.1) } else { (top, bottom) }
+    }
+
     pub(crate) fn multicol(&mut self, id: BoxId, cols: (usize, f32, f32), w: f32, h: Option<f32>, off: (f32, f32)) -> Flow {
-        if !self.t[id].children.iter().any(|&k| self.t[k].spans_columns()) {
+        let kids = column_children(self.t, id);
+        if !kids.iter().any(|&k| self.t[k].spans_columns()) {
             return self.column_group(id, cols, h, off, true);
         }
         // Elements across all columns stand between groups of columns.
-        let kids = std::mem::take(&mut self.t[id].children);
+        let own = std::mem::take(&mut self.t[id].children);
         let mut f = Flow { h: 0.0, first: None, last: None, trailing: Margins::ZERO };
         let mut pending = Margins::ZERO;
         let mut rest = &kids[..];
@@ -100,7 +174,8 @@ impl Layouter<'_> {
             f.last = last.map(|b| b + y).or(f.last);
         }
         f.h += pending.resolve();
-        self.t[id].children = kids;
+        self.t[id].children = own;
+        self.place_wrappers(id, w, h, off);
         f
     }
 
@@ -116,8 +191,9 @@ impl Layouter<'_> {
         let mut units = Vec::new();
         let mut lines_of = |t: &Tree, kid: BoxId, y: f32, forced: bool| -> bool {
             let Some(l) = t[kid].d.lines.as_ref().filter(|l| !l.lines.is_empty()) else { return false };
+            let n = l.lines.len();
             for (i, l) in l.lines.iter().enumerate() {
-                units.push(Unit { top: y + l.y, bottom: y + l.y + l.h, kid, line: Some(i), forced: forced && i == 0 });
+                units.push(Unit { top: y + l.y, bottom: y + l.y + l.h, kid, line: Some(i), forced: forced && i == 0, glued: i == 1 || i > 2 && i + 1 == n });
             }
             true
         };
@@ -138,7 +214,7 @@ impl Layouter<'_> {
                 let plain = b.ifc && b.marker.is_none() && !b.bfc_root() && b.d.border.h() + b.d.padding.h() == 0.0 && b.style.background.color.is_transparent() && l.break_inside == BreakValue::Auto;
                 let y = b.d.y - off.1;
                 if !plain || !lines_of(self.t, k, y, forced) {
-                    whole.push(Unit { top: y, bottom: y + b.d.h, kid: k, line: None, forced });
+                    whole.push(Unit { top: y, bottom: y + b.d.h, kid: k, line: None, forced, glued: false });
                 }
             }
             units.append(&mut whole);
@@ -148,7 +224,14 @@ impl Layouter<'_> {
             return f;
         }
         let style = self.t[id].style.clone();
-        let tallest = units.iter().map(|u| u.bottom - u.top).fold(0.0, f32::max);
+        let mut top = 0.0;
+        let stretch = |u: &Unit| {
+            if !u.glued {
+                top = u.top;
+            }
+            u.bottom - top
+        };
+        let tallest = units.iter().map(stretch).fold(0.0, f32::max);
         let balanced = || {
             let (mut lo, mut hi) = (tallest.max(f.h / n as f32), f.h.max(tallest));
             if fill(&units, lo, n).is_some() {
@@ -190,6 +273,11 @@ impl Layouter<'_> {
                     _ => moves.push((u.kid, vec![by])),
                 },
             }
+        }
+        // The margin at the end of a wrapper counts, others do not.
+        let end = self.t[id].children.iter().rev().find(|k| self.t[**k].in_flow());
+        if end.is_some_and(|k| self.wrapper_margins(id, *k, cw).1.resolve() > 0.0) {
+            used = used.max(f.h - start);
         }
         for (kid, by) in moves {
             self.move_lines(id, kid, &by, off, used);

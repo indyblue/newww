@@ -105,7 +105,7 @@ impl Context {
 
     /// `resolve` and `reject` functions sharing one "already resolved" flag.
     pub fn resolving_functions(&mut self, p: &Object) -> (Object, Object) {
-        let flag = Object::new(Kind::Host(Box::new(Flag(Cell::new(false)))), None);
+        let flag = Object::new_host(Flag(Cell::new(false)), None);
         let data = vec![Value::from(p), Value::from(flag)];
         let res = self.new_data_function("", 1, |ctx, _, args, d| ctx.settle_once(args, d, true), data.clone());
         let rej = self.new_data_function("", 1, |ctx, _, args, d| ctx.settle_once(args, d, false), data);
@@ -480,7 +480,7 @@ fn combinator_loop(ctx: &mut Context, c: &Value, mut source: Source, kind: Combi
                 (res.clone(), rej.clone())
             } else {
                 count(&remaining, 1);
-                let done = Object::new(Kind::Host(Box::new(Flag(Cell::new(false)))), None);
+                let done = Object::new_host(Flag(Cell::new(false)), None);
                 let mk = |ctx: &mut Context, how: i32| -> Value {
                     let data = vec![
                         Value::from(&values),

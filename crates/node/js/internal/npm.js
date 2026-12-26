@@ -67,6 +67,9 @@ function unpack(b) {
   if (sum !== parseInt(b.toString('latin1', 148, 156).trim(), 8)) throw new Error('Not a gzip or tar archive');
   return untar(b);
 }
+/** `npm:other-package@range` */
+const ALIAS = /^npm:(@?[^@]+)(?:@(.*))?$/;
+const aliased = (range) => { const m = ALIAS.exec(range); return [m[1], m[2] || 'latest']; };
 /** We are Electron, so nobody needs a copy of it. */
 const PROVIDED = new Set(['electron']);
 const matchesPlatform = (list, own) => !list?.length || (!list.includes(`!${own}`) && (list.every((x) => x.startsWith('!')) || list.includes(own)));
@@ -95,6 +98,8 @@ class Installer {
     /** What goes where: path below the project, such as `node_modules/a/node_modules/b`. */
     this.tree = new Map();
     this.old = {};
+    /** Versions to use wherever a package is needed. */
+    this.overrides = {};
     this.temps = [];
   }
   metadata(name) {
@@ -109,8 +114,7 @@ class Installer {
   }
   /** The version of a package to use for `range`, with its details. */
   async pick(name, range) {
-    const alias = /^npm:(@?[^@]+)(?:@(.*))?$/.exec(range);
-    if (alias) return this.pick(alias[1], alias[2] || 'latest');
+    if (ALIAS.test(range)) return this.pick(...aliased(range));
     range = range.trim() || '*';
     if (/^[a-z+]+:|\//i.test(range)) throw new Error(`Unsupported source for ${name}: ${range}`);
     const m = await this.metadata(name), tags = m['dist-tags'] ?? {}, versions = Object.keys(m.versions ?? {});
@@ -180,20 +184,21 @@ class Installer {
       ...own,
       ...Object.entries(optional).map(([name, range]) => ({ name, range, optional: true })),
       ...Object.entries(p.peerDependencies ?? {}).filter(([k]) => !meta[k]?.optional).map(([name, range]) => ({ name, range, peer: true })),
-    ].filter((d) => !PROVIDED.has(d.name)).sort((a, b) => (a.name < b.name ? -1 : 1));
+    ].filter((d) => !PROVIDED.has(d.name)).map((d) => (Object.hasOwn(this.overrides, d.name) ? { ...d, range: this.overrides[d.name] } : d)).sort((a, b) => (a.name < b.name ? -1 : 1));
   }
   /** Entry of the lock file that would be used here, if it still fits. */
   locked({ name, range, at, fresh }) {
     if (fresh) return null;
+    const [real, wanted] = ALIAS.test(range) ? aliased(range) : [name, range];
     for (let d = at; ; d = d.slice(0, Math.max(0, d.lastIndexOf('node_modules/') - 1))) {
       const p = this.old[`${d ? `${d}/` : ''}node_modules/${name}`];
-      if (p) return p.resolved && (p.integrity || p.shasum) && semver.satisfies(p.version, range) ? p : null;
+      if (p) return p.resolved && (p.integrity || p.shasum) && p.name === real && semver.satisfies(p.version, wanted) ? p : null;
       if (!d) return null;
     }
   }
   installed(p, entry) {
     const old = this.old[p];
-    return old?.version === entry.version && old.integrity === entry.integrity && fs.existsSync(path.join(this.dir, p, 'package.json'));
+    return old?.name === entry.name && old.version === entry.version && old.integrity === entry.integrity && fs.existsSync(path.join(this.dir, p, 'package.json'));
   }
   download(p, entry) {
     const what = `${entry.name}@${entry.version}`;
@@ -239,6 +244,10 @@ class Installer {
     const file = path.join(this.dir, 'package.json'), text = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
     const pkg = text ? readJson(file) : {};
     this.old = readJson(path.join(this.dir, LOCK))?.packages ?? {};
+    for (const [name, range] of Object.entries(pkg.overrides ?? {})) {
+      if (typeof range === 'string') this.overrides[name] = range[0] === '$' ? pkg.dependencies?.[range.slice(1)] ?? pkg.devDependencies?.[range.slice(1)] ?? '*' : range;
+      else this.log(`warning: overrides that are only for packages inside ${name} are ignored`);
+    }
     const added = specs.map((s) => {
       const m = /^(@?[^@]+)(?:@(.*))?$/.exec(s);
       if (!m || !NAME.test(m[1])) throw new Error(`Invalid package: ${s}`);

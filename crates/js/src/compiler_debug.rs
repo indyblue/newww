@@ -123,7 +123,7 @@ impl Compiler<'_> {
         if self.f().debug.is_none() {
             return;
         }
-        let mut known: std::collections::HashSet<Name> = self.f().ups.iter().filter_map(|u| u.name.clone()).collect();
+        let mut known: rustc_hash::FxHashSet<Name> = self.f().ups.iter().filter_map(|u| u.name.clone()).collect();
         for level in (0..self.funcs.len() - 1).rev() {
             for s in (0..self.funcs[level].scopes.len()).rev() {
                 let mut names: Vec<_> = self.funcs[level].scopes[s].names.iter().map(|(n, b)| (*b, n.clone())).collect();

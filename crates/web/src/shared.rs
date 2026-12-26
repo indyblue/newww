@@ -262,7 +262,7 @@ impl Shared {
     }
     pub fn wrap_with(self: &Rc<Self>, id: NodeId, proto: Object, collection: bool) -> Object {
         let host = NodeHost { id, s: self.clone(), collection, extra: RefCell::new(None) };
-        let o = Object::new(nw_js::Kind::Host(Box::new(host)), Some(proto));
+        let o = Object::new_host(host, Some(proto));
         self.doc.borrow_mut().retain(id);
         let mut w = self.wrappers.borrow_mut();
         if w.len() <= id.index() {

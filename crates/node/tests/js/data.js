@@ -176,6 +176,16 @@ test('readline', async () => {
   keys.write('a\x1b[A\x03\r');
   await tick();
   assert.deepStrictEqual(seen, ['a', 'up', 'C-c', 'return']);
+  // A terminal that is a plain stream, and hidden input as packages do it.
+  const typed = new PassThrough(), shown = new PassThrough(), t = readline.createInterface({ input: typed, output: shown, terminal: true });
+  t._writeToOutput = (s) => shown.write(s.replace(/x/g, '*'));
+  const secret = new Promise((r) => t.question('> ', r));
+  typed.write('xy\x1b[Dx\r');
+  assert.strictEqual(await secret, 'xxy');
+  assert.match(shown.read().toString(), /> \*\*y/);
+  t.clearLine();
+  assert.strictEqual(shown.read().toString(), '\r\n');
+  t.close();
 });
 test('glob', () => {
   fs.mkdirSync('g/sub/deep', { recursive: true });
@@ -196,6 +206,14 @@ test('semver', () => {
   assert.ok(compare('1.0.0-alpha.1', '1.0.0-alpha.beta') < 0 && compare('1.0.0-rc.1', '1.0.0') < 0);
 });
 
+test('v8.Serializer', () => {
+  const { Serializer, DefaultDeserializer, deserialize } = require('v8');
+  const s = new Serializer();
+  s.writeHeader(); s.writeValue({ a: [1] }); s.writeUint32(300); s.writeUint64(1, 2); s.writeDouble(0.5); s.writeRawBytes(Buffer.from('xy'));
+  const bytes = s.releaseBuffer(), d = new DefaultDeserializer(bytes);
+  assert.deepEqual([d.readHeader(), d.readValue(), d.readUint32(), d.readUint64(), d.readDouble(), d.readRawBytes(2).toString()], [true, { a: [1] }, 300, [1, 2], 0.5, 'xy']);
+  assert.deepEqual(deserialize(bytes), { a: [1] });
+});
 test('v8.serialize', () => {
   const { serialize, deserialize } = require('v8');
   // Bytes as Node writes them.

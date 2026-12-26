@@ -11,6 +11,8 @@ const INSTEAD = {
   sharp: "nativeImage of require('electron') to crop and resize", canvas: 'a <canvas> in a page', '@napi-rs/canvas': 'a <canvas> in a page',
   'node-sass': 'sass', '@parcel/watcher': 'fs.watch with `recursive`, or chokidar', iconv: 'iconv-lite', re2: 'RegExp', 'zlib-sync': 'node:zlib', snappy: 'snappyjs',
   '@swc/core': 'builds of newww with `--features typescript`, which load .ts and .tsx files', 'node-pty': 'child_process, which has no terminals but runs the same programs',
+  rollup: '`"overrides": { "rollup": "npm:@rollup/wasm-node@4" }` in package.json, with builds of newww with `--features wasm`,',
+  rolldown: 'vite 6 or 7 with the WebAssembly build of rollup, or esbuild,',
   leveldown: 'memory-level or node:sqlite', 'classic-level': 'memory-level or node:sqlite', bufferutil: 'ws without it', 'utf-8-validate': 'ws without it',
   'electron-clipboard-ex': "clipboard of require('electron')", 'node-mac-permissions': "systemPreferences of require('electron')", 'xxhash-addon': 'xxhash-wasm',
 };

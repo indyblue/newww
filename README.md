@@ -5,12 +5,15 @@ Desktop apps from HTML, CSS and JavaScript, like Electron, but with everything w
 ```sh
 cargo run -- examples/todo                          # the demo, in a window
 cargo run -- examples/browser https://react.dev      # a browser with tabs, for sites you trust
+cargo run -- examples/notebook                      # cells of JavaScript with plots and tables, kept in a .js file
 cargo run --features typescript -- examples/monitor # React and TypeScript, after `newww add` in that folder
 cargo run -- --shot todo.png examples/todo          # the same without a screen
 cargo run -- --headless --require examples/todo/test.js examples/todo   # its automated test
 cargo run -- --watch examples/todo                  # reload on changes while developing
 cargo run -- --inspect examples/todo                # debug with chrome://inspect or VS Code
 cargo run -- script.js                              # a script, as with node
+cargo run                                           # a console, with `await`, history and completion
+cargo run -- --test                                 # runs test files that use node:test
 cargo run -- --help
 ```
 
@@ -25,10 +28,11 @@ const { app, BrowserWindow } = require('newww');
 app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFile('index.html'));
 ```
 
-Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history.
+Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history, `examples/notebook` a process of its own for code that may never end.
 
 - `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `--prod` leaves out `devDependencies`, and `electron` is always skipped.
-- `newww types` writes `newww.d.ts` for editors.
+- `overrides` in `package.json` replace packages wherever they are needed. Vite 6 works like this, in builds with `--features wasm`: `"overrides": { "rollup": "npm:@rollup/wasm-node@4" }`. Vite 8 needs a native addon.
+- `newww types` writes `newww.d.ts` for editors. To check types, `newww add typescript @types/node` and run `newww node_modules/typescript/bin/tsc -p .`, with `"types": ["node"]` in `tsconfig.json`.
 - `newww package <app>` makes a folder that runs on machines without newww.
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.
@@ -36,10 +40,12 @@ Covered are `app` (also single instances), `BrowserWindow` and `webContents` (fi
 - `WebAssembly` is there in builds with `--features wasm`, in the main process and in pages. It is interpreted, and has no SIMD or threads.
 - `webContents.printToPDF` writes vector PDFs with selectable text and working links; `print()` and `window.print()` ask for a printer (through CUPS) or a file.
 - `webContents.sendInputEvent`, `executeJavaScript`, `capturePage` and `settle` (ours: resolves when the page has nothing left to do) make tests without a browser driver possible.
+- `newww --test [files]` runs tests written with `node:test`, each file in a process of its own: suites, hooks, mocks, timers, snapshots, the `spec`, `tap`, `dot` and `junit` reporters. Test files can open windows.
+- `webContents.debugger` talks to the same debugging server as `--inspect`.
 
 ## Debugging
 
-`newww --inspect app` listens on port 9229; `--inspect=port` picks another, and `--inspect-brk` waits for a debugger before the app starts. In Chrome, open `chrome://inspect`: the main process and every window are separate targets. The Elements panel works on windows: the tree, styles and their editing, forced states, highlighting, and picking an element in the window. In VS Code, use a launch configuration with `"type": "node", "request": "attach", "port": 9229` for the main process, or with `"websocketAddress"` from `http://127.0.0.1:9229/json` for a window.
+`newww --inspect app` listens on port 9229; `--inspect=port` picks another, and `--inspect-brk` waits for a debugger before the app starts. In Chrome, open `chrome://inspect`: the main process and every window are separate targets. The Elements panel works on windows: the tree, styles and their editing, forced states, highlighting, and picking an element in the window. So do Network, with `fetch`, `XMLHttpRequest`, WebSocket messages and everything the page loads, Event Listeners, and local and session storage under Application. In VS Code, use a launch configuration with `"type": "node", "request": "attach", "port": 9229` for the main process, or with `"websocketAddress"` from `http://127.0.0.1:9229/json` for a window.
 
 Breakpoints, stepping, exceptions, variables and the console work. Elements, styles and a live view that takes input work too. Network and the other panels stay empty. All windows share one thread, so they all stand still while one is paused.
 
@@ -69,7 +75,7 @@ Main process and windows run on separate threads and talk through structured clo
 - `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` and the session's request rules do not apply to them. Find in page and the debugger do not look inside.
 - `Intl` formats like `en-US`.
 - Packages with native addons do not work; `newww add` and the error at run time name what to use instead, such as `node:sqlite` for `better-sqlite3`.
-- Node modules without an implementation: `http2`, `cluster`, `inspector`. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
+- Node modules without an implementation: `http2` and `cluster`. `inspector` only says that it is not available. `node:test` has no coverage and no `mock.module`, and contexts of `node:vm` (about 0.25 MB each) are freed only at the end. Brotli is only decompressed. Public-key crypto knows P-256, P-384, Ed25519, X25519 and RSA, but no classic Diffie-Hellman.
 
 ## Conformance
 

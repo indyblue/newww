@@ -4,7 +4,7 @@
 //! strings always have the same representation.
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell};
 use std::fmt;
 use std::rc::Rc;
 
@@ -64,14 +64,14 @@ pub(crate) const KIND_SYMBOL: u8 = 2;
 pub(crate) const KIND_REGISTERED: u8 = 4;
 pub(crate) const KIND_NO_DESC: u8 = 8;
 pub(crate) const KIND_PRIVATE: u8 = 16;
+pub(crate) const KIND_BITS: u32 = 5;
 
 pub struct StrInner {
     flat: OnceCell<Flat>,
-    rope: RefCell<Option<(JsStr, JsStr)>>,
+    rope: Cell<Option<Box<(JsStr, JsStr)>>>,
     len: u32,
-    hash: Cell<u32>,
-    /// Zero for plain strings, otherwise `KIND_*` bits.
-    pub(crate) kind: Cell<u8>,
+    /// `KIND_*` bits, which plain strings have none of, and above them the hash once known.
+    tag: Cell<u32>,
 }
 
 /// Reference-counted JS string.
@@ -90,14 +90,13 @@ thread_local! {
 impl Drop for StrInner {
     fn drop(&mut self) {
         // Take ropes apart iteratively: they can be millions of nodes deep.
-        if let Some((a, b)) = self.rope.get_mut().take() {
-            let mut stack = vec![a, b];
+        if let Some(pair) = self.rope.take() {
+            let mut stack = Vec::from(<[JsStr; 2]>::from(*pair));
             while let Some(s) = stack.pop() {
-                if let Some(mut inner) = Rc::into_inner(s.0)
-                    && let Some((a, b)) = inner.rope.get_mut().take()
+                if let Some(inner) = Rc::into_inner(s.0)
+                    && let Some(pair) = inner.rope.take()
                 {
-                    stack.push(a);
-                    stack.push(b);
+                    stack.extend(<[JsStr; 2]>::from(*pair));
                 }
             }
         }
@@ -114,10 +113,9 @@ impl JsStr {
         let _ = cell.set(flat);
         JsStr(Rc::new(StrInner {
             flat: cell,
-            rope: RefCell::new(None),
+            rope: Cell::new(None),
             len,
-            hash: Cell::new(0),
-            kind: Cell::new(0),
+            tag: Cell::new(0),
         }))
     }
 
@@ -252,20 +250,19 @@ impl JsStr {
 
     #[cold]
     fn flatten(&self) -> &Flat {
-        let pair = self.0.rope.borrow_mut().take();
         let mut stack: Vec<JsStr> = Vec::new();
-        if let Some((a, b)) = pair {
-            stack.push(b);
-            stack.push(a);
+        if let Some(pair) = self.0.rope.take() {
+            let (a, b) = *pair;
+            stack.extend([b, a]);
         }
         let mut latin: Vec<u8> = Vec::with_capacity(self.len());
         let mut wide: Option<Vec<u16>> = None;
         while let Some(s) = stack.pop() {
             if s.0.flat.get().is_none() {
-                let kids = s.0.rope.borrow().clone();
-                if let Some((a, b)) = kids {
-                    stack.push(b);
-                    stack.push(a);
+                let kids = s.0.rope.take();
+                if let Some((a, b)) = kids.as_deref().cloned() {
+                    stack.extend([b, a]);
+                    s.0.rope.set(kids);
                     continue;
                 }
             }
@@ -344,10 +341,9 @@ impl JsStr {
         if len >= ROPE_MIN {
             return JsStr(Rc::new(StrInner {
                 flat: OnceCell::new(),
-                rope: RefCell::new(Some((self.clone(), other.clone()))),
+                rope: Cell::new(Some(Box::new((self.clone(), other.clone())))),
                 len,
-                hash: Cell::new(0),
-                kind: Cell::new(0),
+                tag: Cell::new(0),
             }));
         }
         match (self.flat(), other.flat()) {
@@ -412,7 +408,7 @@ impl JsStr {
     }
 
     pub(crate) fn hash(&self) -> u32 {
-        let h = self.0.hash.get();
+        let h = self.0.tag.get() >> KIND_BITS;
         if h != 0 {
             return h;
         }
@@ -420,12 +416,20 @@ impl JsStr {
             Flat::Latin1(b) => hash_units(b.iter().map(|&c| c as u16)),
             Flat::Utf16(u) => hash_units(u.iter().copied()),
         };
-        self.0.hash.set(h);
-        h
+        self.set_hash(h);
+        self.0.tag.get() >> KIND_BITS
     }
 
+    /// Its lowest bits are not kept, and the rest must not be zero.
     pub(crate) fn set_hash(&self, h: u32) {
-        self.0.hash.set(h);
+        self.0.tag.set(h >> KIND_BITS << KIND_BITS | self.kind() as u32);
+    }
+    #[inline]
+    pub(crate) fn kind(&self) -> u8 {
+        self.0.tag.get() as u8 & ((1 << KIND_BITS) - 1)
+    }
+    pub(crate) fn set_kind(&self, kind: u8) {
+        self.0.tag.set(self.0.tag.get() >> KIND_BITS << KIND_BITS | kind as u32);
     }
 
     /// Array index value (0..=2^32-2) when this is a canonical index string.
@@ -473,7 +477,7 @@ pub(crate) fn hash_units(it: impl Iterator<Item = u16>) -> u32 {
     for c in it {
         h = (h.rotate_left(5) ^ c as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    ((h >> 32) as u32 ^ h as u32) | 1
+    ((h >> 32) as u32 ^ h as u32) | 1 << KIND_BITS
 }
 
 impl PartialEq for JsStr {
@@ -482,7 +486,7 @@ impl PartialEq for JsStr {
             return true;
         }
         // Different atoms are different strings.
-        if self.0.len != o.0.len || (self.0.kind.get() == KIND_STRING_ATOM && o.0.kind.get() == KIND_STRING_ATOM) {
+        if self.0.len != o.0.len || (self.kind() == KIND_STRING_ATOM && o.kind() == KIND_STRING_ATOM) {
             return false;
         }
         match (self.flat(), o.flat()) {

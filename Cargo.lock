@@ -1201,6 +1201,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1531,6 +1537,7 @@ dependencies = [
  "gif",
  "harfrust",
  "image-webp",
+ "jpeg-encoder",
  "miniz_oxide 0.8.9",
  "png",
  "roxmltree",
@@ -1564,6 +1571,8 @@ dependencies = [
  "num-traits",
  "nw-regexp",
  "nw-syntax",
+ "rustc-hash",
+ "thin-vec",
  "unicode-segmentation",
 ]
 
@@ -1594,6 +1603,7 @@ dependencies = [
  "nix",
  "num-bigint 0.4.8",
  "nw-js",
+ "nw-syntax",
  "p256",
  "p384",
  "ring",
@@ -3196,6 +3206,12 @@ dependencies = [
  "smawk",
  "unicode-width",
 ]
+
+[[package]]
+name = "thin-vec"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
 
 [[package]]
 name = "thiserror"

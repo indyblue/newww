@@ -51,6 +51,8 @@ class AutoUpdater extends EventEmitter {
 
 /** Electron has more only on macOS and Windows, and apps ask for the platform first. */
 const systemPreferences = Object.assign(new EventEmitter(), {
+  /** Blue, as the desktops do not tell. */
+  getAccentColor: () => '3584e4ff',
   getAnimationSettings: () => ({ shouldRenderRichAnimation: true, scrollAnimationsEnabledBySystem: true, prefersReducedMotion: false }),
 });
 

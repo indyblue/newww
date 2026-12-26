@@ -233,6 +233,7 @@ impl Window {
             }
             "load-html" => self.page.load_html(&text, a.at(1).str().unwrap_or("about:blank")),
             "reload" => self.page.reload(),
+            "user-agent" => self.page.set_user_agent(&text),
             "ipc" => {
                 if let Data::Message(m) = a.take(1) {
                     self.page.message(&text, m);
@@ -244,6 +245,10 @@ impl Window {
                 }
             }
             "eval" => self.page.eval(&text, Box::new(|r| respond(answer, r))),
+            "debug" => {
+                crate::debugger::attach(self.id, pair.0, self.page.target(), self.main.clone());
+                respond(answer, Ok(Data::Null));
+            }
             "insert-css" => {
                 let key = self.page.insert_css(&text);
                 respond(answer, Ok((key as f64).into()));
@@ -286,8 +291,8 @@ impl Window {
                     height: paper.1,
                     margins: std::array::from_fn(margin),
                     scale: num("scale"),
-                    title: String::new(),
                     pages: o.get("pages").list().iter().map(|r| (page(r, 0), page(r, 1))).collect(),
+                    ..Default::default()
                 };
                 let pdf = self.page.pdf(options, o.get("printBackground").bool() == Some(true));
                 respond(answer, Ok(Data::Bytes(pdf)));
@@ -340,6 +345,11 @@ impl Window {
             "popup" => {
                 let at = (a.at(1).num().unwrap_or(self.pointer.0 as f64), a.at(2).num().unwrap_or(self.pointer.1 as f64));
                 self.open_menu(Item::list(a.at(0)), at.0 as f32, at.1 as f32, 0.0, None, Purpose::Ask(answer));
+            }
+            "close-popup" => {
+                if matches!(self.menu, Some((_, Purpose::Ask(_)))) {
+                    self.close_menu();
+                }
             }
             "show" => {
                 self.host.show(flag);
@@ -419,7 +429,7 @@ impl Window {
         };
         let code = e.get("keyCode").str().unwrap_or_default();
         let key = key_named(code);
-        let key = Key { code: code_for(&key), key, modifiers: m, ..Default::default() };
+        let key = Key { code: code_for(&key), key, modifiers: m, silent: true, ..Default::default() };
         match e.get("type").str().unwrap_or_default() {
             "mouseDown" => self.mouse(MouseKind::Down, x, y, button),
             "mouseUp" => self.mouse(MouseKind::Up, x, y, button),

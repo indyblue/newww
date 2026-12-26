@@ -4,6 +4,7 @@ mod bus;
 mod cli;
 mod clipboard;
 mod data;
+mod debugger;
 mod global;
 mod instance;
 mod main_process;

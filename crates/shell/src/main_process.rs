@@ -121,6 +121,7 @@ pub fn install(ctx: &mut Context, ui: UiHandle, info: AppInfo) {
         ("newww/downloads", include_str!("../js/downloads.js")),
         ("newww/views", include_str!("../js/views.js")),
         ("newww/stubs", include_str!("../js/stubs.js")),
+        ("newww/debugger", include_str!("../js/debugger.js")),
         ("newww/net-request", include_str!("../js/net_request.js")),
     ] {
         nw_node::builtin::register_module(ctx, name, source);
@@ -244,6 +245,17 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 let (cut, size) = (Data::from_js(ctx, args.at(1))?, Data::from_js(ctx, args.at(2))?);
                 image(bytes.bytes().unwrap_or_default(), &cut, &size).unwrap_or(Data::Null).into_js(ctx)
             }),
+            // (file contents, quality): pixels as BGRA, or JPEG data if there is a quality.
+            ("pixels", 2, |ctx, _, args| {
+                let bytes = Data::from_js(ctx, args.at(0))?;
+                let quality = Data::from_js(ctx, args.at(1))?.num();
+                let Ok(i) = nw_gfx::image::decode(bytes.bytes().unwrap_or_default()) else { return Data::Null.into_js(ctx) };
+                Data::Bytes(match quality {
+                    Some(q) => nw_gfx::image::encode_jpeg(i.w, i.h, &i.data, (q / 100.0) as f32),
+                    None => i.data.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, (p >> 24) as u8]).collect(),
+                })
+                .into_js(ctx)
+            }),
             // (program, arguments): becomes another run of the program, if that works.
             ("relaunch", 2, |ctx, _, args| {
                 let program = ctx.to_string(args.at(0))?.to_string();
@@ -262,6 +274,8 @@ fn native(ctx: &mut Context) -> JsResult<Object> {
                 }
                 Ok(Value::Undefined)
             }),
+            ("debuggerSend", 2, crate::debugger::send),
+            ("debuggerDetach", 1, crate::debugger::detach),
             ("askForFiles", 1, crate::session::set_asks_for_files),
             ("userAgent", 0, crate::session::get_user_agent),
             ("setUserAgent", 1, crate::session::set_user_agent),

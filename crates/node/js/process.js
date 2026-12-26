@@ -135,6 +135,7 @@ const lazy = (name, make) => Object.defineProperty(self, name, {
 lazy('stdout', () => { const s = require('internal/stdio').output(1); p.setStdio(1, s); return s; });
 lazy('stderr', () => { const s = require('internal/stdio').output(2); p.setStdio(2, s); return s; });
 lazy('stdin', () => require('internal/stdio').input());
+lazy('mainModule', () => require('module')._main());
 
 // Signals are only intercepted while someone listens.
 const watched = new Map();
@@ -147,6 +148,10 @@ self.on('removeListener', (name) => {
 });
 
 // Started by `fork`. Children of this process must not find it.
+if (env.NEWWW_TEST_CHILD) {
+  Object.defineProperty(self, '_test', { value: env.NEWWW_TEST_CHILD });
+  delete env.NEWWW_TEST_CHILD;
+}
 if (env.NEWWW_IPC) {
   const file = env.NEWWW_IPC;
   delete env.NEWWW_IPC;

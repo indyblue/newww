@@ -6,6 +6,7 @@ use crate::shape::*;
 use crate::*;
 use std::collections::HashMap;
 use std::rc::Rc;
+use thin_vec::thin_vec;
 
 pub(crate) fn init(ctx: &mut Context) {
     let proto = ctx.intr(I::ObjectP);
@@ -172,7 +173,7 @@ fn list_props(ctx: &mut Context, v: &Value, want: Want) -> JsResult<Value> {
             Want::Values => prop_value(ctx, &o, &key, &p)?,
             Want::Entries => {
                 let v = prop_value(ctx, &o, &key, &p)?;
-                ctx.new_array(vec![key.to_value(), v]).into()
+                ctx.array_of(thin_vec![key.to_value(), v]).into()
             }
         });
     }
