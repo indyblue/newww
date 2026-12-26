@@ -592,10 +592,15 @@ pub(crate) fn init(ctx: &mut Context) {
         if !this.is_object() {
             return Err(ctx.type_error("Promise.try called on non-object"));
         }
-        let cap = ctx.new_capability(this)?;
-        let r = ctx.call(args.at(0), &Value::Undefined, args.get(1..).unwrap_or(&[]));
-        ctx.settle_capability(&cap, r)?;
-        Ok(cap.promise())
+        match ctx.call(args.at(0), &Value::Undefined, args.get(1..).unwrap_or(&[])) {
+            Ok(v) => ctx.promise_resolve(this, &v),
+            Err(e) if ctx.is_terminated() => Err(e),
+            Err(e) => {
+                let cap = ctx.new_capability(this)?;
+                ctx.settle_capability(&cap, Err(e))?;
+                Ok(cap.promise())
+            }
+        }
     });
     ctx.method(&ctor, "withResolvers", 0, |ctx, this, _| {
         let (p, res, rej) = match ctx.new_capability(this)? {

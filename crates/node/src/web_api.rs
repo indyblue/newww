@@ -277,15 +277,20 @@ fn structured_clone(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Va
 }
 
 /// Globals implemented in JS, loaded on first use.
-const LAZY: &[(&str, &str)] = &[
-    ("AbortController", "internal/abort"),
-    ("AbortSignal", "internal/abort"),
-    ("Blob", "internal/blob"),
-    ("DOMException", "internal/dom_exception"),
-    ("File", "internal/blob"),
-    ("FormData", "internal/blob"),
-    ("URL", "internal/url"),
-    ("URLSearchParams", "internal/url"),
+const LAZY: &[(&str, &[&str])] = &[
+    ("internal/abort", &["AbortController", "AbortSignal"]),
+    ("internal/blob", &["Blob", "File", "FormData"]),
+    ("internal/dom_exception", &["DOMException"]),
+    ("internal/fetch", &["fetch", "Headers", "Request", "Response"]),
+    ("internal/url", &["URL", "URLSearchParams"]),
+    ("internal/webcrypto", &["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]),
+    ("internal/websocket", &["WebSocket"]),
+    ("internal/web_streams", &[
+        "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController",
+        "ReadableByteStreamController", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController",
+        "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy",
+        "TextEncoderStream", "TextDecoderStream",
+    ]),
 ];
 
 /// Installs the web APIs into the current realm's global object.
@@ -296,8 +301,10 @@ pub fn install(ctx: &mut Context) {
     encoding::install(ctx);
     ports::install(ctx);
     let g = ctx.global();
-    for (name, module) in LAZY {
-        lazy_property(ctx, &g, name, module, false);
+    for (module, names) in LAZY {
+        for name in *names {
+            lazy_property(ctx, &g, name, module, false);
+        }
     }
     lazy_property(ctx, &g, "console", "internal/console", true);
     ctx.methods(&g, &[

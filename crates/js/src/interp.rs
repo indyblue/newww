@@ -201,6 +201,24 @@ impl Context {
         self.type_error(&format!("Class constructor {} cannot be invoked without 'new'", c.code.name))
     }
 
+    /// For the call the running function is making: names what was called, as in the source.
+    #[cold]
+    fn not_callable_here(&mut self, f: &Value) -> Value {
+        let name = self.activations.last().and_then(|a| {
+            let text = &a.code.source.text;
+            let at = a.code.offset(a.pc as usize) as usize;
+            let word = |c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | 128..);
+            let end = at + text.get(at..)?.iter().take_while(|c| word(c)).count();
+            let start = at - text[..at].iter().rev().take_while(|c| word(c) || **c == b'.').count();
+            let name = std::str::from_utf8(text.get(start..end)?).ok()?;
+            (end > at).then(|| if name.starts_with('.') { format!("(intermediate value){name}") } else { name.to_string() })
+        });
+        match name {
+            Some(n) => self.type_error(&format!("{n} is not a function")),
+            None => self.not_callable(f),
+        }
+    }
+
     /// Calls any callable value.
     pub fn call(&mut self, f: &Value, this: &Value, args: &[Value]) -> JsResult<Value> {
         let Value::Object(o) = f else { return Err(self.not_callable(f)) };
@@ -246,6 +264,9 @@ impl Context {
                 }
                 _ => {}
             }
+        }
+        if !f.is_callable() {
+            return Err(self.not_callable_here(&f));
         }
         let r = self.call(&f, &stack[at], &stack[at + 2..]);
         stack.truncate(at);

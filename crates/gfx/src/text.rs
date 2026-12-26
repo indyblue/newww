@@ -107,7 +107,11 @@ fn itemize(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>) ->
         let last = items.last_mut();
         let Some(base) = base else {
             // Whitespace and controls stay with their surroundings.
+            // Except spaces, whose width comes from the primary font.
+            let space = g == " " && first.has_char(' ');
             match last {
+                Some(l) if !space || l.font.id == first.id => l.range.end = end,
+                _ if space => items.push(Item { range: start..end, font: first.clone(), script }),
                 Some(l) => l.range.end = end,
                 None => items.push(Item { range: start..end, font: first.clone(), script }),
             }
@@ -130,7 +134,7 @@ fn itemize(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>) ->
                 l.script = l.script.or(script);
             }
             // Leading neutrals take the font of what follows.
-            Some(l) if l.script.is_none() && text[l.range.clone()].chars().all(is_neutral) => {
+            Some(l) if l.script.is_none() && text[l.range.clone()].chars().all(|c| c != ' ' && is_neutral(c)) => {
                 l.range.end = end;
                 l.font = font;
                 l.script = script;
