@@ -194,15 +194,17 @@ impl Shared {
                 }
             }
         }
+        for id in resources {
+            self.resource_inserted(ctx, id);
+        }
+        // A script may have taken some away.
+        customs.retain(|&id| self.doc().get(id).is_some_and(|_| self.doc().is_connected(id)));
         for id in customs {
             match self.custom_of(id) {
                 Some((o, def)) => self.connected(ctx, &o, &def),
                 None => self.upgrade(ctx, id),
             }
             crate::shadow::update_form_state(ctx, self, id);
-        }
-        for id in resources {
-            self.resource_inserted(ctx, id);
         }
     }
 

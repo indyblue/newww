@@ -220,7 +220,7 @@ impl Shared {
         self.view.layout.borrow_mut().fonts_changed();
         self.restyle_soon();
     }
-    fn update_styles(&self) {
+    pub fn update_styles(&self) {
         let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
         if self.view.stale.get() || styles.needs_update(&doc) {

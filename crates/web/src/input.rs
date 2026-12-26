@@ -1048,8 +1048,11 @@ fn context_menu(s: &Rc<Shared>, id: NodeId, x: f64, y: f64) {
     let (can_undo, can_redo) = control.or(host).filter(|_| is_editable).map_or((false, false), |id| s.edit_steps(id));
     let link = doc.flat_ancestors(id).find_map(|n| {
         let e = doc.element(n).filter(|e| e.is("a") || e.is("area"))?;
-        Some((s.resolve_url(e.attr("href")?.trim()), crate::html::inner_text(&doc, n, None)))
+        Some((s.resolve_url(e.attr("href")?.trim()), n))
     });
+    drop(doc);
+    let link = link.map(|(url, n)| (url, crate::rendered::text(s, n, None)));
+    let doc = s.doc();
     let e = doc.element(id);
     let media_type = ["image", "video", "audio", "canvas"].into_iter().find(|t| e.is_some_and(|e| e.is(if *t == "image" { "img" } else { t })));
     let src = e.filter(|_| media_type.is_some()).and_then(|e| e.attr("src"));

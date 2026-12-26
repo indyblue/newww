@@ -211,3 +211,13 @@ test('Inert elements are not hit', () => {
   const r = root.querySelector('b').getBoundingClientRect();
   eq(document.elementFromPoint(r.x + 5, r.y + 5).id, 'under');
 });
+test('innerText is the text that shows', () => {
+  const root = mount(`<style>.h { display: none } .u { text-transform: uppercase } .v { visibility: hidden } .w { white-space: pre }</style>
+    <div id=t>  a <b>b</b>  c<i class=h>no</i><p class=u>up</p><span class=v>no<i style="visibility: visible">yes</i></span><br>x <input> y
+    <pre> p  q
+</pre><div class=w>1  2</div><table><tr><td>k<td>l<tr><td>m</table><select><option>o<option>n</select></div>`);
+  eq(root.querySelector('#t').innerText, 'a b c\n\nUP\n\nyes\nx  y\n p  q\n\n1  2\nk\tl\nm\no\nn');
+  eq(root.querySelector('.h').innerText, 'no');
+  getSelection().selectAllChildren(root.querySelector('p'));
+  eq(String(getSelection()), 'UP');
+});

@@ -78,7 +78,7 @@ pub struct Resources {
     /// When something in the last painted picture changes by itself.
     pub next_frame: Cell<Option<Instant>>,
     /// Remote fonts by absolute URL; `None` while they are on their way.
-    font_files: RefCell<FxHashMap<String, Option<Result<Vec<u8>, String>>>>,
+    font_files: RefCell<FxHashMap<String, Option<crate::loader::Loaded>>>,
 }
 enum Sprite {
     /// With the URLs that wait for it.

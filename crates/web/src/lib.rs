@@ -37,6 +37,7 @@ mod page;
 mod popover;
 mod range;
 mod reflect;
+mod rendered;
 mod rich;
 mod script;
 mod scroll;
