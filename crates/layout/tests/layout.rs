@@ -732,3 +732,20 @@ fn positioned_in_wrapped_inline_boxes() {
     let p = Page::new("<div style='width:60px;font-size:10px'><i style='display:inline-block;width:40px'></i><span style='position:relative'><i style='display:inline-block;width:20px'></i><br><i style='display:inline-block;width:30px'></i><b id=a style='position:absolute;left:100%;width:5px'></b><b id=b style='position:absolute;left:0;width:5px'></b></span></div>");
     assert_eq!((p.rect("a").0, p.rect("b").0), (40.0, 40.0));
 }
+
+#[test]
+fn clips_end_inside_faded_inline_boxes() {
+    let mut p = Page::new(
+        "<p style='margin:0'><span style='opacity:.5'>x<b style='display:inline-block;overflow:hidden;width:10px;height:10px;text-indent:99px'>word</b></span><i id=t style='display:inline-block;width:20px;height:20px;background:red'></i></p>",
+    );
+    let c = p.draw(&PaintOptions::default());
+    let r = p.rect("t");
+    assert_eq!(c.pixel(r.0 as u32 + 10, r.1 as u32 + 10), Color::rgb(255, 0, 0));
+}
+
+/// Spaces at the end of a line are then narrower than nothing.
+#[test]
+fn hanging_spaces_with_negative_letter_spacing() {
+    let p = Page::new("<p id=a style='white-space:pre-wrap;letter-spacing:-30px;width:50px;margin:0'>a b   \nc   </p>");
+    assert_eq!(p.rect("a").2, 50.0);
+}

@@ -1648,7 +1648,7 @@ impl Layouter<'_> {
         let avail = lb.right - lb.left - lb.indent;
         let total: f32 = cells.iter().map(|q| q.w).sum::<f32>() + hyphen.as_ref().map_or(0.0, |h| h.1.1);
         if may_fit {
-            hang = (total - avail).clamp(0.0, hang);
+            hang = (total - avail).clamp(0.0, hang.max(0.0));
         }
         let total = total - hang;
         let space = avail - total;
