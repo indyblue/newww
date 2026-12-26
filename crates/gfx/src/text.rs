@@ -195,6 +195,9 @@ pub fn shape(ctx: &FontContext, set: &FontSet, text: &str, range: Range<usize>, 
 /// Shapes a single line, applying bidi reordering. Returns paint-ready runs and the total width.
 pub fn shape_line(ctx: &FontContext, set: &FontSet, text: &str, rtl: Option<bool>) -> (Vec<Arc<GlyphRun>>, f32) {
     use unicode_bidi::{Level, ParagraphBidiInfo};
+    if text.is_empty() {
+        return (Vec::new(), 0.0);
+    }
     let base = rtl.map(|r| if r { Level::rtl() } else { Level::ltr() });
     let info = ParagraphBidiInfo::new(text, base);
     let (levels, runs) = info.visual_runs(0..text.len());
@@ -216,4 +219,17 @@ pub fn shape_line(ctx: &FontContext, set: &FontSet, text: &str, rtl: Option<bool
         }
     }
     (out, x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_to_shape() {
+        let ctx = FontContext::new();
+        let set = ctx.resolve(&crate::FontDesc::default());
+        assert_eq!(shape_line(&ctx, &set, "", None).1, 0.0);
+        assert!(shape_line(&ctx, &set, " ", None).1 > 0.0);
+    }
 }

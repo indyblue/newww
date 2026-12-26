@@ -1093,7 +1093,17 @@ type TStyle = taffy::Style<Rc<str>>;
 impl Layouter<'_> {
     fn style(&self, n: taffy::NodeId) -> &TStyle {
         let b = &self.t[BoxId(u64::from(n) as u32)];
-        b.taffy.get_or_init(|| convert::taffy_style(b, &self.calcs))
+        b.taffy.get_or_init(|| {
+            let mut s = convert::taffy_style(b, &self.calcs);
+            // The height that follows from the width of a picture must not count as its minimum
+            // contribution to a row if `min-height` says otherwise. We derive it ourselves when asked for the size.
+            let l = &b.style.layout;
+            let grid = matches!(b.kind, Kind::Replaced(_)) && self.t[b.parent].kind == Kind::Grid;
+            if grid && !l.min_height.is_auto() && !l.width.is_auto() && !matches!(l.height, Size::Length(LengthPercentage::Px(_))) {
+                s.aspect_ratio = None;
+            }
+            s
+        })
     }
 }
 
