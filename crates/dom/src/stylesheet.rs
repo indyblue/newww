@@ -119,7 +119,7 @@ pub struct Declaration {
 }
 
 impl Declaration {
-    fn css(&self) -> String {
+    pub(crate) fn css(&self) -> String {
         match &self.value {
             DeclaredValue::Wide(w) => w.name().to_owned(),
             DeclaredValue::Typed(t) => t.css(),

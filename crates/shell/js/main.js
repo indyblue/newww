@@ -401,6 +401,9 @@ class WebContents extends EventEmitter {
   static fromId(id) {
     return windows.get(id)?.webContents;
   }
+  downloadURL(url, options) {
+    require('newww/downloads').download(this, url, options);
+  }
   get session() {
     return require('newww/session').session.defaultSession;
   }
@@ -467,6 +470,11 @@ class WebContents extends EventEmitter {
       case 'print':
         this.print();
         break;
+      case 'download': {
+        const [url, filename, content] = args;
+        require('newww/downloads').download(this, url, { filename, content });
+        break;
+      }
       case 'history': {
         const [index, urls, document] = args;
         const inPage = this.#url && document === this.#history.document && urls[index] !== this.#url;

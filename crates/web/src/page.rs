@@ -104,6 +104,8 @@ pub enum Event {
     Console(ConsoleLevel, String),
     Navigate(Navigation),
     Open { url: String, target: String, features: String },
+    /// A link with `download` was followed. `content` is there if the URL is a blob's.
+    Download { url: String, filename: String, content: Option<(std::sync::Arc<[u8]>, String)> },
     Close,
     /// `window.print()`
     Print,

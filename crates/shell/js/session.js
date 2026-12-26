@@ -159,6 +159,12 @@ class Session extends EventEmitter {
     return 'DIRECT';
   }
   async closeAllConnections() {}
+  setDownloadPath(dir) {
+    this.downloadPath = dir;
+  }
+  downloadURL(url, options) {
+    require('newww/downloads').download(null, url, options);
+  }
   // Pages have no permissions to ask for, and certificates are always checked.
   setPermissionRequestHandler() {}
   setPermissionCheckHandler() {}

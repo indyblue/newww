@@ -52,6 +52,10 @@
         color: var(--soft);
         text-align: center;
       }
+      a {
+        margin-left: 12px;
+        color: inherit;
+      }
       i {
         display: inline-block;
         width: 10px;
@@ -68,7 +72,7 @@
       <div><dt>Streak</dt><dd id="streak"></dd></div>
     </dl>
     <canvas id="chart"></canvas>
-    <p><i style="background: #a9a8f5"></i>added <i style="background: #5b5bd6"></i>completed, last 14 days</p>
+    <p><i style="background: #a9a8f5"></i>added <i style="background: #5b5bd6"></i>completed, last 14 days <a id="save" href="#" download="todo-statistics.png">Save picture</a></p>
     <script src="stats.js"></script>
   </body>
 </html>

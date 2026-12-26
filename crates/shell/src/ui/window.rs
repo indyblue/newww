@@ -631,6 +631,7 @@ impl Window {
                 PageEvent::Failed(url, why) => self.emit("load-failed", vec![url.into(), why.into()]),
                 PageEvent::Title(t) => self.emit("title", vec![t.into()]),
                 PageEvent::Console(level, text) => self.emit("console", vec![level.into(), text.into()]),
+                PageEvent::Download(url, name, content) => self.emit("download", vec![url.into(), name.into(), content]),
                 PageEvent::Navigate(url) => self.emit("navigate", vec![url.into()]),
                 PageEvent::Open(url, name) => self.emit("open", vec![url.into(), name.into()]),
                 PageEvent::Message(channel, m, call) => {

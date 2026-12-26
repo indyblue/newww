@@ -439,6 +439,9 @@ impl Flattener<'_> {
             };
             list.push(i);
             self.set.invalidation.add(&rule.selector);
+            if rule.has_content {
+                self.set.invalidation.content(&rule);
+            }
             self.set.rules.push(rule);
         }
         self.set.scopes.push(scope);
@@ -601,6 +604,16 @@ impl Invalidation {
     fn add(&mut self, s: &Selector) {
         let target = subject_key(s);
         self.complex(s, Scope::Itself, &target);
+    }
+
+    /// `content: attr(name)` depends on the attribute as well.
+    fn content(&mut self, rule: &FlatRule) {
+        for d in rule.block.declarations().iter().filter(|d| d.property.name() == "content") {
+            for part in d.css().split("attr(").skip(1) {
+                let name = part.trim_start().split(|c: char| c == ',' || c == ')' || c.is_whitespace()).next().unwrap_or("");
+                self.note(Feature::Attr(name.into()), Effect { own: None, scope: Scope::Itself, target: subject_key(&rule.selector) });
+            }
+        }
     }
 
     fn complex(&mut self, s: &Selector, mut scope: Scope, target: &Option<Key>) {
