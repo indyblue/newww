@@ -424,7 +424,9 @@ impl ShorthandId {
                     // A delay forces the duration to be written as well.
                     let (duration, delay) = (0, 2);
                     let initial = |j: usize| initial_text(ids[j]);
-                    let keep = |j: usize| lists[j][i] != initial(j) || j == duration && lists[delay][i] != initial(delay);
+                    // A name that looks like another value must not be taken for it.
+                    let ambiguous = |j: usize| j != main && lists[main][i] != initial(main) && take(&mut Parser::new(lists[main][i]), ids[j]).is_ok();
+                    let keep = |j: usize| lists[j][i] != initial(j) || j == duration && lists[delay][i] != initial(delay) || ambiguous(j);
                     let mut parts: Vec<&str> = (0..v.len()).filter(|&j| keep(j)).map(|j| lists[j][i]).collect();
                     if self == Self::Transition && keep(main) {
                         parts.rotate_right(1);

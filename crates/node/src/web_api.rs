@@ -93,10 +93,14 @@ pub fn fire_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<
 pub fn report_error(ctx: &mut Context, e: &Value, kind: Uncaught, promise: Option<&Object>) {
     // Errors in the handlers for errors only go to the console.
     thread_local!(static REPORTING: Cell<bool> = const { Cell::new(false) });
-    let settled = !REPORTING.replace(true) && {
-        let r = fire_error(ctx, e, kind, promise);
-        REPORTING.set(false);
-        r
+    let settled = if kind == Uncaught::Rejection {
+        fire_error(ctx, e, kind, promise)
+    } else {
+        !REPORTING.replace(true) && {
+            let r = fire_error(ctx, e, kind, promise);
+            REPORTING.set(false);
+            r
+        }
     };
     if !settled {
         let text = describe(ctx, e);
@@ -185,6 +189,10 @@ pub(crate) fn timers_native(ctx: &mut Context) -> JsResult<Object> {
             let id = timer_id(ctx, args.at(0))?.unwrap_or(0);
             EventLoop::of(ctx).set_timer_ref(id, args.at(1).truthy());
             Ok(Value::Undefined)
+        }),
+        ("active", 0, |ctx, _, _| {
+            let counts = EventLoop::of(ctx).active().map(|n| (n as f64).into());
+            Ok(ctx.new_array(counts.to_vec()).into())
         }),
         ("setImmediateRef", 2, |ctx, _, args| {
             let id = timer_id(ctx, args.at(0))?.unwrap_or(0);
@@ -333,7 +341,7 @@ const LAZY: &[(&str, &[&str])] = &[
     ("internal/webcrypto", &["crypto", "Crypto", "CryptoKey", "SubtleCrypto"]),
     ("internal/websocket", &["WebSocket"]),
     ("internal/web_streams", &[
-        "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamDefaultController",
+        "ReadableStream", "ReadableStreamDefaultReader", "ReadableStreamBYOBReader", "ReadableStreamBYOBRequest", "ReadableStreamDefaultController",
         "ReadableByteStreamController", "WritableStream", "WritableStreamDefaultWriter", "WritableStreamDefaultController",
         "TransformStream", "TransformStreamDefaultController", "CountQueuingStrategy", "ByteLengthQueuingStrategy",
         "TextEncoderStream", "TextDecoderStream",

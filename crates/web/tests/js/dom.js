@@ -375,3 +375,13 @@ test('DOMMatrix, DOMPoint and the SVG DOM', () => {
   circle.r.baseVal.value = 3;
   eq(circle.getAttribute('r'), '3');
 });
+test(':dir, :lang, :heading and ranges', () => {
+  mount('<p id=p dir=auto>abc</p><h2 id=h>x</h2><i id=l lang="de-Latn-DE"></i><input id=n type=number max=5 value=3>');
+  eq([p.matches(':dir(ltr)'), getComputedStyle(p).direction], [true, 'ltr']);
+  p.firstChild.data = '\u05d0bc';
+  eq([p.matches(':dir(rtl)'), getComputedStyle(p).direction], [true, 'rtl'], 'follows the text');
+  eq([h, p].map(e => e.matches(':heading')), [true, false]);
+  eq([h.matches(':heading(1, 2)'), h.matches(':heading(3)')], [true, false]);
+  eq(['de-DE', '"*-DE"', 'en'].map(x => l.matches(`:lang(${x})`)), [true, true, false]);
+  eq([n.matches(':in-range'), (n.value = 7, n.matches(':out-of-range'))], [true, true]);
+});

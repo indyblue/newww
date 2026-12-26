@@ -158,15 +158,17 @@ impl Layouter<'_> {
     // Widths
 
     /// Border-box height and its limits as far as the style decides them, in a containing block
-    /// `cb_h` high.
-    fn heights(&self, id: BoxId, cb_h: Option<f32>) -> (Option<f32>, f32, f32) {
+    /// `cb_h` high. Percentages of padding and margins are of `basis`.
+    fn heights(&self, id: BoxId, basis: f32, cb_h: Option<f32>) -> (Option<f32>, f32, f32) {
         let l = &self.t[id].style.layout;
-        let (border, padding) = self.frame(id, 0.0);
+        let (border, padding) = self.frame(id, basis);
         let pb = border.h() + padding.h();
-        let len = |v: &Size| v.length().and_then(|v| v.maybe_resolve(cb_h)).map(|v| if l.box_sizing == BoxSizing::ContentBox { v + pb } else { v.max(pb) });
+        let len = |v: &Size| match v {
+            Size::Stretch => cb_h.map(|h| (h - self.margins(&self.t[id].style, basis).h()).max(pb)),
+            v => v.length().and_then(|v| v.maybe_resolve(cb_h)).map(|v| if l.box_sizing == BoxSizing::ContentBox { v + pb } else { v.max(pb) }),
+        };
         let (min, max) = (len(&l.min_height).unwrap_or(0.0), len(&l.max_height).unwrap_or(f32::INFINITY));
-        let h = if l.height == Size::Stretch { cb_h.map(|h| h - self.margins(&self.t[id].style, 0.0).h()) } else { len(&l.height) };
-        (h.map(|h| clamp(h, min, max)), min, max)
+        (len(&l.height).map(|h| clamp(h, min, max)), min, max)
     }
 
     /// Height of the content for percentages in it, in a containing block `cb_h` high.
@@ -177,7 +179,7 @@ impl Layouter<'_> {
             return cb_h;
         }
         let (border, padding) = self.frame(id, 0.0);
-        self.heights(id, cb_h).0.map(|h| (h - border.h() - padding.h()).max(0.0))
+        self.heights(id, 0.0, cb_h).0.map(|h| (h - border.h() - padding.h()).max(0.0))
     }
 
     /// The width that a border-box height gives a box with a ratio.
@@ -190,9 +192,28 @@ impl Layouter<'_> {
         Some((h - border.h() - padding.h()).max(0.0) * r + border.w() + padding.w())
     }
 
+    /// The height that a border-box width gives a box with a ratio.
+    fn height_from(&self, id: BoxId, w: f32) -> Option<f32> {
+        let r = convert::ratio(&self.t[id])?;
+        if convert::ratio_of_border_box(&self.t[id]) {
+            return Some(w / r);
+        }
+        let (border, padding) = self.frame(id, 0.0);
+        Some((w - border.w() - padding.w()).max(0.0) / r + border.h() + padding.h())
+    }
+
+    /// A border-box width as far as `min-width` and `max-width` allow it.
+    fn within_limits(&self, id: BoxId, w: f32, cb_w: f32) -> f32 {
+        let l = &self.t[id].style.layout;
+        let (border, padding) = self.frame(id, cb_w);
+        let pb = border.w() + padding.w();
+        let len = |v: &Size| v.length().map(|v| v.resolve(cb_w) + if l.box_sizing == BoxSizing::ContentBox { pb } else { 0.0 });
+        clamp(w, len(&l.min_width).unwrap_or(0.0), len(&l.max_width).unwrap_or(f32::INFINITY)).max(pb)
+    }
+
     /// What `min-height` and `max-height` mean for the width of a box with a ratio but no height.
     fn limits_from_height(&self, id: BoxId, cb_h: Option<f32>) -> (f32, f32) {
-        match self.heights(id, cb_h) {
+        match self.heights(id, 0.0, cb_h) {
             (None, min, max) => (self.width_from(id, min).unwrap_or(0.0), self.width_from(id, max).unwrap_or(f32::INFINITY)),
             _ => (0.0, f32::INFINITY),
         }
@@ -231,7 +252,7 @@ impl Layouter<'_> {
             }
             Kind::Table => self.table_min_max(id),
             Kind::Replaced(_) => {
-                let w = self.replaced_size(id, None, h, None).0;
+                let w = self.replaced_size(id, None, h, None, None).0;
                 (w, w)
             }
             Kind::Control(c) => {
@@ -303,7 +324,7 @@ impl Layouter<'_> {
         let (mut min, mut max) = if let Some(w) = resolve(self, &l.width) {
             w
         } else if let Kind::Replaced(_) = self.t[id].kind {
-            let w = self.replaced_size(id, None, cb_h, None).0;
+            let w = self.replaced_size(id, None, cb_h, None, None).0;
             (w, w)
         } else if l.width == Size::Auto {
             content(self)
@@ -333,17 +354,21 @@ impl Layouter<'_> {
         let (border, padding) = self.frame(id, cb_w);
         let pb = border.w() + padding.w();
         if let Kind::Replaced(_) = self.t[id].kind {
-            return self.replaced_size(id, Some(cb_w), cb_h, Some(avail)).0;
+            return self.replaced_size(id, Some(cb_w), cb_h, Some(avail), None).0;
         }
         let outer = |v: f32| if l.box_sizing == BoxSizing::ContentBox { v + pb } else { v };
         let inner = self.inner_height(id, cb_h);
+        let limited = |me: &mut Self| {
+            let ((a, b), (min, max)) = (me.min_max(id, inner), me.limits_from_height(id, cb_h));
+            (clamp(a, min, max), clamp(b, min, max))
+        };
         let resolve = |me: &mut Self, v: &Size| -> Option<f32> {
             Some(match v {
                 Size::Length(p) => outer(p.resolve(cb_w)),
-                Size::MinContent => me.min_max(id, inner).0,
-                Size::MaxContent => me.min_max(id, inner).1,
+                Size::MinContent => limited(me).0,
+                Size::MaxContent => limited(me).1,
                 Size::FitContent(lim) => {
-                    let (a, b) = me.min_max(id, inner);
+                    let (a, b) = limited(me);
                     clamp(lim.as_ref().map_or(avail, |l| l.resolve(cb_w)), a, b)
                 }
                 Size::Stretch => avail,
@@ -392,27 +417,38 @@ impl Layouter<'_> {
     }
 
     /// Border-box size of an image or similar.
-    pub(crate) fn replaced_size(&mut self, id: BoxId, cb_w: Option<f32>, cb_h: Option<f32>, avail: Option<f32>) -> (f32, f32) {
+    /// Border box of a picture and the like. Without `width` or `height` on the axis `open`.
+    pub(crate) fn replaced_size(&mut self, id: BoxId, cb_w: Option<f32>, cb_h: Option<f32>, avail: Option<f32>, open: Option<RequestedAxis>) -> (f32, f32) {
         let b = &self.t[id];
         let s = b.style.clone();
         let l = &s.layout;
         let (border, padding) = self.frame(id, cb_w.unwrap_or(0.0));
-        let (pw, ph) = (border.w() + padding.w(), border.h() + padding.h());
+        let frame = (border.w() + padding.w(), border.h() + padding.h());
         let cbox = l.box_sizing == BoxSizing::ContentBox;
-        let n = match convert::contained(b) {
+        let mut n = match convert::contained(b) {
             (None, _) => b.natural,
             (w, h) => crate::boxes::Natural { w, h: h.or(b.natural.h), ratio: None },
         };
         let ratio = convert::ratio(b);
+        // A ratio of the border box needs all sizes to be those of the border box.
+        let border_box = l.aspect_ratio.ratio.is_some() && convert::ratio_of_border_box(b);
+        let (pw, ph) = if border_box { (0.0, 0.0) } else { frame };
+        if border_box {
+            (n.w, n.h) = (n.w.map(|w| w + frame.0), n.h.map(|h| h + frame.1));
+        }
         let content = |v: f32, p: f32| if cbox { v } else { (v - p).max(0.0) };
         let len = |v: &Size, cb: Option<f32>, p: f32| match v {
             Size::Length(l) => l.maybe_resolve(cb).map(|v| content(v, p)),
             Size::Stretch => cb.map(|c| c - p),
             _ => None,
         };
-        let (w, h) = (len(&l.width, cb_w, pw), len(&l.height, cb_h, ph));
-        // What the content asks for on one axis if only the other one is given.
-        let (natural_w, natural_h) = (h.zip(ratio).map(|(h, r)| h * r).or(n.w), w.zip(ratio).map(|(w, r)| w / r).or(n.h));
+        let w = len(&l.width, cb_w, pw).filter(|_| open != Some(RequestedAxis::Horizontal));
+        let h = len(&l.height, cb_h, ph).filter(|_| open != Some(RequestedAxis::Vertical));
+        // What the content asks for on one axis if only the other one is given, or limited.
+        let within = |v: Option<f32>, min: Option<f32>, max: Option<f32>| v.map(|v| clamp(v, min.unwrap_or(0.0), max.unwrap_or(f32::INFINITY)));
+        let (across, along) = (|h: Option<f32>| h.zip(ratio).map(|(h, r)| h * r), |w: Option<f32>| w.zip(ratio).map(|(w, r)| w / r));
+        let natural_w = within(across(h).or(n.w), across(len(&l.min_height, cb_h, ph)), across(len(&l.max_height, cb_h, ph)));
+        let natural_h = within(along(w).or(n.h), along(len(&l.min_width, cb_w, pw)), along(len(&l.max_width, cb_w, pw)));
         let limit = |v: &Size, cb, p, natural: Option<f32>| if v.is_intrinsic() { natural } else { len(v, cb, p) };
         let (min_w, max_w) = (limit(&l.min_width, cb_w, pw, natural_w).unwrap_or(0.0), limit(&l.max_width, cb_w, pw, natural_w).unwrap_or(f32::INFINITY));
         let (min_h, max_h) = (limit(&l.min_height, cb_h, ph, natural_h).unwrap_or(0.0), limit(&l.max_height, cb_h, ph, natural_h).unwrap_or(f32::INFINITY));
@@ -445,7 +481,7 @@ impl Layouter<'_> {
                 constrain(w, h, ratio, (min_w, max_w), (min_h, max_h))
             }
         };
-        (w + pw, h + ph)
+        ((w + pw).max(frame.0), (h + ph).max(frame.1))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -477,6 +513,7 @@ impl Layouter<'_> {
 
     fn compute_uncached(&mut self, id: BoxId, mut i: LayoutInput, bfc: Option<(&mut Bfc, f32, f32)>) -> LayoutOutput {
         let perform = i.run_mode == RunMode::PerformLayout;
+        self.t[id].d.settled = false;
         let saved = self.content_offset;
         if let (Kind::Flex | Kind::Grid, None, AvailableSpace::Definite(a)) = (&self.t[id].kind, i.known_dimensions.width, i.available_space.width) {
             // Taffy would take the width of the content even if there is less room.
@@ -488,19 +525,23 @@ impl Layouter<'_> {
                 clamp(a, min, max)
             });
         }
-        if matches!(self.t[id].kind, Kind::Flex | Kind::Grid) {
+        let mut out = if matches!(self.t[id].kind, Kind::Flex | Kind::Grid) {
             self.contain(id, &mut i);
             self.content_limits(id, &i);
-        }
-        let mut out = match self.t[id].kind {
-            Kind::Flex if i.known_dimensions.width.is_none() && i.available_space.width == AvailableSpace::MinContent => self.smallest_flex(id, i),
-            Kind::Flex => taffy::compute_flexbox_layout(self, taffy::NodeId::from(id.ix()), i),
-            Kind::Grid => taffy::compute_grid_layout(self, taffy::NodeId::from(id.ix()), i),
-            _ => self.compute_block(id, i, bfc),
-        };
-        if matches!(self.t[id].kind, Kind::Flex | Kind::Grid) {
+            self.own_height(id, &mut i);
+            let mut out = self.compute_taffy(id, i);
             out.baselines.last = out.baselines.last.or(out.baselines.first);
-        }
+            if i.known_dimensions.width.is_none()
+                && let Some(h) = i.known_dimensions.height.or(self.heights(id, i.parent_size.width.unwrap_or(0.0), i.parent_size.height).0)
+                && let Some(w) = self.width_from(id, h)
+            {
+                let l = &self.t[id].style.layout;
+                out.size.width = if l.min_width.is_auto() && l.overflow_x == Overflow::Visible { w.max(out.size.width) } else { w };
+            }
+            out
+        } else {
+            self.compute_block(id, i, bfc)
+        };
         self.content_offset = saved;
         for c in &out.oof_candidates.take() {
             let b = BoxId(u64::from(c.node) as u32);
@@ -536,6 +577,32 @@ impl Layouter<'_> {
         out
     }
 
+    fn compute_taffy(&mut self, id: BoxId, i: LayoutInput) -> LayoutOutput {
+        let n = taffy::NodeId::from(id.ix());
+        match self.t[id].kind {
+            Kind::Grid => taffy::compute_grid_layout(self, n, i),
+            _ if i.known_dimensions.width.is_none() && i.available_space.width == AvailableSpace::MinContent => self.smallest_flex(id, i),
+            _ => taffy::compute_flexbox_layout(self, n, i),
+        }
+    }
+
+    /// The height of a flex or grid container with `height: stretch`, or a ratio. The latter is not
+    /// less than its content needs.
+    fn own_height(&mut self, id: BoxId, i: &mut LayoutInput) {
+        let (Some(w), None) = (i.known_dimensions.width, i.known_dimensions.height) else { return };
+        let (h, min, max) = self.heights(id, i.parent_size.width.unwrap_or(0.0), i.parent_size.height);
+        let l = &self.t[id].style.layout;
+        if h.is_some() && l.height == Size::Stretch && i.sizing_mode == SizingMode::InherentSize {
+            i.known_dimensions.height = h;
+        }
+        let (None, Some(mut h)) = (h, self.height_from(id, w)) else { return };
+        if l.min_height.is_auto() && l.overflow_y == Overflow::Visible {
+            let content = LayoutInput { run_mode: RunMode::ComputeSize, sizing_mode: SizingMode::ContentSize, axis: RequestedAxis::Vertical, available_space: taffy::Size { height: AvailableSpace::MinContent, ..i.available_space }, ..*i };
+            h = h.max(self.compute_taffy(id, content).size.height);
+        }
+        i.known_dimensions.height = Some(clamp(h, min, max));
+    }
+
     /// Taffy would let lines get as long as `max-width` allows even for the smallest size.
     fn smallest_flex(&mut self, id: BoxId, i: LayoutInput) -> LayoutOutput {
         let n = taffy::NodeId::from(id.ix());
@@ -543,8 +610,31 @@ impl Layouter<'_> {
         self.style(n);
         let swap = |me: &mut Self, v| std::mem::replace(&mut me.t[id].taffy.get_mut().unwrap().max_size.width, v);
         let limit = swap(self, auto);
+        let row = matches!(self.style(n).flex_direction, taffy::FlexDirection::Row | taffy::FlexDirection::RowReverse);
+        // Columns that wrap are as narrow as their widest item, not as all columns together.
+        let wrap = self.style(n).flex_wrap;
+        if !row {
+            self.t[id].taffy.get_mut().unwrap().flex_wrap = taffy::FlexWrap::NoWrap;
+        }
+        // Pictures that shrink with their container do not hold it open.
+        let mut kids = Vec::new();
+        if row {
+            for k in 0..self.t[id].children.len() {
+                let c = self.t[id].children[k];
+                if matches!(self.t[c].kind, Kind::Replaced(_)) && shrinks_away(&self.t[c].style.layout) {
+                    let old = self.style(taffy::NodeId::from(c.ix())).clone();
+                    let s = self.t[c].taffy.get_mut().unwrap();
+                    (s.flex_basis, s.min_size.width) = (taffy::style_helpers::zero(), taffy::style_helpers::zero());
+                    kids.push((c, old));
+                }
+            }
+        }
         let mut out = taffy::compute_flexbox_layout(self, n, i);
+        for (c, old) in kids {
+            self.t[c].taffy = Box::new(old).into();
+        }
         swap(self, limit);
+        self.t[id].taffy.get_mut().unwrap().flex_wrap = wrap;
         if let (SizingMode::InherentSize, Some(max)) = (i.sizing_mode, taffy::MaybeResolve::maybe_resolve(limit, None, |_, _| 0.0)) {
             out.size.width = out.size.width.min(max);
         }
@@ -560,7 +650,7 @@ impl Layouter<'_> {
             i.known_dimensions.width = Some(self.used_width(id, cb_w.unwrap_or(0.0), cb_h, avail, false));
         }
         if let (Some(h), None) = (h, i.known_dimensions.height)
-            && let (None, min, max) = self.heights(id, cb_h)
+            && let (None, min, max) = self.heights(id, cb_w.unwrap_or(0.0), cb_h)
         {
             let (border, padding) = self.frame(id, cb_w.unwrap_or(0.0));
             i.known_dimensions.height = Some(clamp(h + border.h() + padding.h(), min, max));
@@ -625,23 +715,25 @@ impl Layouter<'_> {
         let kind = self.t[id].kind.clone();
 
         if let Kind::Replaced(_) = kind {
+            // Flex boxes ask for the size of the content along their main axis.
+            let main = (!inherent && self.t[self.t[id].parent].kind == Kind::Flex).then_some(i.axis);
             // Grids do not know yet what widths in percent refer to.
-            let open = cb_w.is_none() || self.t[self.t[id].parent].kind == Kind::Grid;
+            let open = (cb_w.is_none() || self.t[self.t[id].parent].kind == Kind::Grid) && main != Some(RequestedAxis::Horizontal);
             if shrinks_away(l) && open && !perform && i.known_dimensions.width.is_none() && i.available_space.width == AvailableSpace::MinContent {
                 return LayoutOutput::from_outer_size(taffy::Size { width: pbw, height: i.known_dimensions.height.unwrap_or(0.0) });
             }
-            let (mut w, mut h) = self.replaced_size(id, cb_w, cb_h, definite(i.available_space.width));
+            let (mut w, mut h) = self.replaced_size(id, cb_w, cb_h, definite(i.available_space.width), main);
             let r = convert::ratio(&self.t[id]);
             match (i.known_dimensions.width, i.known_dimensions.height) {
                 (Some(kw), Some(kh)) => (w, h) = (kw, kh),
                 (Some(kw), None) => {
-                    if kw != w && !matches!(l.height, Size::Length(_)) {
+                    if kw != w && (main == Some(RequestedAxis::Vertical) || !matches!(l.height, Size::Length(_))) {
                         h = r.map_or(h, |r| (kw - pbw) / r + pbh);
                     }
                     w = kw;
                 }
                 (None, Some(kh)) => {
-                    if kh != h && !matches!(l.width, Size::Length(_)) {
+                    if kh != h && (main == Some(RequestedAxis::Horizontal) || !matches!(l.width, Size::Length(_))) {
                         w = r.map_or(w, |r| (kh - pbh) * r + pbw);
                     }
                     h = kh;
@@ -651,13 +743,19 @@ impl Layouter<'_> {
             return LayoutOutput::from_outer_size(taffy::Size { width: w, height: h });
         }
 
+        // Flex boxes ask for the size of the content along their main axis. Other things still count.
+        let item = !inherent && !perform && self.t[self.t[id].parent].kind == Kind::Flex;
+        let asked_h = item && i.axis == RequestedAxis::Vertical;
+
         // Width.
+        let from_height = i.known_dimensions.height.filter(|_| inherent && l.width.is_auto()).and_then(|h| self.width_from(id, h));
         let w = match i.known_dimensions.width {
             Some(w) => w,
+            None if let Some(w) = from_height => self.within_limits(id, w, cb_w.unwrap_or(0.0)),
             None => match i.available_space.width {
-                AvailableSpace::Definite(a) if inherent => self.used_width(id, cb_w.unwrap_or(a), cb_h, a, false),
+                AvailableSpace::Definite(a) if inherent || asked_h => self.used_width(id, cb_w.unwrap_or(a), cb_h, a, false),
                 a => {
-                    let h = i.known_dimensions.height.or(if inherent { self.heights(id, cb_h).0 } else { None });
+                    let h = i.known_dimensions.height.or(if inherent { self.heights(id, cb_w.unwrap_or(0.0), cb_h).0 } else { None });
                     let inner = if h.is_some() { h.map(|h| (h - pbh).max(0.0)) } else { self.inner_height(id, cb_h) };
                     let (min, max) = self.min_max(id, inner);
                     let auto = match a {
@@ -665,6 +763,8 @@ impl Layouter<'_> {
                         AvailableSpace::MaxContent => max,
                         AvailableSpace::Definite(a) => clamp(a, min, max),
                     };
+                    let limits = if item { self.limits_from_height(id, cb_h) } else { (0.0, f32::INFINITY) };
+                    let auto = clamp(auto, limits.0, limits.1);
                     if inherent {
                         // Lengths apply, percentages only with something to refer to.
                         let len = |v: &Size| v.length().and_then(|v| v.maybe_resolve(cb_w)).map(|v| if l.box_sizing == BoxSizing::ContentBox { v + pbw } else { v });
@@ -680,27 +780,11 @@ impl Layouter<'_> {
         }
 
         // Height, as far as it is known before laying out the content.
-        let len = |v: &Size| v.length().and_then(|v| v.maybe_resolve(cb_h)).map(|v| if l.box_sizing == BoxSizing::ContentBox { v + pbh } else { v.max(pbh) });
-        let (mut min_h, mut max_h) = (0.0, f32::INFINITY);
-        let mut style_h = None;
-        if inherent {
-            min_h = len(&l.min_height).unwrap_or(0.0);
-            max_h = len(&l.max_height).unwrap_or(f32::INFINITY);
-            style_h = len(&l.height);
-            if l.height == Size::Stretch {
-                style_h = cb_h.map(|h| h - self.margins(&s, cb_w.unwrap_or(0.0)).h());
-            }
-        }
-        let mut ratio_h = None;
-        if style_h.is_none()
-            && inherent
-            && let Some(r) = convert::ratio(&self.t[id])
-        {
-            ratio_h = Some(if convert::ratio_of_border_box(&self.t[id]) { w / r } else { (w - pbw) / r + pbh });
-        }
+        let (style_h, mut min_h, mut max_h) = if inherent { self.heights(id, cb_w.unwrap_or(0.0), cb_h) } else { (None, 0.0, f32::INFINITY) };
+        let ratio_h = if style_h.is_none() && (inherent || asked_h) { self.height_from(id, w) } else { None };
         let fixed = i.known_dimensions.height.or(style_h.or(ratio_h).map(|h| clamp(h, min_h, max_h).max(pbh)));
         let content_h = match i.known_dimensions.height {
-            Some(h) if i.known_dimensions_are_definite.height => Some(h),
+            Some(h) if i.known_dimensions_are_definite.height || convert::ratio(&self.t[id]).is_some() => Some(h),
             Some(_) => None,
             None => fixed,
         }
@@ -785,6 +869,7 @@ impl Layouter<'_> {
         if dy == 0.0 {
             return;
         }
+        self.t[id].d.settled = false;
         let kids = if self.t[id].ifc { self.t[id].inline_boxes.clone() } else { self.t[id].children.clone() };
         for c in kids {
             let d = &mut self.t[c].d;
@@ -1156,26 +1241,31 @@ impl Layouter<'_> {
             (Some(l), None) => cw - l,
             (None, Some(r)) => cw - r,
             (None, None) => match st_x.align {
-                StaticAlign::Start => cw - (sx + st_x.start - ox).max(0.0),
+                StaticAlign::Start => cw - (sx + st_x.start - ox),
                 StaticAlign::End => sx + st_x.end - ox,
                 StaticAlign::Center => cw,
             },
         } - m.w();
         let own_size = matches!(self.t[id].kind, Kind::Table | Kind::Replaced(_) | Kind::Control(Control::Progress | Control::Meter));
         let stretch = left.is_some() && right.is_some() && align_x.is_none() && !own_size;
-        let w = self.used_width(id, cw, Some(ch), avail.max(0.0), stretch);
+        let mut w = self.used_width(id, cw, Some(ch), avail.max(0.0), stretch);
 
         let vpb = border.h() + padding.h();
         let mut known = None;
+        // The height only follows from the ratio if the width does not follow from it.
+        let from_height = l.aspect_ratio.ratio.is_some() && l.width.is_auto() && !stretch;
         if let (Some(top), Some(bottom)) = (top, bottom)
             && l.height.is_auto()
             && align_y.is_none()
             && !own_size
-            && l.aspect_ratio.ratio.is_none()
+            && (l.aspect_ratio.ratio.is_none() || from_height)
         {
-            let len = |v: &Size| v.length().map(|v| v.resolve(ch) + if l.box_sizing == BoxSizing::ContentBox { vpb } else { 0.0 });
-            let h = ch - top - bottom - m.h();
-            known = Some(clamp(h, len(&l.min_height).unwrap_or(0.0), len(&l.max_height).unwrap_or(f32::INFINITY)).max(vpb));
+            let (_, min, max) = self.heights(id, cw, Some(ch));
+            let h = clamp(ch - top - bottom - m.h(), min, max).max(vpb);
+            known = Some(h);
+            if from_height && let Some(from) = self.width_from(id, h) {
+                w = self.within_limits(id, from, cw);
+            }
         }
         let out = self.sized(id, w, known, (cw, Some(ch)), true);
         let h = out.size.height;
@@ -1223,25 +1313,33 @@ impl Layouter<'_> {
     /// Scrollable overflow of every box, innermost first.
     #[inline(never)]
     fn overflow(&mut self) {
-        // Containers come before what they contain.
+        // Containers come before what they contain. What is inside unchanged boxes is left out.
         let mut order = vec![BoxId::ROOT];
         let mut i = 0;
         while i < order.len() {
-            let b = &self.t[order[i]];
-            order.extend(b.children.iter().chain(&b.marker));
+            let b = &mut self.t[order[i]];
+            b.d.settled &= !b.holds_abs;
+            if !b.d.settled {
+                order.extend(b.children.iter().chain(&b.marker));
+            }
             i += 1;
         }
         for &id in &order {
             let b = &self.t[id];
+            if b.d.settled {
+                continue;
+            }
             let mut r = Rect { x: 0.0, y: 0.0, w: b.d.w, h: b.d.h };
             let mut scroll = (0f32, 0f32);
             if let Some(l) = &b.d.lines {
                 let (x, y) = (b.d.border.left + b.d.padding.left, b.d.border.top + b.d.padding.top + b.d.shift);
-                let end = if self.t.scrolls_left(id) { b.d.w - x - l.x0 + b.d.padding.left } else { x + l.w + b.d.padding.right };
-                scroll = (end, y + l.h + b.d.padding.bottom);
+                let after = if b.scrolls() { b.d.padding } else { Edges::default() };
+                let end = if self.t.scrolls_left(id) { b.d.w - x - l.x0 + after.left } else { x + l.w + after.right };
+                scroll = (end, y + l.h + after.bottom);
                 r = r.union(&Rect { x: x + l.x0, y, w: l.w - l.x0, h: l.h });
             }
             let d = &mut self.t[id].d;
+            d.escapes = false;
             d.overflow = r;
             // From the border box for now.
             (d.scroll_w, d.scroll_h) = scroll;
@@ -1264,6 +1362,16 @@ impl Layouter<'_> {
             }
             let r = r.translate(b.d.x + b.d.rel.0, b.d.y + b.d.rel.1);
             let c = b.container;
+            // Sticky parts of a table can go anywhere in it.
+            let part = b.is(Is::STICKY) && matches!(self.t[c].kind, Kind::Row | Kind::RowGroup);
+            if b.abspos() || part {
+                let mut p = b.parent;
+                while p != BoxId::ROOT && if part { self.t[p].kind != Kind::Table } else { p != c } {
+                    self.t[p].d.escapes = true;
+                    p = self.t[p].parent;
+                }
+            }
+            let b = &self.t[id];
             if b.d.x <= -1e5 {
                 continue;
             }
@@ -1277,7 +1385,7 @@ impl Layouter<'_> {
             if self.t[c].scrolls() && (h <= border.top && r.y < border.top || w <= from_x && starts < from_x) {
                 (w, h) = (0.0, 0.0);
             }
-            if !b.abspos() && b.part != Part::Marker {
+            if self.t[c].scrolls() && !b.abspos() && b.part != Part::Marker {
                 // The margin and padding after the content can be scrolled into view.
                 let p = self.t[c].d.padding;
                 let m = self.margins(&b.style, cw - border.w() - p.w());
@@ -1294,8 +1402,14 @@ impl Layouter<'_> {
             p.d.overflow = p.d.overflow.union(&r);
         }
         for &id in &order {
+            if self.t[id].d.settled {
+                continue;
+            }
             let left = self.t.scrolls_left(id);
+            // Nobody tells when the others change.
+            let whole = !self.t[id].is_text() && !matches!(self.t[id].kind, Kind::Inline | Kind::Col | Kind::ColGroup);
             let d = &mut self.t[id].d;
+            d.settled = whole;
             d.scroll_w = (d.scroll_w - if left { d.border.right } else { d.border.left }).max(d.w - d.border.w());
             d.scroll_h = (d.scroll_h - d.border.top).max(d.h - d.border.h());
         }
@@ -1374,16 +1488,28 @@ impl Layouter<'_> {
     fn style(&self, n: taffy::NodeId) -> &TStyle {
         let b = &self.t[BoxId(u64::from(n) as u32)];
         b.taffy.get_or_init(|| {
-            let mut s = convert::taffy_style(b, &self.t.calcs);
+            let mut s = convert::taffy_style(b, &self.t[b.parent], &self.t.calcs);
             // The height that follows from the width of a picture must not count as its minimum
             // contribution to a row if `min-height` says otherwise. We derive it ourselves when asked for the size.
             let l = &b.style.layout;
             let picture = matches!(b.kind, Kind::Replaced(_));
-            // With a ratio, limits of one side would also apply to a given size of the other.
-            if picture && self.t[b.parent].kind == Kind::Flex && [&l.width, &l.height].iter().any(|v| v.length().is_some()) {
+            // Taffy would apply the ratio before it knows the size that flexing gives, and use limits
+            // of one side for a given size of the other.
+            if matches!(b.kind, Kind::Flex | Kind::Grid) || self.t[b.parent].kind == Kind::Flex {
                 s.aspect_ratio = None;
             }
             let grid = picture && self.t[b.parent].kind == Kind::Grid;
+            if !picture && self.t[b.parent].kind == Kind::Grid && convert::ratio(b).is_some() {
+                // `stretch` wins over the ratio, which gives the size of the other side.
+                use taffy::AlignItems as A;
+                let p = self.style(taffy::NodeId::from(b.parent.ix()));
+                let (x, y) = (s.justify_self.unwrap_or(p.justify_items), s.align_self.unwrap_or(p.align_items));
+                if x == A::STRETCH || y == A::STRETCH {
+                    s.justify_self = Some(if x == A::NORMAL { A::START } else { x });
+                    s.align_self = Some(if y == A::NORMAL { A::START } else { y });
+                    s.aspect_ratio = None;
+                }
+            }
             if grid && !l.min_height.is_auto() && !l.width.is_auto() && !matches!(l.height, Size::Length(LengthPercentage::Px(_))) {
                 s.aspect_ratio = None;
             }

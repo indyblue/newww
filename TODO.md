@@ -76,6 +76,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Todos that repeat every day, week or month (`Temporal`)
 - [x] `examples/browser`: tabs with real websites, history, find, downloads
 - [x] `examples/notebook`: cells of JavaScript in a process of their own, plots, tables, completion
+- [x] `examples/photos`: brightness, color, crop and turn on canvas, histogram from a worker, undo, copy and paste
 
 ## 7. Checkpoint
 - [x] Clean dev build in 60s or less (46s; a clean release build takes 71s, both next to light load)
@@ -93,7 +94,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Network panel (requests, bodies, WebSocket messages), event listeners, local and session storage
 - [x] Type checking (`newww check`)
 - [x] Node's own tests: a runner, and pass rates per module in the README
-- [x] CSS tests of web-platform-tests: a runner, and pass rates per folder in [crates/wpt](crates/wpt/README.md)
+- [x] web-platform-tests for CSS and the DOM: a runner, and pass rates per folder in [crates/wpt](crates/wpt/README.md)
 - [x] Elements and Network panels, and find in page, look into frames
 - [ ] macOS and Windows testing
 

@@ -18,7 +18,7 @@ pub trait Grammar {
         Self::parse(p, cx).map(|_| ())
     }
     fn write(v: &Self::T, out: &mut String);
-    fn lerp(_a: &Self::T, _b: &Self::T, _t: f32) -> Option<Self::T> {
+    fn combine(_a: &Self::T, _b: &Self::T, _t: Mix) -> Option<Self::T> {
         None
     }
 }
@@ -33,8 +33,8 @@ impl<T: Css + 'static> Grammar for K<T> {
     fn write(v: &T, out: &mut String) {
         v.write(out);
     }
-    fn lerp(a: &T, b: &T, t: f32) -> Option<T> {
-        T::lerp(a, b, t)
+    fn combine(a: &T, b: &T, t: Mix) -> Option<T> {
+        T::combine(a, b, t)
     }
 }
 
@@ -48,16 +48,20 @@ impl<G: Grammar> Grammar for Shared<G> {
     fn write(v: &Self::T, out: &mut String) {
         G::write(v, out);
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
-        G::lerp(a, b, t).map(Rc::new)
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
+        G::combine(a, b, t).map(Rc::new)
     }
 }
 
-fn lerp_lists<G: Grammar>(a: &[G::T], b: &[G::T], t: f32) -> Option<Rc<[G::T]>> {
-    if a.len() != b.len() {
-        return None;
-    }
-    a.iter().zip(b).map(|(a, b)| if a == b { Some(a.clone()) } else { G::lerp(a, b, t) }).collect()
+fn combine_lists<G: Grammar>(a: &[G::T], b: &[G::T], t: Mix) -> Option<Rc<[G::T]>> {
+    let pairs = repeated(a, b)?.map(|(a, b)| if a == b && matches!(t, Mix::At(_)) { Some(a.clone()) } else { G::combine(a, b, t) });
+    pairs.collect()
+}
+
+/// Pairs of items from two lists, each repeated until both end together.
+fn repeated<'a, T>(a: &'a [T], b: &'a [T]) -> Option<impl Iterator<Item = (&'a T, &'a T)>> {
+    let n = (1..=b.len()).map(|k| k * a.len()).find(|n| n % b.len() == 0)?;
+    Some((0..n).map(|i| (&a[i % a.len()], &b[i % b.len()])))
 }
 
 /// Comma-separated layers, never empty.
@@ -73,8 +77,8 @@ impl<G: Grammar> Grammar for List<G> {
     fn write(v: &Self::T, out: &mut String) {
         join(out, v, ", ", G::write);
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
-        lerp_lists::<G>(a, b, t)
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
+        combine_lists::<G>(a, b, t)
     }
 }
 
@@ -96,8 +100,8 @@ impl<G: Grammar> Grammar for Spaced<G> {
     fn write(v: &Self::T, out: &mut String) {
         join(out, v, " ", G::write);
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
-        lerp_lists::<G>(a, b, t)
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
+        combine_lists::<G>(a, b, t)
     }
 }
 
@@ -116,8 +120,8 @@ macro_rules! option_grammar {
                     None => out.push_str($kw),
                 }
             }
-            fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
-                Some(Some(G::lerp(a.as_ref()?, b.as_ref()?, t)?))
+            fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
+                Some(Some(G::combine(a.as_ref()?, b.as_ref()?, t)?))
             }
         }
     )*};
@@ -129,26 +133,26 @@ option_grammar! {
 }
 
 macro_rules! scalar_grammars {
-    ($($(#[$m:meta])* $name:ident: $t:ty = |$p:ident, $cx:ident| $parse:expr, |$v:ident, $out:ident| $write:expr, $lerp:expr;)*) => {$(
+    ($($(#[$m:meta])* $name:ident: $t:ty = |$p:ident, $cx:ident| $parse:expr, |$v:ident, $out:ident| $write:expr, $combine:expr;)*) => {$(
         $(#[$m])*
         pub struct $name;
         impl Grammar for $name {
             type T = $t;
             fn parse($p: &mut Parser, $cx: &Cx) -> Res<$t> { $parse }
             fn write($v: &$t, $out: &mut String) { $write }
-            fn lerp(a: &$t, b: &$t, t: f32) -> Option<$t> {
-                let f: fn(&$t, &$t, f32) -> Option<$t> = $lerp;
+            fn combine(a: &$t, b: &$t, t: Mix) -> Option<$t> {
+                let f: fn(&$t, &$t, Mix) -> Option<$t> = $combine;
                 f(a, b, t)
             }
         }
     )*};
 }
 
-fn mix(a: &f32, b: &f32, t: f32) -> Option<f32> {
-    Some(lerp(*a, *b, t))
+fn mix(a: &f32, b: &f32, t: Mix) -> Option<f32> {
+    Some(combine(*a, *b, t))
 }
-fn mix_pos(a: &f32, b: &f32, t: f32) -> Option<f32> {
-    Some(lerp(*a, *b, t).max(0.0))
+fn mix_pos(a: &f32, b: &f32, t: Mix) -> Option<f32> {
+    Some(combine(*a, *b, t).max(0.0))
 }
 
 fn below_zero(v: &f32) -> bool {
@@ -163,7 +167,7 @@ scalar_grammars! {
     /// Border and outline widths, with keywords.
     LineWidth: f32 = |p, cx| line_width(p, cx), |v, out| write_px(out, *v), mix_pos;
     /// `<number> | <percentage>` clamped to 0..=1.
-    Alpha: f32 = |p, cx| number_or_percent(p, cx).map(|v| v.clamp(0.0, 1.0)), |v, out| write_num(out, *v), |a, b, t| Some(lerp(*a, *b, t).clamp(0.0, 1.0));
+    Alpha: f32 = |p, cx| number_or_percent(p, cx).map(|v| v.clamp(0.0, 1.0)), |v, out| write_num(out, *v), |a, b, t| Some(combine(*a, *b, t).clamp(0.0, 1.0));
     /// `letter-spacing`, `word-spacing`
     Spacing: f32 = |p, cx| if ident(p, "normal") { Ok(0.0) } else {
         match LengthPercentage::parse(p, cx)? {
@@ -175,21 +179,21 @@ scalar_grammars! {
     OwnColor: Color = |p, cx| Ok(match Color::parse(p, cx)? {
         Color::CurrentColor => cx.uses(Deps::COLOR).color.into(),
         c => c,
-    }), |v, out| v.write(out), Color::lerp;
+    }), |v, out| v.write(out), Color::combine;
     FontSize: f32 = |p, cx| font_size(p, cx), |v, out| write_px(out, *v), mix_pos;
-    FontWeight: f32 = |p, cx| font_weight(p, cx), |v, out| write_num(out, *v), |a, b, t| Some(lerp(*a, *b, t).clamp(1.0, 1000.0));
+    FontWeight: f32 = |p, cx| font_weight(p, cx), |v, out| write_num(out, *v), |a, b, t| Some(combine(*a, *b, t).clamp(1.0, 1000.0));
     FontStretch: f32 = |p, cx| font_stretch(p, cx), |v, out| write_unit(out, v * 100.0, "%"), mix_pos;
     Family: Rc<[FontFamily]> = |p, _cx| p.parse_comma_separated(family).map(Into::into), |v, out| join(out, v, ", ", write_family), |_, _, _| None;
     /// Non-negative `<length-percentage>`.
-    PosLp: LengthPercentage = |p, cx| non_negative(p, |p| LengthPercentage::parse(p, cx), LengthPercentage::is_negative), |v, out| v.write(out), LengthPercentage::lerp;
+    PosLp: LengthPercentage = |p, cx| non_negative(p, |p| LengthPercentage::parse(p, cx), LengthPercentage::is_negative), |v, out| v.write(out), LengthPercentage::combine;
     /// SVG lengths may be unitless.
     SvgLen: LengthPercentage = |p, cx| match p.try_parse(|p| number(p, cx)) {
         Ok(v) => Ok(LengthPercentage::Px(v)),
         Err(_) => LengthPercentage::parse(p, cx),
-    }, |v, out| v.write(out), LengthPercentage::lerp;
+    }, |v, out| v.write(out), LengthPercentage::combine;
     SvgOpacity: f32 = |p, cx| number_or_percent(p, cx).map(|v| v.clamp(0.0, 1.0)), |v, out| write_num(out, *v), mix;
     PositiveInt: u32 = |p, cx| u32::try_from(integer(p, cx)?).ok().filter(|v| *v > 0).ok_or_else(ParseError::unexpected_token), |v, out| write_num(out, *v as f32),
-        |a, b, t| Some(lerp(*a as f32, *b as f32, t).round().max(1.0) as u32);
+        |a, b, t| Some(combine(*a as f32, *b as f32, t).round().max(1.0) as u32);
     /// `auto` or `rect()`, with or without commas.
     Clip: ClipPath = |p, cx| {
         if ident(p, "auto") {
@@ -224,18 +228,26 @@ scalar_grammars! {
         write_px(out, v.0);
         out.push(' ');
         write_px(out, v.1);
-    }, |a, b, t| Some((lerp(a.0, b.0, t), lerp(a.1, b.1, t)));
-    PosX: LengthPercentage = |p, cx| axis(p, cx, "left", "right"), |v, out| v.write(out), LengthPercentage::lerp;
-    PosY: LengthPercentage = |p, cx| axis(p, cx, "top", "bottom"), |v, out| v.write(out), LengthPercentage::lerp;
+    }, |a, b, t| Some((combine(a.0, b.0, t), combine(a.1, b.1, t)));
+    PosX: LengthPercentage = |p, cx| axis(p, cx, "left", "right"), |v, out| v.write(out), LengthPercentage::combine;
+    PosY: LengthPercentage = |p, cx| axis(p, cx, "top", "bottom"), |v, out| v.write(out), LengthPercentage::combine;
     Seconds: f32 = |p, cx| time(p, cx), |v, out| write_unit(out, *v, "s"), |_, _, _| None;
     Iterations: f32 = |p, cx| if ident(p, "infinite") { Ok(f32::INFINITY) } else { PosNum::parse(p, cx) }, |v, out| write_num_or(out, *v, "infinite"), |_, _, _| None;
     /// Animation name; empty is `none`.
     AnimationName: Str = |p, _cx| if ident(p, "none") { Ok("".into()) } else {
         match p.try_parse(|p| p.expect_string_cloned()) {
+            Ok(s) if s.is_empty() => bad(),
             Ok(s) => Ok((&*s).into()),
             Err(_) => custom_ident(p),
         }
-    }, |v, out| if v.is_empty() { out.push_str("none") } else { write_ident(out, v) }, |_, _, _| None;
+    }, |v, out| {
+        let keyword = v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("default") || CssWide::from_name(v).is_some();
+        match &**v {
+            "" => out.push_str("none"),
+            _ if keyword => write_string(out, v),
+            _ => write_ident(out, v),
+        }
+    }, |_, _, _| None;
     SnapAlign: (ScrollSnapAlign, ScrollSnapAlign) = |p, cx| {
         let a = ScrollSnapAlign::parse(p, cx)?;
         Ok((a, opt(p, cx).unwrap_or(a)))
@@ -424,10 +436,10 @@ impl Css for LineHeight {
             Self::Px(v) => write_px(out, *v),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Number(a), Self::Number(b)) => Some(Self::Number(lerp(*a, *b, t).max(0.0))),
-            (Self::Px(a), Self::Px(b)) => Some(Self::Px(lerp(*a, *b, t).max(0.0))),
+            (Self::Number(a), Self::Number(b)) => Some(Self::Number(combine(*a, *b, t).max(0.0))),
+            (Self::Px(a), Self::Px(b)) => Some(Self::Px(combine(*a, *b, t).max(0.0))),
             _ => None,
         }
     }
@@ -470,9 +482,9 @@ impl<const FEATURE: bool> Grammar for FontSettings<FEATURE> {
             }
         });
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
         let same = !FEATURE && a.len() == b.len() && a.iter().zip(&**b).all(|(a, b)| a.tag == b.tag);
-        same.then(|| a.iter().zip(&**b).map(|(a, b)| FontSetting { tag: a.tag, value: lerp(a.value, b.value, t) }).collect())
+        same.then(|| a.iter().zip(&**b).map(|(a, b)| FontSetting { tag: a.tag, value: combine(a.value, b.value, t) }).collect())
     }
 }
 
@@ -565,8 +577,9 @@ impl Css for TextIndent {
             out.push_str(" each-line");
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        Some(Self { length: LengthPercentage::lerp(&a.length, &b.length, t)?, ..b.clone() })
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        let same = a.hanging == b.hanging && a.each_line == b.each_line;
+        Some(Self { length: LengthPercentage::combine(&a.length, &b.length, t).filter(|_| same)?, ..b.clone() })
     }
 }
 
@@ -674,9 +687,9 @@ impl Css for TextDecorationThickness {
             Self::Length(l) => l.write(out),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Length(a), Self::Length(b)) => LengthPercentage::lerp(a, b, t).map(Self::Length),
+            (Self::Length(a), Self::Length(b)) => LengthPercentage::combine(a, b, t).map(Self::Length),
             _ => None,
         }
     }
@@ -722,16 +735,16 @@ pub(crate) fn write_shadow(s: &Shadow, out: &mut String, is_box: bool) {
     }
 }
 
-pub(crate) fn lerp_shadow(a: &Shadow, b: &Shadow, t: f32) -> Option<Shadow> {
+pub(crate) fn combine_shadow(a: &Shadow, b: &Shadow, t: Mix) -> Option<Shadow> {
     if a.inset != b.inset {
         return None;
     }
     Some(Shadow {
-        color: Color::lerp(&a.color, &b.color, t)?,
-        x: lerp(a.x, b.x, t),
-        y: lerp(a.y, b.y, t),
-        blur: lerp(a.blur, b.blur, t).max(0.0),
-        spread: lerp(a.spread, b.spread, t),
+        color: Color::combine(&a.color, &b.color, t)?,
+        x: combine(a.x, b.x, t),
+        y: combine(a.y, b.y, t),
+        blur: combine(a.blur, b.blur, t).max(0.0),
+        spread: combine(a.spread, b.spread, t),
         inset: a.inset,
     })
 }
@@ -750,14 +763,17 @@ impl<const BOX: bool> Grammar for Shadows<BOX> {
         }
         join(out, v, ", ", |s, out| write_shadow(s, out, BOX));
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
+        if t == Mix::Add {
+            return Some(a.iter().chain(&**b).copied().collect());
+        }
         // The shorter list is padded with invisible shadows.
         let pad = |o: &Shadow| Shadow { color: Color::TRANSPARENT, x: 0.0, y: 0.0, blur: 0.0, spread: 0.0, inset: o.inset };
         (0..a.len().max(b.len()))
             .map(|i| match (a.get(i), b.get(i)) {
-                (Some(a), Some(b)) => lerp_shadow(a, b, t),
-                (Some(a), None) => lerp_shadow(a, &pad(a), t),
-                (None, Some(b)) => lerp_shadow(&pad(b), b, t),
+                (Some(a), Some(b)) => combine_shadow(a, b, t),
+                (Some(a), None) => combine_shadow(a, &pad(a), t),
+                (None, Some(b)) => combine_shadow(&pad(b), b, t),
                 (None, None) => None,
             })
             .collect()
@@ -777,9 +793,9 @@ impl Css for LengthPercentageAuto {
             Self::Length(l) => l.write(out),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Length(a), Self::Length(b)) => LengthPercentage::lerp(a, b, t).map(Self::Length),
+            (Self::Length(a), Self::Length(b)) => LengthPercentage::combine(a, b, t).map(Self::Length),
             _ => None,
         }
     }
@@ -827,9 +843,9 @@ impl<const MAX: bool, const BASIS: bool> Grammar for SizeOf<MAX, BASIS> {
             Size::Stretch => out.push_str("stretch"),
         }
     }
-    fn lerp(a: &Size, b: &Size, t: f32) -> Option<Size> {
+    fn combine(a: &Size, b: &Size, t: Mix) -> Option<Size> {
         match (a, b) {
-            (Size::Length(a), Size::Length(b)) => LengthPercentage::lerp(a, b, t).map(Size::Length),
+            (Size::Length(a), Size::Length(b)) => LengthPercentage::combine(a, b, t).map(Size::Length),
             _ => None,
         }
     }
@@ -845,9 +861,9 @@ impl Css for ZIndex {
             Self::Index(i) => i.write(out),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Index(a), Self::Index(b)) => i32::lerp(a, b, t).map(Self::Index),
+            (Self::Index(a), Self::Index(b)) => i32::combine(a, b, t).map(Self::Index),
             _ => None,
         }
     }
@@ -876,8 +892,8 @@ impl Css for OverflowClipMargin {
             write_px(out, self.margin);
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        (a.edge == b.edge).then_some(Self { edge: a.edge, margin: a.margin + (b.margin - a.margin) * t })
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        (a.edge == b.edge).then_some(Self { edge: a.edge, margin: combine(a.margin, b.margin, t) })
     }
 }
 
@@ -895,9 +911,9 @@ impl Css for ContainIntrinsicSize {
             None => out.push_str("none"),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         let (x, y) = (a.length?, b.length?);
-        (a.auto == b.auto).then(|| Self { auto: a.auto, length: Some((x + (y - x) * t).max(0.0)) })
+        (a.auto == b.auto).then(|| Self { auto: a.auto, length: Some(combine(x, y, t).max(0.0)) })
     }
 }
 
@@ -926,9 +942,10 @@ impl Css for AspectRatio {
             write_num(out, h);
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        let Mix::At(_) = t else { return None };
         let r = |v: &Self| v.ratio.filter(|r| !v.auto && r.0 > 0.0 && r.1 > 0.0).map(|r| (r.0 / r.1).ln());
-        Some(Self { auto: false, ratio: Some((lerp(r(a)?, r(b)?, t).exp(), 1.0)) })
+        Some(Self { auto: false, ratio: Some((combine(r(a)?, r(b)?, t).exp(), 1.0)) })
     }
 }
 
@@ -962,9 +979,9 @@ impl Css for VerticalAlign {
             Self::Length(l) => return l.write(out),
         });
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Length(a), Self::Length(b)) => LengthPercentage::lerp(a, b, t).map(Self::Length),
+            (Self::Length(a), Self::Length(b)) => LengthPercentage::combine(a, b, t).map(Self::Length),
             _ => None,
         }
     }
@@ -1046,15 +1063,29 @@ impl Css for Position {
         out.push(' ');
         self.y.write(out);
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        Some(Self { x: LengthPercentage::lerp(&a.x, &b.x, t)?, y: LengthPercentage::lerp(&a.y, &b.y, t)? })
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        Some(Self { x: LengthPercentage::combine(&a.x, &b.x, t)?, y: LengthPercentage::combine(&a.y, &b.y, t)? })
     }
 }
 
 impl Css for TransformOrigin {
     fn parse(p: &mut Parser, cx: &Cx) -> Res<Self> {
-        let Position { x, y } = Position::parse(p, cx)?;
-        Ok(Self { x, y, z: p.try_parse(|p| length(p, cx)).unwrap_or(0.0) })
+        // Whether it can only be horizontal or vertical, and the value.
+        let part = |p: &mut Parser| -> Res<(Option<bool>, LengthPercentage)> {
+            for (name, horizontal, at) in [("left", true, 0.0), ("right", true, 1.0), ("top", false, 0.0), ("bottom", false, 1.0)] {
+                if ident(p, name) {
+                    return Ok((Some(horizontal), LengthPercentage::Percent(at)));
+                }
+            }
+            Ok((None, if ident(p, "center") { LengthPercentage::Percent(0.5) } else { LengthPercentage::parse(p, cx)? }))
+        };
+        let a = part(p)?;
+        let b = p.try_parse(part).unwrap_or((None, LengthPercentage::Percent(0.5)));
+        let (x, y) = if a.0 == Some(false) || b.0 == Some(true) { (b, a) } else { (a, b) };
+        if x.0 == Some(false) || y.0 == Some(true) {
+            return bad();
+        }
+        Ok(Self { x: x.1, y: y.1, z: p.try_parse(|p| length(p, cx)).unwrap_or(0.0) })
     }
     fn write(&self, out: &mut String) {
         self.x.write(out);
@@ -1065,8 +1096,8 @@ impl Css for TransformOrigin {
             write_px(out, self.z);
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        Some(Self { x: LengthPercentage::lerp(&a.x, &b.x, t)?, y: LengthPercentage::lerp(&a.y, &b.y, t)?, z: lerp(a.z, b.z, t) })
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        Some(Self { x: LengthPercentage::combine(&a.x, &b.x, t)?, y: LengthPercentage::combine(&a.y, &b.y, t)?, z: combine(a.z, b.z, t) })
     }
 }
 
@@ -1079,8 +1110,8 @@ impl Css for Radius {
     fn write(&self, out: &mut String) {
         write_pair(&self.x, &self.y, out);
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        Some(Self { x: LengthPercentage::lerp(&a.x, &b.x, t)?, y: LengthPercentage::lerp(&a.y, &b.y, t)? })
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        Some(Self { x: LengthPercentage::combine(&a.x, &b.x, t)?, y: LengthPercentage::combine(&a.y, &b.y, t)? })
     }
 }
 
@@ -1097,7 +1128,7 @@ impl Css for Image {
         }
         let name = p.expect_function()?.to_ascii_lowercase();
         p.parse_nested_block(|p| match name.as_str() {
-            "image-set" | "-webkit-image-set" => image_set(p, cx),
+            "image-set" | "-webkit-image-set" => p.parse_comma_separated(|p| image_option(p, cx)).map(|l| Self::Set(l.into())),
             _ => gradient(&name, p, cx).map(|g| Self::Gradient(Rc::new(g))),
         })
     }
@@ -1106,47 +1137,65 @@ impl Css for Image {
             Self::None => out.push_str("none"),
             Self::Url(u) => write_url(out, u),
             Self::Gradient(g) => write_gradient(g, out),
+            Self::Set(options) => {
+                out.push_str("image-set(");
+                join(out, options, ", ", |o, out| {
+                    o.image.write(out);
+                    out.push(' ');
+                    write_unit(out, o.density, "dppx");
+                    if let Some(kind) = &o.kind {
+                        out.push_str(" type(");
+                        write_string(out, kind);
+                        out.push(')');
+                    }
+                });
+                out.push(')');
+            }
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        let (Self::Gradient(a), Self::Gradient(b)) = (a, b) else { return None };
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        let (Self::Gradient(a), Self::Gradient(b), Mix::At(_)) = (a, b, t) else { return None };
         if a.kind != b.kind || a.repeating != b.repeating || a.stops.len() != b.stops.len() {
             return None;
         }
         let stops = a.stops.iter().zip(&b.stops).map(|(a, b)| match (a, b) {
             (GradientStop::Color { color: c, position: p }, GradientStop::Color { color: d, position: q }) => {
                 let position = match (p, q) {
-                    (Some(p), Some(q)) => Some(LengthPercentage::lerp(p, q, t)?),
+                    (Some(p), Some(q)) => Some(LengthPercentage::combine(p, q, t)?),
                     (None, None) => None,
                     _ => return None,
                 };
-                Some(GradientStop::Color { color: Color::lerp(c, d, t)?, position })
+                Some(GradientStop::Color { color: Color::combine(c, d, t)?, position })
             }
-            (GradientStop::Hint(a), GradientStop::Hint(b)) => LengthPercentage::lerp(a, b, t).map(GradientStop::Hint),
+            (GradientStop::Hint(a), GradientStop::Hint(b)) => LengthPercentage::combine(a, b, t).map(GradientStop::Hint),
             _ => None,
         });
         Some(Self::Gradient(Rc::new(Gradient { stops: stops.collect::<Option<_>>()?, ..(**a).clone() })))
     }
 }
 
-/// Picks the highest resolution candidate: apps ship local files, so sharpness wins.
-fn image_set(p: &mut Parser, cx: &Cx) -> Res<Image> {
-    let options = p.parse_comma_separated(|p| -> Res<(Image, f32)> {
-        let image = match p.try_parse(|p| p.expect_string_cloned()) {
-            Ok(s) => Image::Url((&*s).into()),
-            Err(_) => Image::parse(p, cx)?,
-        };
-        let mut scale = 1.0;
-        while !p.is_exhausted() {
-            if p.try_parse(|p| p.expect_function_matching("type")).is_ok() {
-                p.parse_nested_block(|p| p.expect_string().map(|_| ()).map_err(Into::<ParseError<()>>::into))?;
-            } else {
-                scale = num(p, cx)?.scalar().unwrap_or(1.0);
-            }
+/// One of `image-set()`.
+fn image_option(p: &mut Parser, cx: &Cx) -> Res<ImageOption> {
+    let image = match p.try_parse(|p| p.expect_string_cloned()) {
+        Ok(s) => Image::Url((&*s).into()),
+        Err(_) => Image::parse(p, cx)?,
+    };
+    if matches!(image, Image::None | Image::Set(_)) {
+        return bad();
+    }
+    let (mut density, mut kind) = (None, None);
+    while !p.is_exhausted() {
+        if kind.is_none() && p.try_parse(|p| p.expect_function_matching("type")).is_ok() {
+            kind = Some(p.parse_nested_block(|p| Ok::<Str, ParseError<()>>((&**p.expect_string()?).into()))?);
+            continue;
         }
-        Ok((image, scale))
-    })?;
-    options.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).map(|o| o.0).ok_or_else(ParseError::unexpected_token)
+        let n = num(p, cx)?;
+        match n.scalar() {
+            Some(d) if density.is_none() && n.kind == Kind::Resolution => density = Some(d.max(0.0)),
+            _ => return bad(),
+        }
+    }
+    Ok(ImageOption { image, density: density.unwrap_or(1.0), kind })
 }
 
 fn side(p: &mut Parser) -> Res<(i8, i8)> {
@@ -1407,8 +1456,8 @@ impl Css for BackgroundSize {
             }
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        let axis = |a: &Option<LengthPercentage>, b: &Option<LengthPercentage>| if a == b { Some(a.clone()) } else { AutoOr::<PosLp>::lerp(a, b, t) };
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        let axis = |a: &Option<LengthPercentage>, b: &Option<LengthPercentage>| if a == b && matches!(t, Mix::At(_)) { Some(a.clone()) } else { AutoOr::<PosLp>::combine(a, b, t) };
         match (a, b) {
             (Self::Size(ax, ay), Self::Size(bx, by)) => Some(Self::Size(axis(ax, bx)?, axis(ay, by)?)),
             _ => None,
@@ -1466,12 +1515,12 @@ impl<T: Css> Css for Sides<T> {
     fn write(&self, out: &mut String) {
         write_four([&self.top, &self.right, &self.bottom, &self.left].map(to_css), out);
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         Some(Self {
-            top: T::lerp(&a.top, &b.top, t)?,
-            right: T::lerp(&a.right, &b.right, t)?,
-            bottom: T::lerp(&a.bottom, &b.bottom, t)?,
-            left: T::lerp(&a.left, &b.left, t)?,
+            top: T::combine(&a.top, &b.top, t)?,
+            right: T::combine(&a.right, &b.right, t)?,
+            bottom: T::combine(&a.bottom, &b.bottom, t)?,
+            left: T::combine(&a.left, &b.left, t)?,
         })
     }
 }
@@ -1550,10 +1599,10 @@ impl Css for TrackBreadth {
             Self::Length(l) => l.write(out),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Flex(a), Self::Flex(b)) => Some(Self::Flex(lerp(*a, *b, t).max(0.0))),
-            (Self::Length(a), Self::Length(b)) => LengthPercentage::lerp(a, b, t).map(Self::Length),
+            (Self::Flex(a), Self::Flex(b)) => Some(Self::Flex(combine(*a, *b, t).max(0.0))),
+            (Self::Length(a), Self::Length(b)) => LengthPercentage::combine(a, b, t).map(Self::Length),
             _ => (a == b).then(|| a.clone()),
         }
     }
@@ -1591,10 +1640,10 @@ impl Css for TrackSize {
             }
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         Some(match (a, b) {
-            (Self::Breadth(a), Self::Breadth(b)) => Self::Breadth(TrackBreadth::lerp(a, b, t)?),
-            (Self::MinMax(a, b), Self::MinMax(c, d)) => Self::MinMax(TrackBreadth::lerp(a, c, t)?, TrackBreadth::lerp(b, d, t)?),
+            (Self::Breadth(a), Self::Breadth(b)) => Self::Breadth(TrackBreadth::combine(a, b, t)?),
+            (Self::MinMax(a, b), Self::MinMax(c, d)) => Self::MinMax(TrackBreadth::combine(a, c, t)?, TrackBreadth::combine(b, d, t)?),
             _ => return None,
         })
     }
@@ -1706,13 +1755,13 @@ impl Css for TrackList {
         }
         out.push_str(&parts.join(" "));
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         if a.items.len() != b.items.len() || a.subgrid || b.subgrid {
             return None;
         }
-        let tracks = |a: &[TrackSize], b: &[TrackSize]| a.iter().zip(b).map(|(a, b)| TrackSize::lerp(a, b, t)).collect::<Option<Vec<_>>>();
+        let tracks = |a: &[TrackSize], b: &[TrackSize]| a.iter().zip(b).map(|(a, b)| TrackSize::combine(a, b, t)).collect::<Option<Vec<_>>>();
         let items = a.items.iter().zip(&b.items).map(|(a, b)| match (a, b) {
-            (TrackListItem::Track(a), TrackListItem::Track(b)) => TrackSize::lerp(a, b, t).map(TrackListItem::Track),
+            (TrackListItem::Track(a), TrackListItem::Track(b)) => TrackSize::combine(a, b, t).map(TrackListItem::Track),
             (TrackListItem::Repeat { count, tracks: x, .. }, TrackListItem::Repeat { count: c, tracks: y, line_names })
                 if count == c && x.len() == y.len() =>
             {
@@ -2072,8 +2121,8 @@ impl Css for ScrollbarColor {
         out.push(' ');
         self.track.write(out);
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        Some(Self { thumb: Color::lerp(&a.thumb, &b.thumb, t)?, track: Color::lerp(&a.track, &b.track, t)? })
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        Some(Self { thumb: Color::combine(&a.thumb, &b.thumb, t)?, track: Color::combine(&a.track, &b.track, t)? })
     }
 }
 
@@ -2137,9 +2186,9 @@ impl Css for Paint {
             Self::ContextStroke => out.push_str("context-stroke"),
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Self::Color(a), Self::Color(b)) => Color::lerp(a, b, t).map(Self::Color),
+            (Self::Color(a), Self::Color(b)) => Color::combine(a, b, t).map(Self::Color),
             _ => None,
         }
     }
@@ -2166,12 +2215,10 @@ impl Grammar for DashArray {
         }
         join(out, v, ", ", |l, out| l.write(out));
     }
-    fn lerp(a: &Self::T, b: &Self::T, t: f32) -> Option<Self::T> {
+    fn combine(a: &Self::T, b: &Self::T, t: Mix) -> Option<Self::T> {
         if a.is_empty() || b.is_empty() {
             return None;
         }
-        // Repeat both lists to their least common multiple.
-        let n = (1..).map(|k| k * a.len()).find(|n| n % b.len() == 0)?;
-        (0..n).map(|i| LengthPercentage::lerp(&a[i % a.len()], &b[i % b.len()], t)).collect()
+        repeated(a, b)?.map(|(a, b)| LengthPercentage::combine(a, b, t)).collect()
     }
 }

@@ -131,7 +131,6 @@ impl Network {
         if matches!(method, "requestWillBeSent" | "webSocketCreated") {
             params["initiator"] = match Client::of(ctx) {
                 Some(c) => json!({ "type": "script", "stack": c.stack(ctx) }),
-                // In a frame
                 None => json!({ "type": "script" }),
             };
         }

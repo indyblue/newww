@@ -105,7 +105,7 @@ pub fn fetch_as(kind: &'static str, hooks: &Embedder, url: &str) -> Result<Vec<u
 }
 /// [`fetch`] for the current context, a page or a worker.
 pub struct Reader(pub Box<dyn Fn(&str) -> Loaded>);
-type Loaded = Result<Vec<u8>, String>;
+pub type Loaded = Result<Vec<u8>, String>;
 pub fn read(ctx: &Context, url: &str) -> Result<Vec<u8>, String> {
     ctx.data::<Reader>().ok_or("no page")?.0(url)
 }

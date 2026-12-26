@@ -6,6 +6,7 @@ Desktop apps from HTML, CSS and JavaScript, like Electron, but with everything w
 cargo run -- examples/todo                          # the demo, in a window
 cargo run -- examples/browser https://react.dev      # a browser with tabs, for sites you trust
 cargo run -- examples/notebook                      # cells of JavaScript with plots and tables, kept in a .js file
+cargo run -- examples/photos                        # a photo editor: light and color, crop, undo
 cargo run --features typescript -- examples/monitor # React and TypeScript, after `newww add` in that folder
 cargo run -- --shot todo.png examples/todo          # the same without a screen
 cargo run -- --headless --require examples/todo/test.js examples/todo   # its automated test
@@ -28,7 +29,7 @@ const { app, BrowserWindow } = require('newww');
 app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFile('index.html'));
 ```
 
-Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history, `examples/notebook` a process of its own for code that may never end.
+Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history, `examples/notebook` a process of its own for code that may never end, `examples/photos` canvas filters, workers and pictures on the clipboard.
 
 - `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `-D` adds to `devDependencies` and `--prod` leaves them out, and `electron` is always skipped.
 - `overrides` in `package.json` replace packages wherever they are needed. Vite 6 works like this, in builds with `--features wasm`: `"overrides": { "rollup": "npm:@rollup/wasm-node@4" }`. Vite 8 needs a native addon.
@@ -66,7 +67,7 @@ Breakpoints, stepping, exceptions, variables and the console work. Elements, sty
 | `crates/transpile` | TypeScript and JSX through `oxc`, only with the `typescript` feature |
 | `crates/shell` | The `newww` program: windows, menus, dialogs, processes, command line |
 | `crates/test262` | Conformance test runner |
-| `crates/wpt` | Runner for the CSS tests of web-platform-tests, [results](crates/wpt/README.md) |
+| `crates/wpt` | Runner for web-platform-tests, [results](crates/wpt/README.md) |
 
 Main process and windows run on separate threads and talk through structured clones. A window and its preload script share one JavaScript context; only the preload script, CommonJS or ES module, sees Node's globals.
 
@@ -76,8 +77,8 @@ Main process and windows run on separate threads and talk through structured clo
 - Linux is the only system tried so far.
 - No JIT: about as fast as QuickJS in C (1.07 times its cycles over 14 benchmarks), which is far slower than V8. The user interface is drawn by the CPU.
 - No video, WebRTC, WebGL, accessibility tree or native addons. Global shortcuts need X11. No translucent windows.
-- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools show their elements and requests, but the console and debugger do not look inside.
-- IndexedDB keeps a database in memory as a whole while it is open. `OffscreenCanvas` draws in 2D only.
+- `<iframe>` separates windows, not trust: frames share the page's thread, and `X-Frame-Options` does not apply to them. DevTools look into them like into the page.
+- IndexedDB keeps a database in memory as a whole while it is open. Canvases draw in 2D only; their `filter` knows no `url(#…)`.
 - View transitions show pictures of the new state, not the live page, and scripts cannot pause CSS animations.
 - `Intl` knows 62 locales and the calendars that count months as the Gregorian does. Without a locale it follows `LC_ALL`, `LC_MESSAGES` and `LANG`, the first that is set; `app.getLocale()` and `navigator.language` say the same. Words are split without a dictionary, which does not work for Thai, Chinese and Japanese, and Chinese is sorted by code point.
 - `Temporal` has the ISO calendar only, and takes time zones from the system (`/usr/share/zoneinfo`).

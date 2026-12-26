@@ -4,7 +4,7 @@ use crate::bind::*;
 use crate::shared::*;
 use nw_dom::properties::{PropertyId, css_name, js_name, property_names};
 use nw_dom::stylesheet::DeclarationBlock;
-use nw_dom::{NodeId, PseudoElement, SheetId};
+use nw_dom::{NodeId, PseudoElement};
 use nw_js::heap::Tracer;
 use nw_js::{ALL, Args, CONFIGURABLE, Context, ENUMERABLE, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
 use std::rc::Rc;
@@ -12,7 +12,7 @@ use std::rc::Rc;
 enum Source {
     Inline(Object),
     Computed(Object, Option<PseudoElement>),
-    Rule(SheetId, Vec<usize>),
+    Rule(Object),
 }
 struct Declaration {
     s: Rc<Shared>,
@@ -21,9 +21,8 @@ struct Declaration {
 
 impl Host for Declaration {
     fn trace(&self, t: &mut Tracer) {
-        if let Source::Inline(o) | Source::Computed(o, _) = &self.source {
-            t.object(o);
-        }
+        let (Source::Inline(o) | Source::Computed(o, _) | Source::Rule(o)) = &self.source;
+        t.object(o);
     }
     fn exotic(&self) -> Option<&dyn Exotic> {
         Some(self)
@@ -38,10 +37,10 @@ impl Declaration {
     fn read<T>(&self, f: impl FnOnce(&DeclarationBlock) -> T) -> Option<T> {
         match &self.source {
             Source::Inline(o) => self.s.doc().element(id_of(o))?.inline_style().map(f),
-            Source::Rule(id, path) => match self.s.styles.borrow().sheet(*id)?.rule(path)? {
-                nw_dom::stylesheet::Rule::Style(r) => Some(f(&r.style)),
-                _ => None,
-            },
+            Source::Rule(o) => {
+                let p = crate::cssom::place(o)?;
+                self.s.styles.borrow().sheet(p.sheet)?.rule(&p.path)?.style().map(|b| f(b))
+            }
             Source::Computed(..) => None,
         }
     }
@@ -51,8 +50,10 @@ impl Declaration {
                 self.s.doc_mut().update_inline_style(id_of(o), f);
                 self.s.touch(ctx);
             }
-            Source::Rule(id, path) => {
-                if let Some(b) = self.s.styles.borrow_mut().sheet_mut(*id).and_then(|s| s.rule_style_mut(path)) {
+            Source::Rule(o) => {
+                if let Some(p) = crate::cssom::place(o)
+                    && let Some(b) = self.s.styles.borrow_mut().sheet_mut(p.sheet).and_then(|s| s.rule_style_mut(&p.path))
+                {
                     f(b);
                 }
                 self.s.restyle_soon();
@@ -129,8 +130,8 @@ pub fn inline(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     })
     .into())
 }
-pub fn of_rule(s: &Rc<Shared>, sheet: SheetId, path: Vec<usize>) -> Object {
-    new(s, Source::Rule(sheet, path))
+pub fn of_rule(s: &Rc<Shared>, rule: Object) -> Object {
+    new(s, Source::Rule(rule))
 }
 
 fn get_computed_style(ctx: &mut Context, _: &Value, args: &[Value]) -> R {

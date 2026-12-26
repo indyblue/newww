@@ -18,7 +18,7 @@ mod table;
 mod widgets;
 
 pub use controls::{is_list_box, option_label, placeholder};
-pub use paint::{Hit, Mark, PaintOptions, Position, ScrollbarHit, TextRange};
+pub use paint::{Hit, Mark, PaintOptions, Position, ScrollbarHit, TextRange, parse_filter};
 pub use query::{SvgBox, Used};
 
 use nw_dom::values::{ContainerType, Overflow};
@@ -132,6 +132,8 @@ pub struct LayoutEngine {
     viewport: (f32, f32),
     scale: f32,
     lang: String,
+    /// Whether the user can scroll the page.
+    scrolls: bool,
     /// The `@font-face` rules in effect.
     faces: Vec<Face>,
     /// Positions on screen, valid until the next layout or for one `Document::scroll_version`.
@@ -143,7 +145,7 @@ pub struct LayoutEngine {
 
 impl LayoutEngine {
     pub fn new(fonts: FontContext) -> Self {
-        Self { fonts, font_cache: Default::default(), tree: Default::default(), viewport: (0.0, 0.0), scale: 1.0, lang: String::new(), faces: vec![], scene: Default::default(), ink: Default::default(), caret: None }
+        Self { fonts, font_cache: Default::default(), tree: Default::default(), viewport: (0.0, 0.0), scale: 1.0, lang: String::new(), scrolls: true, faces: vec![], scene: Default::default(), ink: Default::default(), caret: None }
     }
 
     pub fn fonts(&self) -> &FontContext {
@@ -299,15 +301,20 @@ impl LayoutEngine {
     }
 
     /// Bring geometry up to date. Styles must be current (`StyleEngine::update`). Unchanged parts
-    /// of the document keep their results, so calling this after every change is fine.
+    /// of the document keep their results, so calling this after every change is fine. After changes
+    /// of `res` the document has to be marked.
     pub fn layout(&mut self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, viewport: (f32, f32), scale: f32) {
         let lang = doc.document_element().and_then(|e| doc.attr(e, "lang")).unwrap_or("").to_string();
         if scale != self.scale || lang != self.lang {
             self.invalidate();
         }
-        (self.viewport, self.scale, self.lang) = (viewport, scale, lang);
-        boxes::Builder::update(&mut self.tree, doc, styles, res);
-        if !res.scrolls() {
+        let scrolls = res.scrolls();
+        if self.tree.is_current(doc) && (viewport, scrolls) == (self.viewport, self.scrolls) {
+            return;
+        }
+        (self.viewport, self.scale, self.lang, self.scrolls) = (viewport, scale, lang, scrolls);
+        boxes::Builder::update(&mut self.tree, doc, styles, res, scale);
+        if !scrolls {
             self.tree.viewport_overflow = (Overflow::Hidden, Overflow::Hidden);
         }
         *self.scene.get_mut() = None;

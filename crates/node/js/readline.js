@@ -215,7 +215,7 @@ function lines(rl) {
 const kLines = Symbol('kLines');
 Interface.prototype[Symbol.asyncIterator] = function () { return this[kLines] ??= lines(this); };
 Object.defineProperty(Interface.prototype.question, Symbol.for('nodejs.util.promisify.custom'), {
-  value(text, { signal } = {}) {
+  value: function question(text, { signal } = {}) {
     return new Promise((resolve, reject) => {
       const fail = () => reject(new AbortError(undefined, { cause: signal.reason }));
       if (signal?.aborted) { fail(); return; }

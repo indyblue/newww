@@ -339,15 +339,16 @@ impl DisplayList {
             }
         };
         let mut index: HashMap<(u64, IRect), Vec<usize>, crate::font::FastHash> = HashMap::default();
+        // What is out of view cannot differ.
         for i in lo..ea {
-            if !is_state(&a[i]) {
+            if !is_state(&a[i]) && !pa.bounds[i].is_empty() {
                 index.entry((ha[i], pa.bounds[i])).or_default().push(i);
             }
         }
         let mut next = lo;
         for j in lo..eb {
             let Cmd::PushLayer(l) = &b[j] else {
-                if is_state(&b[j]) {
+                if is_state(&b[j]) || pb.bounds[j].is_empty() {
                     continue;
                 }
                 let hit = index

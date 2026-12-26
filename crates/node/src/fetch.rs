@@ -35,7 +35,10 @@ fn network_error(ctx: &mut Context, e: &io::Error, host: &str) -> Value {
             }
             c
         }
-        m if e.raw_os_error().is_none() => ctx.error(&m),
+        m if e.raw_os_error().is_none() => match e.get_ref().and_then(|e| e.downcast_ref()) {
+            Some(e) => crate::util::coded_error(ctx, crate::tls::code(e), &m),
+            None => ctx.error(&m),
+        },
         _ => crate::util::io_error(ctx, e, "connect", None),
     };
     let err = ctx.type_error("fetch failed");

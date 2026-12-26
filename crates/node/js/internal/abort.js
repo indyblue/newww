@@ -8,7 +8,7 @@ class AbortSignal extends EventTarget {
   #reason = undefined;
   #dependents = [];
   constructor(token) {
-    if (token !== make) throw new TypeError('Illegal constructor');
+    if (token !== make) throw require('internal/errors').illegalConstructor();
     super();
   }
   get aborted() { return this.#aborted; }

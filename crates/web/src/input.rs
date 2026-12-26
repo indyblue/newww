@@ -7,7 +7,7 @@ use crate::shared::*;
 use crate::view::Hit;
 use nw_dom::{Document, NodeId, SelectionDirection};
 use nw_js::{Context, JsResult, Object, Value};
-use nw_node::events::{EventInit, fire};
+use nw_node::events::{Event, EventInit, dispatch, fire, new_event};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -87,8 +87,8 @@ pub struct State {
     pub committed: RefCell<Option<(NodeId, String)>>,
     /// The user edited the focused control since then.
     pub edited: Cell<bool>,
-    /// The last focus change came from the keyboard.
-    keyboard: Cell<bool>,
+    /// The last input came from the mouse, so focus stays invisible.
+    mouse: Cell<bool>,
     pub composing: Cell<bool>,
     /// Length of the unfinished text before the caret.
     pub composed: Cell<u32>,
@@ -144,7 +144,9 @@ pub fn is_focusable(doc: &Document, id: NodeId) -> bool {
 impl Shared {
     /// `:focus-visible` for a script-driven focus change.
     pub fn focus_is_visible(&self, id: NodeId) -> bool {
-        self.input.keyboard.get() || self.doc().element(id).is_some_and(is_text_control)
+        let doc = self.doc();
+        let was = doc.focused().and_then(|old| doc.element(old)).map(|e| e.state().contains(nw_dom::ElementState::FOCUS_VISIBLE));
+        was.unwrap_or(!self.input.mouse.get()) || doc.element(id).is_some_and(is_text_control)
     }
 
     /// Moves focus with all its events: `change`, `blur`, `focusout`, `focus`, `focusin`.
@@ -249,7 +251,7 @@ impl Shared {
             None => 0,
         };
         let id = order[next];
-        self.input.keyboard.set(true);
+        self.input.mouse.set(false);
         self.set_focus(ctx, Some(id), true);
         if self.doc().focused() == Some(id) {
             if self.doc().element(id).is_some_and(|e| e.is("input") && is_text_control(e)) {
@@ -305,8 +307,12 @@ fn pointer_fields(fields: &[(&'static str, Value)], pressed: bool) -> Vec<(&'sta
     f
 }
 
-/// `element.click()` and other clicks that no pointer made.
-pub fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
+/// A click that no pointer made.
+fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
+    click(ctx, s, id, false);
+}
+/// `untrusted` for `element.click()`
+pub fn click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, untrusted: bool) {
     if s.input.clicking.borrow().contains(&id) {
         return;
     }
@@ -320,7 +326,11 @@ pub fn synthetic_click(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) {
         ("altKey", m.alt.into()),
         ("metaKey", m.meta.into()),
     ];
-    fire(ctx, &s.wrap(id), "PointerEvent", "click", COMPOSED, &fields);
+    let event = new_event(ctx, "PointerEvent", "click", COMPOSED, &fields);
+    if let Some(e) = event.host::<Event>() {
+        e.trusted.set(!untrusted);
+    }
+    dispatch(ctx, &s.wrap(id), &event);
     s.input.clicking.borrow_mut().pop();
 }
 
@@ -460,7 +470,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
         }
         MouseKind::Down => {
             s.input.buttons.set(s.input.buttons.get() | bit);
-            s.input.keyboard.set(false);
+            s.input.mouse.set(true);
             let now = nw_node::events::now(ctx);
             let (lx, ly, lt, count, last_button) = s.input.last_press.get();
             let same = s.input.last_target.replace(Some(id)) == Some(id);
@@ -941,7 +951,7 @@ fn move_radio(ctx: &mut Context, s: &Rc<Shared>, id: NodeId, step: i64) -> bool 
         group[(i as i64 + step).rem_euclid(group.len() as i64) as usize]
     };
     if next != id {
-        s.input.keyboard.set(true);
+        s.input.mouse.set(false);
         s.set_focus(ctx, Some(next), true);
         synthetic_click(ctx, s, next);
     }
@@ -1048,8 +1058,11 @@ fn context_menu(s: &Rc<Shared>, id: NodeId, x: f64, y: f64) {
     let (can_undo, can_redo) = control.or(host).filter(|_| is_editable).map_or((false, false), |id| s.edit_steps(id));
     let link = doc.flat_ancestors(id).find_map(|n| {
         let e = doc.element(n).filter(|e| e.is("a") || e.is("area"))?;
-        Some((s.resolve_url(e.attr("href")?.trim()), crate::html::inner_text(&doc, n, None)))
+        Some((s.resolve_url(e.attr("href")?.trim()), n))
     });
+    drop(doc);
+    let link = link.map(|(url, n)| (url, crate::rendered::text(s, n, None)));
+    let doc = s.doc();
     let e = doc.element(id);
     let media_type = ["image", "video", "audio", "canvas"].into_iter().find(|t| e.is_some_and(|e| e.is(if *t == "image" { "img" } else { t })));
     let src = e.filter(|_| media_type.is_some()).and_then(|e| e.attr("src"));

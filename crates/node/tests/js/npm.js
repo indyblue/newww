@@ -149,3 +149,12 @@ test('native addons', () => registry({
   assert.throws(load('@s/fast').there, { code: 'ERR_DLOPEN_FAILED', message: /^@s\/fast needs/ });
   assert.throws(() => load('./nothing'), { code: 'MODULE_NOT_FOUND', message: /^Cannot find module/ });
 }));
+
+test('what a killed run has left goes with the next one', () => registry({ a: { '1.0.0': {} } }, async ({ dir, add }) => {
+  const { pid } = require('node:child_process').spawnSync('true');
+  const temp = (id) => path.join(dir, `node_modules/.tmp-${id}`);
+  // That of a process that lives may still be in use.
+  for (const id of [pid, process.pid]) fs.mkdirSync(path.join(temp(id), '0/lib'), { recursive: true });
+  await add('a');
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'node_modules')).sort(), [`.tmp-${process.pid}`, 'a']);
+}));

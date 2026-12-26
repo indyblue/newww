@@ -213,3 +213,13 @@ test('elements that never were in the document do not leave it', () => {
   e.remove();
   eq(log, ['in', 'out']);
 });
+test('Custom elements in other documents hear when they come and go', () => {
+  const log = [];
+  customElements.define('in-other', class extends HTMLElement { connectedCallback() { log.push('in') } disconnectedCallback() { log.push('out') } });
+  const other = document.implementation.createHTMLDocument('');
+  const e = document.createElement('in-other');
+  other.body.append(e);
+  e.remove();
+  other.createElement('div').append(e);
+  eq(log, ['in', 'out']);
+});

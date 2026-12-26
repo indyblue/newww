@@ -38,7 +38,7 @@ Object.defineProperty(Buffer, Symbol.species, { configurable: true, get: () => F
 Buffer.poolSize = 8192;
 
 Buffer.from = function (v, enc, length) {
-  if (typeof v === 'string') return adopt(n.fromString(v, encoding(enc)));
+  if (typeof v === 'string') return adopt(n.fromString(v, encoding(typeof enc === 'string' ? enc : undefined)));
   if (typeof v === 'object' && v !== null) {
     if (isAnyBuffer(v)) {
       const offset = enc === undefined ? 0 : +enc || 0;
@@ -95,6 +95,7 @@ const byteLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Ar
 Buffer.compare = (a, b) => { checkBytes(a, 'buf1'); checkBytes(b, 'buf2'); return n.compare(a, b); };
 Buffer.concat = function (list, length) {
   if (!Array.isArray(list)) throw invalidArgType('list', 'Array', list);
+  if (list.length === 0) return new FastBuffer(0);
   list.forEach((b, i) => checkBytes(b, `list[${i}]`));
   // `length` could be anything, so it is not asked.
   const lengths = list.map((b) => byteLength.call(b));

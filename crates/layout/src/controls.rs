@@ -72,8 +72,10 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
     let bare = style.misc.appearance == Appearance::None;
     let num = |a: &str, d: u32| el.attr(a).and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| *v > 0).unwrap_or(d);
     Some(match &**el.local_name() {
-        "img" => Kind::Replaced(Replaced::Image(el.attr("src").unwrap_or("").into())),
+        "img" => Kind::Replaced(Replaced::Image(el.attr("src").unwrap_or("").into(), 1.0)),
+        "video" if el.attr("poster").is_some_and(|p| !p.trim().is_empty()) => Kind::Replaced(Replaced::Image(el.attr("poster").unwrap_or("").into(), 1.0)),
         "canvas" | "video" => Kind::Replaced(Replaced::Node),
+        "embed" | "object" if is_picture(el) => Kind::Replaced(Replaced::Image(el.attr("data").or(el.attr("src")).unwrap_or("").into(), 1.0)),
         "iframe" | "embed" | "object" => Kind::Replaced(Replaced::Frame),
         "textarea" => Kind::Control(Control::TextArea { rows: num("rows", 2), cols: num("cols", 20) }),
         "select" => {
@@ -96,7 +98,7 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
                 "color" => Kind::Control(Control::Color),
                 "file" => Kind::Control(Control::File),
                 "submit" | "reset" | "button" => Kind::Block,
-                "image" => Kind::Replaced(Replaced::Image(el.attr("src").unwrap_or("").into())),
+                "image" => Kind::Replaced(Replaced::Image(el.attr("src").unwrap_or("").into(), 1.0)),
                 t @ ("date" | "month" | "week" | "datetime-local" | "time") => {
                     let icon = if t == "time" { Icon::Clock } else { Icon::Calendar };
                     Kind::Control(Control::Text { cols: date_text(t, "").0.len() as u32, icon: Some(icon) })
@@ -106,6 +108,16 @@ pub(crate) fn classify(doc: &Document, id: NodeId, el: &Element, style: &Compute
         }
         _ => return None,
     })
+}
+
+/// Whether an `<embed>` or `<object>` refers to a picture.
+fn is_picture(el: &Element) -> bool {
+    if let Some(t) = el.attr("type") {
+        return t.trim().to_ascii_lowercase().starts_with("image/");
+    }
+    let url = el.attr(if el.is("object") { "data" } else { "src" }).unwrap_or("").trim().to_ascii_lowercase();
+    let file = url.split(['?', '#']).next().unwrap_or("");
+    url.starts_with("data:image/") || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico"].iter().any(|x| file.ends_with(x))
 }
 
 /// Whether a `<select>` shows its options all the time.

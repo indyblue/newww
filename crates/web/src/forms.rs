@@ -235,10 +235,15 @@ fn is_mutable(doc: &Document, id: NodeId) -> bool {
 /// Failed checks (as indices into `VALIDITY`) and a message for the first.
 fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) {
     let custom = s.existing(id).and_then(|o| o.host::<NodeHost>().map(|h| h.extra().validity_message.clone())).unwrap_or_default();
-    let value = s.value(id);
+    let object = s.wrap(id);
+    let value = match object.host::<NodeHost>().map(|h| current_value(ctx, h)) {
+        Some(Ok(v)) => v,
+        _ => String::new(),
+    };
     let mut out = Vec::new();
     let mut message = String::new();
     let mut pattern = None;
+    let several;
     {
         let doc = s.doc();
         let e = doc.element(id).unwrap();
@@ -249,6 +254,7 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
             out.push(i);
         };
         let ty = control_type(e);
+        several = ty == "email" && e.has_attr("multiple");
         let number = |name: &str| e.attr(name).and_then(|v| v.trim().parse::<f64>().ok());
         let checked = |n: NodeId| doc.element(n).unwrap().state().contains(ElementState::CHECKED);
         if ty == "radio" {
@@ -272,7 +278,7 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
         if !value.is_empty() && (e.is("input") || e.is("textarea")) {
             if ty == "email" {
                 let ok = |v: &str| v.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@') && !v.contains(char::is_whitespace));
-                let all = if e.has_attr("multiple") { value.split(',').all(|v| ok(v.trim())) } else { ok(&value) };
+                let all = if several { value.split(',').all(|v| ok(v.trim())) } else { ok(&value) };
                 if !all {
                     fail(1, "Please enter an email address.".into());
                 }
@@ -315,7 +321,8 @@ fn check(ctx: &mut Context, s: &Rc<Shared>, id: NodeId) -> (Vec<usize>, String) 
     }
     if let Some(p) = pattern
         && let Ok(re) = regexp(ctx, &p)
-        && ctx.invoke(&re, "test", &[js_str(&value)]).is_ok_and(|v| !v.truthy())
+        && let parts = if several { value.split(',').map(str::trim).collect() } else { vec![&*value] }
+        && parts.iter().any(|v| ctx.invoke(&re, "test", &[js_str(v)]).is_ok_and(|v| !v.truthy()))
     {
         if out.is_empty() {
             message = "Please match the requested format.".into();
@@ -546,15 +553,18 @@ fn submit(ctx: &mut Context, s: &Rc<Shared>, form: NodeId, submitter: Option<Nod
 
 fn get_value(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
+    Ok(js_str(&current_value(ctx, h)?))
+}
+fn current_value(ctx: &mut Context, h: &NodeHost) -> JsResult<String> {
     let is_file = h.s.doc().element(h.id).is_some_and(|e| e.is("input") && control_type(e) == "file");
     if is_file {
         // All a page learns about the place of a file.
         let files = crate::desktop::files(ctx, h)?;
-        let Some(first) = ctx.get(&files, 0u32)?.as_object().cloned() else { return Ok(js_str("")) };
+        let Some(first) = ctx.get(&files, 0u32)?.as_object().cloned() else { return Ok(String::new()) };
         let name = ctx.get(&first, "name")?;
-        return Ok(js_str(&format!("C:\\fakepath\\{}", string(ctx, &name)?)));
+        return Ok(format!("C:\\fakepath\\{}", string(ctx, &name)?));
     }
-    Ok(js_str(&h.s.value(h.id)))
+    Ok(h.s.value(h.id))
 }
 fn set_value(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
@@ -715,8 +725,12 @@ fn selected_index(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
 }
 fn options(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     let h = this_element(ctx, this)?;
-    let list = h.extra().options.clone();
-    Ok(list.unwrap_or_else(|| h.extra().options.insert(collection::live(&h.s, this, Query::Options)).clone()).into())
+    Ok(own_list(h, this, Query::Options))
+}
+/// The one list object that an element always returns for its options or controls.
+fn own_list(h: &NodeHost, this: &Value, query: Query) -> Value {
+    let list = h.extra().list.clone();
+    list.unwrap_or_else(|| h.extra().list.insert(collection::live(&h.s, this, query)).clone()).into()
 }
 fn select_add(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
     let h = this_element(ctx, this)?;
@@ -1196,7 +1210,7 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>) {
         accessors(ctx, &p, &[("formAction", |ctx, this, _| target_url(ctx, this, "formaction"), set)]);
     }
     for p in [&form, &fieldset] {
-        getters(ctx, p, &[("elements", |ctx, this, _| Ok(collection::live(&this_element(ctx, this)?.s, this, Query::Controls).into()))]);
+        getters(ctx, p, &[("elements", |ctx, this, _| Ok(own_list(this_element(ctx, this)?, this, Query::Controls)))]);
     }
     accessors(
         ctx,

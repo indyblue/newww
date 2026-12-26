@@ -184,7 +184,7 @@ impl Page {
         let (b, preloads, node, wake, production) = (bridge.clone(), o.preloads, o.node, o.wake, o.production);
         let debug = Rc::new(o.debug.map_or_else(OnceCell::new, OnceCell::from));
         let target = debug.clone();
-        let frame_bridge = bridge.clone();
+        let (frame_bridge, frame_target) = (bridge.clone(), debug.clone());
         let options = nw_web::Options {
             shell: Rc::new(Shell { headless: o.headless, bridge: bridge.clone() }),
             fonts: o.fonts,
@@ -200,6 +200,9 @@ impl Page {
                 nw_node::builtin::register_native(ctx, "page", frame_native);
             }),
             frame_preload: Some(Rc::new(move |ctx: &mut Context| {
+                if let Some(t) = frame_target.get() {
+                    t.attach(ctx);
+                }
                 ctx.set_data(frame_bridge.clone());
                 install_requests(ctx);
                 nw_node::builtin::register_native(ctx, "page", frame_native);
@@ -369,6 +372,7 @@ impl Page {
                 t.attach(ctx);
                 Ok(())
             });
+            page.enter_frames(&|ctx| t.attach(ctx));
             t
         })
     }

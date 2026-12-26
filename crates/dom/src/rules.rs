@@ -358,7 +358,7 @@ impl Flattener<'_> {
                 Rule::FontFace(f) => self.font_faces.push((layer, f.clone())),
                 Rule::Keyframes(k) => self.keyframes.push((layer, k.clone())),
                 Rule::Property(p) => self.properties.push((layer, p.clone())),
-                Rule::Page(_) | Rule::Other(_) => {}
+                Rule::Page(_) | Rule::Keyframe(_) | Rule::Other(_) => {}
             }
         }
     }
@@ -677,9 +677,15 @@ impl Invalidation {
                     PseudoClass::ReadOnly | PseudoClass::ReadWrite => &["readonly", "disabled", "contenteditable", "type"],
                     PseudoClass::PlaceholderShown => &["placeholder", "value"],
                     PseudoClass::Link | PseudoClass::AnyLink => &["href"],
+                    PseudoClass::InRange | PseudoClass::OutOfRange => &["value", "min", "max", "type", "readonly", "disabled"],
+                    PseudoClass::Indeterminate => {
+                        self.note(Feature::State(ElementState::INDETERMINATE), effect());
+                        &["value"]
+                    }
                     PseudoClass::Open => &["open"],
                     PseudoClass::Lang(_) => &["lang"],
-                    PseudoClass::Dir(_) => &["dir"],
+                    PseudoClass::Dir(..) => &["dir"],
+                    PseudoClass::Heading(_) => &[],
                     PseudoClass::Valid | PseudoClass::Invalid => {
                         // Forms and fieldsets depend on their controls.
                         let effect = Effect { own: None, scope: Scope::Document, target: target.clone() };

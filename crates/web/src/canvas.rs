@@ -22,10 +22,11 @@ struct Named {
     fill: Value,
     stroke: Value,
     font: String,
+    filter: String,
 }
 impl Default for Named {
     fn default() -> Self {
-        Named { fill: js_str("#000000"), stroke: js_str("#000000"), font: "10px sans-serif".into() }
+        Named { fill: js_str("#000000"), stroke: js_str("#000000"), font: "10px sans-serif".into(), filter: "none".into() }
     }
 }
 /// What canvases need of their context, a page or a worker.
@@ -687,6 +688,16 @@ const STATE: Accessors = &[
         if let Some(f) = parse_font(&text) {
             c.c.borrow_mut().state.font = f;
             c.named.borrow_mut().font = text.trim().to_owned();
+        }
+        Ok(U)
+    }),
+    ("filter", |ctx, this, _| Ok(js_str(&this_2d(ctx, this)?.named.borrow().filter)), |ctx, this, args| {
+        let text = string(ctx, args.at(0))?;
+        let c = this_2d(ctx, this)?;
+        let mut d = c.c.borrow_mut();
+        if let Some(f) = nw_layout::parse_filter(&text, d.state.font.size) {
+            d.state.filters = f;
+            c.named.borrow_mut().filter = text;
         }
         Ok(U)
     }),

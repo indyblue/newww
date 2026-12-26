@@ -69,7 +69,7 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     if let Some(o) = known {
         return Ok(o);
     }
-    let Some((name, src, _)) = PARTS.iter().find(|p| p.0 == name) else { return Err(ctx.type_error("No such part")) };
+    let Some((name, src, classes)) = PARTS.iter().find(|p| p.0 == name) else { return Err(ctx.type_error("No such part")) };
     let strict = [b"'use strict';", src.as_bytes()].concat();
     let f = ctx.compile_function(&["native"], &strict, &format!("newww:{name}"))?;
     let native = ctx.new_object();
@@ -98,6 +98,15 @@ pub fn part(ctx: &mut Context, name: &str) -> JsResult<Object> {
     }
     let exports = ctx.call(&f.into(), &U, &[native.into()])?;
     let Value::Object(o) = exports else { return Err(ctx.type_error("Nothing exported")) };
+    for class in classes.split_whitespace() {
+        let c = ctx.get(&o, class)?;
+        let Some(c) = c.as_object() else { continue };
+        if let Value::Object(proto) = ctx.get(c, "prototype")?
+            && !ctx.has_own(&proto, nw_js::Sym::ToStringTag)?
+        {
+            ctx.def(&proto, nw_js::Sym::ToStringTag, class, CONFIGURABLE);
+        }
+    }
     parts.0.borrow_mut().insert(name, o.clone());
     Ok(o)
 }

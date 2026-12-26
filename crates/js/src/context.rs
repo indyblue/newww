@@ -888,6 +888,12 @@ impl Drop for Context {
         let data = self.home.data.take();
         drop(data);
         self.realms.iter().filter_map(|r| r.upgrade()).for_each(|r| r.clear());
-        crate::heap::collect();
+        let is_other = |r: &std::rc::Weak<Realm>| r.strong_count() > 0 && !self.realms.iter().any(|own| own.ptr_eq(r));
+        if REALMS.with(|all| all.borrow().iter().any(is_other)) {
+            // Pages lose many frames, often several at once.
+            crate::heap::collect_soon();
+        } else {
+            crate::heap::collect();
+        }
     }
 }

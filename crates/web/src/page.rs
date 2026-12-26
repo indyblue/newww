@@ -328,6 +328,7 @@ const BLINK: Duration = Duration::from_millis(500);
 /// Creates a context whose global object is a window with an empty document.
 fn new_window(mut ctx: Context, options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaContext) -> (Context, Rc<Shared>) {
     nw_node::web_api::install(&mut ctx);
+    event_loop::EventLoop::of(&mut ctx).report_rejections_later();
     let console = hooks.clone();
     nw_node::web_api::set_console_hook(&mut ctx, move |_, level, text| console.emit(Event::Console(level, text.to_owned())));
     let resources = Rc::new(Resources::new(hooks.clone(), options.fonts.clone(), event_loop::EventLoop::of(&mut ctx)));
@@ -630,6 +631,7 @@ impl Page {
         s.local_storage.save(&mut self.ctx);
         drop((s.frames.take(), s.closing.take(), s.retired.take()));
         crate::indexeddb::leave(&mut self.ctx);
+        nw_inspect::leave(&self.ctx);
         #[cfg(feature = "audio")]
         crate::audio::leave(&mut self.ctx);
         self.routing = Routing::default();
@@ -695,6 +697,10 @@ impl Page {
     /// Events since the last call.
     pub fn take_events(&mut self) -> Vec<Event> {
         self.hooks.events.take()
+    }
+    /// Whether pictures that were painted or asked for are on their way.
+    pub fn loads_pictures(&self) -> bool {
+        self.s.resources.is_loading()
     }
     /// Whether [`Page::frame`] has anything to do.
     pub fn wants_frame(&self) -> bool {

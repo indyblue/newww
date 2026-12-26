@@ -246,7 +246,7 @@ impl Painter<'_> {
         let shape = nw_gfx::RRect::from(rect);
         let shape = RRect { radii: rounded(style, shape.rect).radii, ..shape };
         let w = &style.border.width;
-        let f = Frame { rect, border: Edges { top: w.top, right: w.right, bottom: w.bottom, left: w.left }, padding: Edges::default(), joined: None };
+        let f = Frame { rect, border: Edges { top: w.top, right: w.right, bottom: w.bottom, left: w.left }, ..Frame::default() };
         self.shadows(style, &shape, false);
         self.background(style, &f);
         self.shadows(style, &shape.inset(w.top, w.right, w.bottom, w.left), true);
@@ -316,7 +316,7 @@ impl Painter<'_> {
     /// Track and thumb of the scrollbars of a box: (vertical, track, thumb).
     pub(crate) fn scrollbars(&self, id: BoxId) -> Vec<(bool, Rect, Rect)> {
         let b = &self.t[id];
-        let g = &self.s.geo[id.ix()];
+        let g = self.s.at(id);
         let root = id == BoxId::ROOT;
         let (ox, oy) = if root { self.t.viewport_overflow } else { (b.style.layout.overflow_x, b.style.layout.overflow_y) };
         let style = if root { self.doc.document_element().and_then(|e| self.t.by_node.get(&e)).map_or(&b.style, |h| &self.t[*h].style) } else { &b.style };
@@ -348,7 +348,7 @@ impl Painter<'_> {
         let user = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
         let (vy, vx) = (user(oy) && b.d.scroll_h > pad.h + 0.5, user(ox) && b.d.scroll_w > pad.w + 0.5);
         for v in [true, false] {
-            let s = size(v);
+            let s = size(v).min(if v { pad.w } else { pad.h });
             if !(if v { vy } else { vx }) || s <= 0.0 {
                 continue;
             }
@@ -391,12 +391,12 @@ impl Painter<'_> {
                 continue;
             }
             if let Some(s) = &track {
-                let f = crate::background::Frame { rect: tr, border: convert::border_edges(s), padding: Edges::default(), joined: None };
+                let f = Frame { rect: tr, border: convert::border_edges(s), ..Frame::default() };
                 self.background(s, &f);
             }
             match &thumb {
                 Some(s) => {
-                    let f = crate::background::Frame { rect: th, border: convert::border_edges(s), padding: Edges::default(), joined: None };
+                    let f = Frame { rect: th, border: convert::border_edges(s), ..Frame::default() };
                     self.background(s, &f);
                     self.border(s, &f, 15);
                 }

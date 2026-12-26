@@ -52,8 +52,15 @@ pub(crate) struct Geo {
     depth: f32,
 }
 
+/// How far beyond its box something can draw, as shadows do.
+pub(crate) const BEYOND: f32 = 120.0;
+
+#[derive(Clone)]
 pub(crate) struct Scene {
-    pub geo: Vec<Geo>,
+    /// Those in view and some others. The first one stands for all that are not here.
+    geo: Vec<Geo>,
+    /// Where each box is in `geo`.
+    index: Vec<u32>,
     pub props: Vec<Prop>,
     /// Per stacking context: (z-index, box), in painting order.
     pub lists: rustc_hash::FxHashMap<BoxId, Vec<(i32, BoxId)>>,
@@ -95,7 +102,11 @@ pub(crate) fn scroll_of(t: &Tree, doc: &Document, id: BoxId, viewport: (f32, f32
 /// The smallest and largest scroll offsets on both axes, for a view of `w` by `h`.
 pub(crate) fn scroll_limits(t: &Tree, id: BoxId, w: f32, h: f32) -> ((f32, f32), (f32, f32)) {
     let d = &t[id].d;
-    let (mx, my) = ((d.scroll_w - w).round().max(0.0), (d.scroll_h - h).round().max(0.0));
+    let l = &t[id].style.layout;
+    // The text of a field scrolls whatever the field says.
+    let field = matches!(t[id].kind, Kind::Control(_));
+    let room = |o: Overflow, v: f32| if o == Overflow::Clip && !field { 0.0 } else { v.round().max(0.0) };
+    let (mx, my) = (room(l.overflow_x, d.scroll_w - w), room(l.overflow_y, d.scroll_h - h));
     (if t.scrolls_left(id) { (-mx, 0.0) } else { (0.0, mx) }, (0.0, my))
 }
 
@@ -103,12 +114,23 @@ fn clip_shape(r: RRect) -> ClipShape {
     if r.is_rect() { ClipShape::Rect(r.rect) } else { ClipShape::RRect(r) }
 }
 
+/// What a [`Scene`] is made from.
+#[derive(Clone, Copy)]
+pub(crate) struct Stage<'a> {
+    pub t: &'a Tree,
+    pub doc: &'a Document,
+    pub fonts: &'a FontContext,
+    pub viewport: (f32, f32),
+}
+
 impl Scene {
-    #[inline(never)]
-    pub fn build(t: &Tree, doc: &Document, fonts: &FontContext, viewport: (f32, f32)) -> Scene {
+    /// With `all` also the boxes that are out of view.
+    pub fn build(from: Stage, all: bool) -> Scene {
+        let Stage { t, doc, viewport, .. } = from;
         let view = Rect { x: 0.0, y: 0.0, w: viewport.0, h: viewport.1 };
         let mut s = Scene {
-            geo: vec![Geo::default(); t.boxes.len()],
+            geo: vec![Geo::default()],
+            index: vec![0; t.boxes.len()],
             props: vec![Prop { parent: 0, kind: PropKind::Root, bounds: view }],
             lists: Default::default(),
             top_layer: Vec::new(),
@@ -119,27 +141,78 @@ impl Scene {
         if t.boxes.is_empty() {
             return s;
         }
-        s.geo[0].scroll = scroll_of(t, doc, BoxId::ROOT, viewport);
+        s.put(BoxId::ROOT, Geo { scroll: scroll_of(t, doc, BoxId::ROOT, viewport), ..Geo::default() });
+        s.walk(from, BoxId::ROOT, BoxId::ROOT, true, all);
+        for (&sc, l) in s.lists.iter_mut() {
+            l.sort_by_key(|e| e.0);
+            if s.geo[s.index[sc.ix()] as usize].space > 0 {
+                l.sort_by(|a, b| s.geo[s.index[a.1.ix()] as usize].depth.total_cmp(&s.geo[s.index[b.1.ix()] as usize].depth));
+            }
+            // From the top down, so that the first box seen inside a scroll container is the last one painted.
+            for &(_, id) in l.iter().rev().take_while(|e| e.0 >= 0) {
+                let mut c = t[id].container;
+                while c != sc && c != BoxId::ROOT {
+                    if t[c].scrolls() && !std::mem::replace(&mut s.geo[s.index[c.ix()] as usize].late_bars, true) {
+                        s.late_bars.entry(id).or_default().push(c);
+                    }
+                    c = t[c].container;
+                }
+            }
+        }
+        s
+    }
+
+    pub fn has(&self, id: BoxId) -> bool {
+        self.index[id.ix()] != 0
+    }
+
+    pub fn at(&self, id: BoxId) -> &Geo {
+        debug_assert!(self.has(id));
+        &self.geo[self.index[id.ix()] as usize]
+    }
+
+    fn put(&mut self, id: BoxId, g: Geo) {
+        self.index[id.ix()] = self.geo.len() as u32;
+        self.geo.push(g);
+    }
+
+    /// Adds a box that was out of view, with the others around it.
+    pub fn add(&mut self, from: Stage, id: BoxId) {
+        let t = from.t;
+        let mut top = id;
+        while !self.has(top) {
+            top = t[top].parent;
+        }
+        let mut scroller = top;
+        while scroller != BoxId::ROOT && !t[scroller].scrolls() {
+            scroller = t[scroller].parent;
+        }
+        self.walk(from, top, scroller, false, true);
+    }
+
+    /// Goes through what is in the box `top`. `listed` fills the lists of stacking contexts.
+    fn walk(&mut self, from: Stage, top: BoxId, scroller: BoxId, listed: bool, all: bool) {
+        let Stage { t, doc, fonts, viewport } = from;
+        let s = self;
         // (box, stacking context, nearest scroll container)
-        let mut stack: Vec<(BoxId, BoxId, BoxId)> = t[BoxId::ROOT].children.iter().rev().map(|&c| (c, BoxId::ROOT, BoxId::ROOT)).collect();
+        let mut stack: Vec<(BoxId, BoxId, BoxId)> = t[top].children.iter().rev().chain(&t[top].marker).map(|&c| (c, top, scroller)).collect();
         while let Some((id, mut sc, mut scroller)) = stack.pop() {
             let b = &t[id];
-            let pg = s.geo[b.parent.ix()];
+            let pg = *s.at(b.parent);
             let parent_inline = t[b.parent].kind == Kind::Inline;
             let c = b.container;
-            let cg = s.geo[c.ix()];
+            let cg = *s.at(c);
             let off = if parent_inline { pg.off } else { (0.0, 0.0) };
             let mut g = Geo { text_bg: pg.text_bg, ..Geo::default() };
             if b.floats() {
                 let mut p = b.parent;
-                while !s.geo[p.ix()].floats {
-                    s.geo[p.ix()].floats = true;
+                while !std::mem::replace(&mut s.geo[s.index[p.ix()] as usize].floats, true) {
                     p = t[p].parent;
                 }
             }
             if b.is_text() {
                 (g.x, g.y, g.off, g.own, g.inner) = (cg.x, cg.y, off, pg.inner, pg.inner);
-                s.geo[id.ix()] = g;
+                s.put(id, g);
                 continue;
             }
             let scroll = if b.fixed() && c == BoxId::ROOT { (0.0, 0.0) } else { cg.scroll };
@@ -198,14 +271,18 @@ impl Scene {
                 g.text_bg = None;
             }
             let stacking = b.stacking() && b.kind != Kind::Inline;
-            if b.top_layer || b.part == Part::Backdrop {
-                g.listed = true;
+            let on_top = b.top_layer || b.part == Part::Backdrop;
+            g.listed = on_top || stacking || b.positioned() && b.kind != Kind::Inline;
+            if listed && on_top {
                 s.top_layer.push(id);
-            } else if stacking || b.positioned() && b.kind != Kind::Inline {
-                g.listed = true;
+            } else if listed && g.listed {
                 s.lists.entry(sc).or_default().push((b.z(), id));
             }
-            s.geo[id.ix()] = g;
+            s.put(id, g);
+            let flat = g.space == 0 && b.style.effects.perspective.is_none();
+            if !all && flat && b.kind != Kind::Inline && !b.d.escapes && !s.sees(own, &b.d.overflow.translate(g.x, g.y)) {
+                continue;
+            }
             if stacking {
                 sc = id;
             }
@@ -216,23 +293,6 @@ impl Scene {
                 stack.push((c, sc, scroller));
             }
         }
-        for (&sc, l) in s.lists.iter_mut() {
-            l.sort_by_key(|e| e.0);
-            if s.geo[sc.ix()].space > 0 {
-                l.sort_by(|a, b| s.geo[a.1.ix()].depth.total_cmp(&s.geo[b.1.ix()].depth));
-            }
-            // From the top down, so that the first box seen inside a scroll container is the last one painted.
-            for &(_, id) in l.iter().rev().take_while(|e| e.0 >= 0) {
-                let mut c = t[id].container;
-                while c != sc && c != BoxId::ROOT {
-                    if t[c].scrolls() && !std::mem::replace(&mut s.geo[c.ix()].late_bars, true) {
-                        s.late_bars.entry(id).or_default().push(c);
-                    }
-                    c = t[c].container;
-                }
-            }
-        }
-        s
     }
 
     /// The state of a box that is transformed or takes part in a 3D space.
@@ -240,7 +300,7 @@ impl Scene {
         let b = &t[id];
         let e = &b.style.effects;
         let c = b.container;
-        let (cg, ce) = (&self.geo[c.ix()], &t[c].style.effects);
+        let (cg, ce) = (self.at(c), &t[c].style.effects);
         let (mut m, base) = if cg.space > 0 { self.spaces[cg.space as usize - 1] } else { (M4::ID, own) };
         let transformed = b.is(Is::TRANSFORMED);
         if let Some(d) = ce.perspective.filter(|_| transformed) {
@@ -287,7 +347,7 @@ impl Scene {
         let view = if scroller == BoxId::ROOT {
             Rect { x: 0.0, y: 0.0, w: viewport.0, h: viewport.1 }
         } else {
-            let (g, d) = (self.geo[scroller.ix()], &t[scroller].d);
+            let (g, d) = (self.at(scroller), &t[scroller].d);
             geometry::inset(Rect { x: g.x, y: g.y, w: d.w, h: d.h }, &d.border.plus(&d.padding))
         };
         let mut around = b.container;
@@ -295,7 +355,7 @@ impl Scene {
         while matches!(t[around].kind, Kind::Row | Kind::RowGroup) {
             around = t[around].container;
         }
-        let (cg, cd) = (self.geo[around.ix()], &t[around].d);
+        let (cg, cd) = (self.at(around), &t[around].d);
         let mut area = geometry::inset(Rect { x: cg.x, y: cg.y, w: cd.w, h: cd.h }, &cd.border.plus(&cd.padding));
         if around == scroller {
             // The whole scrolled content is available.
@@ -326,9 +386,9 @@ impl Scene {
         )
     }
 
-    /// Is any of `r` (in the box's own coordinates) possibly visible?
+    /// Is anything that a box draws around `r` possibly visible?
     pub fn sees(&self, state: u32, r: &Rect) -> bool {
-        r.intersects(&self.props[state as usize].bounds)
+        r.inflate(BEYOND, BEYOND).intersects(&self.props[state as usize].bounds)
     }
 
     /// Transform from inside `state` to the viewport.

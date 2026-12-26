@@ -78,7 +78,7 @@ pub struct Resources {
     /// When something in the last painted picture changes by itself.
     pub next_frame: Cell<Option<Instant>>,
     /// Remote fonts by absolute URL; `None` while they are on their way.
-    font_files: RefCell<FxHashMap<String, Option<Result<Vec<u8>, String>>>>,
+    font_files: RefCell<FxHashMap<String, Option<crate::loader::Loaded>>>,
 }
 enum Sprite {
     /// With the URLs that wait for it.
@@ -105,6 +105,10 @@ impl Resources {
     }
     fn absolute(&self, url: &str) -> Option<String> {
         Url::parse(url, self.base.borrow().as_ref()).map(|u| u.href())
+    }
+    /// Whether pictures are on their way, also those of style sheets.
+    pub fn is_loading(&self) -> bool {
+        self.images.borrow().values().any(|p| matches!(p, Picture::Loading))
     }
     pub fn is_ready(&self, url: &str) -> bool {
         matches!(self.images.borrow().get(url), Some(Picture::Ready(_)))

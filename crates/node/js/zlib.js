@@ -55,6 +55,8 @@ function streamClass(name, kind) {
   const C = { [name]: function (options) {
     if (!(this instanceof C)) return new C(options);
     this._settings = settings(kind, options);
+    this._level = Number.isNaN(options?.level) ? -1 : options?.level ?? -1;
+    this._strategy = options?.strategy || 0;
     this.bytesWritten = 0;
     this._total = 0;
     this.reset();
@@ -99,7 +101,8 @@ function streamClass(name, kind) {
   return C;
 }
 const codes = Object.entries(constants).filter(([k]) => /^Z_(OK|STREAM_END|NEED_DICT|\w*ERR\w*)$/.test(k));
-const api = module.exports = { constants, codes: Object.freeze(Object.fromEntries([...codes, ...codes.map(([k, v]) => [v, k])])) };
+const api = module.exports = { constants };
+Object.defineProperty(api, 'codes', { enumerable: true, value: Object.freeze(Object.fromEntries([...codes, ...codes.map(([k, v]) => [v, k])])) });
 for (const k of Object.keys(constants)) if (k.startsWith('Z_')) api[k] = constants[k];
 for (const [name, fn, kind] of [['Deflate', 'deflate', 'deflate'], ['Inflate', 'inflate', 'inflate'], ['Gzip', 'gzip', 'gzip'], ['Gunzip', 'gunzip', 'gunzip'], ['DeflateRaw', 'deflateRaw', 'deflateRaw'], ['InflateRaw', 'inflateRaw', 'inflateRaw'], ['Unzip', 'unzip', 'unzip'], ['BrotliDecompress', 'brotliDecompress', 'brotliDecompress']]) {
   const C = api[name] = streamClass(name, kind);

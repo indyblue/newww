@@ -676,6 +676,33 @@ pub enum Image {
     None,
     Url(Str),
     Gradient(Rc<Gradient>),
+    /// `image-set()`
+    Set(Rc<[ImageOption]>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageOption {
+    pub image: Image,
+    /// Pixels per CSS pixel.
+    pub density: f32,
+    /// MIME type.
+    pub kind: Option<Str>,
+}
+
+impl Image {
+    /// What to show on a screen with so many pixels per CSS pixel, and the picture's own density.
+    pub fn for_screen(&self, scale: f32) -> (&Image, f32) {
+        let Self::Set(options) = self else { return (self, 1.0) };
+        let known = |o: &&ImageOption| {
+            let types = ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/svg+xml", "image/bmp", "image/x-icon", "image/vnd.microsoft.icon"];
+            o.kind.as_ref().is_none_or(|k| types.iter().any(|t| k.eq_ignore_ascii_case(t))) && o.density > 0.0
+        };
+        let options = || options.iter().filter(known);
+        // The first of equal ones wins.
+        let enough = options().filter(|o| o.density >= scale).reduce(|a, b| if b.density < a.density { b } else { a });
+        let best = enough.or_else(|| options().reduce(|a, b| if b.density > a.density { b } else { a }));
+        best.map_or((&Self::None, 1.0), |o| (&o.image, o.density))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

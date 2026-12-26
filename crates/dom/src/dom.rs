@@ -52,6 +52,16 @@ pub(crate) struct Tracking {
     pub garbage: Vec<NodeId>,
 }
 
+/// Whether the first letter with a direction is a right-to-left one.
+fn strong_direction(text: &str) -> Option<bool> {
+    use unicode_bidi::BidiClass::{AL, L, R};
+    text.chars().find_map(|c| match unicode_bidi::bidi_class(c) {
+        L => Some(false),
+        R | AL => Some(true),
+        _ => None,
+    })
+}
+
 /// Everything that makes the style engine visit a node.
 pub(crate) const STYLE_FLAGS: NodeFlags =
     NodeFlags::STYLE_DIRTY.union(NodeFlags::STYLE_DESCENDANT).union(NodeFlags::STYLE_SUBTREE).union(NodeFlags::STYLE_ANIMATED);
@@ -437,6 +447,12 @@ impl Document {
             self.set_connected(child, parent, true);
             self.children_changed(parent);
             self.mark_style_dirty(child, true);
+            // An element gets its boxes with its first style, unless that is `display: none`.
+            // Boxes of other parents are made from all of their children.
+            let is_box = |e: &Element| e.is_html() && !matches!(e.name.local, local_name!("select") | local_name!("optgroup") | local_name!("option"));
+            if self.element(child).is_none() || !self.element(parent).is_some_and(is_box) {
+                self.mark_boxes_dirty(parent);
+            }
         }
     }
 
@@ -457,6 +473,7 @@ impl Document {
             self.set_connected(id, parent, false);
             self.track.removed.push(id);
             self.children_changed(parent);
+            self.mark_boxes_dirty(parent);
         }
     }
 
@@ -498,6 +515,7 @@ impl Document {
         let mut flags = if connected { NodeFlags::CONNECTED } else { NodeFlags::empty() };
         flags.set(NodeFlags::IN_SHADOW, connected && shadow);
         let mut slots = false;
+        let mut radios = Vec::new();
         let mut next = Some(top);
         while let Some(id) = next {
             let node = self.node_mut(id);
@@ -510,6 +528,9 @@ impl Document {
                 let id_attr = e.id.clone().filter(|_| !shadow);
                 let inner = e.shadow;
                 let auto = e.is("bdi") || e.has_attr("dir");
+                if connected && e.name.local == local_name!("input") && e.state.contains(ElementState::CHECKED) {
+                    radios.push(id);
+                }
                 slots |= e.name.local == local_name!("slot");
                 if matches!(e.name.local, local_name!("style") | local_name!("link") | local_name!("base")) {
                     self.track.sheets_changed.insert(tree);
@@ -529,6 +550,10 @@ impl Document {
         if shadow && slots && top != tree {
             self.slots_changed(tree);
         }
+        // Of several checked ones in a group the last wins.
+        for id in radios.into_iter().rev() {
+            self.uncheck_others(id);
+        }
     }
 
     fn index_id(&mut self, node: NodeId, key: &Atom, add: bool) {
@@ -544,7 +569,6 @@ impl Document {
 
     fn children_changed(&mut self, parent: NodeId) {
         self.track.style_changes.push(StyleChange::Children(parent));
-        self.mark_boxes_dirty(parent);
         self.sheet_content_changed(parent);
         self.auto_dir_changed(parent);
         if let Some(root) = self.shadow_root(parent) {
@@ -716,31 +740,31 @@ impl Document {
 
     /// `Some(None)` for `auto`, `Some(Some(true))` for right to left.
     fn own_dir(&self, id: NodeId) -> Option<Option<bool>> {
-        let e = self.element(id)?;
+        let e = self.element(id).filter(|e| e.is_html())?;
         match e.attr("dir") {
             Some(d) if d.eq_ignore_ascii_case("rtl") => Some(Some(true)),
             Some(d) if d.eq_ignore_ascii_case("ltr") => Some(Some(false)),
             Some(d) if d.eq_ignore_ascii_case("auto") => Some(None),
-            _ => e.is("bdi").then_some(None),
+            _ if e.is("bdi") => Some(None),
+            _ => (e.is("input") && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("tel"))).then_some(Some(false)),
         }
     }
 
     /// Whether the first letter with a direction in an element's text or value is written right to left.
     fn auto_rtl(&self, id: NodeId) -> bool {
-        use unicode_bidi::BidiClass::{AL, L, R};
-        let first = |text: &str| text.chars().map(unicode_bidi::bidi_class).find(|c| matches!(c, L | R | AL)).map(|c| c != L);
-        if self.element(id).is_some_and(|e| e.is("input") || e.is("textarea")) {
-            return first(&self.value(id)).unwrap_or(false);
-        }
-        let mut next = self.node(id).first_child;
-        while let Some(n) = next {
-            if let Some(rtl) = self.node(n).as_text().and_then(first) {
-                return rtl;
-            }
-            let skip = self.own_dir(n).is_some() || self.element(n).is_some_and(|e| matches!(&**e.local_name(), "script" | "style" | "textarea"));
-            next = if skip { self.next_skipping_children(id, n) } else { self.next_in(id, n) };
-        }
-        false
+        let field = self.element(id).is_some_and(|e| e.is("input") || e.is("textarea"));
+        if field { strong_direction(&self.value(id)) } else { self.text_direction(id) }.unwrap_or(false)
+    }
+
+    /// [`strong_direction`] of the text below `id`; for a slot, of what it shows.
+    fn text_direction(&self, id: NodeId) -> Option<bool> {
+        let slotted = self.element(id).filter(|e| e.is("slot")).and_then(|_| self.containing_shadow(id)).map(|_| self.assigned_nodes(id));
+        let children = slotted.filter(|l| !l.is_empty()).unwrap_or_else(|| self.children(id).collect());
+        children.into_iter().find_map(|c| match &self.node(c).kind {
+            NodeKind::Text(t) => strong_direction(t),
+            NodeKind::Element(e) if self.own_dir(c).is_none() && !["script", "style", "textarea"].iter().any(|n| e.is(n)) => self.text_direction(c),
+            _ => None,
+        })
     }
 
     /// Text or a value at `id` changed: the closest `dir=auto` may have turned around.
@@ -748,7 +772,7 @@ impl Document {
         if self.auto_dirs.is_empty() {
             return;
         }
-        let Some(n) = self.ancestors_or_self(id).find(|n| self.auto_dirs.contains_key(n)) else { return };
+        let Some(n) = self.composed_ancestors(id).find(|n| self.auto_dirs.contains_key(n)) else { return };
         let rtl = self.auto_rtl(n);
         if self.auto_dirs.insert(n, rtl) != Some(rtl) {
             self.track.style_changes.push(StyleChange::Attr(n, local_name!("dir")));
@@ -928,8 +952,10 @@ impl Document {
                             self.set_state(o, ElementState::CHECKED, false);
                         }
                     }
+                    self.uncheck_others(id);
                 }
             }
+            local_name!("name") | local_name!("type") | local_name!("form") => self.uncheck_others(id),
             _ => {}
         }
     }
@@ -1099,14 +1125,20 @@ impl Document {
 
     /// Like `set_checked`, also unchecking the rest of a radio group.
     pub fn set_checked_exclusive(&mut self, id: NodeId, checked: bool) {
-        if checked && self.is_radio(id) {
-            for other in self.radio_group(id) {
-                if other != id && self.element(other).unwrap().state.contains(ElementState::CHECKED) {
-                    self.set_checked(other, false);
-                }
+        self.set_checked(id, checked);
+        self.uncheck_others(id);
+    }
+
+    /// A checked radio button is the only one of its group.
+    fn uncheck_others(&mut self, id: NodeId) {
+        if !self.is_radio(id) || !self.element(id).unwrap().state.contains(ElementState::CHECKED) {
+            return;
+        }
+        for other in self.radio_group(id) {
+            if other != id {
+                self.set_state(other, ElementState::CHECKED, false);
             }
         }
-        self.set_checked(id, checked);
     }
 
     fn is_radio(&self, id: NodeId) -> bool {
@@ -1199,8 +1231,8 @@ impl Document {
             form.selection_direction = SelectionDirection::None;
         }
         if old != value {
-            if old.is_empty() != value.is_empty() && self.is_connected(id) {
-                self.track.style_changes.push(StyleChange::Attr(id, local_name!("placeholder")));
+            if self.is_connected(id) {
+                self.track.style_changes.push(StyleChange::Attr(id, local_name!("value")));
             }
             self.mark_boxes_dirty(id);
             self.auto_dir_changed(id);
@@ -1468,7 +1500,7 @@ fn is_drop_down(e: &Element) -> bool {
 /// Attributes that layout reads directly rather than through CSS.
 fn affects_layout(e: &Element, name: &str) -> bool {
     match &*e.name.local {
-        "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "image" => matches!(name, "src" | "srcset" | "sizes" | "loading" | "width" | "height" | "alt" | "href"),
+        "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "image" => matches!(name, "src" | "data" | "poster" | "type" | "srcset" | "sizes" | "loading" | "width" | "height" | "alt" | "href"),
         "input" | "textarea" | "select" | "option" | "optgroup" | "progress" | "meter" => {
             matches!(
                 name,

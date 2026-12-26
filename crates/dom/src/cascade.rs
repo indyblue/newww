@@ -34,8 +34,14 @@ pub(crate) struct Inputs<'a> {
     pub dark: bool,
     /// Device pixels per CSS pixel.
     pub scale: f32,
-    /// Animated custom properties, overriding the declared ones.
-    pub vars: &'a [(Str, Str)],
+    pub animated: &'a Animated,
+}
+
+/// Animated values that others are computed from. They override the declared ones.
+#[derive(Default)]
+pub(crate) struct Animated {
+    pub vars: Vec<(Str, Str)>,
+    pub font_size: Option<f32>,
 }
 
 pub(crate) struct Output {
@@ -206,7 +212,7 @@ impl Cascader {
             (env.rem, env.rlh) = (env.em, env.lh);
         }
         (style.vars, style.own_vars) = self.custom_properties(i, &env);
-        for (name, value) in i.vars {
+        for (name, value) in &i.animated.vars {
             let inherits = i.rules.properties.get(name).is_none_or(|p| p.inherits);
             let map = if inherits { &mut style.vars } else { &mut style.own_vars };
             *map = CustomProperties::layer(map, [(name.clone(), Some(value.clone()))]);
@@ -237,6 +243,9 @@ impl Cascader {
                 }
                 if style.font.size_basis == FontSizeBasis::Keyword {
                     Rc::make_mut(&mut style.font).size_basis = FontSizeBasis::Default;
+                }
+                if let Some(size) = i.animated.font_size {
+                    Rc::make_mut(&mut style.font).size = size;
                 }
                 env.em = style.font.size;
                 if i.root {
@@ -541,11 +550,10 @@ fn adjust(i: &Inputs, style: &mut ComputedStyle, winners: &[Winner]) {
         display = display.blockify();
     }
     let float = if out_of_flow { Float::None } else { l.float };
-    // `visible` and `clip` only make sense when both axes agree not to scroll.
+    // `visible` only makes sense when the other axis does not scroll either.
     let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
     let fix = |a: Overflow, other: Overflow| match a {
         Overflow::Visible if scrolls(other) => Overflow::Auto,
-        Overflow::Clip if scrolls(other) => Overflow::Hidden,
         a => a,
     };
     let overflow = (fix(l.overflow_x, l.overflow_y), fix(l.overflow_y, l.overflow_x));

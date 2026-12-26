@@ -220,7 +220,7 @@ impl Shared {
         self.view.layout.borrow_mut().fonts_changed();
         self.restyle_soon();
     }
-    fn update_styles(&self) {
+    pub fn update_styles(&self) {
         let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
         if self.view.stale.get() || styles.needs_update(&doc) {
@@ -240,7 +240,11 @@ impl Shared {
     pub fn update_layout(&self) {
         let media = self.media();
         let (mut doc, mut styles) = (self.doc_mut(), self.styles.borrow_mut());
-        if self.view.stale.replace(false) || styles.needs_update(&doc) || doc.needs_relayout() {
+        if self.view.stale.replace(false) {
+            let root = doc.root();
+            doc.mark_layout_dirty(root);
+        }
+        if styles.needs_update(&doc) || doc.needs_relayout() {
             let mut layout = self.view.layout.borrow_mut();
             self.view.epoch.set(self.view.epoch.get() + 1);
             layout.update(&mut doc, &mut styles, &media);
@@ -299,7 +303,7 @@ pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>,
         return String::new();
     }
     let style = s.styles.borrow_mut().computed_style(&doc, id, pseudo);
-    let value = nw_dom::get_resolved_value(&style, name, used.as_ref().map_or((0.0, 0.0), |u| (u.width, u.height)));
+    let value = nw_dom::get_resolved_value(&style, name, used.as_ref().map(|u| (u.width, u.height)));
     let Some(u) = used else { return value };
     let px = |v: f32| format!("{}px", nw_js::convert::number_to_string((v as f64 * 1000.0).round() / 1000.0));
     if let Some(i) = edge {
@@ -497,6 +501,11 @@ impl Shared {
     fn after_callbacks(self: &Rc<Self>, ctx: &mut Context, now: f64) {
         self.update_layout();
         crate::input::rehover(ctx, self);
+        let focused = self.doc().focused();
+        if focused.is_some_and(|id| !self.can_focus(id)) {
+            // It was hidden or disabled.
+            self.set_focus(ctx, None, false);
+        }
         self.update_images(ctx);
         crate::observe::after_layout(self, ctx, now);
         self.update_layout();
@@ -517,12 +526,8 @@ impl Shared {
             }
             let ty = e.kind.name();
             let (class, field) = if ty.starts_with("transition") { ("TransitionEvent", "propertyName") } else { ("AnimationEvent", "animationName") };
-            let pseudo = match e.target.pseudo {
-                Some(PseudoElement::Before) => "::before",
-                Some(PseudoElement::After) => "::after",
-                _ => "",
-            };
-            let fields = [(field, js_str(&e.name)), ("elapsedTime", (e.elapsed as f64).into()), ("pseudoElement", js_str(pseudo))];
+            let pseudo = e.target.pseudo.map_or(String::new(), |p| p.name());
+            let fields = [(field, js_str(&e.name)), ("elapsedTime", (e.elapsed as f64).into()), ("pseudoElement", js_str(&pseudo))];
             let init = EventInit { bubbles: true, cancelable: false, composed: false };
             fire(ctx, &self.wrap(e.target.node), class, ty, init, &fields);
         }

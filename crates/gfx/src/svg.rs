@@ -876,6 +876,11 @@ impl Svg {
     }
 
     fn run(&self, list: &mut DisplayList, to: Rect, base: &SvgStyle, fonts: &FontContext, shapes: Option<Vec<SvgShape>>) -> Option<Vec<SvgShape>> {
+        let mut given = Nums::new(self.root.attr("viewBox").unwrap_or(""));
+        if [given.num(), given.num(), given.num(), given.num()][2..].contains(&Some(0.0)) {
+            // An empty view box shows nothing.
+            return shapes;
+        }
         let mut d = Drawer { shapes, ..Drawer::new(self.ids(), list, fonts, (to.w, to.h), 0) };
         let style = d.style(&self.root, base, false);
         let vb = self.view_box();

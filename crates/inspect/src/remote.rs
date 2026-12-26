@@ -1,6 +1,6 @@
 //! Values as clients see them: `RemoteObject` and its previews and properties.
 
-use crate::agent::{Agent, js};
+use crate::agent::{Agent, Kept, js};
 use crate::domains::Domains;
 use nw_js::debug::{Variable, function_place};
 use nw_js::promise::PromiseState;
@@ -247,27 +247,26 @@ fn to_json(ctx: &mut Context, v: &Value, depth: u32) -> Result<Json, Fail> {
 impl Agent {
     // ------------------------------------------------------------ ids
 
-    pub fn hold(&self, h: Held, group: &str) -> String {
-        let id = self.target.fresh_id();
-        self.held.borrow_mut().insert(id, (h, group.into()));
-        format!("{}.{id}", self.id)
+    pub fn hold(&self, ctx: &Context, value: Held, group: &str) -> String {
+        let (id, context) = (self.target.fresh_id(), self.context(ctx));
+        self.held.borrow_mut().insert(id, Kept { value, group: group.into(), context });
+        format!("{context}.{id}")
     }
-    /// None if it belongs to a context that is gone.
+    /// The number of an `objectId`, which no other object of the target ever has.
     pub fn parse_id(&self, id: &str) -> Option<u64> {
-        let (context, n) = id.split_once('.')?;
-        (context.parse() == Ok(self.id)).then(|| n.parse().ok())?
+        id.split_once('.')?.1.parse().ok()
     }
     pub fn group_of(&self, id: &str) -> String {
-        self.parse_id(id).and_then(|i| Some(self.held.borrow().get(&i)?.1.clone())).unwrap_or_default()
+        self.parse_id(id).and_then(|i| Some(self.held.borrow().get(&i)?.group.clone())).unwrap_or_default()
     }
     pub fn release_group(&self, group: &str) {
-        let old: Vec<_> = self.held.borrow_mut().extract_if(|_, v| v.1 == group).collect();
+        let old: Vec<_> = self.held.borrow_mut().extract_if(|_, k| k.group == group).collect();
         // Dropped only now, as that may free objects.
         drop(old);
     }
     fn held(&self, id: Option<&str>) -> Result<Held, Fail> {
         let id = id.ok_or_else(|| fail("objectId expected"))?;
-        let held = self.parse_id(id).and_then(|i| Some(self.held.borrow().get(&i)?.0.clone()));
+        let held = self.parse_id(id).and_then(|i| Some(self.held.borrow().get(&i)?.value.clone()));
         held.ok_or_else(|| fail("Could not find object with given id"))
     }
     pub fn value(&self, ctx: &mut Context, id: Option<&str>) -> Result<Value, Fail> {
@@ -327,7 +326,7 @@ impl Agent {
             _ => brief(ctx, v),
         };
         r.insert("description".into(), description.into());
-        r.insert("objectId".into(), self.hold(Held::Value(v.clone()), &style.group).into());
+        r.insert("objectId".into(), self.hold(ctx, Held::Value(v.clone()), &style.group).into());
         if let Value::Object(o) = v
             && style.preview
             && !o.is_callable()

@@ -1,6 +1,6 @@
 //! Inline formatting: whitespace processing, shaping, line breaking and line layout.
 
-use crate::boxes::{BoxId, Edges, Kind, StaticAlign, StaticAxis};
+use crate::boxes::{Part, BoxId, Edges, Kind, StaticAlign, StaticAxis};
 use crate::convert;
 use crate::flow::{Bfc, Layouter};
 use nw_dom::style::ComputedStyle;
@@ -511,6 +511,9 @@ impl Layouter<'_> {
             }
         }
 
+        // Letters do not join across the edges of inline boxes that have a width.
+        let edges = items.iter().filter(|i| levels.is_some() && matches!(i.kind, ItemKind::Open | ItemKind::Close));
+        let edges: Vec<usize> = edges.filter(|i| self.edge_width(boxes[i.bx as usize], i.kind == ItemKind::Open, None) != 0.0).map(|i| i.start as usize).collect();
         // Shape each text item, split where the direction changes.
         let mut adv = vec![0f32; text.len() + 1];
         let mut runs: Vec<ShapedRun> = Vec::new();
@@ -519,6 +522,7 @@ impl Layouter<'_> {
             let set = fonts[it.bx as usize].as_ref().unwrap();
             let (ls, ws) = (style.font.letter_spacing, style.font.word_spacing);
             let (mut s, end) = (it.start as usize, it.end as usize);
+            let around = edges.iter().rfind(|e| **e <= s).map_or(0, |e| *e)..edges.iter().find(|e| **e >= end).map_or(text.len(), |e| *e);
             while s < end {
                 let (e, r) = match &levels {
                     None => (end, false),
@@ -528,13 +532,17 @@ impl Layouter<'_> {
                         (e, lv.is_rtl())
                     }
                 };
-                for mut run in nw_gfx::shape(self.fonts, set, &text, s..e, r, ls == 0.0) {
+                for mut run in nw_gfx::shape(self.fonts, set, &text, s..e, around.clone(), r, ls == 0.0) {
                     if ls != 0.0 || ws != 0.0 {
                         let n = run.glyphs.len();
                         for i in 0..n {
                             // Spacing goes after the last glyph of each cluster.
                             let g = run.glyphs[i];
                             if i + 1 < n && run.glyphs[i + 1].cluster == g.cluster {
+                                continue;
+                            }
+                            let c = text[g.cluster as usize..].chars().next();
+                            if matches!(c, Some('\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}')) {
                                 continue;
                             }
                             let sp = matches!(text.as_bytes()[g.cluster as usize], b' ') || text[g.cluster as usize..].starts_with('\u{a0}');
@@ -922,8 +930,8 @@ enum Fill {
 #[derive(Clone, Copy, PartialEq)]
 enum Shown {
     All,
-    /// Text up to here, this wide.
-    Until(u32, f32),
+    /// This part of the text, this wide.
+    Part(u32, u32, f32),
     Nothing,
 }
 
@@ -1185,8 +1193,9 @@ impl Layouter<'_> {
             limit = self.balanced(&mut l, &style, width, height);
         }
         let clamp = style.misc.line_clamp.map(|n| n.max(1) as usize);
-        let clip = style.layout.overflow_x != Overflow::Visible;
-        let ellipsis = clip && style.misc.text_overflow != TextOverflow::Clip;
+        // Lines beside blocks are in anonymous boxes.
+        let owner = if self.t[id].part == Part::Anon && !self.t[id].item { self.t[self.t[id].parent].style.clone() } else { style.clone() };
+        let ellipsis = owner.layout.overflow_x != Overflow::Visible && owner.misc.text_overflow != TextOverflow::Clip;
         let indent = style.text.indent.length.resolve(width);
 
         let mut lines = Lines::default();
@@ -1265,13 +1274,8 @@ impl Layouter<'_> {
             after_hard = hard;
             count += 1;
             let clamped = clamp == Some(count) && !last_line;
-            let cut = if clamped {
-                Some(true)
-            } else if ellipsis {
-                Some(false)
-            } else {
-                None
-            };
+            let dots = if ellipsis { owner.misc.text_overflow.clone() } else { TextOverflow::Ellipsis };
+            let cut = (clamped || ellipsis).then_some((clamped, dots));
             let r = self.line(id, &mut l, cur, end, &mut open, LineBox { y, left, right: if limit < width { width } else { right }, indent: ind, hard }, strut, height, perform, cut, &mut lines);
             if let Some(base) = r {
                 first_base.get_or_insert(base);
@@ -1385,7 +1389,7 @@ impl Layouter<'_> {
     /// Position the content between two cursors and move on below it. Returns the baseline, or
     /// `None` for lines without content.
     #[allow(clippy::too_many_arguments)]
-    fn line(&mut self, id: BoxId, l: &mut LineCtx, from: Cur, to: Cur, open: &mut Vec<u32>, lb: LineBox, strut: Vert, h: Option<f32>, perform: bool, cut: Option<bool>, out: &mut Lines) -> Option<f32> {
+    fn line(&mut self, id: BoxId, l: &mut LineCtx, from: Cur, to: Cur, open: &mut Vec<u32>, lb: LineBox, strut: Vert, h: Option<f32>, perform: bool, cut: Option<(bool, TextOverflow)>, out: &mut Lines) -> Option<f32> {
         let c = l.c;
         let boxes = l.boxes;
         let mut cells: Vec<Cell> = Vec::new();
@@ -1686,44 +1690,54 @@ impl Layouter<'_> {
 
         // Ellipsis: everything past the cut disappears, except the first character or box.
         let mut dots = None;
-        if let Some(force) = cut
+        if let Some((force, mark)) = cut
             && (force || total + lb.indent > lb.right - lb.left + 0.5)
-            && !rtl
         {
             let set = self.font(&style);
-            let mark = match &style.misc.text_overflow {
-                TextOverflow::String(s) => s.to_string(),
+            let mark = match &mark {
+                TextOverflow::String(s) => {
+                    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+                    s.split(breaks).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+                }
                 _ => "\u{2026}".to_string(),
             };
             let shaped = nw_gfx::shape_line(self.fonts, &set, &mark, Some(false));
-            let limit = (lb.right - shaped.1).max(lb.left);
-            let mut at = lb.left + indent;
+            // Room for the cells, from the side where lines start.
+            let room = (lb.right - lb.left - shaped.1).max(0.0);
+            let far = |q: &Cell, w: f32| if rtl { lb.right - (q.x + q.w - w) } else { q.x + w - lb.left };
+            let mut at = lb.indent;
             let mut first = true;
             for q in cells.iter_mut() {
                 let content = matches!(q.kind, ItemKind::Text | ItemKind::Atomic) && std::mem::replace(&mut first, false);
-                if q.x + q.w <= limit + EPS || content && q.kind == ItemKind::Atomic {
-                    at = at.max(q.x + q.w);
-                    continue;
-                }
-                if q.kind == ItemKind::Text && (content || q.x < limit) {
-                    let mut e = q.start;
-                    for (k, g) in c.text[q.start as usize..q.end as usize].grapheme_indices(true) {
-                        let b = q.start + (k + g.len()) as u32;
-                        if q.x + c.width(q.start, b) > limit + EPS && !(content && k == 0) {
-                            break;
-                        }
-                        e = b;
-                    }
-                    // No space before the dots.
-                    let t = c.text[q.start as usize..e as usize].trim_end_matches(' ').len() as u32;
-                    let w = c.width(q.start, q.start + t);
-                    q.shown = Shown::Until(q.start + t, w);
-                    at = at.max(q.x + w);
+                if far(q, q.w) <= room + EPS || content && q.kind == ItemKind::Atomic {
+                    at = at.max(far(q, q.w));
+                } else if q.kind == ItemKind::Text && (content || far(q, 0.0) < room) {
+                    // Text that runs against the line loses its beginning.
+                    let forward = (q.level % 2 == 1) == rtl;
+                    let part = |n: u32| if forward { (q.start, q.start + n) } else { (q.end - n, q.end) };
+                    let text = &c.text[q.start as usize..q.end as usize];
+                    let mut len = 0;
+                    let mut fits = |g: &str| {
+                        let (a, b) = part(len + g.len() as u32);
+                        let ok = far(q, c.width(a, b)) <= room + EPS || content && len == 0;
+                        len += if ok { g.len() as u32 } else { 0 };
+                        ok
+                    };
+                    let mut graphemes = text.graphemes(true);
+                    while if forward { graphemes.next() } else { graphemes.next_back() }.is_some_and(&mut fits) {}
+                    // No space next to the dots.
+                    let (a, b) = part(len);
+                    let kept = &c.text[a as usize..b as usize];
+                    let kept = if forward { kept.trim_end_matches(' ') } else { kept.trim_start_matches(' ') };
+                    let (a, b) = part(kept.len() as u32);
+                    let w = c.width(a, b);
+                    at = at.max(far(q, w));
+                    q.shown = Shown::Part(a, b, w);
                 } else {
                     q.shown = Shown::Nothing;
                 }
             }
-            dots = Some((at, shaped));
+            dots = Some((if rtl { lb.right - at - shaped.1 } else { lb.left + at }, shaped));
         }
 
         // Fragments: boxes first so that their backgrounds are below their content.
@@ -1776,8 +1790,9 @@ impl Layouter<'_> {
                             bx: q.bx, x: q.x, y, w: q.w, h, base: fb,
                         });
                     } else {
-                        let (end, w) = if let Shown::Until(end, w) = q.shown { (end, w) } else { (q.end, q.w) };
-                        c.text_frags(&Cell { end, w, ..*q }, y, h, fb, out);
+                        let (start, end, w) = if let Shown::Part(start, end, w) = q.shown { (start, end, w) } else { (q.start, q.end, q.w) };
+                        let x = if rtl { q.x + q.w - w } else { q.x };
+                        c.text_frags(&Cell { start, end, w, x, ..*q }, y, h, fb, out);
                     }
                 }
                 ItemKind::Atomic if q.shown != Shown::Nothing => {

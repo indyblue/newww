@@ -3,6 +3,7 @@
 
 use crate::clone::{self, Message};
 use crate::event_loop::{EventLoop, LoopHandle, Pending, enter};
+use crate::ports::PortCore;
 use crate::process;
 use crate::util::{functions, string_arg, uint8_array, with_bytes};
 use nw_js::{ALL, Args, Context, Host, I, JsResult, Object, Value};
@@ -88,6 +89,7 @@ struct Spec {
     eval: bool,
     name: String,
     argv: Vec<String>,
+    exec_argv: Vec<String>,
     env: Vec<(String, String)>,
     data: Message,
 }
@@ -99,11 +101,19 @@ struct Own {
     tx: crate::event_loop::Sender<Event>,
 }
 
-fn run(spec: Spec, id: u32, tx: crate::event_loop::Sender<Event>, control: &Arc<Control>) -> i32 {
+/// Where `postMessageToThread` finds each thread. 0 is the main one.
+static THREADS: Mutex<Vec<(u32, PortCore)>> = Mutex::new(Vec::new());
+fn threads() -> std::sync::MutexGuard<'static, Vec<(u32, PortCore)>> {
+    THREADS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn run(mut spec: Spec, id: u32, tx: crate::event_loop::Sender<Event>, control: &Arc<Control>) -> i32 {
     let mut ctx = Context::new();
     let ctx = &mut ctx;
     control.adopt(ctx);
     crate::install(ctx, spec.argv);
+    let options = crate::cli::options(&mut spec.exec_argv).unwrap_or_default();
+    options.apply(ctx);
     let p = process::process(ctx);
     *p.env.borrow_mut() = Some(spec.env);
     *p.on_exit.borrow_mut() = Some(Rc::new(|ctx, _| EventLoop::of(ctx).stop()));
@@ -112,6 +122,7 @@ fn run(spec: Spec, id: u32, tx: crate::event_loop::Sender<Event>, control: &Arc<
         return 1;
     }
     enter(ctx, |ctx| crate::builtin::require(ctx, "worker_threads"));
+    options.preload(ctx);
     if spec.eval {
         crate::eval(ctx, &spec.main);
     } else {
@@ -121,7 +132,7 @@ fn run(spec: Spec, id: u32, tx: crate::event_loop::Sender<Event>, control: &Arc<
     if control.stop.load(Ordering::Relaxed) { 1 } else { code }
 }
 
-/// ({main, eval, name, argv, env: [name, value, ...]}, data, transfer, callback(event, ...))
+/// ({main, eval, name, argv, execArgv, env: [name, value, ...]}, data, transfer, callback(event, ...))
 /// -> [handle, id]
 fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
     static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -132,11 +143,11 @@ fn start(ctx: &mut Context, _: &Value, args: &[Value]) -> JsResult<Value> {
         let l = ctx.get(o, name)?;
         ctx.list_from_array_like(&l)?.iter().map(|v| string_arg(ctx, v)).collect()
     };
-    let (argv, env) = (strings("argv")?, strings("env")?);
+    let (argv, exec_argv, env) = (strings("argv")?, strings("execArgv")?, strings("env")?);
     let mut text = |name: &str| ctx.get(o, name).and_then(|v| string_arg(ctx, &v));
     let (main, name) = (text("main")?, text("name")?);
     let env = env.as_chunks::<2>().0.iter().map(|[k, v]| (k.clone(), v.clone())).collect();
-    let spec = Spec { main, eval: ctx.get(o, "eval")?.truthy(), name, argv, env, data };
+    let spec = Spec { main, eval: ctx.get(o, "eval")?.truthy(), name, argv, exec_argv, env, data };
 
     let l = EventLoop::of(ctx);
     let cb = args.at(3).clone();
@@ -220,6 +231,48 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let fd = ctx.to_u32(args.at(0))? as u8;
             own(ctx)?.tx.send(Event::Output(fd, with_bytes(args.at(1), <[u8]>::to_vec).unwrap_or_default()));
             Ok(Value::Undefined)
+        }),
+        // (thread, port): messages to the thread go through the port from now on; without one it is gone
+        ("setThread", 2, |ctx, _, args| {
+            let id = ctx.to_u32(args.at(0))?;
+            let core = args.at(1).as_object().and_then(crate::ports::take);
+            let mut all = threads();
+            // Dropping a port closes it, which must not happen under the lock.
+            let old = all.iter().position(|t| t.0 == id).map(|i| all.swap_remove(i));
+            all.extend(core.map(|c| (id, c)));
+            drop(all);
+            drop(old);
+            Ok(Value::Undefined)
+        }),
+        // (thread, message, transfer) -> whether there is such a thread
+        ("postTo", 3, |ctx, _, args| {
+            let id = ctx.to_u32(args.at(0))?;
+            let transfer = ctx.list_from_array_like(args.at(2))?;
+            let m = clone::serialize(ctx, args.at(1), &transfer)?;
+            let all = threads();
+            let to = all.iter().find(|t| t.0 == id);
+            if let Some((_, core)) = to {
+                core.post(m);
+            }
+            Ok(to.is_some().into())
+        }),
+        // (port) -> [whether it is open, whether it keeps the event loop alive], or undefined for something else
+        ("state", 1, |ctx, _, args| {
+            let s = crate::ports::state(args.at(0));
+            Ok(s.map_or(Value::Undefined, |s| ctx.new_array(s.map(Into::into).to_vec()).into()))
+        }),
+        // (object, whether it may not even be cloned)
+        ("mark", 2, |ctx, _, args| {
+            if let Value::Object(o) = args.at(0) {
+                let mark = if args.at(1).truthy() { clone::UNCLONEABLE } else { clone::UNTRANSFERABLE };
+                let key = ctx.symbol_for(mark.into());
+                ctx.def(o, key, true, 0);
+            }
+            Ok(Value::Undefined)
+        }),
+        ("isUntransferable", 1, |ctx, _, args| match args.at(0) {
+            Value::Object(o) => Ok(clone::is_marked(ctx, o, clone::UNTRANSFERABLE)?.into()),
+            _ => Ok(false.into()),
         }),
         ("watch", 1, |ctx, _, args| {
             crate::ports::watch(ctx, args.at(0));

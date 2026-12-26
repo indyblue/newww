@@ -1,13 +1,21 @@
 'use strict';
 const { Buffer } = require('buffer');
 const n = native('net');
+const process = require('process');
 const EE = require('events');
 const { Duplex } = require('stream');
 const {
   codedError, invalidArgType, invalidArgValue, checkBoolean, checkFunction, checkInteger, checkNumber, checkSignal, checkString,
 } = require('internal/errors');
 const { nextTick } = native('timers');
-const isIP = (s) => (typeof s === 'string' ? n.isIP(s) : 0);
+const { BlockList, SocketAddress } = require('internal/blocklist');
+const handles = process[Symbol.for('newww.handles')];
+/** Gives a socket or server what stands for it in the system, or takes it away with null. */
+function attach(self, handle) {
+  self._handle = handle;
+  if (handle) handles.add(self); else handles.delete(self);
+}
+const isIP = (s) => n.isIP(`${s}`);
 function inherit(C, Base) {
   Object.setPrototypeOf(C.prototype, Base.prototype);
   Object.setPrototypeOf(C, Base);
@@ -32,7 +40,11 @@ function describe(e, address, port, detail) {
 const blocked = (address) => codedError(Error, 'ERR_IP_BLOCKED', `IP(${address}) is blocked by net.BlockList`);
 const isBlocked = (list, ip) => !!list && list.check(ip, isIP(ip) === 6 ? 'ipv6' : 'ipv4');
 /** Several addresses of a host are tried in turn, each with this time in ms. */
-const auto = { on: true, timeout: 1000 };
+const auto = { on: true, timeout: 500 };
+for (const flag of process.execArgv) {
+  const [, no, value] = /^--(no-)?(?:network-family-autoselection|enable-network-family-autoselection)(?:-attempt-timeout=(\d+))?$/.exec(flag) ?? [];
+  if (value) auto.timeout = Math.max(+value, 10); else if (no) auto.on = false;
+}
 
 // ---------------------------------------------------------------- Socket
 
@@ -45,7 +57,7 @@ const open = (start, socket) => {
 function Socket(options) {
   if (!(this instanceof Socket)) return new Socket(options);
   if (options?.fd !== undefined) throw codedError(Error, 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM', 'Sockets on existing descriptors are not supported');
-  Duplex.call(this, { allowHalfOpen: !!options?.allowHalfOpen, highWaterMark: options?.highWaterMark, emitClose: false, readable: true, writable: true, decodeStrings: true });
+  Duplex.call(this, { allowHalfOpen: !!options?.allowHalfOpen, highWaterMark: options?.highWaterMark, readableHighWaterMark: options?.readableHighWaterMark, writableHighWaterMark: options?.writableHighWaterMark, emitClose: false, readable: true, writable: true, decodeStrings: true });
   this.connecting = false;
   this.server = null;
   this.bytesRead = 0;
@@ -81,6 +93,8 @@ Object.assign(Socket.prototype, {
     switch (kind) {
       case 'connect': this._connected(v); break;
       case 'data': {
+        // Unasked bytes on an idle connection of an agent would become the answer to its next request.
+        if (this._pooled) { this.destroy(); break; }
         this.bytesRead += v.length;
         if (this._onread) { this._intoBuffer(v); break; }
         if (!this.push(Buffer.from(v.buffer)) && this._handle) { n.read(this._handle, false); this._keepAlive(false); }
@@ -136,7 +150,7 @@ Object.assign(Socket.prototype, {
       checkString(path, 'options.path');
       nextTick(() => {
         if (this.destroyed) return;
-        try { this._handle = open((f) => n.connectPath(path, f), this); } catch (e) { this.destroy(describe(e, path)); }
+        try { attach(this, open((f) => n.connectPath(path, f), this)); } catch (e) { this.destroy(describe(e, path)); }
       });
       return this;
     }
@@ -146,6 +160,7 @@ Object.assign(Socket.prototype, {
     checkBoolean(autoSelectFamily, 'options.autoSelectFamily');
     checkInteger(autoSelectFamilyAttemptTimeout, 'options.autoSelectFamilyAttemptTimeout', 1);
     if (options.host != null) checkString(options.host, 'options.host');
+    if (options.host?.includes('\0')) throw invalidArgValue('options.host', options.host, 'must be a string without null bytes.');
     if (options.lookup !== undefined) checkFunction(options.lookup, 'options.lookup');
     const p = port(options.port), host = options.host || 'localhost', family = isIP(host);
     this._host = host;
@@ -175,7 +190,7 @@ Object.assign(Socket.prototype, {
     if (this.destroyed) return;
     const [ip, ...rest] = list, family = isIP(ip);
     let timer, over = false;
-    (this.autoSelectFamilyAttemptedAddresses ??= []).push(`${ip}:${port}`);
+    if (rest.length || errors.length) (this.autoSelectFamilyAttemptedAddresses ??= []).push(`${ip}:${port}`);
     this.emit('connectionAttempt', ip, port, family);
     const next = (e) => {
       if (over) return;
@@ -183,7 +198,7 @@ Object.assign(Socket.prototype, {
       clearTimeout(timer);
       errors.push(describe(e, ip, port));
       if (rest.length) this.emit(e.code === 'ETIMEDOUT' ? 'connectionAttemptTimeout' : 'connectionAttemptFailed', ip, port, family, errors.at(-1));
-      if (this._handle) { n.close(this._handle); this._handle = null; }
+      if (this._handle) { n.close(this._handle); attach(this, null); }
       if (rest.length) { this._attempt(rest, port, own, ms, errors); return; }
       if (errors.length > 1) this.destroy(Object.assign(new AggregateError(errors), { code: errors[0].code }));
       else this.destroy(errors[0]);
@@ -197,7 +212,7 @@ Object.assign(Socket.prototype, {
       this._event(kind, v);
     } } };
     this._link = link;
-    try { this._handle = n.connect(ip, port, (kind, v) => link.to._event(kind, v), ...own(ip)); } catch (e) { next(e); return; }
+    try { attach(this, n.connect(ip, port, (kind, v) => link.to._event(kind, v), ...own(ip))); } catch (e) { next(e); return; }
     if (rest.length) timer = setTimeout(() => next(Object.assign(new Error(), { code: 'ETIMEDOUT', syscall: 'connect' })), ms);
   },
   _read() {
@@ -235,7 +250,7 @@ Object.assign(Socket.prototype, {
     this.connecting = false;
     clearTimeout(this._timer);
     this._timer = null;
-    if (this._handle) { n.close(this._handle); this._handle = null; }
+    if (this._handle) { n.close(this._handle); attach(this, null); }
     const failed = this._callbacks.splice(0);
     cb(e);
     if (failed.length) { const x = e ?? codedError(Error, 'ERR_STREAM_DESTROYED', 'Socket was closed'); for (const f of failed) f(x); }
@@ -290,7 +305,7 @@ for (const [k, get] of Object.entries({
   remoteFamily() { return this._ends?.[4]; },
   pending() { return !this._handle || this.connecting; },
   _connecting() { return this.connecting; },
-  bytesWritten() { return this._writableState && this._written + this._writableState.buffered.reduce((a, b) => a + b.chunk.length, 0); },
+  bytesWritten() { return this?._writableState && this._written + this._writableState.buffered.reduce((a, b) => a + b.chunk.length, 0); },
   bufferSize() { return this.writableLength; },
   readyState() { return this.connecting ? 'opening' : this.readable && this.writable ? 'open' : this.readable ? 'readOnly' : this.writable ? 'writeOnly' : 'closed'; },
 })) Object.defineProperty(Socket.prototype, k, { configurable: true, get });
@@ -309,7 +324,7 @@ function connect(...args) {
   for (const k of ['objectMode', 'readableObjectMode', 'writableObjectMode']) if (options[k]) throw invalidArgValue(`options.${k}`, options[k], 'is not supported');
   const s = new Socket(options);
   if (options.timeout) s.setTimeout(options.timeout);
-  return s.connect(options, cb);
+  return s.connect([options, cb]);
 }
 
 // ---------------------------------------------------------------- Server
@@ -327,6 +342,8 @@ function Server(options, listener) {
   this._refed = true;
   this.allowHalfOpen = !!options?.allowHalfOpen;
   this.pauseOnConnect = !!options?.pauseOnConnect;
+  this.noDelay = !!options?.noDelay;
+  this.keepAlive = !!options?.keepAlive;
 }
 inherit(Server, EE);
 Object.assign(Server.prototype, {
@@ -344,6 +361,7 @@ Object.assign(Server.prototype, {
     checkSignal(signal);
     if (signal) { const stop = () => this.close(); if (signal.aborted) nextTick(stop); else signal.addEventListener('abort', stop, { once: true }); }
     this._starting = true;
+    this._closing = false;
     const start = (address) => {
       if (!this._starting) return;
       this._starting = false;
@@ -351,19 +369,21 @@ Object.assign(Server.prototype, {
       const onEvent = (kind, v) => this._event(kind, v);
       try {
         if (path) {
-          this._handle = n.listenPath(path, onEvent);
+          attach(this, n.listenPath(path, onEvent));
           this._address = path;
           const more = (options.readableAll ? 0o444 : 0) | (options.writableAll ? 0o222 : 0);
           if (more) { const fs = require('fs'); fs.chmodSync(path, (fs.statSync(path).mode & 0o777) | more); }
         } else {
-          try { opened = n.listen(address ?? '::', p, onEvent); } catch (e) {
+          const { reusePort, ipv6Only } = options;
+          try { opened = n.listen(address ?? '::', p, onEvent, reusePort, ipv6Only); } catch (e) {
             // No IPv6 here.
             if (address || (e.code !== 'EADDRNOTAVAIL' && e.code !== 'EAFNOSUPPORT' && e.code !== 'UNKNOWN')) throw e;
-            opened = n.listen('0.0.0.0', p, onEvent);
+            opened = n.listen('0.0.0.0', p, onEvent, reusePort);
           }
-          let ip, port, family;
-          [this._handle, ip, port, family] = opened;
+          const [handle, ip, port, family] = opened;
+          attach(this, handle);
           this._address = { address: ip, family, port };
+          this._connectionKey = `${family.slice(-1)}:${address ?? ip}:${p}`;
         }
       } catch (e) {
         nextTick(() => this.emit('error', path ? describe(e, path, undefined, true) : describe(e, address ?? '::', p, true)));
@@ -392,7 +412,7 @@ Object.assign(Server.prototype, {
     }
     if (kind === 'accepted') {
       const s = this._incoming;
-      s._handle = v;
+      attach(s, v);
       this._connections++;
       this._sockets.add(s);
       if (this._options.noDelay) s.setNoDelay(true);
@@ -412,9 +432,14 @@ Object.assign(Server.prototype, {
       else this.once('close', () => cb(codedError(Error, 'ERR_SERVER_NOT_RUNNING', 'Server is not running.')));
     }
     this._starting = false;
-    if (this._handle) { n.close(this._handle); this._handle = null; }
+    this._closing = true;
+    if (this._handle) { n.close(this._handle); attach(this, null); }
     this._closeIfIdle();
     return this;
+  },
+  [EE.captureRejectionSymbol](e, event, socket) { if (event === 'connection') socket.destroy(e); else this.emit('error', e); },
+  async* [Symbol.asyncIterator]() {
+    for await (const [socket] of EE.on(this, 'connection', { close: ['close'] })) yield socket;
   },
   _closeIfIdle() { if (!this._handle && !this._starting && this._connections === 0) nextTick(() => this.emit('close')); },
   ref() { this._refed = true; if (this._handle) n.setRef(this._handle, true); return this; },
@@ -423,33 +448,19 @@ Object.assign(Server.prototype, {
 });
 Object.defineProperty(Server.prototype, 'listening', { configurable: true, get() { return !!this._handle; } });
 
-class BlockList {
-  #rules = [];
-  #bits(a, family) { return [family.toLowerCase(), family.toLowerCase() === 'ipv6' ? v6(a) : a.split('.').reduce((x, y) => (x << 8n) | BigInt(y), 0n)]; }
-  addAddress(a, family = 'ipv4') { this.addRange(a, a, family); }
-  addRange(a, b, family = 'ipv4') { const [f, lo] = this.#bits(a, family); this.#rules.push([f, lo, this.#bits(b, family)[1]]); }
-  addSubnet(net, prefix, family = 'ipv4') {
-    const [f, x] = this.#bits(net, family), host = BigInt((f === 'ipv6' ? 128 : 32) - prefix);
-    this.#rules.push([f, (x >> host) << host, ((x >> host) << host) | ((1n << host) - 1n)]);
-  }
-  check(a, family = 'ipv4') { const [f, x] = this.#bits(a, family); return this.#rules.some(([g, lo, hi]) => f === g && x >= lo && x <= hi); }
-}
-function v6(a) {
-  const [head, tail] = a.split('::').map((p) => (p ? p.split(':') : [])), all = tail ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head;
-  return all.reduce((x, y) => (x << 16n) | BigInt(`0x${y}`), 0n);
-}
 
 /** Two sockets connected with each other. */
 function pair(options) {
   const both = [new Socket(options), new Socket(options)];
   const handles = n.pair(...both.map((s) => open((f) => f, s)));
-  both.forEach((s, i) => { s._handle = handles[i]; });
+  both.forEach((s, i) => { attach(s, handles[i]); });
   return both;
 }
 module.exports = {
-  Socket, Stream: Socket, Server, BlockList, connect, createConnection: connect, createServer: (options, listener) => new Server(options, listener),
+  Socket, Stream: Socket, Server, BlockList, SocketAddress, connect, createConnection: connect, createServer: (options, listener) => new Server(options, listener),
   isIP, isIPv4: (s) => isIP(s) === 4, isIPv6: (s) => isIP(s) === 6,
   getDefaultAutoSelectFamily: () => auto.on, setDefaultAutoSelectFamily(on) { checkBoolean(on, 'value'); auto.on = on; },
   getDefaultAutoSelectFamilyAttemptTimeout: () => auto.timeout, setDefaultAutoSelectFamilyAttemptTimeout(ms) { checkInteger(ms, 'value', 1); auto.timeout = Math.max(ms, 10); },
-  _normalizeArgs: normalize, _pair: pair,
+  _normalizeArgs: normalize, _pair: pair, _attach: attach,
 };
+require('internal/lazy')(module.exports, 'promises', () => require('net/promises'));

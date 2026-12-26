@@ -405,6 +405,17 @@ impl Page {
     pub(crate) fn inspect_frames(&self) {
         self.frames().iter().for_each(|f| f.page.borrow_mut().inspect());
     }
+    /// Runs `f` with the context of every frame, those in frames too.
+    pub fn enter_frames(&self, f: &dyn Fn(&mut Context)) {
+        for x in self.frames() {
+            let mut page = x.page.borrow_mut();
+            page.enter(|ctx| {
+                f(ctx);
+                Ok(())
+            });
+            page.enter_frames(f);
+        }
+    }
     fn frames(&self) -> Vec<Rc<Frame>> {
         self.shared().frames.borrow().clone()
     }

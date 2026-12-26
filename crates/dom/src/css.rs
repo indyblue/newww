@@ -107,6 +107,8 @@ impl Env {
 pub(crate) struct Channels {
     pub names: [&'static str; 3],
     pub values: [f32; 4],
+    /// Bits of the components that are `none`; bit 3 is alpha.
+    pub missing: u8,
 }
 
 /// Parsing context.
@@ -147,7 +149,7 @@ pub trait Css: Sized + Clone + PartialEq {
     /// Append the computed-value serialization.
     fn write(&self, out: &mut String);
     /// Interpolate; `None` means the value only animates discretely.
-    fn lerp(_a: &Self, _b: &Self, _t: f32) -> Option<Self> {
+    fn combine(_a: &Self, _b: &Self, _t: Mix) -> Option<Self> {
         None
     }
 }
@@ -173,8 +175,26 @@ impl<T: KeywordEnum> Css for T {
     }
 }
 
-pub(crate) fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+/// How two values of a property become one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Mix {
+    /// On the way from the first (0) to the second (1), or beyond.
+    At(f32),
+    /// `animation-composition`: the second in addition to the first.
+    Add,
+    /// The same, but lists are added item by item instead of one after the other.
+    Accumulate,
+}
+
+pub(crate) fn combine(a: f32, b: f32, how: Mix) -> f32 {
+    match how {
+        Mix::At(t) => a + (b - a) * t,
+        Mix::Add | Mix::Accumulate => a + b,
+    }
+}
+/// For factors, which change nothing when they are 1.
+pub(crate) fn combine_factors(a: f32, b: f32, how: Mix) -> f32 {
+    combine(a, b, how) - if matches!(how, Mix::At(_)) { 0.0 } else { 1.0 }
 }
 
 /// Consume the identifier `s` if it is next.
@@ -742,11 +762,14 @@ impl Css for LengthPercentage {
             },
         }
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         Some(match (a, b) {
-            (Self::Px(a), Self::Px(b)) => Self::Px(lerp(*a, *b, t)),
-            (Self::Percent(a), Self::Percent(b)) => Self::Percent(lerp(*a, *b, t)),
-            _ => Self::from_calc(add(scale(a.to_calc(), 1.0 - t), scale(b.to_calc(), t))),
+            (Self::Px(a), Self::Px(b)) => Self::Px(combine(*a, *b, t)),
+            (Self::Percent(a), Self::Percent(b)) => Self::Percent(combine(*a, *b, t)),
+            (a, b) => Self::from_calc(match t {
+                Mix::At(t) => add(scale(a.to_calc(), 1.0 - t), scale(b.to_calc(), t)),
+                _ => add(a.to_calc(), b.to_calc()),
+            }),
         })
     }
 }
@@ -806,8 +829,8 @@ impl Css for f32 {
     fn write(&self, out: &mut String) {
         write_num(out, *self);
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        Some(lerp(*a, *b, t))
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        Some(combine(*a, *b, t))
     }
 }
 
@@ -818,8 +841,8 @@ impl Css for i32 {
     fn write(&self, out: &mut String) {
         let _ = write!(out, "{self}");
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
-        Some(lerp(*a as f32, *b as f32, t).round() as i32)
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        Some(combine(*a as f32, *b as f32, t).round() as i32)
     }
 }
 
@@ -830,9 +853,12 @@ impl Css for Color {
     fn write(&self, out: &mut String) {
         crate::color_parse::write(self, out);
     }
-    fn lerp(a: &Self, b: &Self, t: f32) -> Option<Self> {
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
         match (a, b) {
-            (Color::Absolute(a), Color::Absolute(b)) => Some(Color::Absolute(AbsoluteColor::lerp(*a, *b, t))),
+            (Color::Absolute(a), Color::Absolute(b)) => Some(Color::Absolute(match t {
+                Mix::At(t) => AbsoluteColor::lerp(*a, *b, t),
+                _ => AbsoluteColor::add(*a, *b),
+            })),
             _ if a == b => Some(*a),
             _ => None,
         }

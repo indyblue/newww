@@ -6,7 +6,7 @@ use crate::boxes::*;
 use crate::convert;
 use crate::geometry::{inset, rounded};
 use crate::inline::{Frag, FragKind, InlineContent};
-use crate::scene::{PropKind, Scene};
+use crate::scene::{BEYOND, PropKind, Scene};
 use crate::{Picture, Resources, controls, table};
 use nw_dom::style::ComputedStyle;
 use nw_dom::values::*;
@@ -304,17 +304,17 @@ impl<'a> Painter<'a> {
         if self.probe.is_some() {
             return self.point(state).is_some_and(|(x, y)| r.contains(x, y));
         }
-        self.s.sees(state, &r.inflate(120.0, 120.0))
+        self.s.sees(state, r)
     }
 
     fn sees_box(&mut self, id: BoxId) -> bool {
-        let g = self.s.geo[id.ix()];
+        let g = self.s.at(id);
         let r = self.t[id].d.overflow.translate(g.x, g.y);
         self.sees(g.own, &r)
     }
 
     fn rect(&self, id: BoxId) -> Rect {
-        let (g, d) = (&self.s.geo[id.ix()], &self.t[id].d);
+        let (g, d) = (self.s.at(id), &self.t[id].d);
         Rect { x: g.x, y: g.y, w: d.w, h: d.h }
     }
 
@@ -378,7 +378,7 @@ impl<'a> Painter<'a> {
     /// The state a group has to be opened in so that all of its members can be painted.
     fn common_state(&self, sc: BoxId, mut state: u32) -> u32 {
         for (_, id) in self.s.lists.get(&sc).map_or(&[][..], |l| l) {
-            let mut own = self.s.geo[id.ix()].own;
+            let mut own = self.s.at(*id).own;
             if self.t[*id].stacking() {
                 own = self.common_state(*id, own);
             }
@@ -392,7 +392,7 @@ impl<'a> Painter<'a> {
         let t = self.t;
         let b = &t[id];
         let stacking = b.stacking() && b.kind != Kind::Inline;
-        let own = self.s.geo[id.ix()].own;
+        let own = self.s.at(id).own;
         let e = &b.style.effects;
         if self.opts.hidden.contains(&b.node) && self.opts.only != Some(b.node) {
             return;
@@ -473,7 +473,7 @@ impl<'a> Painter<'a> {
     /// Children that take part in the parent's phases instead of being painted as a unit.
     fn part_of_flow(&self, id: BoxId) -> bool {
         let b = &self.t[id];
-        !self.s.geo[id.ix()].listed && !b.floats() && !b.abspos() && !b.is_text()
+        !self.s.at(id).listed && !b.floats() && !b.abspos() && !b.is_text()
     }
 
     /// Backgrounds of in-flow blocks.
@@ -498,11 +498,11 @@ impl<'a> Painter<'a> {
 
     fn floats(&mut self, id: BoxId) {
         let t = self.t;
-        if !self.s.geo[id.ix()].floats {
+        if !self.s.at(id).floats {
             return;
         }
         for &c in &t[id].children {
-            if self.s.geo[c.ix()].listed {
+            if self.s.at(c).listed {
                 continue;
             }
             if t[c].floats() {
@@ -522,14 +522,14 @@ impl<'a> Painter<'a> {
             Kind::Bullet(k) => {
                 if self.shown(b) && self.probe.is_none() {
                     let r = self.rect(id);
-                    self.state(self.s.geo[id.ix()].own);
+                    self.state(self.s.at(id).own);
                     self.bullet(*k, r, convert::color(&b.style, b.style.text.color));
                 }
             }
             Kind::Control(c) => {
                 if self.shown(b) && self.probe.is_none() {
                     let r = self.rect(id);
-                    self.state(self.s.geo[id.ix()].own);
+                    self.state(self.s.at(id).own);
                     self.control(id, c, r);
                 }
             }
@@ -539,7 +539,7 @@ impl<'a> Painter<'a> {
             _ => {}
         }
         if let Some(m) = b.marker
-            && !self.s.geo[m.ix()].listed
+            && !self.s.at(m).listed
         {
             self.context(m);
         }
@@ -547,7 +547,7 @@ impl<'a> Painter<'a> {
             return self.lines(id);
         }
         if matches!(b.kind, Kind::Flex | Kind::Grid) {
-            let mut kids: Vec<BoxId> = b.children.iter().copied().filter(|&c| !self.s.geo[c.ix()].listed && !t[c].abspos()).collect();
+            let mut kids: Vec<BoxId> = b.children.iter().copied().filter(|&c| !self.s.at(c).listed && !t[c].abspos()).collect();
             if kids.iter().any(|&c| t[c].style.flex.order != 0) {
                 kids.sort_by_key(|&c| t[c].style.flex.order);
             }
@@ -587,7 +587,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let r = self.rect(id);
-        self.state(self.s.geo[id.ix()].own);
+        self.state(self.s.at(id).own);
         self.draw_outline(&b.style.clone(), rounded(&b.style, r), controls_native(self, id));
     }
 
@@ -607,7 +607,7 @@ impl<'a> Painter<'a> {
     }
 
     fn bars(&mut self, id: BoxId) {
-        if !self.s.geo[id.ix()].late_bars {
+        if !self.s.at(id).late_bars {
             self.draw_bars(id);
         }
     }
@@ -619,7 +619,7 @@ impl<'a> Painter<'a> {
         if !self.shown(&self.t[id]) {
             return;
         }
-        let own = self.s.geo[id.ix()].own;
+        let own = self.s.at(id).own;
         if self.probe.is_none() {
             let bars = self.scrollbars(id);
             if !bars.is_empty() {
@@ -658,7 +658,7 @@ impl<'a> Painter<'a> {
         if matches!(b.kind, Kind::Text(_) | Kind::Br | Kind::Bullet(_) | Kind::Inline | Kind::Col | Kind::ColGroup) {
             return;
         }
-        let own = self.s.geo[id.ix()].own;
+        let own = self.s.at(id).own;
         let mut r = self.rect(id);
         if self.probe.is_some() {
             if b.part != Part::Marker {
@@ -711,7 +711,17 @@ impl<'a> Painter<'a> {
         if notch {
             return;
         }
-        let f = Frame::of(b, r);
+        let mut f = Frame::of(b, r);
+        for l in style.background.layers() {
+            match l.attachment {
+                Attachment::Scroll => {}
+                Attachment::Local => {
+                    let (at, (x, y)) = (f.area(GeometryBox::PaddingBox), crate::scene::scroll_of(self.t, self.doc, id, self.viewport));
+                    f.content = b.scrolls().then(|| Rect { x: at.x - x, y: at.y - y, w: b.d.scroll_w.max(at.w), h: b.d.scroll_h.max(at.h) });
+                }
+                Attachment::Fixed => f.unfixed = std::iter::successors(Some(id), |&i| (i != BoxId::ROOT).then(|| self.t[i].parent)).any(|i| self.t[i].is(Is::TRANSFORMED)),
+            }
+        }
         if controls_native(self, id) {
             let shape = RRect::uniform(r, 3.0);
             self.shadows(style, &shape, false);
@@ -833,7 +843,7 @@ impl<'a> Painter<'a> {
                 let (a, z) = (info.cols[from], info.cols[end - 1]);
                 let (a, z) = if a.0 <= z.0 { (a, z) } else { (z, a) };
                 let rect = Rect { x: r.x + a.0, y, w: z.0 + z.1 - a.0, h };
-                me.background(&t[c].style, &Frame { rect, border: Edges::default(), padding: Edges::default(), joined: None });
+                me.background(&t[c].style, &Frame { rect, ..Frame::default() });
             }
         };
         for &c in &t[id].children {
@@ -862,9 +872,10 @@ impl<'a> Painter<'a> {
         if self.probe.is_some() {
             return;
         }
-        let g = self.s.geo[id.ix()];
+        let g = self.s.at(id);
         self.state(g.own);
-        for (r, b, side) in table::collapsed_lines(self.t, id) {
+        let view = self.s.props[g.own as usize].bounds;
+        for (r, b, side) in table::collapsed_lines(self.t, id, view.y - g.y - BEYOND, view.bottom() - g.y + BEYOND) {
             let (st, c) = table::border_of(self.t, b, side);
             let r = r.translate(g.x, g.y);
             let style = match border_style(st) {
@@ -922,14 +933,14 @@ impl<'a> Painter<'a> {
         if !self.shown(b) || self.probe.is_some() {
             return;
         }
-        let g = self.s.geo[id.ix()];
+        let g = self.s.at(id);
         let content = inset(self.rect(id), &b.d.border.plus(&b.d.padding));
         if content.is_empty() {
             return;
         }
         let picture = match r {
-            Replaced::Image(_) if b.part == Part::Main => self.res.element_image(self.doc, b.node),
-            Replaced::Image(u) => self.res.image(u),
+            Replaced::Image(..) if b.part == Part::Main => self.res.element_image(self.doc, b.node),
+            Replaced::Image(u, density) => self.res.image(u).map(|p| p.with_density(*density)),
             Replaced::Node => self.res.node_image(b.node).map(|image| Picture::Bitmap { image, density: 1.0 }),
             Replaced::Svg => {
                 self.state(g.inner);
@@ -950,7 +961,7 @@ impl<'a> Painter<'a> {
             }
         };
         let Some(p) = picture else {
-            if let Replaced::Image(u) = r
+            if let Replaced::Image(u, _) = r
                 && b.part == Part::Main
             {
                 self.state(g.inner);
@@ -973,7 +984,8 @@ impl<'a> Painter<'a> {
             }
         };
         let dst = Rect { x: content.x + l.object_position.x.resolve(content.w - w), y: content.y + l.object_position.y.resolve(content.h - h), w, h };
-        let inside = w <= content.w + 0.01 && h <= content.h + 0.01;
+        let around = content.inflate(0.01, 0.01);
+        let inside = around.intersect(&dst) == dst;
         self.state(if inside && b.style.border.radius == Corners::default() { g.own } else { g.inner });
         match p {
             Picture::Bitmap { image, .. } => {
@@ -1030,7 +1042,7 @@ impl<'a> Painter<'a> {
         let t = self.t;
         let b = &t[id];
         let (Some(content), Some(lines)) = (&b.d.content, &b.d.lines) else { return };
-        let g = self.s.geo[id.ix()];
+        let g = self.s.at(id);
         let (ox, oy) = (g.x + b.d.border.left + b.d.padding.left - g.scroll.0, g.y + b.d.border.top + b.d.padding.top + b.d.shift - g.scroll.1);
         let mut outer = self.block_decorations(id);
         let caret = self.caret_in(id, content);
@@ -1054,7 +1066,7 @@ impl<'a> Painter<'a> {
                 if y1 > y0 {
                     self.state(g.inner);
                     let rect = Rect { x: ox + l.x0, y: oy + y0, w: l.x1 - l.x0, h: y1 - y0 };
-                    self.background(s, &Frame { rect, border: Edges::default(), padding: Edges::default(), joined: None });
+                    self.background(s, &Frame { rect, ..Frame::default() });
                 }
             }
             let mut group: Option<BoxId> = None;
@@ -1076,11 +1088,11 @@ impl<'a> Painter<'a> {
                         group = o;
                     }
                 }
-                let off = if bx == id { (0.0, 0.0) } else { self.s.geo[bx.ix()].off };
+                let off = if bx == id { (0.0, 0.0) } else { self.s.at(bx).off };
                 let (x, y) = (ox + f.x + off.0, oy + f.y + off.1);
                 match &f.kind {
                     FragKind::Atomic => {
-                        if !self.s.geo[bx.ix()].listed && !fb.floats() {
+                        if !self.s.at(bx).listed && !fb.floats() {
                             self.context(bx);
                         }
                     }
@@ -1134,7 +1146,7 @@ impl<'a> Painter<'a> {
                         _ => continue,
                     };
                     if fb.style.border.outline_width > 0.0 && self.shown(fb) {
-                        let off = self.s.geo[own.ix()].off;
+                        let off = self.s.at(own).off;
                         self.state(g.inner);
                         let r = Rect { x: ox + f.x + off.0, y: oy + f.y + off.1, w: f.w, h: f.h };
                         self.draw_outline(&fb.style, rounded(&fb.style, r), false);
@@ -1307,11 +1319,13 @@ impl<'a> Painter<'a> {
             && let Some(marks) = self.marked.get(&b.node)
         {
             for &(a, z, i) in marks {
-                if let Some(r) = part(a, z) {
+                if let Some(mut r) = part(a, z) {
                     let (fg, bg) = match self.opts.highlights[i].1 {
                         Mark::Colors(fg, bg) => (fg, bg),
                         Mark::Styled(which) => {
                             let Some(s) = el.and_then(|e| self.styles.pseudo_style(e, which)) else { continue };
+                            // As high as the text, not the line.
+                            (r.y, r.h) = (y - f.base + f.y, f.h);
                             let mut list = Vec::new();
                             self.decoration(&s, style.font.size, &mut list);
                             lines.push((r, list));
@@ -1350,20 +1364,31 @@ impl<'a> Painter<'a> {
             }
         }
         if let Some(run) = run {
-            if let Some(t) = self.s.geo[bx.ix()].text_bg {
+            if let Some(t) = self.s.at(bx).text_bg {
                 let tb = &self.t[t];
                 let fr = Frame::of(tb, self.rect(t));
                 for br in self.text_brushes(&tb.style, &fr) {
                     self.list.text(run.clone(), x, y, br);
                 }
             }
-            if fill.a > 0 {
-                self.list.text(run.clone(), x, y, fill);
+            // The color of highlighted text replaces that of the text: from where to where which one goes.
+            let k = self.scale;
+            let snap = |x: f32| (x * k).round() / k;
+            let mut parts = vec![(x - 1e5, x + 1e5, fill)];
+            for (r, fg) in &picked {
+                let (a, z) = (snap(r.x), snap(r.x + r.w));
+                parts = parts.iter().flat_map(|&(from, to, c)| [(from, to.min(a), c), (from.max(z), to, c)]).filter(|p| p.0 < p.1).collect();
+                parts.push((a, z, *fg));
             }
-            for (r, fg) in picked {
-                self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(r)));
-                self.list.text(run.clone(), x, y, fg);
-                self.list.push(Cmd::PopClip);
+            for (from, to, color) in parts.into_iter().filter(|p| p.2.a > 0) {
+                if picked.is_empty() {
+                    self.list.text(run.clone(), x, y, color);
+                } else {
+                    let clip = Rect { x: from, y: line.y - line.h, w: to - from, h: 3.0 * line.h };
+                    self.list.push(Cmd::PushClip(gfx::ClipShape::Rect(clip)));
+                    self.list.text(run.clone(), x, y, color);
+                    self.list.push(Cmd::PopClip);
+                }
             }
             let sw = style.text.stroke_width;
             if sw > 0.0 {
@@ -1543,6 +1568,10 @@ pub(crate) fn text_node(b: &LBox) -> Option<NodeId> {
     matches!(b.part, Part::Main | Part::Value).then_some(b.node)
 }
 
+/// The filters of a canvas, whose font has the size `em`. `url(#…)` finds nothing.
+pub fn parse_filter(css: &str, em: f32) -> Option<Vec<gfx::Filter>> {
+    Some(filters(&ComputedStyle::initial(), &nw_dom::effects::parse_filter(css, em)?, |_| None))
+}
 /// `find` looks for `url(#…)`.
 pub(crate) fn filters(style: &ComputedStyle, f: &[FilterOp], find: impl Fn(&str) -> Option<gfx::Filter>) -> Vec<gfx::Filter> {
     use gfx::Filter as F;

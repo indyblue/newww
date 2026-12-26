@@ -72,9 +72,9 @@ audio:not([controls]) { display: none; }
 svg:not(:root), symbol, marker, pattern { overflow: hidden; }
 
 bdi, [dir="rtl" i], [dir="ltr" i], [dir="auto" i] { unicode-bidi: isolate; }
-[dir="rtl" i], [dir="auto" i]:dir(rtl), bdi:dir(rtl) { direction: rtl; }
-[dir="ltr" i], [dir="auto" i]:dir(ltr), bdi:dir(ltr) { direction: ltr; }
-textarea[dir="auto" i], pre[dir="auto" i] { unicode-bidi: plaintext; }
+[dir="rtl" i], :is([dir="auto" i], bdi):dir(rtl) { direction: rtl; }
+[dir="ltr" i], :is([dir="auto" i], bdi, input[type="tel" i]):dir(ltr) { direction: ltr; }
+:is(textarea, pre)[dir="auto" i] { unicode-bidi: plaintext; }
 bdo, bdo[dir] { unicode-bidi: isolate-override; }
 
 table { display: table; box-sizing: border-box; border-spacing: 2px; border-collapse: separate; text-indent: initial; border-color: gray; }
@@ -127,6 +127,8 @@ optgroup > option { padding-inline-start: 20px; font-weight: normal; }
 :is(input, textarea):disabled { color: light-dark(rgb(84, 84, 84), rgb(170, 170, 170)); background-color: light-dark(rgba(239, 239, 239, 0.3), rgba(59, 59, 59, 0.3)); border-color: rgba(118, 118, 118, 0.3); }
 :is(input, textarea)::placeholder { color: light-dark(#757575, #a9a9a9); opacity: 1; white-space: pre; overflow: hidden; pointer-events: none; }
 textarea::placeholder { white-space: pre-wrap; }
+/* What is being edited is not cut off. */
+:is(input, textarea, [contenteditable]):focus { text-overflow: clip !important; }
 progress { appearance: auto; display: inline-block; box-sizing: border-box; width: 10em; height: 1em; vertical-align: -0.2em; }
 meter { appearance: auto; display: inline-block; box-sizing: border-box; width: 5em; height: 1em; vertical-align: -0.2em; }
 label { cursor: default; }

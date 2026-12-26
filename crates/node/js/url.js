@@ -96,8 +96,20 @@ function fileURLToPath(u) {
   if (/%2f/i.test(u.pathname)) throw codedError(TypeError, 'ERR_INVALID_FILE_URL_PATH', 'File URL path must not include encoded / characters', { input: u });
   return native_.fileURLToPath(u.href);
 }
-function pathToFileURL(p) {
+function pathToFileURL(p, { windows = process.platform === 'win32' } = {}) {
   checkString(p, 'path');
+  if (windows) {
+    const path = require('path').win32, share = /^\\\\([^\\]+)(\\.*)$/s.exec(p);
+    const encode = (s) => s.replaceAll('%', '%25').replaceAll('\\', '/').replace(/[\n\r\t]/g, encodeURIComponent);
+    if (share && !/^[.?]$/.test(share[1])) {
+      const host = share[1].replace(/[\n\r\t]/g, '');
+      if (/[ @:[\]]/.test(host)) throw codedError(TypeError, 'ERR_INVALID_URL', 'Invalid URL', { input: `file://${host}` });
+      return new URL(`file://${host.split(/[/?#]/)[0]}${encode(share[2])}`);
+    }
+    let r = path.resolve(p.replace(/^\\\\\?\\/, ''));
+    if (/[\\/]$/.test(p) && !r.endsWith('\\')) r += '\\';
+    return new URL(`file:///${encode(r).replace(/[?#]/g, encodeURIComponent)}`);
+  }
   let r = require('path').resolve(p);
   if (p.endsWith('/') && !r.endsWith('/')) r += '/';
   return new URL(native_.pathToFileURL(r));

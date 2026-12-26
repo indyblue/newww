@@ -862,11 +862,12 @@ impl FontContext {
     pub fn wanted(&self) -> Vec<u32> {
         self.0.lock().unwrap().web.iter().filter(|w| w.wanted && w.data.is_none()).map(|w| w.id).collect()
     }
-    /// Notes which announced fonts `text` needs.
+    /// Notes which announced fonts `text` needs. Lines get their height from the font with the space.
     pub(crate) fn want_for(&self, set: &FontSet, text: &str) {
+        let shown = |c: &char| !c.is_whitespace() && !c.is_control();
         for p in set.pending.iter().filter(|p| !p.wanted.load(Ordering::Relaxed)) {
-            let needs = |c: char| !c.is_whitespace() && !c.is_control() && covers(&p.ranges, c) && !set.fonts[..p.before].iter().any(|(f, r)| covers(r, c) && f.has_char(c));
-            if text.chars().any(needs) {
+            let needs = |c: char| covers(&p.ranges, c) && !set.fonts[..p.before].iter().any(|(f, r)| covers(r, c) && f.has_char(c));
+            if text.chars().any(|c| shown(&c)) && text.chars().filter(shown).chain([' ']).any(needs) {
                 p.wanted.store(true, Ordering::Relaxed);
                 self.want(p.id);
             }
@@ -938,7 +939,7 @@ impl FontContext {
         }
         let metrics = fonts
             .iter()
-            .find(|f| f.0.has_char(' ') || f.1.is_none())
+            .find(|f| covers(&f.1, ' '))
             .or(fonts.first())
             .map_or(Metrics { ascent: desc.size * 0.8, descent: desc.size * 0.2, ..Default::default() }, |f| {
                 f.0.metrics(desc.size)

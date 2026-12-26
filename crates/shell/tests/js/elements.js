@@ -321,6 +321,87 @@ async function frames(c) {
   c.events.length = 0;
 }
 
+/** The console and the debugger reach into frames, also those in frames. */
+async function scriptsInFrames(c) {
+  await c.send('Debugger.enable');
+  c.events.length = 0;
+  const context = (test) => c.event('Runtime.executionContextCreated', (e) => test(e.context)).then((e) => e.context);
+  // Every frame starts with an empty document.
+  const shown = (id) => context((x) => x.auxData.frameId === id && x.origin === 'about:srcdoc');
+  const script = 'var place = "inner"; console.log("hello", { from: place });\nfunction twice(n) {\n  const r = n * 2;\n  return r;\n}\n//# sourceURL=inner.js';
+  await c.value(`globalThis.frame = document.createElement('iframe'); globalThis.place = 'page';
+    frame.srcdoc = ${JSON.stringify(`<p id=p>x</p><script>${script}</script><iframe srcdoc="<script>var place = 'innermost'</script>"></iframe>`)};
+    document.body.append(frame); 0`);
+  const parsed = await c.event('Debugger.scriptParsed', (e) => e.url === 'inner.js');
+  const inner = parsed.executionContextId;
+  const { frameTree } = await c.send('Page.getResourceTree');
+  const frameId = frameTree.childFrames[0].frame.id;
+  assert.equal(parsed.executionContextAuxData.frameId, frameId);
+  const about = await context((x) => x.id === inner);
+  assert.deepEqual(about.auxData, { isDefault: true, type: 'default', frameId });
+
+  // The console
+  const said = await c.event('Runtime.consoleAPICalled', (e) => e.args[0].value === 'hello');
+  assert.equal(said.executionContextId, inner);
+  assert.equal(said.stackTrace.callFrames[0].url, 'inner.js');
+  assert.equal(await c.value('place'), 'page');
+  assert.equal(await c.value('place', { contextId: inner }), 'inner');
+  assert.equal(await c.value('place', { uniqueContextId: about.uniqueId }), 'inner');
+  assert.equal(await c.value('new Promise((ok) => setTimeout(ok, 5, place))', { contextId: inner, awaitPromise: true }), 'inner');
+  const { result } = await c.send('Runtime.evaluate', { expression: 'document.querySelector("p")', contextId: inner });
+  assert.equal(result.description, 'p#p');
+  const called = await c.send('Runtime.callFunctionOn', { objectId: result.objectId, functionDeclaration: 'function() { return this instanceof HTMLElement && place; }' });
+  assert.equal(called.result.value, 'inner');
+  const deepest = await shown(frameTree.childFrames[0].childFrames[0].frame.id);
+  assert.equal(await c.value('place', { contextId: deepest.id }), 'innermost');
+  await c.value('setTimeout(() => { throw new Error("oops"); }); 0', { contextId: inner });
+  assert.equal((await c.event('Runtime.exceptionThrown')).exceptionDetails.executionContextId, inner);
+
+  // The debugger, for code the frame runs and for code the page runs there.
+  const { breakpointId, locations } = await c.send('Debugger.setBreakpointByUrl', { url: 'inner.js', lineNumber: 3 });
+  assert.equal(locations.length, 1);
+  for (const [expression, contextId] of [['setTimeout(() => { twice(21); 0; }); 0', inner], ['setTimeout(() => { frame.contentWindow.twice(21); 0; }); 0']]) {
+    await c.value(expression, { contextId });
+    const paused = await c.event('Debugger.paused');
+    assert.deepEqual(paused.hitBreakpoints, [breakpointId]);
+    assert.deepEqual([paused.callFrames.length, paused.callFrames[0].functionName], [2, 'twice']);
+    const { callFrameId } = paused.callFrames[0];
+    const inCall = async (expression) => (await c.send('Debugger.evaluateOnCallFrame', { callFrameId, expression })).result.value;
+    assert.equal(await inCall('r + place'), '42inner');
+    const caller = (await c.send('Debugger.evaluateOnCallFrame', { callFrameId: paused.callFrames[1].callFrameId, expression: 'place' })).result.value;
+    assert.equal(caller, contextId ? 'inner' : 'page');
+    // Everything else works meanwhile.
+    assert.equal(await c.value('place'), 'page');
+    assert.equal(await c.value('document.body.innerText.trim()', { contextId: inner }), 'x');
+    assert.ok((await c.send('DOM.getDocument', { depth: -1 })).root);
+    await c.send('Debugger.stepOut');
+    assert.equal((await c.event('Debugger.paused')).callFrames.length, 1);
+    await c.send('Debugger.resume');
+    await c.event('Debugger.resumed');
+  }
+  await c.send('Debugger.removeBreakpoint', { breakpointId });
+  // Whatever runs next stops, once.
+  await c.send('Debugger.pause');
+  const started = c.value('setTimeout(() => { place = 1; }); setTimeout(() => parent.setTimeout(() => { parent.place = 2; }), 5); 0', { contextId: inner });
+  assert.equal((await c.event('Debugger.paused')).callFrames.length, 1);
+  await c.send('Debugger.resume');
+  await started;
+  while (await c.value('place') !== 2);
+
+  // Another document takes its place, then the frame goes.
+  await c.value('frame.srcdoc = "<script>place = 3</script>"; 0');
+  const gone = await c.event('Runtime.executionContextDestroyed', (e) => e.executionContextId === inner);
+  assert.equal(gone.executionContextUniqueId, about.uniqueId);
+  await assert.rejects(c.send('Runtime.evaluate', { expression: '1', contextId: inner }), /Cannot find context/);
+  await assert.rejects(c.send('Runtime.getProperties', { objectId: result.objectId }), /Cannot find context/);
+  const next = await shown(frameId);
+  assert.equal(await c.value('place', { contextId: next.id }), 3);
+  await c.value('frame.remove(); 0');
+  await c.event('Runtime.executionContextDestroyed', (e) => e.executionContextId === next.id);
+  await c.send('Debugger.disable');
+  c.events.length = 0;
+}
+
 async function pageDomain(c) {
   const shot = async (params) => Buffer.from((await c.send('Page.captureScreenshot', params)).data, 'base64');
   const size = (png) => [png.readUInt32BE(16), png.readUInt32BE(20)];
@@ -361,5 +442,6 @@ debug(['--inspect=0', path.join(__dirname, 'elements-app')], async (_, get) => {
   await lists(c);
   await storage(c);
   await frames(c);
+  await scriptsInFrames(c);
   await network(c);
 });

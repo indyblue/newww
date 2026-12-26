@@ -186,9 +186,12 @@ fn safety(s: Safety) -> ts::AlignmentSafety {
     }
 }
 
-fn items(a: Aligned<AlignItems>) -> Option<ts::AlignItems> {
+/// `rtl` is the direction of the container.
+fn items(a: Aligned<AlignItems>, rtl: bool) -> Option<ts::AlignItems> {
     use ts::AlignItems as T;
     let to = match a.to {
+        AlignItems::Left if rtl => T::END,
+        AlignItems::Right if rtl => T::START,
         AlignItems::Auto => return None,
         AlignItems::Normal => T::NORMAL,
         AlignItems::Stretch => T::STRETCH,
@@ -300,7 +303,8 @@ fn line(g: &GridLine) -> ts::GridPlacement<Rc<str>> {
 }
 
 /// The complete taffy style of a flex/grid container or item.
-pub(crate) fn taffy_style(b: &LBox, c: &Calcs) -> Box<Style> {
+pub(crate) fn taffy_style(b: &LBox, parent: &LBox, c: &Calcs) -> Box<Style> {
+    let parent_rtl = parent.style.text.direction == Direction::Rtl;
     let s = &b.style;
     let (l, f) = (&s.layout, &s.flex);
     let bw = &s.border.width;
@@ -314,7 +318,13 @@ pub(crate) fn taffy_style(b: &LBox, c: &Calcs) -> Box<Style> {
         item_is_replaced: matches!(b.kind, Kind::Replaced(_)),
         direction: if s.text.direction == Direction::Rtl { ts::Direction::Rtl } else { ts::Direction::Ltr },
         overflow: taffy::Point { x: overflow(l.overflow_x), y: overflow(l.overflow_y) },
-        position: if b.abspos() { ts::Position::Absolute } else { ts::Position::Relative },
+        position: if b.abspos() {
+            ts::Position::Absolute
+        } else if b.holds_abspos() {
+            ts::Position::Relative
+        } else {
+            ts::Position::Static
+        },
         margin: taffy::Rect {
             left: lpa(&l.margin.left, c),
             right: lpa(&l.margin.right, c),
@@ -332,8 +342,8 @@ pub(crate) fn taffy_style(b: &LBox, c: &Calcs) -> Box<Style> {
         min_size: taffy::Size { width: limit(&l.min_width, c), height: limit(&l.min_height, c) },
         max_size: taffy::Size { width: limit(&l.max_width, c), height: limit(&l.max_height, c) },
         aspect_ratio: ratio(b),
-        align_self: items(f.align_self),
-        justify_self: items(f.justify_self),
+        align_self: items(f.align_self, false),
+        justify_self: items(f.justify_self, parent_rtl),
         flex_grow: f.grow,
         flex_shrink: f.shrink,
         flex_basis: dim(&f.basis, c),
@@ -344,11 +354,11 @@ pub(crate) fn taffy_style(b: &LBox, c: &Calcs) -> Box<Style> {
     if matches!(b.kind, Kind::Flex | Kind::Grid) {
         let gap = |g: &Gap| g.as_ref().map_or(ts::LengthPercentage::length(0.0), |g| lp(g, c));
         out.gap = taffy::Size { width: gap(&f.column_gap), height: gap(&f.row_gap) };
-        out.align_items = items(f.align_items).unwrap_or_default();
-        out.justify_items = items(f.justify_items).unwrap_or_default();
+        let rtl = s.text.direction == Direction::Rtl;
+        out.align_items = items(f.align_items, false).unwrap_or_default();
+        out.justify_items = items(f.justify_items, rtl).unwrap_or_default();
         out.align_content = content(f.align_content);
         let column = b.kind == Kind::Flex && matches!(f.direction, FlexDirection::Column | FlexDirection::ColumnReverse);
-        let rtl = s.text.direction == Direction::Rtl;
         let justify = f.justify_content;
         let to = match justify.to {
             AlignContent::Left | AlignContent::Right if column => AlignContent::Start,

@@ -81,6 +81,27 @@ test('tab order', async () => {
   await input.key('Shift+Tab');
   eq(document.activeElement.id, 'f');
 });
+test('clicks by scripts are not trusted', () => {
+  const [label] = mount('<label><input type=checkbox></label>').children, trusted = [];
+  label.addEventListener('click', e => trusted.push(e.isTrusted));
+  label.addEventListener('change', e => trusted.push(e.isTrusted));
+  label.click();
+  eq(trusted, [false, false, true]);
+});
+
+test('unhandled rejections are reported in a task', async () => {
+  const log = [], take = e => { log.push(e.reason); e.preventDefault(); };
+  addEventListener('unhandledrejection', take);
+  const late = Promise.reject('late');
+  Promise.reject('lost');
+  await null;
+  await null;
+  late.catch(() => log.push('caught'));
+  await new Promise(r => setTimeout(r, 5));
+  removeEventListener('unhandledrejection', take);
+  eq(log, ['caught', 'lost']);
+});
+
 test('checkboxes, radios, labels', async () => {
   mount('<label id=l>x<input type=checkbox id=c></label><input type=radio name=r id=r1 checked><input type=radio name=r id=r2><details id=d><summary id=s>s</summary></details>');
   const log = [];
@@ -160,6 +181,16 @@ test('listeners added to the target while an event is on its way', () => {
   document.addEventListener('x', e => e.target.addEventListener('x', () => log.push('late'), { once: true }), { capture: true, once: true });
   b.dispatchEvent(new Event('x', { bubbles: true }));
   eq(log, ['late']);
+});
+test('the focus leaves what can no longer have it', async () => {
+  mount('<div id=d><button id=b>x</button></div><input id=i>');
+  for (const [el, hide] of [[b, () => { d.style.display = 'none'; }], [i, () => { i.disabled = true; }]]) {
+    el.focus();
+    eq(document.activeElement, el);
+    hide();
+    await new Promise(ok => requestAnimationFrame(() => setTimeout(ok)));
+    eq(document.activeElement, document.body);
+  }
 });
 test('window.event and flags', () => {
   const root = mount('<p></p>'), p = root.firstChild, seen = [];

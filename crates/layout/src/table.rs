@@ -36,8 +36,13 @@ pub(crate) struct Grid {
     pub ncols: usize,
     /// Column box for each column, where given.
     pub cols: Vec<Option<BoxId>>,
+    /// With `border-collapse: collapse`.
+    pub edges: EdgeGrid,
+    /// What the content asks for.
+    sizes: std::cell::OnceCell<Vec<Col>>,
 }
 
+/// Brings the children of a table in order. Has to run again when any of its parts is new.
 pub(crate) fn grid(t: &Tree, id: BoxId) -> Grid {
     let mut g = Grid::default();
     let order = |b: &BoxId| match t[*b].style.layout.display {
@@ -108,6 +113,7 @@ pub(crate) struct Edge {
     hidden: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct EdgeGrid {
     /// `(rows + 1) * cols`
     pub h: Vec<Edge>,
@@ -116,7 +122,7 @@ pub(crate) struct EdgeGrid {
 }
 
 /// Columns run in the inline direction, so in RTL tables the first vertical edge is the right one.
-pub(crate) fn edges(t: &Tree, id: BoxId, g: &Grid) -> EdgeGrid {
+fn edges(t: &Tree, id: BoxId, g: &Grid) -> EdgeGrid {
     let (nr, nc) = (g.rows.len(), g.ncols);
     let (start, end) = if t[id].style.text.direction == Direction::Rtl { (1, 3) } else { (3, 1) };
     let mut h = vec![Edge::default(); (nr + 1) * nc];
@@ -211,9 +217,9 @@ pub(crate) fn edges(t: &Tree, id: BoxId, g: &Grid) -> EdgeGrid {
 }
 
 /// Give cells and the table their share of the collapsed borders.
-pub(crate) fn collapse_borders(t: &mut Tree, id: BoxId) {
-    let g = grid(t, id);
-    let e = edges(t, id, &g);
+pub(crate) fn collapse_borders(t: &mut Tree, id: BoxId, g: &mut Grid) {
+    g.edges = edges(t, id, g);
+    let e = &g.edges;
     let (nr, nc) = (g.rows.len(), g.ncols);
     let max = |it: &mut dyn Iterator<Item = f32>| it.fold(0.0, f32::max);
     let rtl = t[id].style.text.direction == Direction::Rtl;
@@ -230,7 +236,10 @@ pub(crate) fn collapse_borders(t: &mut Tree, id: BoxId) {
             left: (max(&mut rs.clone().map(|i| e.v[i * (nc + 1) + l].w)) / 2.0).ceil(),
             right: (max(&mut rs.clone().map(|i| e.v[i * (nc + 1) + r].w)) / 2.0).floor(),
         };
-        t[c.bx].cell_border = Some(b);
+        if t[c.bx].cell_border != Some(b) {
+            t[c.bx].cell_border = Some(b);
+            t.renew(c.bx, id);
+        }
     }
     let (l, r) = if rtl { (nc, 0) } else { (0, nc) };
     let own = Edges {
@@ -338,14 +347,14 @@ impl Layouter<'_> {
     }
 
     pub(crate) fn table_min_max(&mut self, id: BoxId) -> (f32, f32) {
-        let g = grid(self.t, id);
-        let cols = self.columns(id, &g);
+        let g = self.t.grid(id);
+        let cols = g.sizes.get_or_init(|| self.columns(id, &g));
         let (border, padding) = self.frame(id, 0.0);
         let extra = border.w() + padding.w() + self.spacing(id).0 * (g.ncols as f32 + if g.ncols > 0 { 1.0 } else { 0.0 });
         let min: f32 = cols.iter().map(|c| c.min).sum();
         let mut max: f32 = cols.iter().map(|c| c.max).sum();
         let pct: f32 = cols.iter().filter_map(|c| c.pct).sum();
-        for c in &cols {
+        for c in cols {
             if let Some(p) = c.pct.filter(|p| *p > 0.0) {
                 max = max.max(c.max / p);
             }
@@ -358,7 +367,7 @@ impl Layouter<'_> {
         // Content does not matter then, only the widths given in the first row.
         let min = if is_fixed { self.fixed_columns(&g, 0.0, 0.0).iter().sum() } else { min };
         let mut out = (min + extra, max.max(min) + extra);
-        for c in g.captions {
+        for &c in &g.captions {
             let m = self.contribution(c, None).0;
             out = (out.0.max(m), out.1.max(m));
         }
@@ -393,7 +402,7 @@ impl Layouter<'_> {
     }
 
     pub(crate) fn table_layout(&mut self, id: BoxId, w: f32, height: Option<f32>, perform: bool) -> LayoutOutput {
-        let g = grid(self.t, id);
+        let g = self.t.grid(id);
         let (border, padding) = self.frame(id, w);
         let (sx, sy) = self.spacing(id);
         let frame = border.plus(&padding);
@@ -405,8 +414,7 @@ impl Layouter<'_> {
         let widths = if style.misc.table_layout == TableLayout::Fixed && !style.layout.width.is_auto() {
             self.fixed_columns(&g, avail, w - frame.w())
         } else {
-            let cols = self.columns(id, &g);
-            distribute(&cols, avail)
+            distribute(g.sizes.get_or_init(|| self.columns(id, &g)), avail)
         };
         let mut xs = Vec::with_capacity(n);
         let mut x = frame.left + sx;
@@ -518,10 +526,12 @@ impl Layouter<'_> {
                 let rel = self.relative_offset(grp, gw, None);
                 let d = &mut self.t[grp].d;
                 (d.x, d.y, d.w, d.h, d.rel) = (gx, a, gw, b - a, rel);
+                d.settled = false;
                 for r in mine {
                     let row = g.rows[r].0;
                     let rel = self.relative_offset(row, gw, None);
                     let d = &mut self.t[row].d;
+                    d.settled &= (d.w, d.h) == (gw, ys[r].1);
                     (d.x, d.y, d.w, d.h, d.rel) = (0.0, ys[r].0 - a, gw, ys[r].1, rel);
                 }
             }
@@ -540,8 +550,12 @@ impl Layouter<'_> {
                 let x = if rtl { xs[(c.col + c.cols).min(n) - 1].0 } else { xs[c.col].0 };
                 let rel = self.relative_offset(c.bx, gw, None);
                 let d = &mut self.t[c.bx].d;
+                let same = (d.x, d.rel) == (x - gx, rel);
                 (d.x, d.y, d.rel) = (x - gx, 0.0, rel);
                 self.shift_content(c.bx, dy.max(0.0));
+                if !same || !self.t[c.bx].d.settled {
+                    self.t[g.rows[c.row].0].d.settled = false;
+                }
             }
             self.t[id].d.table = Some(std::rc::Rc::new(TableInfo { y: top, h: grid_h, cols: xs, rows: ys }));
         }
@@ -634,11 +648,11 @@ fn distribute(cols: &[Col], avail: f32) -> Vec<f32> {
     out
 }
 
-/// Collapsed borders of a table as rectangles in its border box: (rect, owner, side, horizontal).
-pub(crate) fn collapsed_lines(t: &Tree, id: BoxId) -> Vec<(nw_gfx::Rect, BoxId, u8)> {
+/// Collapsed borders of a table between `y0` and `y1` as rectangles in its border box: (rect, owner, side).
+pub(crate) fn collapsed_lines(t: &Tree, id: BoxId, y0: f32, y1: f32) -> Vec<(nw_gfx::Rect, BoxId, u8)> {
     let Some(info) = &t[id].d.table else { return vec![] };
-    let g = grid(t, id);
-    let e = edges(t, id, &g);
+    let g = t.grid(id);
+    let e = &g.edges;
     let (nr, nc) = (g.rows.len(), g.ncols);
     if info.cols.len() != nc || info.rows.len() != nr || nc == 0 || nr == 0 {
         return vec![];
@@ -648,7 +662,8 @@ pub(crate) fn collapsed_lines(t: &Tree, id: BoxId) -> Vec<(nw_gfx::Rect, BoxId, 
     let col_x = |k: usize| if k < nc { far(info.cols[k], false) } else { far(info.cols[nc - 1], true) };
     let row_y = |r: usize| if r < nr { info.rows[r].0 } else { info.rows[nr - 1].0 + info.rows[nr - 1].1 };
     let mut out: Vec<(nw_gfx::Rect, BoxId, u8)> = Vec::new();
-    for r in 0..=nr {
+    let rows = info.rows.partition_point(|r| r.0 + r.1 < y0)..info.rows.partition_point(|r| r.0 <= y1);
+    for r in rows.start..=rows.end {
         for k in 0..nc {
             let s = e.h[r * nc + k];
             let Some((b, side)) = s.from else { continue };
@@ -664,7 +679,7 @@ pub(crate) fn collapsed_lines(t: &Tree, id: BoxId) -> Vec<(nw_gfx::Rect, BoxId, 
         }
     }
     for k in 0..=nc {
-        for r in 0..nr {
+        for r in rows.clone() {
             let s = e.v[r * (nc + 1) + k];
             let Some((b, side)) = s.from else { continue };
             out.push((nw_gfx::Rect { x: col_x(k) - (s.w / 2.0).floor(), y: row_y(r), w: s.w, h: row_y(r + 1) - row_y(r) }, b, side));

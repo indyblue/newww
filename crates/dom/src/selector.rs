@@ -88,12 +88,18 @@ pub enum PseudoClass {
     AnyLink,
     Valid,
     Invalid,
+    InRange,
+    OutOfRange,
+    Indeterminate,
     Open,
     Defined,
     Lang(Vec<String>),
     /// `:state()` of a custom element.
     Custom(Atom),
-    Dir(bool),
+    /// `None` for names that match nothing.
+    Dir(Option<bool>, Atom),
+    /// The levels, all if there are none.
+    Heading(Vec<i32>),
     /// Scrollbar part states that apply to both orientations.
     Always(&'static str),
     /// Valid syntax that never matches here.
@@ -107,7 +113,7 @@ const SIMPLE: &[(&str, PseudoClass)] = &[
     ("focus-within", PseudoClass::State("focus-within", ElementState::FOCUS_WITHIN)),
     ("focus-visible", PseudoClass::State("focus-visible", ElementState::FOCUS_VISIBLE)),
     ("checked", PseudoClass::State("checked", ElementState::CHECKED)),
-    ("indeterminate", PseudoClass::State("indeterminate", ElementState::INDETERMINATE)),
+    ("indeterminate", PseudoClass::Indeterminate),
     ("target", PseudoClass::State("target", ElementState::TARGET)),
     ("visited", PseudoClass::State("visited", ElementState::VISITED)),
     ("fullscreen", PseudoClass::State("fullscreen", ElementState::FULLSCREEN)),
@@ -127,9 +133,11 @@ const SIMPLE: &[(&str, PseudoClass)] = &[
     ("any-link", PseudoClass::AnyLink),
     ("-webkit-any-link", PseudoClass::AnyLink),
     ("valid", PseudoClass::Valid),
-    ("in-range", PseudoClass::Valid),
+    ("in-range", PseudoClass::InRange),
+    ("out-of-range", PseudoClass::OutOfRange),
     ("invalid", PseudoClass::Invalid),
     ("open", PseudoClass::Open),
+    ("heading", PseudoClass::Heading(vec![])),
     ("defined", PseudoClass::Defined),
     ("vertical", PseudoClass::Always("vertical")),
     ("horizontal", PseudoClass::Always("horizontal")),
@@ -142,7 +150,6 @@ const SIMPLE: &[(&str, PseudoClass)] = &[
     ("no-button", PseudoClass::Never("no-button")),
     ("corner-present", PseudoClass::Never("corner-present")),
     ("window-inactive", PseudoClass::Never("window-inactive")),
-    ("out-of-range", PseudoClass::Never("out-of-range")),
     ("user-valid", PseudoClass::Never("user-valid")),
     ("autofill", PseudoClass::Never("autofill")),
     ("-webkit-autofill", PseudoClass::Never("-webkit-autofill")),
@@ -171,7 +178,10 @@ impl ToCss for PseudoClass {
             Self::State(name, _) | Self::Always(name) | Self::Never(name) => write!(dest, ":{name}"),
             Self::Lang(l) => write!(dest, ":lang({})", l.join(", ")),
             Self::Custom(n) => write!(dest, ":state({n})"),
-            Self::Dir(rtl) => write!(dest, ":dir({})", if *rtl { "rtl" } else { "ltr" }),
+            Self::Dir(_, name) => write!(dest, ":dir({name})"),
+            Self::Heading(levels) if !levels.is_empty() => {
+                write!(dest, ":heading({})", levels.iter().map(i32::to_string).collect::<Vec<_>>().join(", "))
+            }
             other => write!(dest, ":{}", SIMPLE.iter().find(|(_, p)| p == other).unwrap().0),
         }
     }
@@ -208,6 +218,10 @@ impl PseudoElement {
         }
         PSEUDO_ELEMENTS.iter().find(|(n, _)| name.eq_ignore_ascii_case(n)).map(|(_, p)| *p)
     }
+    /// As in a selector.
+    pub fn name(&self) -> String {
+        self.to_css_string()
+    }
 }
 
 impl selectors::parser::PseudoElement for PseudoElement {
@@ -231,7 +245,10 @@ impl ToCss for PseudoElement {
     }
 }
 
-pub(crate) struct SelectorParser;
+pub(crate) struct SelectorParser {
+    /// `:is()` and `:where()` leave out what is invalid.
+    pub forgiving: bool,
+}
 
 impl<'i> selectors::parser::Parser<'i> for SelectorParser {
     type Impl = Impl;
@@ -258,6 +275,9 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
     fn parse_host(&self) -> bool {
         true
     }
+    fn allow_forgiving_selectors(&self) -> bool {
+        self.forgiving
+    }
     fn is_is_alias(&self, name: &str) -> bool {
         name.eq_ignore_ascii_case("-webkit-any") || name.eq_ignore_ascii_case("matches")
     }
@@ -273,7 +293,12 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
             return Ok(PseudoClass::Custom(Atom::from(&**p.expect_ident()?)));
         }
         if name.eq_ignore_ascii_case("dir") {
-            return Ok(PseudoClass::Dir(p.expect_ident()?.eq_ignore_ascii_case("rtl")));
+            let name = p.expect_ident()?;
+            let rtl = name.eq_ignore_ascii_case("rtl");
+            return Ok(PseudoClass::Dir((rtl || name.eq_ignore_ascii_case("ltr")).then_some(rtl), Atom::from(&**name)));
+        }
+        if name.eq_ignore_ascii_case("heading") {
+            return p.parse_comma_separated(|p| Ok(p.expect_integer()?)).map(PseudoClass::Heading);
         }
         Err(ParseError::custom(SelectorParseErrorKind::UnsupportedPseudoClassOrElement))
     }
@@ -294,7 +319,8 @@ impl<'i> selectors::parser::Parser<'i> for SelectorParser {
 pub(crate) fn parse_list(p: &mut Parser, nested: bool) -> Result<SelectorList, ()> {
     let relative = if nested { ParseRelative::ForNesting } else { ParseRelative::No };
     let start = p.state();
-    let parsed = SelectorList::parse(&SelectorParser, p, relative);
+    let parser = SelectorParser { forgiving: true };
+    let parsed = SelectorList::parse(&parser, p, relative);
     if let Ok(list) = parsed {
         return Ok(list);
     }
@@ -304,7 +330,7 @@ pub(crate) fn parse_list(p: &mut Parser, nested: bool) -> Result<SelectorList, (
     if !css.contains(TRANSITION) {
         return Err(());
     }
-    Parser::new(&transition_parts(css)).parse_entirely(|p| SelectorList::parse(&SelectorParser, p, relative)).map_err(|_| ())
+    Parser::new(&transition_parts(css)).parse_entirely(|p| SelectorList::parse(&parser, p, relative)).map_err(|_| ())
 }
 
 const TRANSITION: &str = "::view-transition";
@@ -447,14 +473,15 @@ impl<'a> El<'a> {
             return Some(true);
         }
         let number = |name: &str| e.attr(name).and_then(|v| v.trim().parse::<f64>().ok());
+        if self.in_range() == Some(false) {
+            return Some(false);
+        }
         Some(match kind.as_str() {
             "email" => {
                 value.split_once('@').is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@') && !value.contains(char::is_whitespace))
             }
             "url" => value.split_once(':').is_some_and(|(s, r)| !s.is_empty() && !r.is_empty()),
-            "number" | "range" => {
-                value.trim().parse::<f64>().is_ok_and(|v| number("min").is_none_or(|m| v >= m) && number("max").is_none_or(|m| v <= m))
-            }
+            "number" | "range" => value.trim().parse::<f64>().is_ok(),
             _ => {
                 let len = value.encode_utf16().count() as f64;
                 !(e.form.as_ref().is_some_and(|f| f.dirty)
@@ -462,6 +489,60 @@ impl<'a> El<'a> {
             }
         })
     }
+}
+
+impl El<'_> {
+    /// Whether the value is between `min` and `max`, if there is a limit and the value can be edited.
+    fn in_range(&self) -> Option<bool> {
+        let e = self.data();
+        let kind = self.input_type();
+        if !e.is("input") || !self.is_mutable_text() && kind != "range" || self.doc.is_disabled(self.id) {
+            return None;
+        }
+        let dates = matches!(kind.as_str(), "date" | "month" | "week" | "time" | "datetime-local");
+        if !dates && kind != "number" && kind != "range" {
+            return None;
+        }
+        let value = self.doc.value(self.id);
+        // Dates and times have fixed formats in which later ones also sort later.
+        let within = |limit: &str, sign: f64| -> Option<bool> {
+            if dates {
+                return Some(value.is_empty() || value.as_str() == limit || (value.as_str() > limit) == (sign > 0.0));
+            }
+            let limit: f64 = limit.trim().parse().ok()?;
+            Some(value.trim().parse::<f64>().map_or(true, |v| (v - limit) * sign >= 0.0))
+        };
+        let min = e.attr("min").and_then(|m| within(m, 1.0));
+        let max = e.attr("max").and_then(|m| within(m, -1.0));
+        (min.is_some() || max.is_some()).then(|| min != Some(false) && max != Some(false))
+    }
+}
+
+/// Whether a language tag is in a range, by the extended filtering of RFC 4647.
+fn speaks(lang: &str, range: &str) -> bool {
+    if lang.is_empty() || range.is_empty() {
+        return lang == range;
+    }
+    let mut tags = lang.split('-');
+    let mut parts = range.split('-');
+    let same = |part: &str, tag: &str| part == "*" || part.eq_ignore_ascii_case(tag);
+    if !parts.next().zip(tags.next()).is_some_and(|(p, t)| same(p, t)) {
+        return false;
+    }
+    parts.all(|p| {
+        p == "*" || {
+            // Skipped subtags must not be singletons, which start an extension.
+            for t in tags.by_ref() {
+                if same(p, t) {
+                    return true;
+                }
+                if t.len() == 1 {
+                    return false;
+                }
+            }
+            false
+        }
+    })
 }
 
 impl selectors::Element for El<'_> {
@@ -540,18 +621,21 @@ impl selectors::Element for El<'_> {
             PseudoClass::Link | PseudoClass::AnyLink => selectors::Element::is_link(self),
             PseudoClass::Valid => self.is_valid() == Some(true),
             PseudoClass::Invalid => self.is_valid() == Some(false),
+            PseudoClass::InRange => self.in_range() == Some(true),
+            PseudoClass::OutOfRange => self.in_range() == Some(false),
+            PseudoClass::Indeterminate => e.state.contains(ElementState::INDETERMINATE) || e.is("progress") && !e.has_attr("value"),
             PseudoClass::Open => matches!(&*e.name.local, "details" | "dialog") && e.has_attr("open"),
             PseudoClass::Defined => !e.is_html() || !e.name.local.contains('-') || e.state.contains(ElementState::DEFINED),
             PseudoClass::Lang(ranges) => {
-                let lang = self.doc.composed_ancestors(self.id).find_map(|n| self.doc.attr(n, "lang")).unwrap_or("").to_ascii_lowercase();
-                ranges.iter().any(|r| {
-                    let r = r.to_ascii_lowercase();
-                    let r = r.trim_start_matches("*-");
-                    lang == r || r == "*" && !lang.is_empty() || lang.strip_prefix(r).is_some_and(|rest| rest.starts_with('-') && !r.is_empty())
-                })
+                let lang = self.doc.composed_ancestors(self.id).find_map(|n| self.doc.attr(n, "lang")).unwrap_or("");
+                ranges.iter().any(|r| speaks(lang, r))
             }
             PseudoClass::Custom(n) => e.custom_states.as_ref().is_some_and(|l| l.contains(n)),
-            PseudoClass::Dir(rtl) => self.doc.is_rtl(self.id) == *rtl,
+            PseudoClass::Dir(rtl, _) => rtl.is_some_and(|rtl| self.doc.is_rtl(self.id) == rtl),
+            PseudoClass::Heading(levels) => {
+                let level = e.name.local.strip_prefix('h').filter(|_| e.is_html()).and_then(|n| n.parse().ok()).filter(|n| (1..=6).contains(n));
+                level.is_some_and(|n| levels.is_empty() || levels.contains(&n))
+            }
             PseudoClass::Always(_) => true,
             PseudoClass::Never(_) => false,
         }
@@ -629,7 +713,7 @@ pub struct InvalidSelector;
 
 pub fn parse_selector(css: &str) -> Result<SelectorList, InvalidSelector> {
     let mut p = Parser::new(css);
-    p.parse_entirely(|p| SelectorList::parse(&SelectorParser, p, ParseRelative::No)).map_err(|_| InvalidSelector)
+    p.parse_entirely(|p| SelectorList::parse(&SelectorParser { forgiving: true }, p, ParseRelative::No)).map_err(|_| InvalidSelector)
 }
 
 impl Document {

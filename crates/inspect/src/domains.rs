@@ -6,12 +6,22 @@ use nw_js::{Context, Object, Value};
 use serde_json::Value as Json;
 use std::rc::Rc;
 
+/// A frame within a page
+pub struct Frame {
+    pub id: String,
+    pub url: String,
+}
+
 /// Answers requests about a context. Attach one with [`Domains::install`].
 pub trait Handler {
     /// `None` for methods it does not know. An error is a message for the client.
     fn call(&self, ctx: &mut Context, client: &Client, method: &str, params: &Json) -> Option<Result<Json, String>>;
     /// The client is gone.
     fn detached(&self) {}
+    /// If the context is the one of a frame. The client is that of the page around it.
+    fn frame(&self, _page: &Client) -> Option<Frame> {
+        None
+    }
     /// If the object is a DOM node, how to call it: `div#id.class`.
     fn describe_node(&self, _o: &Object) -> Option<String> {
         None
@@ -45,7 +55,7 @@ impl Client {
     pub fn frame(&self) -> &str {
         &self.0.target.shared.id
     }
-    /// Id of the context
+    /// Id of the context of the page
     pub fn context(&self) -> u64 {
         self.0.id
     }

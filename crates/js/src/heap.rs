@@ -473,6 +473,11 @@ pub(crate) fn out_of_memory() -> bool {
     over
 }
 
+/// Makes the next collection a full one, and due with the next pause.
+pub(crate) fn collect_soon() {
+    HEAP.with(|h| h.full_at.set(0));
+}
+
 /// Number of live objects on this thread.
 pub fn live_objects() -> usize {
     HEAP.with(|h| h.live.get())

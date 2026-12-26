@@ -413,9 +413,21 @@ fn seeded(default: u64) -> impl FnMut(usize) -> usize {
 /// Everything a script or the painter can see.
 fn snapshot(p: &Page) -> (Vec<String>, Vec<u32>) {
     let e = p.engine.borrow();
-    let rects = p.doc.descendants(p.doc.root()).map(|n| format!("{:?}", e.client_rects(&p.doc, n))).collect();
-    drop(e);
-    (rects, p.draw(&PaintOptions::default()).data.to_vec())
+    let pixels = p.draw(&PaintOptions::default()).data.to_vec();
+    let rects = p.doc.descendants(p.doc.root()).map(|n| format!("{:?} {:?}", e.client_rects(&p.doc, n), e.scroll_size(&p.doc, n))).collect();
+    (rects, pixels)
+}
+
+/// What is left out because it is out of view makes no difference.
+fn check_culling(p: &mut Page) {
+    let root = p.doc.document_element().unwrap();
+    p.doc.set_scroll(root, 0.0, 0.0);
+    let opts = PaintOptions { scrollbars: false, ..Default::default() };
+    let (part, e) = (p.draw(&opts), p.engine.borrow());
+    let whole = e.paint_whole(&p.doc, &p.styles, &(), &opts).0;
+    let mut c = Canvas::new(p.media.width as u32, p.media.height as u32);
+    render(&whole, &mut c, 1.0, None);
+    assert!(part.data == c.data, "culling");
 }
 
 #[test]
@@ -477,6 +489,8 @@ fn incremental_updates_match_a_fresh_layout() {
                 "insert".into()
             }
         };
+        let page = p.doc.document_element().unwrap();
+        p.doc.set_scroll(page, 0.0, rnd(400) as f32);
         p.update();
         let got = snapshot(&p);
         let engine = std::mem::replace(&mut p.engine, RefCell::new(LayoutEngine::new(FONTS.with(|f| f.clone()))));
@@ -486,6 +500,7 @@ fn incremental_updates_match_a_fresh_layout() {
         let want = snapshot(&p);
         assert_eq!(got.0, want.0, "step {step}: {what}");
         assert!(got.1 == want.1, "step {step}: {what}: pixels");
+        check_culling(&mut p);
         (p.engine, p.styles) = (engine, styles);
         p.update();
     }
@@ -541,6 +556,9 @@ fn highlights() {
     let rgb = |c: Color| u32::from_le_bytes([c.r, c.g, c.b, 255]);
     assert_eq!([0.5, 1.9, 2.5, 4.5, 5.5, 6.5, 7.5, 11.5, 13.5].map(at), [Color::WHITE, Color::WHITE, yellow, yellow, Color::BLACK, Color::BLACK, yellow, yellow, Color::WHITE].map(rgb));
     assert!(c.data.contains(&rgb(green)) || c.data.iter().any(|p| p.to_le_bytes()[1] > 90 && p.to_le_bytes()[0] == 0));
+    // Nothing is left of the text's own color.
+    let all = PaintOptions { highlights: vec![(range((t[0], 0), (t[2], 5)), Mark::Colors(Some(Color::WHITE), Color::WHITE))], ..Default::default() };
+    assert!(p.draw(&all).data.iter().all(|&p| p == rgb(Color::WHITE)));
 }
 
 #[test]
@@ -731,6 +749,23 @@ fn controls_fill_the_space_between_insets() {
 fn positioned_in_wrapped_inline_boxes() {
     let p = Page::new("<div style='width:60px;font-size:10px'><i style='display:inline-block;width:40px'></i><span style='position:relative'><i style='display:inline-block;width:20px'></i><br><i style='display:inline-block;width:30px'></i><b id=a style='position:absolute;left:100%;width:5px'></b><b id=b style='position:absolute;left:0;width:5px'></b></span></div>");
     assert_eq!((p.rect("a").0, p.rect("b").0), (40.0, 40.0));
+}
+
+#[test]
+fn pictures_with_a_ratio_in_flex_boxes() {
+    let p = Page::new(
+        "<style>div{display:flex;width:100px} .c{flex-direction:column;width:auto;float:left;height:1px} canvas{flex:0 0 10px}</style>
+        <div><canvas id=a width=100 height=100 style='width:100%'></canvas></div><div><canvas id=b width=100 height=100 style='width:50%'></canvas></div>
+        <div class=c><canvas id=c width=100 height=100 style='width:60px;max-width:30px;height:100px'></canvas></div>
+        <div class=c style='align-items:start'><canvas id=d width=20 height=50 style='flex:0 0 0%;height:500px;width:40px'></canvas></div>",
+    );
+    assert_eq!(["a", "b", "c", "d"].map(|i| (p.rect(i).2, p.rect(i).3)), [(100.0, 100.0), (50.0, 50.0), (30.0, 30.0), (40.0, 100.0)]);
+}
+
+#[test]
+fn letters_join_across_fonts() {
+    let p = Page::new("<span id=a>\u{640}\u{628}</span> <span id=b>\u{640}<b style='font-weight:normal'>\u{628}</b></span>");
+    assert_eq!(p.rect("a").2, p.rect("b").2);
 }
 
 #[test]

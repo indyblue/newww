@@ -52,6 +52,13 @@ pub fn dom_exception(ctx: &mut Context, name: &str, msg: &str) -> Value {
 /// Error with a Node-style `code` property.
 pub fn coded_error(ctx: &mut Context, code: &str, msg: &str) -> Value {
     let e = ctx.error(msg);
+    with_code(ctx, e, code)
+}
+pub fn coded_type_error(ctx: &mut Context, code: &str, msg: &str) -> Value {
+    let e = ctx.type_error(msg);
+    with_code(ctx, e, code)
+}
+fn with_code(ctx: &mut Context, e: Value, code: &str) -> Value {
     if let Value::Object(o) = &e {
         ctx.def(o, "code", code, nw_js::ALL);
     }

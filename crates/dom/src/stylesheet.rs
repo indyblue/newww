@@ -1,10 +1,13 @@
 //! Stylesheets, rules and declaration blocks, structured for the CSSOM.
 
-use crate::css::{Css, CssWide, Cx, Deps, Env, FontMetrics, Res, bad, custom_ident, length, parse_all, write_string};
+use crate::color::Color;
+use crate::css::{
+    Css, CssWide, Cx, Deps, Env, FontMetrics, Res, bad, custom_ident, length, parse_all, write_ident, write_num, write_string, write_unit,
+};
 use crate::media::{Condition, MediaQueryList, condition, squeeze};
 use crate::properties::{LonghandId, PropertyId, Value};
-use crate::selector::{SelectorList, list_to_css, parse_list};
-use crate::shorthand::{ShorthandId, prototype};
+use crate::selector::{SelectorList, SelectorParser, list_to_css, parse_list};
+use crate::shorthand::{ShorthandId, prototype, split_top};
 use crate::style::FontSizeBasis;
 use crate::values::Str;
 use cssparser::{
@@ -12,10 +15,108 @@ use cssparser::{
     StyleSheetParser, Token,
 };
 use std::cell::RefCell;
+use std::fmt::Write;
 use std::rc::Rc;
 
 // ---------------------------------------------------------------------------------------------
 // Declarations
+
+/// The text of a value as browsers give it back: numbers in their shortest form, and colors
+/// that depend on nothing in the notation of computed ones.
+fn canonical(css: &str) -> String {
+    let mut out = String::new();
+    canonical_part(&mut Parser::new(css), &mut out);
+    out.truncate(out.trim_end().len());
+    out
+}
+fn canonical_part(p: &mut Parser, out: &mut String) {
+    const COLORS: [&str; 10] = ["rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color"];
+    p.skip_whitespace();
+    loop {
+        let start = p.position();
+        let Ok(token) = p.next_including_whitespace().cloned() else { break };
+        let block = |p: &mut Parser| {
+            let mut inner = String::new();
+            let _ = p.parse_nested_block(|p| {
+                canonical_part(p, &mut inner);
+                Res::Ok(())
+            });
+            inner.truncate(inner.trim_end().len());
+            inner
+        };
+        match token {
+            Token::Function(name) => {
+                let name = name.to_ascii_lowercase();
+                let inner = block(p);
+                let cx = Cx::new(Env::default());
+                let plain = COLORS.contains(&&*name) && !inner.contains('(') && !inner.starts_with("from ");
+                match plain.then(|| parse_all(p.slice_from(start), |p| Color::parse(p, &cx))) {
+                    Some(Ok(c)) if cx.deps().is_empty() => c.write(out),
+                    _ if name == "color-mix" => write_mix(&inner, out),
+                    _ if plain || inner.starts_with("from ") => {
+                        let name = if name == "rgba" { "rgb" } else if name == "hsla" { "hsl" } else { &name };
+                        let _ = write!(out, "{name}({inner})");
+                    }
+                    _ => {
+                        let _ = write!(out, "{name}({inner})");
+                    }
+                }
+            }
+            Token::ParenthesisBlock => {
+                let inner = block(p);
+                let _ = write!(out, "({inner})");
+            }
+            Token::SquareBracketBlock => {
+                let inner = block(p);
+                let _ = write!(out, "[{inner}]");
+            }
+            Token::Number { value, .. } => write_num(out, value),
+            Token::Percentage { unit_value, .. } => write_unit(out, unit_value * 100.0, "%"),
+            Token::Dimension { value, unit, .. } => write_unit(out, value, &unit),
+            Token::Comma => {
+                out.truncate(out.trim_end().len());
+                out.push_str(", ");
+                p.skip_whitespace();
+            }
+            Token::WhiteSpace(_) => out.push(' '),
+            Token::Comment(_) => {}
+            _ => out.push_str(p.slice_from(start)),
+        }
+    }
+}
+/// `color-mix()` with the percentages last, and without those that say nothing.
+fn write_mix(inner: &str, out: &mut String) {
+    let mut parts = split_top(inner, ',').into_iter().map(str::trim).peekable();
+    let space = parts.next_if(|p| p.starts_with("in ")).map(|s| s.trim_end_matches(" shorter hue")).filter(|s| *s != "in oklab");
+    let space = space.map(|s| if s == "in xyz" { "in xyz-d65" } else { s });
+    let mut sides: Vec<(&str, Option<String>)> = Vec::new();
+    for part in parts {
+        let percent = |s: &str| s.strip_suffix('%').is_some_and(|n| n.parse::<f32>().is_ok());
+        sides.push(match (part.split_once(' '), part.rsplit_once(' ')) {
+            (Some((p, color)), _) if percent(p) => (color, Some(p.to_owned())),
+            (_, Some((color, p))) if percent(p) => (color, Some(p.to_owned())),
+            _ => (part, None),
+        });
+    }
+    if let [(_, a), (_, b)] = &mut sides[..] {
+        let value = |s: &Option<String>| s.as_ref()?.trim_end_matches('%').parse::<f32>().ok();
+        let rest = |v: f32| {
+            let mut s = String::new();
+            write_unit(&mut s, 100.0 - v, "%");
+            Some(s)
+        };
+        match (value(a), value(b)) {
+            (Some(50.0), None | Some(50.0)) | (None, Some(50.0)) => (*a, *b) = (None, None),
+            (Some(x), None) => *b = rest(x),
+            (None, Some(y)) => *a = rest(y),
+            _ => {}
+        }
+    }
+    out.push_str("color-mix(");
+    let sides = sides.iter().map(|(color, p)| p.as_ref().map_or(color.to_string(), |p| format!("{color} {p}")));
+    let all: Vec<String> = space.map(str::to_owned).into_iter().chain(sides).collect();
+    let _ = write!(out, "{})", all.join(", "));
+}
 
 /// A longhand value parsed ahead of time.
 #[derive(Debug)]
@@ -36,7 +137,7 @@ impl Typed {
         let deps = cx.deps();
         let word = css.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-');
         let keep = !deps.is_empty() || css.contains('(') || word && value.to_css() != css;
-        let css = keep.then(|| if word { css.to_ascii_lowercase().as_str().into() } else { squeeze(css).as_str().into() });
+        let css = keep.then(|| if word { css.to_ascii_lowercase().as_str().into() } else { canonical(css).as_str().into() });
         Ok(Self { css, value, deps, cache: RefCell::new(None) })
     }
 
@@ -403,6 +504,8 @@ pub enum Rule {
     Import(ImportRule),
     FontFace(Rc<FontFace>),
     Keyframes(Rc<Keyframes>),
+    /// Only inside of `@keyframes`.
+    Keyframe(Keyframe),
     Property(Rc<PropertyRule>),
     /// `@page` without a selector or with `:first`; the others are in `Other`.
     Page(Rc<PageRule>),
@@ -497,7 +600,13 @@ pub enum FontSource {
 #[derive(Clone, Debug)]
 pub struct Keyframes {
     pub name: Str,
-    pub frames: Vec<Keyframe>,
+    /// All are `Rule::Keyframe`.
+    pub rules: Vec<Rule>,
+}
+impl Keyframes {
+    pub fn frames(&self) -> impl Iterator<Item = &Keyframe> {
+        self.rules.iter().filter_map(|r| if let Rule::Keyframe(f) = r { Some(f) } else { None })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -538,6 +647,7 @@ impl Rule {
             | Self::Supports { rules, .. }
             | Self::Container { rules, .. }
             | Self::Layer { rules, .. } => Some(rules),
+            Self::Keyframes(k) => Some(&k.rules),
             _ => None,
         }
     }
@@ -550,6 +660,15 @@ impl Rule {
             | Self::Supports { rules, .. }
             | Self::Container { rules, .. }
             | Self::Layer { rules, .. } => Some(rules),
+            Self::Keyframes(k) => Some(&mut Rc::make_mut(k).rules),
+            _ => None,
+        }
+    }
+
+    /// The declarations of a style rule or a keyframe.
+    pub fn style(&self) -> Option<&Rc<DeclarationBlock>> {
+        match self {
+            Self::Style(StyleRule { style, .. }) | Self::Keyframe(Keyframe { style, .. }) => Some(style),
             _ => None,
         }
     }
@@ -592,9 +711,14 @@ impl Rule {
                 format!("@font-face {{ {} }}", body.join(" "))
             }
             Self::Keyframes(k) => {
-                let body: String = k.frames.iter().map(|f| format!("  {}\n", f.css_text())).collect();
-                format!("@keyframes {} {{\n{body}}}", k.name)
+                let body: String = k.rules.iter().map(|f| format!("  {}\n", f.css_text())).collect();
+                format!("@keyframes {} {{\n{body}}}", {
+                    let mut name = String::new();
+                    write_ident(&mut name, &k.name);
+                    name
+                })
             }
+            Self::Keyframe(f) => format!("{} {{ {} }}", f.key_text(), f.style.css_text()),
             Self::Property(p) => {
                 let initial = p.initial.as_ref().map(|i| format!(" initial-value: {i};")).unwrap_or_default();
                 format!("@property {} {{ syntax: {}; inherits: {};{initial} }}", p.name, quoted(&p.syntax), p.inherits)
@@ -606,9 +730,13 @@ impl Rule {
 }
 
 impl Keyframe {
-    pub fn css_text(&self) -> String {
+    pub fn key_text(&self) -> String {
         let offsets: Vec<String> = self.offsets.iter().map(|o| format!("{}%", crate::css::to_css(&(o * 100.0)))).collect();
-        format!("{} {{ {} }}", offsets.join(", "), self.style.css_text())
+        offsets.join(", ")
+    }
+    /// `None` if a selector is invalid.
+    pub fn parse_key(css: &str) -> Option<Vec<f32>> {
+        parse_all(css, |p| QualifiedRuleParser::parse_prelude(&mut KeyframeParser, p)).ok()
     }
 }
 
@@ -699,15 +827,21 @@ impl StyleSheet {
 
     /// `insertRule` on the sheet (`parent` empty) or a grouping rule.
     pub fn insert_rule(&mut self, parent: &[usize], index: usize, css: &str) -> Result<usize, RuleError> {
+        let frames = matches!(self.rule(parent), Some(Rule::Keyframes(_)));
         let (list, nested) = self.list_mut(parent).ok_or(RuleError::Index)?;
         if index > list.len() {
             return Err(RuleError::Index);
         }
         let mut p = Parser::new(css);
-        match cssparser::parse_one_rule(&mut p, &mut BodyParser { nested, declarations_only: false }) {
-            Ok(Item::Rule(r)) => list.insert(index, r),
-            _ => return Err(RuleError::Syntax),
-        }
+        let rule = if frames {
+            cssparser::parse_one_rule(&mut p, &mut KeyframeParser).ok()
+        } else {
+            match cssparser::parse_one_rule(&mut p, &mut BodyParser { nested, declarations_only: false }) {
+                Ok(Item::Rule(r)) => Some(r),
+                _ => None,
+            }
+        };
+        list.insert(index, rule.ok_or(RuleError::Syntax)?);
         Ok(index)
     }
 
@@ -720,10 +854,10 @@ impl StyleSheet {
         Ok(())
     }
 
-    /// Edit the declarations of a style rule; `None` if the path is not one.
+    /// Edit the declarations of a style rule or keyframe; `None` if the path is not one.
     pub fn rule_style_mut(&mut self, path: &[usize]) -> Option<&mut DeclarationBlock> {
         match self.rule_mut(path)? {
-            Rule::Style(r) => Some(Rc::make_mut(&mut r.style)),
+            Rule::Style(StyleRule { style, .. }) | Rule::Keyframe(Keyframe { style, .. }) => Some(Rc::make_mut(style)),
             _ => None,
         }
     }
@@ -921,8 +1055,8 @@ impl<'i> AtRuleParser<'i> for BodyParser {
             Prelude::Import(_) => return bad(),
             Prelude::FontFace => Rule::FontFace(Rc::new(font_face(p)?)),
             Prelude::Keyframes(name) => {
-                let frames = RuleBodyParser::new(p, &mut KeyframeParser).flatten().collect();
-                Rule::Keyframes(Rc::new(Keyframes { name, frames }))
+                let rules = RuleBodyParser::new(p, &mut KeyframeParser).flatten().collect();
+                Rule::Keyframes(Rc::new(Keyframes { name, rules }))
             }
             Prelude::Property(name) => {
                 let d = descriptors(p);
@@ -968,7 +1102,7 @@ struct KeyframeParser;
 
 impl<'i> QualifiedRuleParser<'i> for KeyframeParser {
     type Prelude = Vec<f32>;
-    type QualifiedRule = Keyframe;
+    type QualifiedRule = Rule;
     type Error = ();
     fn parse_prelude(&mut self, p: &mut Parser<'i>) -> Result<Vec<f32>, Err> {
         p.parse_comma_separated(|p| match p.next()? {
@@ -978,23 +1112,23 @@ impl<'i> QualifiedRuleParser<'i> for KeyframeParser {
             _ => bad(),
         })
     }
-    fn parse_block(&mut self, offsets: Vec<f32>, _: &ParserState, p: &mut Parser<'i>) -> Result<Keyframe, Err> {
+    fn parse_block(&mut self, offsets: Vec<f32>, _: &ParserState, p: &mut Parser<'i>) -> Result<Rule, Err> {
         let (mut declarations, _) = body(p, true);
         // Important declarations are invalid in keyframes.
         declarations.retain(|d| !d.important);
-        Ok(Keyframe { offsets, style: Rc::new(DeclarationBlock { declarations }) })
+        Ok(Rule::Keyframe(Keyframe { offsets, style: Rc::new(DeclarationBlock { declarations }) }))
     }
 }
 impl AtRuleParser<'_> for KeyframeParser {
     type Prelude = ();
-    type AtRule = Keyframe;
+    type AtRule = Rule;
     type Error = ();
 }
 impl DeclarationParser<'_> for KeyframeParser {
-    type Declaration = Keyframe;
+    type Declaration = Rule;
     type Error = ();
 }
-impl RuleBodyItemParser<'_, Keyframe, ()> for KeyframeParser {
+impl RuleBodyItemParser<'_, Rule, ()> for KeyframeParser {
     fn parse_declarations(&self) -> bool {
         false
     }
@@ -1089,7 +1223,7 @@ fn supports_in_parens(p: &mut Parser) -> Res<bool> {
             Ok(r.unwrap_or(false))
         }),
         Token::Function(f) if f.eq_ignore_ascii_case("selector") => p.parse_nested_block(|p| {
-            let ok = parse_list(p, false).is_ok();
+            let ok = selectors::parser::Selector::parse(&SelectorParser { forgiving: false }, p).is_ok() && p.is_exhausted();
             while p.next().is_ok() {}
             Ok(ok)
         }),
@@ -1437,7 +1571,7 @@ mod tests {
         let Rule::FontFace(f) = &s.rules[4] else { panic!() };
         assert_eq!((&*f.family, f.weight, f.sources.len()), ("My Font", (100.0, 900.0), 2));
         let Rule::Keyframes(k) = &s.rules[5] else { panic!() };
-        assert_eq!(k.frames[1].offsets, [0.5, 1.0]);
+        assert_eq!(k.frames().nth(1).unwrap().offsets, [0.5, 1.0]);
     }
 
     #[test]

@@ -1,7 +1,16 @@
 'use strict';
 const { Buffer } = require('buffer');
-const qsEscape = (s) => encodeURIComponent(typeof s === 'string' ? s : typeof s === 'object' ? String(s) : `${s}`);
-const unescapeBuffer = (s) => {
+const { codedError } = require('internal/errors');
+function qsEscape(s) {
+  s = typeof s === 'object' ? String(s) : `${s}`;
+  try { return encodeURIComponent(s); } catch {
+    // The first half of a pair takes whatever follows; at the end there is nothing.
+    if (/[\ud800-\udfff]$/.test(s)) throw codedError(URIError, 'ERR_INVALID_URI', 'URI malformed');
+    return encodeURIComponent(s.replace(/([\ud800-\udfff])(.)/gsu, (_, a, b) => String.fromCodePoint(0x10000 + ((a.charCodeAt(0) & 0x3ff) << 10 | b.charCodeAt(0) & 0x3ff))));
+  }
+}
+const unescapeBuffer = (s, plusIsSpace = false) => {
+  if (plusIsSpace) s = s.replaceAll('+', ' ');
   const out = [];
   for (let i = 0; i < s.length; i++) {
     const h = s[i] === '%' ? parseInt(s.slice(i + 1, i + 3), 16) : NaN;
