@@ -54,6 +54,10 @@ impl LoopHandle {
             w();
         }
     }
+    /// Whether both belong to the same loop.
+    pub fn is_same(&self, other: &LoopHandle) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
     /// Whether the loop no longer exists.
     pub fn is_closed(&self) -> bool {
         self.0.lock().closed
