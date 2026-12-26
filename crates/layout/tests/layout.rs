@@ -227,12 +227,27 @@ fn smallest_sizes() {
     let c = p.rect("c").2 / 2.0;
     assert_eq!(["a", "b"].map(|i| (p.rect(i).2 / c).round()), [3.0, 4.0]);
     assert_eq!(["d", "e"].map(|i| p.rect(i).2), [100.0, 100.0]);
+    let p = Page::new("<div style='display:flex;width:80px'><div id=a><input style='width:100%'></div><b style='flex:none;width:20px'></b></div>");
+    assert_eq!(p.rect("a").2, 60.0);
 }
 
 #[test]
 fn empty_markers() {
     let p = Page::new("<style>li::marker{content:''}</style><ul style='margin:0'><li id=a>x");
     assert_eq!(p.rect("a").3, 20.0);
+}
+
+#[test]
+fn items_with_content_keywords_as_limits() {
+    let p = Page::new(
+        "<style>.f{display:flex;width:100px} .f *{word-break:break-word} b{flex:none;width:90px}</style>
+        <div class=f><b></b><div id=a style='display:flex'><i id=b style='min-width:max-content;padding:0 3px'><span>hello world foo</span></i></div></div>
+        <div class=f><div id=c style='max-width:min-content;word-break:normal'>hello world</div></div><div style='width:max-content'><span id=d>hello</span></div>",
+    );
+    let letter = p.rect("d").2 / 5.0;
+    let chars = |id| ((p.rect(id).2 - 6.0) / letter).round();
+    assert_eq!([chars("a"), chars("b")], [15.0, 15.0]);
+    assert_eq!((p.rect("c").2 / letter).round(), 5.0);
 }
 
 #[test]

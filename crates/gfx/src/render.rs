@@ -824,7 +824,8 @@ impl<'l, 'a> Renderer<'l, 'a> {
             if b.colors[i].a == 0 {
                 continue;
             }
-            let all = (0..4).all(|j| sides[j] || w[j] == 0.0);
+            // The empty sides of a turned box would show a faint line.
+            let all = (0..4).all(|j| sides[j] || w[j] == 0.0 && (straight || !outer.is_rect()));
             self.border_sides(&outer, &inner, &w, sides, all, b.styles[i], b.colors[i], bounds, ctm, straight);
         }
     }
