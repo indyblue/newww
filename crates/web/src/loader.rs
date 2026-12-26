@@ -15,6 +15,7 @@ use nw_node::url::{file_url_to_path, path_to_file_url};
 use rustc_hash::FxHashSet;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Reads a resource: `data:` here, everything else through the embedder.
@@ -349,6 +350,25 @@ impl Shared {
     /// URL an `<img>` shows.
     fn image_url(&self, id: NodeId) -> Option<String> {
         self.attr(id, "src").filter(|u| !u.trim().is_empty()).map(|u| self.resolve_url(u.trim()))
+    }
+    /// Pixels of a loaded `<img>` and its size in CSS px. SVG is drawn at twice its size.
+    pub fn image_pixels(&self, id: NodeId) -> Option<(Arc<nw_gfx::Image>, f32, f32)> {
+        let Picture::Ready(p) = self.resources.picture(&self.image_url(id)?) else { return None };
+        let (w, h) = Picture::Ready(p.clone()).size();
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let image = match p {
+            nw_layout::Picture::Bitmap { image, .. } => image,
+            nw_layout::Picture::Svg(svg) => {
+                let mut list = nw_gfx::DisplayList::new();
+                svg.draw(&mut list, nw_gfx::Rect::new(0.0, 0.0, w, h), &Default::default(), &self.resources.fonts);
+                let mut c = nw_gfx::Canvas::new((w * 2.0).ceil().min(8192.0) as u32, (h * 2.0).ceil().min(8192.0) as u32);
+                nw_gfx::render(&list, &mut c, 2.0, None);
+                Arc::new(nw_gfx::Image::from_premul(c.w, c.h, c.data))
+            }
+        };
+        Some((image, w, h))
     }
     fn image_changed(self: &Rc<Self>, ctx: &mut Context, id: NodeId) {
         self.loading.waiting.borrow_mut().retain(|w| w.0 != id);

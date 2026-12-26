@@ -889,7 +889,6 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, element: (&Object, &Object)) {
             ("contentDocument", |_, _, _| Ok(Value::Null)),
         ],
     );
-    methods(ctx, &s.proto("HTMLCanvasElement"), &[("getContext", 1, |_, _, _| Ok(Value::Null))]);
     let dialog = s.proto("HTMLDialogElement");
     methods(
         ctx,

@@ -31,6 +31,8 @@ pub struct Extra {
     pub sheet: Option<Object>,
     /// Chosen in an `<input type=file>`.
     pub files: Option<Object>,
+    /// 2D context of a canvas.
+    pub context: Option<Object>,
     /// Custom element state: set once the constructor ran.
     pub custom: Option<Rc<crate::custom::Definition>>,
     pub validity_message: String,
@@ -40,7 +42,7 @@ pub struct Extra {
 
 impl Extra {
     fn objects(&self) -> impl Iterator<Item = &Object> {
-        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.options, &self.sheet, &self.files]
+        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.options, &self.sheet, &self.files, &self.context]
             .into_iter()
             .flatten()
     }

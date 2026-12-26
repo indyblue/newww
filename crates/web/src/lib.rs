@@ -2,6 +2,7 @@
 //! layout meet. A shell creates one [`Page`] per window.
 
 mod bind;
+mod canvas;
 mod collection;
 mod cssom;
 mod custom;
@@ -76,5 +77,6 @@ fn install(ctx: &mut nw_js::Context, s: &Rc<Shared>, user_agent: &str) {
     window::setup(ctx, s, user_agent);
     loader::setup(ctx, s);
     desktop::setup(ctx, s);
+    canvas::setup(ctx, s);
     nw_node::events::set_event_hooks(ctx, events::Hooks::new(s));
 }

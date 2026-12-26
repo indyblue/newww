@@ -177,7 +177,7 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
     nw_node::web_api::install(&mut ctx);
     let console = hooks.clone();
     nw_node::web_api::set_console_hook(&mut ctx, move |_, level, text| console.emit(Event::Console(level, text.to_owned())));
-    let resources = Rc::new(Resources::new(hooks.clone(), event_loop::EventLoop::of(&mut ctx)));
+    let resources = Rc::new(Resources::new(hooks.clone(), options.fonts.clone(), event_loop::EventLoop::of(&mut ctx)));
     let layout: Box<dyn Layout> =
         if options.headless { Box::new(NoLayout) } else { Box::new(PageLayout::new(options.fonts.clone(), resources.clone())) };
     let setup = Setup {
@@ -188,6 +188,7 @@ fn new_window(options: &Options, hooks: &Rc<Embedder>, url: Url, media: MediaCon
         local_storage: Store::open(&mut ctx, options.storage.clone()),
     };
     let s = Shared::new(Document::new(), setup);
+    let _ = s.resources.page.set(Rc::downgrade(&s));
     crate::install(&mut ctx, &s, &options.user_agent);
     if let Some(preload) = &options.preload {
         enter(&mut ctx, |ctx| {

@@ -485,6 +485,37 @@ fn site() {
     assert!(page.take_events().iter().any(|e| matches!(e, Event::LoadFailed { .. })));
 }
 
+#[test]
+fn canvas_on_the_page() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 100.0, height: 100.0, ..Default::default() }, ..Default::default() });
+    page.load_html("<body style='margin:0'><canvas id=c width=20 height=20 style='display:block'></canvas><script>const d = c.getContext('2d'); d.fillStyle = '#f00'; d.fillRect(0, 0, 20, 20)</script>", "file:///");
+    let mut canvas = nw_gfx::Canvas::new(100, 100);
+    page.frame(&mut canvas, true);
+    let red = canvas.data[5 * 100 + 5];
+    let white = canvas.data[50 * 100 + 50];
+    assert_ne!(red, white);
+    page.turn();
+    assert_eq!(page.frame(&mut canvas, false), vec![]);
+    page.eval("d.clearRect(0, 0, 10, 10)").ok().unwrap();
+    assert!(page.wants_frame());
+    assert_eq!(page.frame(&mut canvas, false).len(), 1);
+    assert_eq!((canvas.data[5 * 100 + 5], canvas.data[15 * 100 + 15]), (white, red));
+}
+
+/// One canvas pixel per device pixel, as charts do it.
+#[test]
+fn canvas_at_device_scale() {
+    let mut page = Page::new(Options { media: nw_dom::MediaContext { width: 50.0, height: 50.0, scale: 2.0, ..Default::default() }, ..Default::default() });
+    page.load_html("<body style='margin:0'><canvas id=c style='display:block;width:20px;height:20px'></canvas><script>const r = devicePixelRatio; c.width = c.clientWidth * r; c.height = c.clientHeight * r; const d = c.getContext('2d'); d.fillRect(11, 0, 1, 40)</script>", "file:///");
+    assert_eq!(string(&mut page, "[r, c.width, c.height].join()"), "2,40,40");
+    let mut canvas = nw_gfx::Canvas::new(100, 100);
+    page.frame(&mut canvas, true);
+    let row: Vec<u32> = canvas.data[5 * 100 + 9..][..5].to_vec();
+    let (white, black) = (row[0], row[2]);
+    assert_ne!(white, black);
+    assert_eq!(row, [white, white, black, white, white]);
+}
+
 const LIST: &str = r#"<!DOCTYPE html><style>
 body { font: 15px sans-serif; margin: 0 } ul { list-style: none; margin: 0; padding: 0 }
 li { display: flex; gap: 8px; align-items: center; padding: 6px 12px; border-bottom: 1px solid #ddd } li:hover { background: #eef }
