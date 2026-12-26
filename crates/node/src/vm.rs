@@ -1,13 +1,17 @@
 //! Binding for `vm`: scripts in this realm or in another one.
 
 use crate::util::{coded_error, functions, string_arg, utf8};
-use nw_js::{Args, CONFIGURABLE, Context, Exotic, Host, I, JsResult, Object, Prop, PropKey, Realm, Slot, Value, WRITABLE};
+use nw_js::{Args, CONFIGURABLE, Context, Desc, Exotic, Host, I, JsResult, Object, Prop, PropKey, Realm, Slot, Value, WRITABLE};
 use nw_js::heap::Tracer;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 struct RealmHandle(Rc<Realm>);
-impl Host for RealmHandle {}
+impl Host for RealmHandle {
+    fn trace(&self, t: &mut Tracer) {
+        t.realm(&self.0);
+    }
+}
 
 /// The global object of a context: properties are those of the object given to `createContext`,
 /// before the built-in ones.
@@ -47,6 +51,12 @@ impl Exotic for ContextGlobal {
     }
     fn set(&self, ctx: &mut Context, _: &Object, key: &PropKey, v: &Value) -> JsResult<Option<bool>> {
         ctx.set_with(&self.0, key, v.clone(), None).map(Some)
+    }
+    fn define(&self, ctx: &mut Context, _: &Object, key: &PropKey, d: &Desc) -> JsResult<Option<bool>> {
+        // Declared variables come as not configurable, but Node lets go of them.
+        let variable = (d.writable, d.enumerable, d.configurable) == (Some(true), Some(true), Some(false));
+        let configurable = if variable { Some(true) } else { d.configurable };
+        ctx.define_own(&self.0, key, Desc { configurable, ..d.clone() }).map(Some)
     }
     fn delete(&self, ctx: &mut Context, _: &Object, key: &PropKey) -> JsResult<Option<bool>> {
         if ctx.get_own(&self.0, key)?.is_none() {

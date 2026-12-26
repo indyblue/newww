@@ -97,6 +97,24 @@ test('vm', () => {
   assert.throws(() => vm.runInNewContext('for (;;);', {}, { timeout: 20 }), { code: 'ERR_SCRIPT_EXECUTION_TIMEOUT' });
   assert.equal(vm.compileFunction('return a + b', ['a', 'b'])(1, 2), 3);
 });
+/** Run in a process of its own, for `gc`. */
+async function freeing() {
+  const vm = require('vm'), assert = require('assert'), gone = [];
+  const make = (i) => {
+    const box = vm.createContext({ i });
+    vm.runInContext('var look = () => this; let hidden = { look }; class A { get() { return hidden; } } globalThis.a = new A(); /x/.exec("x")', box);
+    gone.push(new WeakRef(vm.runInContext('Array', box)), new WeakRef(box));
+  };
+  for (let i = 0; i < 20; i++) make(i);
+  const count = vm.runInNewContext('let n = 0; const o = { next: () => ++n }; () => o.next() + [1, 2].map((x) => x + 1)[1]');
+  await new Promise((r) => { setTimeout(r); });
+  gc();
+  assert.equal(gone.filter((w) => w.deref()).length, 0);
+  assert.deepEqual([count(), count()], [4, 5]);
+}
+test('vm contexts are freed', () => {
+  require('child_process').execFileSync(process.execPath, ['--expose-gc', '-e', `(${freeing})()`]);
+});
 test('fork', async () => {
   fs.writeFileSync('child.js', `
     process.on('message', (m) => {

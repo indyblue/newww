@@ -12,14 +12,17 @@ const define = (o, list) => { for (const [k, value] of Object.entries(list)) Obj
 function listen(port, type, f, once) {
   const wrapped = (e) => {
     if (once) port.off(type, f);
-    f.call(port, type === 'message' ? e.data : type === 'messageerror' ? e.data ?? e : undefined);
+    f.call(port, type === 'message' ? e.data : type === 'messageerror' ? e.data ?? e : e.detail);
   };
   ((port[handlers] ??= new Map()).get(type) ?? port[handlers].set(type, []).get(type)).push([f, wrapped]);
   port.addEventListener(type, wrapped);
   if (type === 'message') port.start();
+  if (type === 'close') w.watch(port);
   return port;
 }
+const { close } = MessagePort.prototype;
 define(MessagePort.prototype, {
+  close(cb) { if (typeof cb === 'function') this.once('close', cb); close.call(this); },
   on(type, f) { return listen(this, type, f, false); },
   once(type, f) { return listen(this, type, f, true); },
   off(type, f) {
@@ -30,7 +33,7 @@ define(MessagePort.prototype, {
   },
   removeAllListeners(type) { for (const [t, list] of this[handlers] ?? []) if (type === undefined || t === type) for (const [f] of [...list]) this.off(t, f); return this; },
   listenerCount(type) { return this[handlers]?.get(type)?.length ?? 0; },
-  emit(type, v) { this.dispatchEvent(type === 'message' ? new MessageEvent(type, { data: v }) : new Event(type)); return this.listenerCount(type) > 0; },
+  emit(type, v) { this.dispatchEvent(type === 'message' ? new MessageEvent(type, { data: v }) : new CustomEvent(type, { detail: v })); return this.listenerCount(type) > 0; },
 });
 define(MessagePort.prototype, { addListener: MessagePort.prototype.on, removeListener: MessagePort.prototype.off });
 
@@ -52,13 +55,15 @@ class Worker extends EventEmitter {
     const { port1, port2 } = new MessageChannel();
     this.#port = port1;
     const captured = [1, 2].filter((fd) => options[fd === 1 ? 'stdout' : 'stderr']);
-    const { Readable } = require('stream');
+    const { Readable, Writable } = require('stream');
     const outputs = [1, 2].map(() => new Readable({ read() {} }));
-    const data = { workerData: options.workerData, port: port2, environment, captured };
+    const stdin = options.stdin ? new MessageChannel() : null;
+    this.stdin = stdin && new Writable({ write(chunk, _, cb) { stdin.port1.postMessage(chunk); cb(); }, final(cb) { stdin.port1.postMessage(null); cb(); } });
+    const data = { workerData: options.workerData, port: port2, stdin: stdin?.port2, environment, captured };
     [this.#handle, this.threadId, this.#channel] = w.start({
       main, eval: !!options.eval, name: options.name ?? '', argv: [process.execPath, options.eval ? '[worker eval]' : require('path').resolve(main), ...(options.argv ?? []).map(String)],
       env: Object.entries(env).filter(([, v]) => v !== undefined).flatMap(([k, v]) => [k, `${v}`]),
-    }, data, [port2, ...(options.transferList ?? [])], (event, v, bytes) => {
+    }, data, [port2, ...(stdin ? [stdin.port2] : []), ...(options.transferList ?? [])], (event, v, bytes) => {
       if (event === 'error') this.emit('error', v);
       else if (event === 'output') outputs[v - 1].push(Buffer.from(bytes.buffer));
       else if (event === 'exit') {
@@ -72,7 +77,6 @@ class Worker extends EventEmitter {
       }
     });
     [this.stdout, this.stderr] = outputs;
-    this.stdin = null;
     this.threadName = options.name ?? '';
     this.resourceLimits = options.resourceLimits ?? {};
     running.add(this);
@@ -81,9 +85,19 @@ class Worker extends EventEmitter {
     port1.on('message', (m) => { if (online) this.emit('message', m); else { online = true; this.emit('online'); } });
     port1.on('messageerror', (e) => this.emit('messageerror', e));
     port1.unref();
+    process.nextTick(() => process.emit('worker', this));
   }
-  postMessage(v, transfer) { if (this.threadId !== -1) this.#port.postMessage(v, transfer); }
-  terminate() { if (this.threadId !== -1) w.terminate(this.#handle); return this.#exit.promise; }
+  postMessage(...args) {
+    if (this.threadId === -1) return;
+    if (!args.length) throw codedError(TypeError, 'ERR_MISSING_ARGS', 'The "message" argument must be specified');
+    this.#port.postMessage(...args);
+  }
+  terminate() {
+    if (this.threadId === -1) return Promise.resolve();
+    this.ref();
+    w.terminate(this.#handle);
+    return this.#exit.promise;
+  }
   ref() { if (this.threadId !== -1) w.setRef(this.#handle, true); return this; }
   unref() { if (this.threadId !== -1) w.setRef(this.#handle, false); return this; }
   [Symbol.asyncDispose]() { return this.terminate(); }
@@ -91,10 +105,17 @@ class Worker extends EventEmitter {
 
 let parentPort = null;
 if (own) {
-  const { port, captured } = own.data;
+  const { port, captured, stdin } = own.data;
   parentPort = port;
   port.postMessage(null);
-  const { Writable } = require('stream');
+  const { Readable, Writable } = require('stream');
+  // Without the option, there is nothing to read.
+  const input = new Readable({ read() { stdin?.ref(); } });
+  if (stdin) {
+    stdin.on('message', (chunk) => { input.push(chunk && Buffer.from(chunk)); if (!chunk) stdin.close(); });
+    stdin.unref();
+  } else input.push(null);
+  Object.defineProperty(process, 'stdin', { value: input, writable: true, enumerable: true, configurable: true });
   for (const fd of captured) {
     const s = new Writable({ write(chunk, _, cb) { w.output(fd, chunk); cb(); } });
     s.fd = fd;

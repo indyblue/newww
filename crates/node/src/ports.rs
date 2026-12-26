@@ -64,7 +64,10 @@ impl Drop for PortCore {
 /// Payload of a JS `MessagePort`. The core is None once transferred or closed.
 struct Port {
     core: RefCell<Option<PortCore>>,
+    /// The channel of the event loop that hears about messages and closing.
     started: Cell<Option<u64>>,
+    /// Whether to hand out messages, or only to watch for the end.
+    delivers: Cell<bool>,
     refed: Cell<bool>,
     /// Set for a `BroadcastChannel`.
     group: Option<String>,
@@ -95,7 +98,7 @@ pub(crate) fn poll(v: &Value) -> Option<Message> {
 /// JS object for a port.
 pub fn wrap(ctx: &mut Context, core: PortCore) -> Object {
     let proto = proto(ctx);
-    ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), refed: Cell::new(false), group: None }, proto)
+    ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), delivers: Cell::new(false), refed: Cell::new(false), group: None }, proto)
 }
 
 fn set_ref(ctx: &mut Context, p: &Port, on: bool) {
@@ -111,15 +114,30 @@ fn this_port<'a>(ctx: &mut Context, this: &'a Value) -> JsResult<(&'a Object, &'
     }
 }
 fn start(ctx: &mut Context, o: &Object, p: &Port) {
-    if p.started.get().is_some() || p.core.borrow().is_none() {
+    if p.delivers.get() || p.core.borrow().is_none() {
         return;
     }
+    p.delivers.set(true);
+    // Those that came while only the end was watched for have been announced in vain.
+    stop(ctx, p);
+    listen(ctx, o, p);
+    set_ref(ctx, p, true);
+}
+/// Lets a port that hands out no messages yet have its `close` event.
+pub(crate) fn watch(ctx: &mut Context, v: &Value) {
+    if let Some((o, p)) = v.as_object().and_then(|o| Some((o, o.host::<Port>()?)))
+        && p.started.get().is_none()
+        && p.core.borrow().is_some()
+    {
+        listen(ctx, o, p);
+    }
+}
+fn listen(ctx: &mut Context, o: &Object, p: &Port) {
     let l = EventLoop::of(ctx);
     let port = o.clone();
     // The handler keeps the port alive until it is closed or transferred.
     let tx = l.channel(move |ctx, ()| receive(ctx, &port));
     p.started.set(Some(tx.id()));
-    set_ref(ctx, p, true);
     if let Some(core) = &*p.core.borrow() {
         let mut q = lock(&core.mine);
         (0..q.queue.len() + q.closed as usize).for_each(|_| tx.send(()));
@@ -136,7 +154,7 @@ fn receive(ctx: &mut Context, o: &Object) {
     let Some(p) = o.host::<Port>() else { return };
     let next = p.core.borrow().as_ref().map(|c| {
         let mut q = lock(&c.mine);
-        (q.queue.pop_front(), q.closed)
+        (if p.delivers.get() { q.queue.pop_front() } else { None }, q.closed)
     });
     let msg = match next {
         Some((Some(m), _)) => m,
@@ -282,7 +300,7 @@ fn install_broadcast(ctx: &mut Context) {
         all.retain(|(_, side)| side.strong_count() > 0);
         all.push((group.clone(), Arc::downgrade(&core.mine)));
         drop(all);
-        let o = ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), refed: Cell::new(false), group: Some(group) }, proto);
+        let o = ctx.new_host(Port { core: RefCell::new(Some(core)), started: Cell::new(None), delivers: Cell::new(false), refed: Cell::new(false), group: Some(group) }, proto);
         if let Some(p) = o.host::<Port>() {
             start(ctx, &o, p);
         }

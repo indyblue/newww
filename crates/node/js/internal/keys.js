@@ -212,7 +212,8 @@ let material;
 class KeyObject {
   #k;
   constructor(token, type, k) {
-    if (token !== make) throw codedError(TypeError, 'ERR_ILLEGAL_CONSTRUCTOR', 'Illegal constructor');
+    if (token !== make && !['secret', 'public', 'private'].includes(token)) throw invalidArgValue('type', token);
+    if (token !== make) throw invalidArgType('handle', 'object', type);
     Object.defineProperty(this, 'type', { value: type, enumerable: true });
     this.#k = k;
   }
@@ -400,7 +401,7 @@ function generate(kind, { curve, bits: size = 2048, exponent = 65537 }, then) {
   const give = (k) => (then ? process.nextTick(then, k) : k);
   if (kind === 'ed25519' || kind === 'x25519') return give(edKey(view(n.randomFill(new Uint8Array(32))), kind));
   if (kind === 'ec') return give(decoders.pkcs8(view(n.generateEc(curve))));
-  if (size < 2048 || size > 8192 || size % 16) throw unsupported(`An RSA key of ${size} bits`);
+  if (size < 512 || size > 8192 || size % 16) throw unsupported(`An RSA key of ${size} bits`);
   if (exponent < 65537 || exponent > 0xFFFFFFFF || exponent % 2 === 0) throw unsupported(`The public exponent ${exponent}`);
   const names = ['n', 'e', 'd', 'p', 'q', 'dp', 'dq', 'qi'];
   const build = (parts) => rsaKey(rsaPrivate(Object.fromEntries(names.map((k, i) => [k, view(parts[i])]))));
