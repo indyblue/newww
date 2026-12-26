@@ -2,6 +2,7 @@
 
 declare module 'newww' {
   import { EventEmitter } from 'events';
+  import { Readable, Writable } from 'stream';
 
   export interface Rectangle {
     x: number;
@@ -451,14 +452,14 @@ declare module 'newww' {
     port?: number;
     path?: string;
   }
-  export interface IncomingMessage extends import('stream').Readable {
+  export interface IncomingMessage extends Readable {
     statusCode: number;
     statusMessage: string;
     headers: Record<string, string | string[]>;
     rawHeaders: string[];
     httpVersion: string;
   }
-  export interface ClientRequest extends import('stream').Writable {
+  export interface ClientRequest extends Writable {
     setHeader(name: string, value: string): void;
     getHeader(name: string): string | undefined;
     removeHeader(name: string): void;
@@ -790,8 +791,8 @@ declare module 'newww' {
     /** Undefined before `spawn` and after `exit`. */
     readonly pid: number | undefined;
     /** With `stdio: 'pipe'`. */
-    readonly stdout: import('stream').Readable | null;
-    readonly stderr: import('stream').Readable | null;
+    readonly stdout: Readable | null;
+    readonly stderr: Readable | null;
     postMessage(message: any, transfer?: MessagePortMain[]): void;
     /** With SIGTERM. */
     kill(): boolean;
@@ -900,4 +901,50 @@ declare module 'electron/renderer' {
 }
 declare module 'electron/common' {
   export * from 'newww';
+}
+// What pages can import besides scripts.
+declare module '*.css' {}
+declare module '*.svg' {
+  const url: string;
+  export default url;
+}
+declare module '*.png' {
+  const url: string;
+  export default url;
+}
+declare module '*.jpg' {
+  const url: string;
+  export default url;
+}
+declare module '*.jpeg' {
+  const url: string;
+  export default url;
+}
+declare module '*.gif' {
+  const url: string;
+  export default url;
+}
+declare module '*.webp' {
+  const url: string;
+  export default url;
+}
+declare module '*.avif' {
+  const url: string;
+  export default url;
+}
+declare module '*.ico' {
+  const url: string;
+  export default url;
+}
+declare module '*.ttf' {
+  const url: string;
+  export default url;
+}
+declare module '*.woff' {
+  const url: string;
+  export default url;
+}
+declare module '*.woff2' {
+  const url: string;
+  export default url;
 }
