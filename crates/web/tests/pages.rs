@@ -1,5 +1,5 @@
 //! Runs `tests/js/*.js` in headless pages, each with the libraries it asks for in a first line
-//! like `// uses vendor/preact.js`.
+//! like `// uses vendor/preact.js name=commonjs-module.js`.
 
 use nw_js::{Context, Object, Value};
 use nw_web::{ConsoleLevel, Event, Key, Modifiers, MouseButton, MouseKind, Options, Page, Shell};
@@ -154,11 +154,24 @@ fn run_file(file: &Path) -> Vec<String> {
     let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
     let code = read(file);
     let mut html = String::from("<!DOCTYPE html><html><head><title>Test</title>");
-    let mut script = |path: &str| html.push_str(&format!("<script src=\"{path}\"></script>"));
+    let mut harness = false;
     if let Some(list) = code.lines().next().and_then(|l| l.strip_prefix("// uses ")) {
-        list.split_whitespace().for_each(&mut script);
+        html.push_str("<script>const modules = {}; const require = n => { const m = modules[n]; if (m.f) { const f = m.f; m.f = null; f(require, m, m.exports) } return m.exports };</script>");
+        for path in list.split_whitespace() {
+            harness |= path == "js/harness.js";
+            match path.split_once('=') {
+                // A CommonJS module.
+                Some((name, path)) => {
+                    let code = read(&dir.join(path));
+                    html.push_str(&format!("<script>modules['{name}'] = {{ exports: {{}}, f(require, module, exports) {{{code}\n}} }};</script>"));
+                }
+                None => html.push_str(&format!("<script src=\"{path}\"></script>")),
+            }
+        }
     }
-    script("js/harness.js");
+    if !harness {
+        html.push_str("<script src=\"js/harness.js\"></script>");
+    }
     html.push_str("</head><body></body></html>");
     let driver = Rc::new(Driver::default());
     let d = driver.clone();

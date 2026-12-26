@@ -322,7 +322,7 @@ pub fn mouse(ctx: &mut Context, s: &Rc<Shared>, kind: MouseKind, x: f64, y: f64,
     let disabled = {
         let doc = s.doc();
         let mut all = doc.ancestors_or_self(id);
-        all.any(|n| doc.element(n).is_some_and(|e| matches!(&**e.local_name(), "button" | "input" | "select" | "textarea")) && doc.is_disabled(n));
+        all.any(|n| doc.element(n).is_some_and(|e| matches!(&**e.local_name(), "button" | "input" | "select" | "textarea")) && doc.is_disabled(n))
     };
     match kind {
         MouseKind::Leave => {}
