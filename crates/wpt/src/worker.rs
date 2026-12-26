@@ -24,8 +24,8 @@ add_completion_callback((tests, status) => {
   alert(JSON.stringify([tests.length + (status.status !== 0) - failed.length, failed.length, failed.join("\n")]));
 });
 "#;
-/// Whether a page is ready to have its picture taken.
-const READY: &str = "document.readyState === 'complete' && document.fonts.status === 'loaded' && \
+/// Whether a page is ready to have its picture taken. Only layout finds out which fonts it needs.
+const READY: &str = "document.documentElement.offsetHeight >= 0 && document.readyState === 'complete' && document.fonts.status === 'loaded' && \
     !document.documentElement.classList.contains('reftest-wait')";
 /// `[href, is it a mismatch]` of the references, then `[text, 0]` of the hints about fuzziness.
 const LINKS: &str = "JSON.stringify([[...document.querySelectorAll('link[rel=match], link[rel=mismatch]')].map(l => l.rel + ' ' + l.href), \
@@ -161,13 +161,11 @@ impl Browser {
     }
     fn save(&self, url: &str, test: &Canvas, reference: &Canvas) {
         let Some(dir) = &self.png else { return };
-        let name = url.rsplit('/').next().unwrap_or(url);
-        for (canvas, kind) in [(test, "test"), (reference, "ref")] {
-            let file = dir.join(format!("{name}.{kind}.png"));
-            if let Err(e) = std::fs::write(&file, canvas.to_png()) {
-                eprintln!("{}: {e}", file.display());
-            }
-        }
+        let mut both = Canvas::new(2 * SIZE.0, SIZE.1);
+        let rows = |c: &Canvas| c.data.chunks(SIZE.0 as usize).map(<[u32]>::to_vec).collect::<Vec<_>>();
+        both.data = rows(test).into_iter().zip(rows(reference)).flat_map(|(a, b)| [a, b].concat()).collect();
+        // Failing to write is no reason to stop, and shows.
+        let _ = std::fs::write(dir.join(url.rsplit('/').next().unwrap_or(url)).with_extension("png"), both.to_png());
     }
 
     fn run(&mut self, test: &str) -> Report {

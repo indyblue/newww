@@ -17,7 +17,7 @@ usage: nw-wpt [options] [path filters, like css/css-flexbox]
   -j, --jobs N     processes (default: all cores)
   --save FILE      write the failures to FILE
   --diff FILE      show regressions and fixes against a saved list
-  --png DIR        for reftests that fail: write what the test and its reference look like
+  --png DIR        for reftests that fail: a picture with the test on the left, its reference on the right
 Root: $WPT, or refs/wpt in this folder or a parent (scripts/fetch-refs.sh wpt).";
 
 const TIMEOUT: Duration = Duration::from_secs(8);

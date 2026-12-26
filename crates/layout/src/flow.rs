@@ -577,9 +577,9 @@ impl Layouter<'_> {
             if kind == Kind::Block {
                 dy = dy.max(0.0);
             }
-        } else if l.display != Display::TableCell && matches!(s.flex.align_content, AlignContent::Center | AlignContent::End) && kind == Kind::Block {
+        } else if l.display != Display::TableCell && matches!(s.flex.align_content.to, AlignContent::Center | AlignContent::End) && kind == Kind::Block {
             let free = (h - auto_h).max(0.0);
-            dy = if s.flex.align_content == AlignContent::Center { free / 2.0 } else { free };
+            dy = if s.flex.align_content.to == AlignContent::Center { free / 2.0 } else { free };
         }
         if perform {
             self.shift_content(id, dy);
@@ -915,16 +915,26 @@ impl Layouter<'_> {
         }
         let l = &style.layout;
         // Containing block, relative to the container's border box.
-        let (ox, oy, cw, ch) = if cont == BoxId::ROOT {
+        let (mut ox, mut oy, mut cw, mut ch) = if cont == BoxId::ROOT {
             (0.0, 0.0, self.viewport.0, self.viewport.1)
         } else {
             let d = &self.t[cont].d;
             (d.border.left, d.border.top, d.w - d.border.w(), d.h - d.border.h())
         };
+        if let Some(grid) = &self.t[cont].d.grid {
+            // The area that the grid lines of the box select, up to the padding edge where they are `auto`.
+            let s = self.style(taffy::NodeId::from(id.ix()));
+            let padding_box = taffy::Rect { left: ox, right: ox + cw, top: oy, bottom: oy + ch };
+            let r = grid.resolve_absolute_grid_area(s.grid_row.clone(), s.grid_column.clone(), self.style(taffy::NodeId::from(cont.ix())).direction, padding_box);
+            (ox, oy, cw, ch) = (r.left, r.top, r.right - r.left, r.bottom - r.top);
+        }
         let (a, c) = (self.origin(sp), self.origin(cont));
         let (sx, sy) = (a.0 - c.0, a.1 - c.1);
         let d = &self.t[id].d;
         let (st_x, st_y) = (d.static_x, d.static_y);
+        let rtl = self.t[sp].style.text.direction == Direction::Rtl;
+        let own_rtl = style.text.direction == Direction::Rtl;
+        let (align_x, align_y) = (self_align(style.flex.justify_self, rtl, own_rtl), self_align(style.flex.align_self, false, false));
 
         let (border, padding) = self.frame(id, cw);
         let m = self.margins(&style, cw);
@@ -945,7 +955,7 @@ impl Layouter<'_> {
                 StaticAlign::Center => cw,
             },
         } - m.w();
-        let stretch = left.is_some() && right.is_some();
+        let stretch = left.is_some() && right.is_some() && align_x.is_none();
         let w = self.used_width(id, cw, Some(ch), avail.max(0.0), stretch);
 
         let vpb = border.h() + padding.h();
@@ -953,6 +963,7 @@ impl Layouter<'_> {
         let mut known = None;
         if let (Some(top), Some(bottom)) = (top, bottom)
             && l.height.is_auto()
+            && align_y.is_none()
             && !replaced
             && l.aspect_ratio.ratio.is_none()
             && !matches!(self.t[id].kind, Kind::Control(_) | Kind::Table)
@@ -964,13 +975,14 @@ impl Layouter<'_> {
         let out = self.sized(id, w, known, (cw, Some(ch)), true);
         let h = out.size.height;
 
-        let solve = |start: Option<f32>, end: Option<f32>, cb: f32, size: f32, m0: &LengthPercentageAuto, m1: &LengthPercentageAuto, a: f32, b: f32, st: StaticAxis, so: f32, rtl: bool| -> f32 {
+        let solve = |start: Option<f32>, end: Option<f32>, cb: f32, size: f32, m0: &LengthPercentageAuto, m1: &LengthPercentageAuto, a: f32, b: f32, st: StaticAxis, so: f32, rtl: bool, align: Option<(StaticAlign, Safety)>| -> f32 {
             match (start, end) {
                 (Some(s), Some(e)) => {
                     let free = cb - s - e - size - a - b;
                     match (m0.is_auto(), m1.is_auto()) {
                         (true, true) if free > 0.0 => s + free / 2.0,
                         (true, false) => s + free,
+                        (false, false) if let Some((to, safety)) = align => a + aligned((s, cb - e), cb, size + a + b, to, safety, rtl),
                         _ if rtl => s + a + free,
                         _ => s + a,
                     }
@@ -984,9 +996,8 @@ impl Layouter<'_> {
                 },
             }
         };
-        let rtl = self.t[sp].style.text.direction == Direction::Rtl;
-        let x = solve(left, right, cw, w, &l.margin.left, &l.margin.right, m.left, m.right, st_x, sx - ox, rtl);
-        let y = solve(top, bottom, ch, h, &l.margin.top, &l.margin.bottom, m.top, m.bottom, st_y, sy - oy, false);
+        let x = solve(left, right, cw, w, &l.margin.left, &l.margin.right, m.left, m.right, st_x, sx - ox, rtl, align_x);
+        let y = solve(top, bottom, ch, h, &l.margin.top, &l.margin.bottom, m.top, m.bottom, st_y, sy - oy, false, align_y);
         let d = &mut self.t[id].d;
         (d.x, d.y, d.rel, d.margin) = (ox + x, oy + y, (0.0, 0.0), m);
     }
@@ -1066,6 +1077,45 @@ impl Layouter<'_> {
             d.scroll_w = (d.scroll_w - d.border.left).max(d.w - d.border.w());
             d.scroll_h = (d.scroll_h - d.border.top).max(d.h - d.border.h());
         }
+    }
+}
+
+/// Where a positioned box goes between its insets, unless it fills the space there.
+fn self_align(a: Aligned<AlignItems>, rtl: bool, own_rtl: bool) -> Option<(StaticAlign, Safety)> {
+    use AlignItems as A;
+    let edge = |start: bool, rtl: bool| if start != rtl { StaticAlign::Start } else { StaticAlign::End };
+    let to = match a.to {
+        A::Auto | A::Normal | A::Stretch => return None,
+        A::Center => StaticAlign::Center,
+        A::Left => StaticAlign::Start,
+        A::Right => StaticAlign::End,
+        A::SelfStart => edge(true, own_rtl),
+        A::SelfEnd => edge(false, own_rtl),
+        A::Start | A::FlexStart | A::Baseline => edge(true, rtl),
+        A::End | A::FlexEnd | A::LastBaseline => edge(false, rtl),
+    };
+    Some((to, a.safety))
+}
+
+/// Start of a box of `size` aligned in `space`, a part of a containing block that is `cb` long.
+fn aligned(space: (f32, f32), cb: f32, size: f32, to: StaticAlign, safety: Safety, rtl: bool) -> f32 {
+    let place = |(a, b): (f32, f32), to| match to {
+        StaticAlign::Start => a,
+        StaticAlign::Center => (a + b - size) / 2.0,
+        StaticAlign::End => b - size,
+    };
+    let start = if rtl { StaticAlign::End } else { StaticAlign::Start };
+    if safety == Safety::Unsafe || size <= space.1 - space.0 {
+        return place(space, to);
+    }
+    // One that is too large rather sticks out of the space than out of the containing block.
+    let limit = (space.0.min(0.0), space.1.max(cb));
+    if safety == Safety::Safe {
+        place(space, start)
+    } else if size <= limit.1 - limit.0 {
+        place(space, to).min(limit.1 - size).max(limit.0)
+    } else {
+        place(limit, start)
     }
 }
 
@@ -1200,5 +1250,8 @@ impl taffy::LayoutGridContainer for Layouter<'_> {
     }
     fn get_grid_child_style(&self, n: taffy::NodeId) -> &TStyle {
         self.style(n)
+    }
+    fn set_detailed_grid_info(&mut self, n: taffy::NodeId, info: taffy::DetailedGridInfo<Rc<str>>) {
+        self.t[bid(n)].d.grid = Some(Box::new(info));
     }
 }

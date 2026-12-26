@@ -244,16 +244,17 @@ pub(crate) fn line_width(p: &mut Parser, cx: &Cx) -> Res<f32> {
     Ok(if v > 0.0 && v < 1.0 { 1.0 } else { v.floor() })
 }
 
-/// Alignment keyword with an optional `safe`/`unsafe` prefix, which is accepted but ignored.
-pub struct Aligned<T>(PhantomData<T>);
-impl<T: Css + 'static> Grammar for Aligned<T> {
-    type T = T;
-    fn parse(p: &mut Parser, cx: &Cx) -> Res<T> {
-        let _ = ident(p, "safe") || ident(p, "unsafe");
-        T::parse(p, cx)
+impl<T: Css> Css for Aligned<T> {
+    fn parse(p: &mut Parser, cx: &Cx) -> Res<Self> {
+        let safety = p.try_parse(|p| Safety::parse(p, cx)).unwrap_or_default();
+        Ok(Aligned { to: T::parse(p, cx)?, safety })
     }
-    fn write(v: &T, out: &mut String) {
-        v.write(out);
+    fn write(&self, out: &mut String) {
+        if self.safety != Safety::Default {
+            out.push_str(self.safety.name());
+            out.push(' ');
+        }
+        self.to.write(out);
     }
 }
 

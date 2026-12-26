@@ -363,7 +363,16 @@ keywords! {
         FlexStart = "flex-start", FlexEnd = "flex-end", Center = "center" | "anchor-center", Baseline = "baseline" | "first baseline",
         LastBaseline = "last baseline", Left = "left", Right = "right",
     }
+    /// What happens to an aligned box that is too large. `Default` differs only for positioned boxes.
+    Safety { Default = "", Safe = "safe", Unsafe = "unsafe" }
     GridAutoFlow { Row = "row", Column = "column", RowDense = "row dense" | "dense" | "dense row", ColumnDense = "column dense" | "dense column" }
+}
+
+/// An alignment keyword that may have `safe` or `unsafe` in front.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Aligned<T> {
+    pub to: T,
+    pub safety: Safety,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

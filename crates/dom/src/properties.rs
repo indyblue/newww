@@ -217,12 +217,12 @@ longhands! {
     FlexShrink "flex-shrink" flex.shrink: PosNum;
     FlexBasis "flex-basis" flex.basis: SizeBasis;
     Order "order" flex.order: K<i32>;
-    AlignContent "align-content" flex.align_content: Aligned<crate::values::AlignContent>;
-    JustifyContent "justify-content" flex.justify_content: Aligned<crate::values::AlignContent>;
-    AlignItems "align-items" flex.align_items: Aligned<crate::values::AlignItems>;
-    JustifyItems "justify-items" flex.justify_items: Aligned<crate::values::AlignItems>;
-    AlignSelf "align-self" flex.align_self: Aligned<crate::values::AlignItems>;
-    JustifySelf "justify-self" flex.justify_self: Aligned<crate::values::AlignItems>;
+    AlignContent "align-content" flex.align_content: K<Aligned<crate::values::AlignContent>>;
+    JustifyContent "justify-content" flex.justify_content: K<Aligned<crate::values::AlignContent>>;
+    AlignItems "align-items" flex.align_items: K<Aligned<crate::values::AlignItems>>;
+    JustifyItems "justify-items" flex.justify_items: K<Aligned<crate::values::AlignItems>>;
+    AlignSelf "align-self" flex.align_self: K<Aligned<crate::values::AlignItems>>;
+    JustifySelf "justify-self" flex.justify_self: K<Aligned<crate::values::AlignItems>>;
     RowGap "row-gap" flex.row_gap: NormalOr<PosLp>;
     ColumnGap "column-gap" flex.column_gap: NormalOr<PosLp>;
     GridTemplateRows "grid-template-rows" flex.template_rows: Shared<K<TrackList>>;

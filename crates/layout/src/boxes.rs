@@ -155,6 +155,8 @@ pub(crate) struct Data {
     pub first: Option<Rc<FirstLine>>,
     pub lines: Option<Rc<Lines>>,
     pub table: Option<Rc<TableInfo>>,
+    /// Tracks and lines of a grid container.
+    pub grid: Option<Box<taffy::DetailedGridInfo<Rc<str>>>>,
     pub cache: crate::cache::Cache,
 }
 
@@ -245,8 +247,6 @@ pub(crate) struct LBox {
     pub cell_border: Option<Edges>,
     /// The boxes of an inline formatting context, see `inline::inline_boxes`.
     pub inline_boxes: Vec<BoxId>,
-    /// An out-of-flow box that would have been inline-level.
-    pub inline_abs: bool,
     /// Where the text of the box starts in its node, in UTF-16 units.
     pub from: u32,
     /// The box with the other part of a text node whose first letter this is.
@@ -282,7 +282,6 @@ impl LBox {
             natural: Natural::default(),
             cell_border: None,
             inline_boxes: Vec::new(),
-            inline_abs: false,
             from: 0,
             rest: None,
             first_line: None,
@@ -756,7 +755,6 @@ impl<'a> Builder<'a> {
         x.inline_level = display.is_inline_level();
         x.item = item;
         x.top_layer = top;
-        x.inline_abs = !el.is_html() || is_inline_tag(el.local_name());
         if el.is("input") && x.kind == Kind::Inline {
             x.kind = Kind::Block;
         }
@@ -1007,7 +1005,6 @@ impl<'a> Builder<'a> {
         let b = self.push(id, part, Self::kind_for(display, false), style);
         self.tree[b].inline_level = display.is_inline_level();
         self.tree[b].item = item;
-        self.tree[b].inline_abs = true;
         self.finish(b, kids);
         out.push(b);
     }
@@ -1271,16 +1268,6 @@ fn marks_of(c: &ContentItem) -> Marks {
         ContentItem::OpenQuote | ContentItem::CloseQuote | ContentItem::NoOpenQuote | ContentItem::NoCloseQuote => Marks::READS | Marks::WRITES,
         _ => Marks::empty(),
     }
-}
-
-/// Elements that are inline by default. Computed styles of positioned boxes are already
-/// blockified, so this is the best guess at where they would have been in the flow.
-fn is_inline_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "a" | "abbr" | "b" | "bdi" | "bdo" | "button" | "canvas" | "cite" | "code" | "em" | "i" | "iframe" | "img" | "input" | "kbd" | "label" | "mark"
-            | "meter" | "progress" | "q" | "s" | "samp" | "select" | "small" | "span" | "strong" | "sub" | "sup" | "textarea" | "time" | "u" | "var" | "video"
-    )
 }
 
 fn same<T: PartialEq>(a: &Rc<T>, b: &Rc<T>) -> bool {

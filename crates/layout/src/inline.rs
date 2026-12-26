@@ -1743,7 +1743,7 @@ impl Layouter<'_> {
     fn static_position(&mut self, b: BoxId, x: f32, top: f32, bottom: f32) {
         let off = self.content_offset;
         // Blocks would have started a new line below; inline boxes continue the current one.
-        let (x, y) = if self.t[b].inline_abs { (x, top) } else { (0.0, bottom) };
+        let (x, y) = if self.t[b].style.layout.was_inline { (x, top) } else { (0.0, bottom) };
         let d = &mut self.t[b].d;
         d.static_x = StaticAxis { start: off.0 + x, end: off.0 + x, align: StaticAlign::Start };
         d.static_y = StaticAxis { start: off.1 + y, end: off.1 + y, align: StaticAlign::Start };

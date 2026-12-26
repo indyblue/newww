@@ -115,6 +115,9 @@ pub trait Layout {
     fn used(&self, _node: NodeId) -> Option<Used> {
         None
     }
+    fn grid_tracks(&self, _node: NodeId, _columns: bool) -> Option<String> {
+        None
+    }
     /// Scroll offsets that bring `rect` into view; `align` is 0 for the start, 1 for the end.
     fn reveal(&self, _doc: &Document, _node: NodeId, _rect: Rect, _align: Option<f32>) -> Vec<(NodeId, f32, f32)> {
         vec![]
@@ -275,6 +278,12 @@ pub fn computed_value(s: &Rc<Shared>, id: NodeId, pseudo: Option<PseudoElement>,
     let side = |n: &str| ["top", "right", "bottom", "left"].iter().position(|x| *x == n);
     let sized = matches!(name, "width" | "height" | "transform" | "perspective-origin" | "transform-origin");
     let edge = name.strip_prefix("margin-").or(name.strip_prefix("padding-")).and_then(side);
+    if pseudo.is_none()
+        && let "grid-template-columns" | "grid-template-rows" = name
+        && let Some(tracks) = s.with_layout(|l, _| l.grid_tracks(id, name.ends_with("columns")))
+    {
+        return tracks;
+    }
     let used = if pseudo.is_none() && (sized || edge.is_some()) { s.with_layout(|l, _| l.used(id)) } else { None };
     let doc = s.doc();
     if !doc.is_connected(id) {

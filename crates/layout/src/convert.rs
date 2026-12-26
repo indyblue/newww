@@ -178,9 +178,17 @@ fn overflow(o: Overflow) -> ts::Overflow {
     }
 }
 
-fn items(a: AlignItems) -> Option<ts::AlignItems> {
+fn safety(s: Safety) -> ts::AlignmentSafety {
+    match s {
+        Safety::Default => ts::AlignmentSafety::Default,
+        Safety::Safe => ts::AlignmentSafety::Safe,
+        Safety::Unsafe => ts::AlignmentSafety::Unsafe,
+    }
+}
+
+fn items(a: Aligned<AlignItems>) -> Option<ts::AlignItems> {
     use ts::AlignItems as T;
-    Some(match a {
+    let to = match a.to {
         AlignItems::Auto => return None,
         AlignItems::Normal => T::NORMAL,
         AlignItems::Stretch => T::STRETCH,
@@ -193,12 +201,13 @@ fn items(a: AlignItems) -> Option<ts::AlignItems> {
         AlignItems::Center => T::CENTER,
         AlignItems::Baseline => T::BASELINE,
         AlignItems::LastBaseline => T::END,
-    })
+    };
+    Some(T { safety: safety(a.safety), ..to })
 }
 
-fn content(a: AlignContent) -> ts::AlignContent {
+fn content(a: Aligned<AlignContent>) -> ts::AlignContent {
     use ts::AlignContent as T;
-    match a {
+    let to = match a.to {
         AlignContent::Normal => T::NORMAL,
         AlignContent::Start | AlignContent::Left | AlignContent::Baseline => T::START,
         AlignContent::End | AlignContent::Right | AlignContent::LastBaseline => T::END,
@@ -209,7 +218,8 @@ fn content(a: AlignContent) -> ts::AlignContent {
         AlignContent::SpaceBetween => T::SPACE_BETWEEN,
         AlignContent::SpaceAround => T::SPACE_AROUND,
         AlignContent::SpaceEvenly => T::SPACE_EVENLY,
-    }
+    };
+    T { safety: safety(a.safety), ..to }
 }
 
 fn min_track(b: &TrackBreadth, c: &Calcs) -> ts::MinTrackSizingFunction {

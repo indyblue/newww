@@ -289,6 +289,8 @@ impl Default for SvgStyle {
 pub struct BoxStyle {
     /// Already blockified where CSS requires it.
     pub display: Display,
+    /// Whether it was inline-level before that, which decides where positioned boxes would have been.
+    pub was_inline: bool,
     pub position: PositionKind,
     pub float: Float,
     pub clear: Clear,
@@ -322,6 +324,7 @@ impl Default for BoxStyle {
     fn default() -> Self {
         Self {
             display: Display::Inline,
+            was_inline: true,
             position: PositionKind::Static,
             float: Float::None,
             clear: Clear::None,
@@ -360,13 +363,13 @@ pub struct FlexGridStyle {
     pub shrink: f32,
     pub basis: Size,
     pub order: i32,
-    pub align_content: AlignContent,
-    pub justify_content: AlignContent,
-    pub align_items: AlignItems,
-    pub justify_items: AlignItems,
+    pub align_content: Aligned<AlignContent>,
+    pub justify_content: Aligned<AlignContent>,
+    pub align_items: Aligned<AlignItems>,
+    pub justify_items: Aligned<AlignItems>,
     /// `Auto` defers to the container's `align_items`.
-    pub align_self: AlignItems,
-    pub justify_self: AlignItems,
+    pub align_self: Aligned<AlignItems>,
+    pub justify_self: Aligned<AlignItems>,
     pub row_gap: Gap,
     pub column_gap: Gap,
     pub template_rows: Rc<TrackList>,
@@ -394,8 +397,8 @@ impl Default for FlexGridStyle {
             justify_content: Default::default(),
             align_items: Default::default(),
             justify_items: Default::default(),
-            align_self: AlignItems::Auto,
-            justify_self: AlignItems::Auto,
+            align_self: Aligned { to: AlignItems::Auto, safety: Safety::Default },
+            justify_self: Aligned { to: AlignItems::Auto, safety: Safety::Default },
             row_gap: None,
             column_gap: None,
             template_rows: Default::default(),

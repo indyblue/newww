@@ -291,6 +291,9 @@ impl Layout for PageLayout {
     fn is_none(&self) -> bool {
         false
     }
+    fn grid_tracks(&self, node: NodeId, columns: bool) -> Option<String> {
+        self.engine.grid_tracks(node, columns)
+    }
     fn used(&self, node: NodeId) -> Option<Used> {
         let u = self.engine.used(node)?;
         Some(Used { width: u.width, height: u.height, margin: u.margin, border: u.border, padding: u.padding })

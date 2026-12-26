@@ -36,6 +36,8 @@ pub(crate) struct Geo {
     pub own: u32,
     pub inner: u32,
     pub scroll: (f32, f32),
+    /// How far `position: sticky` moved the box, already part of `x` and `y`.
+    pub stuck: (f32, f32),
     /// Painted through its stacking context's lists instead of in tree order.
     pub listed: bool,
     /// There are floats somewhere inside.
@@ -143,6 +145,7 @@ impl Scene {
             if b.is(Is::STICKY) {
                 let (dx, dy) = s.sticky(t, id, (g.x, g.y), scroller, viewport);
                 (g.x, g.y) = (g.x + dx, g.y + dy);
+                g.stuck = (dx, dy);
             }
             let mut own = if c == BoxId::ROOT && b.abspos() { 0 } else { cg.inner };
             if b.kind != Kind::Inline {
@@ -275,9 +278,14 @@ impl Scene {
             let (g, d) = (self.geo[scroller.ix()], &t[scroller].d);
             geometry::inset(Rect { x: g.x, y: g.y, w: d.w, h: d.h }, &d.border)
         };
-        let (cg, cd) = (self.geo[b.container.ix()], &t[b.container].d);
+        let mut around = b.container;
+        // Parts of a table stay in the whole of it.
+        while matches!(t[around].kind, Kind::Row | Kind::RowGroup) {
+            around = t[around].container;
+        }
+        let (cg, cd) = (self.geo[around.ix()], &t[around].d);
         let mut area = geometry::inset(Rect { x: cg.x, y: cg.y, w: cd.w, h: cd.h }, &cd.border.plus(&cd.padding));
-        if b.container == scroller {
+        if around == scroller {
             // The whole scrolled content is available.
             area = Rect { x: area.x - cg.scroll.0, y: area.y - cg.scroll.1, w: area.w.max(cd.scroll_w), h: area.h.max(cd.scroll_h) };
         }

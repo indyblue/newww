@@ -295,13 +295,14 @@ impl LayoutEngine {
     }
 
     /// Border box in document coordinates, without transforms.
-    fn page_rect(&self, id: BoxId) -> Rect {
+    fn page_rect(&self, s: &Scene, id: BoxId) -> Rect {
         let (mut x, mut y) = (0.0, 0.0);
         let mut at = id;
         while at != BoxId::ROOT {
             let b = &self.tree[at];
-            x += b.d.x + b.d.rel.0;
-            y += b.d.y + b.d.rel.1;
+            let stuck = s.geo[at.ix()].stuck;
+            x += b.d.x + b.d.rel.0 + stuck.0;
+            y += b.d.y + b.d.rel.1 + stuck.1;
             at = b.container;
         }
         Rect { x, y, w: self.tree[id].d.w, h: self.tree[id].d.h }
@@ -332,11 +333,12 @@ impl LayoutEngine {
     /// `offsetLeft`, `offsetTop`, `offsetWidth`, `offsetHeight`.
     pub fn offset_box(&self, doc: &Document, node: NodeId) -> Rect {
         let Some(&id) = self.tree.by_node.get(&node) else { return Rect::default() };
-        let mut r = self.page_rect(id);
+        let s = self.scene(doc);
+        let mut r = self.page_rect(&s, id);
         if let Some(p) = self.offset_parent(doc, node).filter(|p| Some(*p) != doc.body())
             && let Some(&p) = self.tree.by_node.get(&p)
         {
-            let q = self.page_rect(p);
+            let q = self.page_rect(&s, p);
             let b = &self.tree[p].d.border;
             (r.x, r.y) = (r.x - q.x - b.left, r.y - q.y - b.top);
         }
@@ -377,6 +379,25 @@ impl LayoutEngine {
         let ok = |o| matches!(o, Overflow::Auto | Overflow::Scroll);
         let c = self.client_box(doc, node);
         (if ok(ox) { (b.d.scroll_w - c.w).max(0.0) } else { 0.0 }, if ok(oy) { (b.d.scroll_h - c.h).max(0.0) } else { 0.0 })
+    }
+
+    /// `grid-template-columns` or `grid-template-rows` with the sizes the tracks of a grid have.
+    pub fn grid_tracks(&self, node: NodeId, columns: bool) -> Option<String> {
+        let grid = self.tree[*self.tree.by_node.get(&node)?].d.grid.as_ref()?;
+        let axis = if columns { &grid.columns } else { &grid.rows };
+        let mut out = String::new();
+        for i in 0..=axis.positions.len() {
+            let names = axis.names_for_line(i);
+            if !names.is_empty() {
+                out.push_str(&format!("[{}] ", names.join(" ")));
+            }
+            if let Some(p) = axis.positions.get(i) {
+                nw_dom::css::write_px(&mut out, p.end - p.start);
+                out.push(' ');
+            }
+        }
+        out.pop();
+        Some(if axis.positions.is_empty() { "none".into() } else { out })
     }
 
     pub fn used(&self, node: NodeId) -> Option<Used> {

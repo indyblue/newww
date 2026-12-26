@@ -535,6 +535,7 @@ fn adjust(i: &Inputs, style: &mut ComputedStyle, winners: &[Winner]) {
     if i.root && display == Display::Contents {
         display = Display::Block;
     }
+    let was_inline = display.is_inline_level();
     let own_box = !matches!(i.pseudo, Some(p) if !matches!(p, PseudoElement::Before | PseudoElement::After));
     if own_box && (i.root || out_of_flow || l.float != Float::None || item) {
         display = display.blockify();
@@ -548,9 +549,9 @@ fn adjust(i: &Inputs, style: &mut ComputedStyle, winners: &[Winner]) {
         a => a,
     };
     let overflow = (fix(l.overflow_x, l.overflow_y), fix(l.overflow_y, l.overflow_x));
-    if (display, float, overflow) != (l.display, l.float, (l.overflow_x, l.overflow_y)) {
+    if (display, was_inline, float, overflow) != (l.display, l.was_inline, l.float, (l.overflow_x, l.overflow_y)) {
         let l = Rc::make_mut(&mut style.layout);
-        (l.display, l.float, (l.overflow_x, l.overflow_y)) = (display, float, overflow);
+        (l.display, l.was_inline, l.float, (l.overflow_x, l.overflow_y)) = (display, was_inline, float, overflow);
     }
 
     let parent = &i.parent.text;
