@@ -1,0 +1,549 @@
+//! `Document`, `DOMImplementation`, `DOMParser` and `XMLSerializer`.
+
+use crate::bind::*;
+use crate::collection::{self, Query};
+use crate::node::parent_node_mixin;
+use crate::shared::*;
+use nw_dom::{Doctype, Document, LocalName, NodeId, QualName, ns};
+use nw_js::{Args, Context, JsResult, Object, Value};
+use std::rc::Rc;
+
+fn this_document<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
+    match node_of(v) {
+        Some(h) if matches!(h.s.doc().node(h.id).kind, nw_dom::NodeKind::Document) => Ok(h),
+        _ => Err(ctx.type_error("Illegal invocation")),
+    }
+}
+
+fn create_element(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let name = str_arg(ctx, args, 0)?;
+    let valid = name.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == ':') && !crate::element::invalid_name(&name) && !name.contains('<');
+    if !valid {
+        return Err(exception(ctx, "InvalidCharacterError", &format!("The tag name provided ('{name}') is not a valid name.")));
+    }
+    let name = if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase() } else { name };
+    Ok(h.s.create_element(ctx, QualName::new(None, ns!(html), LocalName::from(name))).into())
+}
+fn create_element_ns(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    need(ctx, args, 2)?;
+    let ns = crate::element::ns_arg(ctx, &args[0])?;
+    let name = string(ctx, &args[1])?;
+    let name = crate::element::qual_name(ctx, ns, &name)?;
+    Ok(h.s.create_element(ctx, name).into())
+}
+fn create_text(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let text = str_arg(ctx, args, 0)?;
+    let id = h.s.doc_mut().create_text(&text);
+    Ok(h.s.wrap(id).into())
+}
+fn create_comment(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let text = str_arg(ctx, args, 0)?;
+    let id = h.s.doc_mut().create_comment(&text);
+    Ok(h.s.wrap(id).into())
+}
+fn create_fragment(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let id = h.s.doc_mut().create_fragment();
+    Ok(h.s.wrap(id).into())
+}
+fn create_attribute(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let name = str_arg(ctx, args, 0)?.to_ascii_lowercase();
+    if crate::element::invalid_name(&name) {
+        return Err(exception(ctx, "InvalidCharacterError", &format!("'{name}' is not a valid attribute name.")));
+    }
+    Ok(crate::element::new_attr(&h.s, QualName::new(None, ns!(), LocalName::from(name)), None, String::new()).into())
+}
+fn create_attribute_ns(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let ns = crate::element::ns_arg(ctx, args.at(0))?;
+    let name = str_arg(ctx, args, 1)?;
+    let name = crate::element::qual_name(ctx, ns, &name)?;
+    Ok(crate::element::new_attr(&h.s, name, None, String::new()).into())
+}
+/// `document.createEvent("MouseEvents")` and the like, to be followed by `initEvent`.
+fn create_event(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let name = str_arg(ctx, args, 0)?;
+    let class = match name.to_ascii_lowercase().as_str() {
+        "event" | "events" | "htmlevents" | "svgevents" => "Event",
+        "customevent" => "CustomEvent",
+        "uievent" | "uievents" => "UIEvent",
+        "mouseevent" | "mouseevents" => "MouseEvent",
+        "keyboardevent" => "KeyboardEvent",
+        "focusevent" => "FocusEvent",
+        "compositionevent" => "CompositionEvent",
+        "messageevent" => "MessageEvent",
+        "storageevent" => "StorageEvent",
+        "hashchangeevent" => "HashChangeEvent",
+        "dragevent" => "DragEvent",
+        _ => return Err(exception(ctx, "NotSupportedError", &format!("The provided event type ('{name}') is invalid."))),
+    };
+    let g = ctx.global();
+    match ctx.get(&g, class)? {
+        Value::Object(c) => ctx.construct(&c, &[js_str("")], None),
+        _ => Ok(U),
+    }
+}
+
+fn import_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let id = node_arg(ctx, args, 0)?;
+    if matches!(h.s.doc().node(id).kind, nw_dom::NodeKind::Document) {
+        return Err(exception(ctx, "NotSupportedError", "The node provided is a document, which may not be imported."));
+    }
+    let copy = h.s.doc_mut().clone_node(id, args.at(1).truthy());
+    h.s.upgrade_tree(ctx, copy);
+    Ok(h.s.wrap(copy).into())
+}
+fn adopt_node(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let id = node_arg(ctx, args, 0)?;
+    h.s.remove(ctx, id);
+    Ok(args[0].clone())
+}
+
+fn by_id(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let id = str_arg(ctx, args, 0)?;
+    let found = {
+        let doc = h.s.doc();
+        if h.id == doc.root() {
+            doc.get_element_by_id(&id)
+        } else {
+            doc.descendants(h.id).find(|&n| doc.element(n).is_some_and(|e| e.id().is_some_and(|i| **i == *id)))
+        }
+    };
+    Ok(node_value(&h.s, found))
+}
+fn by_name(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let name = str_arg(ctx, args, 0)?;
+    Ok(collection::live(&h.s, this, Query::Name(name)).into())
+}
+
+/// The root element and its children, for any document node.
+fn root_element(doc: &Document, document: NodeId) -> Option<NodeId> {
+    doc.child_elements(document).next()
+}
+fn part(ctx: &mut Context, this: &Value, tags: &[&str]) -> R {
+    let h = this_document(ctx, this)?;
+    let found = {
+        let doc = h.s.doc();
+        root_element(&doc, h.id).and_then(|r| doc.child_elements(r).find(|&c| tags.iter().any(|t| doc.element(c).unwrap().is(t))))
+    };
+    Ok(node_value(&h.s, found))
+}
+fn set_body(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let new = node_arg(ctx, args, 0)?;
+    let old = part(ctx, this, &["body", "frameset"])?;
+    let root = root_element(&h.s.doc(), h.id);
+    match (node_of(&old), root) {
+        (Some(old), Some(root)) => h.s.replace(ctx, root, new, old.id)?,
+        (None, Some(root)) => h.s.insert(ctx, root, new, None)?,
+        _ => return Err(exception(ctx, "HierarchyRequestError", "No document element exists.")),
+    }
+    Ok(U)
+}
+
+fn title_element(doc: &Document, document: NodeId) -> Option<NodeId> {
+    doc.descendants(document).find(|&n| doc.element(n).is_some_and(|e| e.is("title")))
+}
+fn title(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let doc = h.s.doc();
+    let text = title_element(&doc, h.id).map(|t| doc.text_content(t)).unwrap_or_default();
+    Ok(js_str(&text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")))
+}
+fn set_title(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let text = string(ctx, args.at(0))?;
+    let existing = title_element(&h.s.doc(), h.id);
+    let id = match existing {
+        Some(t) => t,
+        None => {
+            let head = part(ctx, this, &["head"])?;
+            let Some(head) = node_of(&head) else { return Ok(U) };
+            let t = h.s.doc_mut().create_element("title");
+            h.s.insert(ctx, head.id, t, None)?;
+            t
+        }
+    };
+    h.s.set_text_content(ctx, id, &text);
+    Ok(U)
+}
+
+fn is(tag: &'static str) -> impl Fn(&Document, NodeId) -> bool {
+    move |d, n| d.element(n).is_some_and(|e| e.is(tag))
+}
+fn live(ctx: &mut Context, this: &Value, f: fn(&Document, NodeId) -> bool) -> R {
+    let h = this_document(ctx, this)?;
+    Ok(collection::live(&h.s, this, Query::Matching(f)).into())
+}
+
+fn active_element(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let found = {
+        let doc = h.s.doc();
+        if h.id == doc.root() { doc.focused().or_else(|| doc.body()).or_else(|| doc.document_element()) } else { None }
+    };
+    Ok(node_value(&h.s, found))
+}
+
+fn write(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let mut html = String::new();
+    for a in args {
+        html.push_str(&string(ctx, a)?);
+    }
+    // While loading, text goes where the running script is; the parser is already done.
+    let current = h.s.loading.current_script.get().filter(|&c| h.s.doc().is_connected(c));
+    let place = match current {
+        Some(script) => {
+            let doc = h.s.doc();
+            doc.parent(script).map(|p| (p, doc.node(script).next_sibling()))
+        }
+        None => h.s.doc().body().map(|b| (b, None)),
+    };
+    if let Some((parent, before)) = place {
+        let f = h.s.fragment(ctx, parent, &html);
+        h.s.insert(ctx, parent, f, before)?;
+    }
+    Ok(U)
+}
+
+/// Commands of `execCommand` that clipboard libraries use.
+fn exec_command(ctx: &mut Context, this: &Value, args: &[Value]) -> R {
+    let h = this_document(ctx, this)?;
+    let cmd = str_arg(ctx, args, 0)?.to_ascii_lowercase();
+    let value = if args.at(2).is_nullish() { String::new() } else { string(ctx, &args[2])? };
+    Ok(crate::editing::command(ctx, &h.s, &cmd, &value).into())
+}
+
+/// Parses a whole page into a new document node.
+fn parse_document(ctx: &mut Context, s: &Rc<Shared>, html: &str) -> NodeId {
+    let id = s.doc_mut().create_document();
+    s.doc_mut().parse_into(id, html, false);
+    s.scripts_already_started(id);
+    s.touch(ctx);
+    id
+}
+
+fn create_html_document(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let s = shared(ctx);
+    let id = parse_document(ctx, &s, "<!DOCTYPE html><html><head></head><body></body></html>");
+    let o: Value = s.wrap(id).into();
+    if !args.at(0).is_undefined() {
+        set_title(ctx, &o, args)?;
+    }
+    Ok(o)
+}
+fn create_document(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let s = shared(ctx);
+    let id = s.doc_mut().create_document();
+    let o = s.wrap_with(id, s.proto("XMLDocument"), false);
+    let name = if args.at(1).is_nullish() { String::new() } else { string(ctx, &args[1])? };
+    if !name.is_empty() {
+        let ns = crate::element::ns_arg(ctx, args.at(0))?;
+        let name = crate::element::qual_name(ctx, ns, &name)?;
+        let root = s.doc_mut().create_element_ns(name);
+        s.insert(ctx, id, root, None)?;
+    }
+    Ok(o.into())
+}
+fn create_doctype(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let s = shared(ctx);
+    let d = Doctype { name: str_arg(ctx, args, 0)?, public_id: str_arg(ctx, args, 1)?, system_id: str_arg(ctx, args, 2)? };
+    let id = s.doc_mut().create_doctype(d);
+    Ok(s.wrap(id).into())
+}
+
+fn parse_from_string(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
+    let s = shared(ctx);
+    let (text, ty) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?);
+    match ty.as_str() {
+        "text/html" => {
+            let id = parse_document(ctx, &s, &text);
+            Ok(s.wrap(id).into())
+        }
+        "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml" => {
+            // There is no XML parser. The HTML one gets SVG and simple documents right.
+            let id = s.doc_mut().create_document();
+            let context = s.doc_mut().create_element("body");
+            let body = text.trim_start();
+            let body = if body.starts_with("<?xml") { body.split_once("?>").map_or("", |b| b.1) } else { body };
+            let f = s.fragment(ctx, context, body);
+            let root = s.doc().child_elements(f).next();
+            if let Some(root) = root {
+                s.insert(ctx, id, root, None)?;
+            }
+            Ok(s.wrap_with(id, s.proto("XMLDocument"), false).into())
+        }
+        _ => Err(ctx.type_error(&format!("The provided value '{ty}' is not a valid enum value of type SupportedType."))),
+    }
+}
+
+/// XML text: void elements self-close and the root declares its namespace.
+pub fn to_xml(doc: &Document, id: NodeId, parent_ns: &str, out: &mut String) {
+    let escape = |t: &str, attr: bool| {
+        let t = t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        if attr { t.replace('"', "&quot;").replace('\n', "&#xA;").replace('\t', "&#x9;") } else { t }
+    };
+    let Some(e) = doc.element(id) else {
+        match &doc.node(id).kind {
+            nw_dom::NodeKind::Text(t) => out.push_str(&escape(t, false)),
+            nw_dom::NodeKind::Document | nw_dom::NodeKind::Fragment { .. } => doc.children(id).for_each(|c| to_xml(doc, c, parent_ns, out)),
+            _ => out.push_str(&doc.outer_html(id)),
+        }
+        return;
+    };
+    let name = nw_dom::html::qualified(e.name());
+    out.push('<');
+    out.push_str(&name);
+    let ns = &**e.namespace();
+    if ns != parent_ns && e.prefix().is_none() {
+        out.push_str(&format!(" xmlns=\"{}\"", escape(ns, true)));
+    }
+    for a in e.attributes().iter().filter(|a| &*a.name.local != "xmlns") {
+        out.push_str(&format!(" {}=\"{}\"", nw_dom::html::qualified(&a.name), escape(&a.value, true)));
+    }
+    let content = e.template_content().unwrap_or(id);
+    if doc.node(content).first_child().is_none() && (!e.is_html() || nw_dom::html::is_void(e.local_name())) {
+        out.push_str(if e.is_html() { " />" } else { "/>" });
+        return;
+    }
+    out.push('>');
+    doc.children(content).for_each(|c| to_xml(doc, c, ns, out));
+    out.push_str(&format!("</{name}>"));
+}
+
+pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
+    let document = class(ctx, "Document", Some(node), 0, |ctx, _, nt| {
+        let proto = ctor_proto(ctx, nt)?;
+        let s = shared(ctx);
+        let id = s.doc_mut().create_document();
+        Ok(s.wrap_with(id, proto, false).into())
+    });
+    let p = &document.1;
+    parent_node_mixin(ctx, p);
+    getters(
+        ctx,
+        p,
+        &[
+            ("documentElement", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                let root = root_element(&h.s.doc(), h.id);
+                Ok(node_value(&h.s, root))
+            }),
+            ("head", |ctx, this, _| part(ctx, this, &["head"])),
+            ("doctype", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                let doc = h.s.doc();
+                let found = doc.children(h.id).find(|&c| matches!(doc.node(c).kind, nw_dom::NodeKind::Doctype(_)));
+                drop(doc);
+                Ok(node_value(&h.s, found))
+            }),
+            ("implementation", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                Ok(ctx.new_object_with_proto(Some(h.s.proto("DOMImplementation"))).into())
+            }),
+            ("defaultView", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                Ok(if h.id == h.s.doc().root() { ctx.global().into() } else { Value::Null })
+            }),
+            ("activeElement", active_element),
+            ("readyState", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                Ok(js_str(if h.id == h.s.doc().root() { h.s.loading.ready_state.get() } else { "complete" }))
+            }),
+            ("currentScript", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                Ok(node_value(&h.s, h.s.loading.current_script.get()))
+            }),
+            ("URL", |ctx, this, _| Ok(js_str(&this_document(ctx, this)?.s.location.href()))),
+            ("documentURI", |ctx, this, _| Ok(js_str(&this_document(ctx, this)?.s.location.href()))),
+            ("domain", |ctx, this, _| Ok(js_str(this_document(ctx, this)?.s.location.url.borrow().host.as_deref().unwrap_or("")))),
+            ("referrer", |_, _, _| Ok(js_str(""))),
+            ("compatMode", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                Ok(js_str(if h.s.doc().quirks_mode() == nw_dom::QuirksMode::Quirks { "BackCompat" } else { "CSS1Compat" }))
+            }),
+            ("characterSet", |_, _, _| Ok(js_str("UTF-8"))),
+            ("charset", |_, _, _| Ok(js_str("UTF-8"))),
+            ("inputEncoding", |_, _, _| Ok(js_str("UTF-8"))),
+            ("contentType", |_, _, _| Ok(js_str("text/html"))),
+            ("hidden", |ctx, this, _| Ok((!this_document(ctx, this)?.s.view.visible.get()).into())),
+            ("visibilityState", |ctx, this, _| Ok(js_str(if this_document(ctx, this)?.s.view.visible.get() { "visible" } else { "hidden" }))),
+            ("fullscreenElement", |_, _, _| Ok(Value::Null)),
+            ("fullscreenEnabled", |_, _, _| Ok(false.into())),
+            ("pointerLockElement", |_, _, _| Ok(Value::Null)),
+            ("scrollingElement", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                let root = root_element(&h.s.doc(), h.id);
+                Ok(node_value(&h.s, root))
+            }),
+            ("styleSheets", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                crate::cssom::sheets(ctx, &h.s)
+            }),
+            ("forms", |ctx, this, _| live(ctx, this, |d, n| is("form")(d, n))),
+            ("images", |ctx, this, _| live(ctx, this, |d, n| is("img")(d, n))),
+            ("scripts", |ctx, this, _| live(ctx, this, |d, n| is("script")(d, n))),
+            ("embeds", |ctx, this, _| live(ctx, this, |d, n| is("embed")(d, n))),
+            ("links", |ctx, this, _| live(ctx, this, |d, n| (is("a")(d, n) || is("area")(d, n)) && d.attr(n, "href").is_some())),
+            ("fonts", |ctx, this, _| {
+                let h = this_document(ctx, this)?;
+                Ok(h.s.view.fonts.borrow().clone().into())
+            }),
+        ],
+    );
+    accessors(
+        ctx,
+        p,
+        &[
+            ("title", title, set_title),
+            ("body", |ctx, this, _| part(ctx, this, &["body", "frameset"]), set_body),
+            (
+                "cookie",
+                |ctx, this, _| Ok(js_str(&this_document(ctx, this)?.s.cookies.borrow().join("; "))),
+                |ctx, this, args| {
+                    // Name and value only, for the life of the page.
+                    let v = string(ctx, args.at(0))?;
+                    let h = this_document(ctx, this)?;
+                    let pair = v.split(';').next().unwrap_or("").trim().to_owned();
+                    let name = pair.split('=').next().unwrap_or("").to_owned();
+                    let gone = v.to_ascii_lowercase().contains("max-age=0") || v.contains("1970");
+                    let mut jar = h.s.cookies.borrow_mut();
+                    jar.retain(|c| c.split('=').next() != Some(&name));
+                    if !gone {
+                        jar.push(pair);
+                    }
+                    Ok(U)
+                },
+            ),
+            (
+                "location",
+                |ctx, _, _| {
+                    let g = ctx.global();
+                    ctx.get(&g, "location")
+                },
+                |ctx, _, args| {
+                    let v = args.at(0).clone();
+                    let g = ctx.global();
+                    ctx.put(&g, "location", v)?;
+                    Ok(U)
+                },
+            ),
+            ("designMode", |_, _, _| Ok(js_str("off")), |_, _, _| Ok(U)),
+            ("dir", |ctx, this, _| {
+                let root = ctx.get_v(this, "documentElement")?;
+                if root.is_null() { Ok(js_str("")) } else { ctx.get_v(&root, "dir") }
+            }, |ctx, this, args| {
+                if let Value::Object(root) = ctx.get_v(this, "documentElement")? {
+                    ctx.put(&root, "dir", args.at(0).clone())?;
+                }
+                Ok(U)
+            }),
+            (
+                "adoptedStyleSheets",
+                |ctx, this, _| {
+                    let h = this_document(ctx, this)?;
+                    let list = h.extra().style.clone();
+                    if let Some(l) = list {
+                        return Ok(l.into());
+                    }
+                    let empty = ctx.new_array(vec![]);
+                    h.extra().style = Some(empty.clone());
+                    Ok(empty.into())
+                },
+                |ctx, this, args| {
+                    let h = this_document(ctx, this)?;
+                    crate::cssom::adopt(ctx, &h.s, args.at(0))?;
+                    let list = ctx.iterate_to_vec(args.at(0))?;
+                    h.extra().style = Some(ctx.new_array(list));
+                    Ok(U)
+                },
+            ),
+        ],
+    );
+    methods(
+        ctx,
+        p,
+        &[
+            ("createElement", 1, create_element),
+            ("createElementNS", 2, create_element_ns),
+            ("createTextNode", 1, create_text),
+            ("createComment", 1, create_comment),
+            ("createCDATASection", 1, create_text),
+            ("createDocumentFragment", 0, create_fragment),
+            ("createAttribute", 1, create_attribute),
+            ("createAttributeNS", 2, create_attribute_ns),
+            ("createEvent", 1, create_event),
+            ("importNode", 1, import_node),
+            ("adoptNode", 1, adopt_node),
+            ("getElementById", 1, by_id),
+            ("getElementsByName", 1, by_name),
+            ("hasFocus", 0, |ctx, this, _| Ok(this_document(ctx, this)?.s.view.focused.get().into())),
+            ("write", 0, write),
+            ("writeln", 0, write),
+            ("open", 0, |_, this, _| Ok(this.clone())),
+            ("close", 0, |_, _, _| Ok(U)),
+            ("execCommand", 1, exec_command),
+            ("queryCommandSupported", 1, |ctx, _, args| {
+                let cmd = str_arg(ctx, args, 0)?.to_ascii_lowercase();
+                Ok(crate::editing::COMMANDS.contains(&cmd.as_str()).into())
+            }),
+            ("exitFullscreen", 0, |ctx, _, _| {
+                let p = ctx.new_promise();
+                ctx.resolve_promise(&p, U);
+                Ok(p.into())
+            }),
+        ],
+    );
+    methods(ctx, p, crate::element::LOOKUPS);
+    crate::view::from_point_mixin(ctx, p);
+    nw_node::events::define_handlers(ctx, p, crate::html::HANDLERS);
+    nw_node::events::define_handlers(ctx, p, &["readystatechange", "visibilitychange", "fullscreenchange", "pointerlockchange"]);
+    let html = class(ctx, "HTMLDocument", Some((&document.0, &document.1)), 0, illegal);
+    let xml = class(ctx, "XMLDocument", Some((&document.0, &document.1)), 0, illegal);
+
+    let implementation = class(ctx, "DOMImplementation", None, 0, illegal);
+    methods(
+        ctx,
+        &implementation.1,
+        &[
+            ("createHTMLDocument", 0, create_html_document),
+            ("createDocument", 2, create_document),
+            ("createDocumentType", 3, create_doctype),
+            ("hasFeature", 0, |_, _, _| Ok(true.into())),
+        ],
+    );
+    let parser = class(ctx, "DOMParser", None, 0, |ctx, _, nt| {
+        let proto = ctor_proto(ctx, nt)?;
+        Ok(ctx.new_object_with_proto(Some(proto)).into())
+    });
+    methods(ctx, &parser.1, &[("parseFromString", 2, parse_from_string)]);
+    let serializer = class(ctx, "XMLSerializer", None, 0, |ctx, _, nt| {
+        let proto = ctor_proto(ctx, nt)?;
+        Ok(ctx.new_object_with_proto(Some(proto)).into())
+    });
+    methods(
+        ctx,
+        &serializer.1,
+        &[("serializeToString", 1, |ctx, _, args| {
+            let id = node_arg(ctx, args, 0)?;
+            let s = shared(ctx);
+            let mut out = String::new();
+            to_xml(&s.doc(), id, "", &mut out);
+            Ok(js_str(&out))
+        })],
+    );
+    let mut classes = s.classes.borrow_mut();
+    classes.insert("Document", html.1);
+    classes.insert("XMLDocument", xml.1);
+    classes.insert("DOMImplementation", implementation.1);
+}

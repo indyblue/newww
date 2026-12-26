@@ -1,0 +1,309 @@
+//! State of one window, and the wrappers that connect JS objects to DOM nodes.
+
+use crate::bind::*;
+use html5ever_names::*;
+use nw_dom::{Document, LocalName, NodeId, NodeKind};
+use nw_js::heap::{HostRoots, Tracer};
+use nw_js::{Context, Exotic, Host, JsResult, Object, Prop, PropKey, Value};
+use rustc_hash::FxHashMap;
+use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::rc::Rc;
+
+mod html5ever_names {
+    pub use nw_dom::ns;
+}
+
+/// Payload of every node wrapper.
+pub struct NodeHost {
+    pub id: NodeId,
+    pub s: Rc<Shared>,
+    /// Forms and selects expose their controls as properties.
+    pub collection: bool,
+    pub extra: RefCell<Option<Box<Extra>>>,
+}
+
+/// Things few nodes have. All of them are kept for the sake of identity.
+#[derive(Default)]
+pub struct Extra {
+    pub child_nodes: Option<Object>,
+    pub children: Option<Object>,
+    pub class_list: Option<Object>,
+    pub dataset: Option<Object>,
+    pub style: Option<Object>,
+    pub attributes: Option<Object>,
+    pub options: Option<Object>,
+    pub sheet: Option<Object>,
+    /// Custom element state: set once the constructor ran.
+    pub custom: Option<Rc<crate::custom::Definition>>,
+    pub validity_message: String,
+    /// `returnValue` of a dialog.
+    pub return_value: String,
+}
+
+impl Extra {
+    fn objects(&self) -> impl Iterator<Item = &Object> {
+        [&self.child_nodes, &self.children, &self.class_list, &self.dataset, &self.style, &self.attributes, &self.options, &self.sheet]
+            .into_iter()
+            .flatten()
+    }
+}
+
+impl Host for NodeHost {
+    fn trace(&self, t: &mut Tracer) {
+        if let Some(e) = &*self.extra.borrow() {
+            e.objects().for_each(|o| t.object(o));
+        }
+    }
+    fn clear(&self) {
+        drop(self.extra.take());
+    }
+    fn exotic(&self) -> Option<&dyn Exotic> {
+        if self.collection { Some(self) } else { None }
+    }
+}
+
+impl Exotic for NodeHost {
+    fn get_own(&self, _: &mut Context, _: &Object, key: &PropKey) -> JsResult<Option<Prop>> {
+        Ok(crate::forms::named_item(self, key).map(|o| Prop::data(o, nw_js::CONFIGURABLE | nw_js::ENUMERABLE)))
+    }
+}
+
+impl NodeHost {
+    pub fn extra(&self) -> RefMut<'_, Extra> {
+        RefMut::map(self.extra.borrow_mut(), |e| &mut **e.get_or_insert_default())
+    }
+}
+
+/// Prototypes by node type; element prototypes are in [`Shared::tags`].
+pub struct Protos {
+    pub text: Object,
+    pub comment: Object,
+    pub fragment: Object,
+    pub doctype: Object,
+    pub document: Object,
+    pub xml_document: Object,
+    pub element: Object,
+    pub html: Object,
+    pub unknown: Object,
+    pub svg: Object,
+    pub math: Object,
+}
+
+/// State shared by all objects of a window.
+pub struct Shared {
+    pub doc: Rc<RefCell<Document>>,
+    /// By arena slot: generation and wrapper. Alive as long as the node's tree is, see
+    /// `HostRoots`.
+    wrappers: RefCell<Vec<Option<(u32, Object)>>>,
+    pub protos: std::cell::OnceCell<Protos>,
+    /// Element prototypes by tag name.
+    pub html_tags: RefCell<FxHashMap<LocalName, Object>>,
+    pub svg_tags: RefCell<FxHashMap<LocalName, Object>>,
+    /// All class prototypes by class name.
+    pub classes: RefCell<FxHashMap<&'static str, Object>>,
+    /// Bumped by every DOM mutation, for live collections.
+    pub version: Cell<u64>,
+    pub custom: crate::custom::Registry,
+}
+
+impl Shared {
+    pub fn new(doc: Document) -> Rc<Shared> {
+        Rc::new(Shared {
+            doc: Rc::new(RefCell::new(doc)),
+            wrappers: RefCell::default(),
+            protos: std::cell::OnceCell::new(),
+            html_tags: RefCell::default(),
+            svg_tags: RefCell::default(),
+            classes: RefCell::default(),
+            version: Cell::new(1),
+            custom: Default::default(),
+        })
+    }
+
+    #[inline]
+    pub fn doc(&self) -> Ref<'_, Document> {
+        self.doc.borrow()
+    }
+    #[inline]
+    pub fn doc_mut(&self) -> RefMut<'_, Document> {
+        self.doc.borrow_mut()
+    }
+    pub fn proto(&self, class: &str) -> Object {
+        self.classes.borrow().get(class).cloned().unwrap_or_else(|| panic!("no class {class}"))
+    }
+
+    fn proto_of(&self, id: NodeId) -> (Object, bool) {
+        let doc = self.doc.borrow();
+        let p = self.protos.get().expect("classes are set up");
+        let proto = match &doc.node(id).kind {
+            NodeKind::Text(_) => &p.text,
+            NodeKind::Comment(_) => &p.comment,
+            NodeKind::Fragment { .. } => &p.fragment,
+            NodeKind::Doctype(_) => &p.doctype,
+            NodeKind::Document => &p.document,
+            NodeKind::Element(e) => {
+                let name = e.local_name();
+                if e.is_html() {
+                    if let Some(o) = self.html_tags.borrow().get(name) {
+                        return (o.clone(), matches!(&**name, "form" | "select"));
+                    }
+                    if name.contains('-') { &p.html } else { &p.unknown }
+                } else if e.is_svg() {
+                    return (self.svg_tags.borrow().get(name).unwrap_or(&p.svg).clone(), false);
+                } else if *e.namespace() == ns!(mathml) {
+                    &p.math
+                } else {
+                    &p.element
+                }
+            }
+        };
+        (proto.clone(), false)
+    }
+
+    /// The wrapper of a node, if it exists.
+    pub fn existing(&self, id: NodeId) -> Option<Object> {
+        match self.wrappers.borrow().get(id.index()) {
+            Some(Some((generation, o))) if *generation == id.generation() => Some(o.clone()),
+            _ => None,
+        }
+    }
+
+    /// The JS object of a node; the same one as long as the node is alive.
+    pub fn wrap(self: &Rc<Self>, id: NodeId) -> Object {
+        if let Some(o) = self.existing(id) {
+            return o;
+        }
+        let (proto, collection) = self.proto_of(id);
+        self.wrap_with(id, proto, collection)
+    }
+    pub fn wrap_with(self: &Rc<Self>, id: NodeId, proto: Object, collection: bool) -> Object {
+        let host = NodeHost { id, s: self.clone(), collection, extra: RefCell::new(None) };
+        let o = Object::new(nw_js::Kind::Host(Box::new(host)), Some(proto));
+        self.doc.borrow_mut().retain(id);
+        let mut w = self.wrappers.borrow_mut();
+        if w.len() <= id.index() {
+            w.resize_with((id.index() + 1).max(self.doc.borrow().node_count()), || None);
+        }
+        w[id.index()] = Some((id.generation(), o.clone()));
+        o
+    }
+
+    /// The document wrapper.
+    pub fn document(self: &Rc<Self>) -> Object {
+        let root = self.doc.borrow().root();
+        self.wrap(root)
+    }
+
+    /// The document node a node belongs to; the main document for detached trees.
+    pub fn owner_document(&self, id: NodeId) -> NodeId {
+        let doc = self.doc.borrow();
+        let root = doc.root_of(id);
+        if matches!(doc.node(root).kind, NodeKind::Document) { root } else { doc.root() }
+    }
+
+    /// Breaks the reference cycles through this struct.
+    pub fn dispose(&self) {
+        let w = self.wrappers.take();
+        for (_, o) in w.iter().flatten() {
+            if let Some(h) = o.host::<NodeHost>() {
+                h.clear();
+            }
+        }
+        drop(w);
+        self.html_tags.take();
+        self.svg_tags.take();
+        self.classes.take();
+        self.custom.clear();
+    }
+}
+
+/// Top of the tree that lives and dies with `id`: through template content to its host.
+fn lifetime_root(doc: &Document, id: NodeId) -> NodeId {
+    let mut top = doc.root_of(id);
+    while let NodeKind::Fragment { host: Some(h) } = doc.node(top).kind {
+        if doc.get(h).is_none() {
+            break;
+        }
+        top = doc.root_of(h);
+    }
+    top
+}
+
+/// Wrappers are alive while the tree they belong to is: always for the document, otherwise as
+/// long as any wrapper of the tree is referenced.
+impl HostRoots for Shared {
+    fn count(&self, t: &mut Tracer) {
+        self.wrappers.borrow().iter().flatten().for_each(|(_, o)| t.object(o));
+    }
+    fn mark(&self, t: &mut Tracer) -> bool {
+        let doc = self.doc.borrow();
+        let mut detached: FxHashMap<NodeId, (bool, Vec<&Object>)> = FxHashMap::default();
+        let wrappers = self.wrappers.borrow();
+        for (_, o) in wrappers.iter().flatten() {
+            let Some(id) = o.host::<NodeHost>().map(|h| h.id) else { continue };
+            let root = if doc.is_connected(id) { doc.root() } else { lifetime_root(&doc, id) };
+            if doc.is_connected(root) {
+                t.object(o);
+            } else {
+                let group = detached.entry(root).or_default();
+                group.0 |= t.is_marked(o);
+                group.1.push(o);
+            }
+        }
+        for (_, group) in detached.values().filter(|g| g.0) {
+            group.iter().for_each(|o| t.object(o));
+        }
+        true
+    }
+    fn sweep(&self, t: &Tracer) {
+        let mut doc = self.doc.borrow_mut();
+        let mut dead = Vec::new();
+        for w in self.wrappers.borrow_mut().iter_mut() {
+            if w.as_ref().is_some_and(|(_, o)| !t.is_marked(o)) {
+                dead.extend(w.take());
+            }
+        }
+        for (_, o) in &dead {
+            if let Some(h) = o.host::<NodeHost>() {
+                doc.release(h.id);
+            }
+        }
+    }
+}
+
+/// The node behind `this` or an argument.
+pub fn node_of(v: &Value) -> Option<&NodeHost> {
+    v.as_object()?.host::<NodeHost>()
+}
+pub fn this_node<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
+    node_of(v).ok_or_else(|| ctx.type_error("Illegal invocation"))
+}
+pub fn this_element<'a>(ctx: &mut Context, v: &'a Value) -> JsResult<&'a NodeHost> {
+    match node_of(v) {
+        Some(h) if h.s.doc().node(h.id).is_element() => Ok(h),
+        _ => Err(ctx.type_error("Illegal invocation")),
+    }
+}
+/// A required `Node` argument.
+pub fn node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<NodeId> {
+    match args.get(i).and_then(node_of) {
+        Some(h) => Ok(h.id),
+        None => Err(ctx.type_error(&format!("parameter {} is not of type 'Node'", i + 1))),
+    }
+}
+/// A `Node?` argument.
+pub fn opt_node_arg(ctx: &mut Context, args: &[Value], i: usize) -> JsResult<Option<NodeId>> {
+    match args.get(i) {
+        None | Some(Value::Undefined | Value::Null) => Ok(None),
+        Some(_) => node_arg(ctx, args, i).map(Some),
+    }
+}
+/// `throw new DOMException(message, name)`
+#[cold]
+pub fn exception(ctx: &mut Context, name: &str, message: &str) -> Value {
+    let g = ctx.global();
+    match ctx.get(&g, "DOMException") {
+        Ok(Value::Object(c)) => ctx.construct(&c, &[js_str(message), js_str(name)], None).unwrap_or_else(|e| e),
+        _ => ctx.error(&format!("{name}: {message}")),
+    }
+}
