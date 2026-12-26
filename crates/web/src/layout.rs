@@ -7,7 +7,7 @@ use crate::url::Url;
 use crate::view::{Hit, Layout, Scrollbar, Used};
 use nw_dom::{Document, MediaContext, NodeId, StyleEngine};
 use nw_gfx::image::Frames;
-use nw_gfx::{DisplayList, FontContext, Image, Rect};
+use nw_gfx::{DisplayList, FontContext, Image, PageBreaks, Rect};
 use nw_layout::{LayoutEngine, PaintOptions, TextRange};
 use nw_node::event_loop::EventLoop;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -227,7 +227,7 @@ impl Layout for PageLayout {
         self.resources.next_frame.set(None);
         self.engine.paint(doc, styles, &*self.resources, options)
     }
-    fn paint_whole(&self, doc: &Document, styles: &StyleEngine, options: &PaintOptions) -> (DisplayList, (f32, f32)) {
+    fn paint_whole(&self, doc: &Document, styles: &StyleEngine, options: &PaintOptions) -> (DisplayList, (f32, f32), PageBreaks) {
         self.engine.paint_whole(doc, styles, &*self.resources, options)
     }
     fn hit_test(&self, doc: &Document, styles: &StyleEngine, x: f32, y: f32) -> Option<Hit> {

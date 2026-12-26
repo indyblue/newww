@@ -1,6 +1,6 @@
 //! Stylesheets, rules and declaration blocks, structured for the CSSOM.
 
-use crate::css::{Css, CssWide, Cx, Deps, Env, FontMetrics, Res, bad, custom_ident, parse_all, write_string};
+use crate::css::{Css, CssWide, Cx, Deps, Env, FontMetrics, Res, bad, custom_ident, length, parse_all, write_string};
 use crate::media::{Condition, MediaQueryList, condition, squeeze};
 use crate::properties::{LonghandId, PropertyId, Value};
 use crate::selector::{SelectorList, list_to_css, parse_list};
@@ -403,7 +403,9 @@ pub enum Rule {
     FontFace(Rc<FontFace>),
     Keyframes(Rc<Keyframes>),
     Property(Rc<PropertyRule>),
-    /// Kept only so that rule indices and text stay right (`@page`, `@namespace`, ...).
+    /// `@page` without a selector; the others are in `Other`.
+    Page(Rc<PageRule>),
+    /// Kept only so that rule indices and text stay right (`@namespace`, `@page :left`, ...).
     Other(Str),
 }
 
@@ -447,6 +449,38 @@ pub struct FontFace {
     pub unicode_range: Vec<(u32, u32)>,
     /// All descriptors as written.
     pub descriptors: Vec<(String, String)>,
+}
+
+/// The sheets of paper a document asks for. Lengths are in px.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PageRule {
+    pub size: Option<(f32, f32)>,
+    /// `Some(true)` for landscape, `Some(false)` for portrait, where there is no size.
+    pub landscape: Option<bool>,
+    /// Top, right, bottom, left.
+    pub margins: [Option<f32>; 4],
+    pub text: Str,
+}
+
+impl PageRule {
+    /// The paper to use instead of the given one.
+    pub fn paper(&self, (w, h): (f32, f32)) -> (f32, f32) {
+        match (self.size, self.landscape) {
+            (Some(size), _) => size,
+            (None, Some(true)) => (w.max(h), w.min(h)),
+            (None, Some(false)) => (w.min(h), w.max(h)),
+            _ => (w, h),
+        }
+    }
+    /// Apply a later rule.
+    pub(crate) fn add(&mut self, o: &PageRule) {
+        if o.size.is_some() || o.landscape.is_some() {
+            (self.size, self.landscape) = (o.size, o.landscape);
+        }
+        for (m, o) in self.margins.iter_mut().zip(o.margins) {
+            *m = o.or(*m);
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -557,6 +591,7 @@ impl Rule {
                 let initial = p.initial.as_ref().map(|i| format!(" initial-value: {i};")).unwrap_or_default();
                 format!("@property {} {{ syntax: {}; inherits: {};{initial} }}", p.name, quoted(&p.syntax), p.inherits)
             }
+            Self::Page(p) => p.text.to_string(),
             Self::Other(s) => s.to_string(),
         }
     }
@@ -880,7 +915,16 @@ impl<'i> AtRuleParser<'i> for BodyParser {
                 }
                 Rule::Property(Rc::new(PropertyRule { name, syntax: syntax.as_str().into(), inherits, initial }))
             }
-            Prelude::Other(s) => Rule::Other(format!("{s} {{ {} }}", squeeze(rest(p))).as_str().into()),
+            Prelude::Other(s) => {
+                let start = p.state();
+                let text: Str = format!("{s} {{ {} }}", squeeze(rest(p))).as_str().into();
+                if s == "@page" {
+                    p.reset(&start);
+                    Rule::Page(Rc::new(page(p, text)))
+                } else {
+                    Rule::Other(text)
+                }
+            }
         }))
     }
 }
@@ -1037,6 +1081,75 @@ fn supports_declaration(p: &mut Parser) -> Res<bool> {
     let value = rest(p);
     let value = value.strip_suffix("!important").unwrap_or(value);
     Ok(supports(&name, value))
+}
+
+fn page(p: &mut Parser, text: Str) -> PageRule {
+    let mut page = PageRule { text, ..Default::default() };
+    let cx = Cx::new(Env::default());
+    for (name, css) in &descriptors(p) {
+        let css = css.trim_end().strip_suffix("!important").unwrap_or(css);
+        let margin = |css| parse_all(css, |p| length(p, &cx)).ok().filter(|v| *v >= 0.0);
+        match name.as_str() {
+            "size" => {
+                if let Ok((size, landscape)) = parse_all(css, |p| page_size(p, &cx)) {
+                    (page.size, page.landscape) = (size, landscape);
+                }
+            }
+            "margin" => {
+                let all: Option<Vec<f32>> = css.split_ascii_whitespace().map(margin).collect();
+                if let Some(v @ ([_] | [_, _] | [_, _, _] | [_, _, _, _])) = all.as_deref() {
+                    let right = *v.get(1).unwrap_or(&v[0]);
+                    page.margins = [v[0], right, *v.get(2).unwrap_or(&v[0]), *v.get(3).unwrap_or(&right)].map(Some);
+                }
+            }
+            _ => {
+                if let Some(i) = ["margin-top", "margin-right", "margin-bottom", "margin-left"].iter().position(|n| n == name) {
+                    page.margins[i] = margin(css).or(page.margins[i]);
+                }
+            }
+        }
+    }
+    page
+}
+
+/// As in `PageRule`.
+type PageSize = (Option<(f32, f32)>, Option<bool>);
+
+/// `auto`, one or two lengths, or the name of a paper and which way round it is.
+fn page_size(p: &mut Parser, cx: &Cx) -> Res<PageSize> {
+    if let Ok(w) = p.try_parse(|p| length(p, cx)) {
+        let h = if p.is_exhausted() { w } else { length(p, cx)? };
+        return if w > 0.0 && h > 0.0 { Ok((Some((w, h)), None)) } else { bad() };
+    }
+    let (mut size, mut landscape, mut auto) = (None, None, false);
+    while !p.is_exhausted() {
+        let word = p.expect_ident()?.to_ascii_lowercase();
+        let mm = |w: f32, h: f32| Some((w * 96.0 / 25.4, h * 96.0 / 25.4));
+        let named = match word.as_str() {
+            "a3" => mm(297.0, 420.0),
+            "a4" => mm(210.0, 297.0),
+            "a5" => mm(148.0, 210.0),
+            "b4" => mm(250.0, 353.0),
+            "b5" => mm(176.0, 250.0),
+            "jis-b4" => mm(257.0, 364.0),
+            "jis-b5" => mm(182.0, 257.0),
+            "letter" => Some((816.0, 1056.0)),
+            "legal" => Some((816.0, 1344.0)),
+            "ledger" => Some((1056.0, 1632.0)),
+            _ => None,
+        };
+        match word.as_str() {
+            "auto" if size.is_none() && landscape.is_none() && !auto => auto = true,
+            "landscape" | "portrait" if landscape.is_none() && !auto => landscape = Some(word == "landscape"),
+            _ if named.is_some() && size.is_none() && !auto => size = named,
+            _ => return bad(),
+        }
+    }
+    Ok(match (size, landscape) {
+        (Some((w, h)), Some(true)) => (Some((h, w)), None),
+        (Some(size), _) => (Some(size), None),
+        other => other,
+    })
 }
 
 fn font_face(p: &mut Parser) -> Res<FontFace> {
@@ -1295,6 +1408,22 @@ mod tests {
         assert_eq!((&*f.family, f.weight, f.sources.len()), ("My Font", (100.0, 900.0), 2));
         let Rule::Keyframes(k) = &s.rules[5] else { panic!() };
         assert_eq!(k.frames[1].offsets, [0.5, 1.0]);
+    }
+
+    #[test]
+    fn pages() {
+        let page = |css: &str| {
+            let s = StyleSheet::parse(css, Origin::Author);
+            let Rule::Page(p) = &s.rules[0] else { panic!("{css}") };
+            assert_eq!(p.text.split(' ').next(), Some("@page"));
+            (**p).clone()
+        };
+        let p = page("@page { size: 100px 2in; margin: 1cm 10px !important; margin-left: 0; @top-left { content: 'x' } }");
+        assert_eq!((p.size, p.margins.map(|m| m.unwrap().round())), (Some((100.0, 192.0)), [38.0, 10.0, 38.0, 0.0]));
+        assert_eq!(page("@page{size:letter landscape}").paper((1.0, 2.0)), (1056.0, 816.0));
+        assert_eq!(page("@page { size: landscape }").paper((1.0, 2.0)), (2.0, 1.0));
+        assert_eq!(page("@page { size: auto a4; margin-top: -1px }").paper((1.0, 2.0)), (1.0, 2.0));
+        assert!(matches!(StyleSheet::parse("@page :first { margin: 0 }", Origin::Author).rules[0], Rule::Other(_)));
     }
 
     #[test]

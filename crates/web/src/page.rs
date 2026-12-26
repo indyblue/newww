@@ -637,14 +637,27 @@ impl Page {
     pub fn node(&self, v: &Value) -> Option<NodeId> {
         node_of(v).map(|h| h.id)
     }
-    /// The page on paper, as a PDF file. The title is the document's.
+    /// The paper `@page { size }` asks for, or the given one.
+    pub fn css_page_size(&self, (width, height): (f32, f32)) -> (f32, f32) {
+        let media = MediaContext { width, height, print: true, dark: false, ..self.media };
+        self.s.styles.borrow().page_rule(&media).paper((width, height))
+    }
+    /// The page on paper, as a PDF file. The title is the document's. Margins in `@page` rules win
+    /// over those in the options.
     pub fn pdf(&mut self, mut options: nw_gfx::PdfOptions, backgrounds: bool) -> Vec<u8> {
         self.task(|ctx, _| {
             let window = ctx.global();
             fire(ctx, &window, "Event", "beforeprint", EventInit::default(), &[]);
         });
-        let (width, height) = options.content_size();
-        let media = MediaContext { width, height, print: true, dark: false, ..self.media };
+        let mut media = MediaContext { print: true, dark: false, ..self.media };
+        (media.width, media.height) = options.content_size();
+        let page = self.s.styles.borrow().page_rule(&media);
+        let mut margins = options.margins;
+        margins.iter_mut().zip(page.margins).for_each(|(m, css)| *m = css.unwrap_or(*m));
+        if margins[0] + margins[2] < options.height && margins[1] + margins[3] < options.width {
+            options.margins = margins;
+            (media.width, media.height) = options.content_size();
+        }
         let mut css = "*,::before,::after{transition:none!important}".to_owned();
         if !backgrounds {
             css += "*,::before,::after{background:none!important}";
@@ -653,14 +666,14 @@ impl Page {
         let s = self.s.clone();
         let pdf = s.with_media(media, &css, |l, doc| {
             let paint = PaintOptions { caret_visible: false, scrollbars: false, ..Default::default() };
-            let (list, size) = l.paint_whole(doc, &s.styles.borrow(), &paint);
+            let (list, size, breaks) = l.paint_whole(doc, &s.styles.borrow(), &paint);
             let (x, y) = doc.document_element().map_or((0.0, 0.0), |r| l.scroll_offset(doc, r));
             let mut links = Vec::new();
             for a in doc.get_elements_by_tag_name(doc.root(), "a") {
                 let Some(url) = doc.attr(a, "href").map(|h| s.resolve_url(h)).filter(|u| u.starts_with("http") || u.starts_with("mailto:")) else { continue };
                 links.extend(l.client_rects(doc, a).into_iter().map(|r| (r.translate(x, y), url.clone())));
             }
-            nw_gfx::to_pdf(&list, size, &links, &options)
+            nw_gfx::to_pdf(&list, size, &breaks, &links, &options)
         });
         self.task(|ctx, _| {
             let window = ctx.global();

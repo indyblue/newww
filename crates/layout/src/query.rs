@@ -1,6 +1,7 @@
 //! Geometry questions scripts and input handling ask: rects, scroll metrics, carets, hits.
 
 use crate::boxes::*;
+use crate::columns::columns_of;
 use crate::geometry::inset;
 use crate::inline::{Frag, FragKind, InlineContent};
 use crate::paint::{Hit, PaintOptions, Painter, Position, TextRange, caret_rect, selected_text, text_node};
@@ -8,7 +9,7 @@ use crate::scene::{Geo, Scene, SvgShapes};
 use crate::{LayoutEngine, Resources};
 use nw_dom::values::*;
 use nw_dom::{Document, NodeId, StyleEngine};
-use nw_gfx::{Affine, DisplayList, Path, Rect};
+use nw_gfx::{Affine, DisplayList, PageBreaks, Path, Rect};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -110,12 +111,62 @@ impl LayoutEngine {
         Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, self.viewport, self.scale, opts, &self.ink).paint()
     }
 
-    /// Paint all of the document, scrolled to the top, on a canvas of its size. For paper.
-    pub fn paint_whole(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> (DisplayList, (f32, f32)) {
+    /// Paint all of the document, scrolled to the top, on a canvas of its size, and tell where it
+    /// may be cut. For paper.
+    pub fn paint_whole(&self, doc: &Document, styles: &StyleEngine, res: &dyn Resources, opts: &PaintOptions) -> (DisplayList, (f32, f32), PageBreaks) {
         let d = &self.tree[BoxId::ROOT].d;
         let size = (self.viewport.0.max(d.scroll_w), self.viewport.1.max(d.scroll_h));
         let s = Scene::build(&self.tree, doc, &self.fonts, size);
-        (Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, size, self.scale, opts, &self.ink).paint(), (size.0, d.scroll_h))
+        let mut breaks = PageBreaks::default();
+        // Breaks before the first or after the last box of the document change nothing.
+        self.page_breaks(&s, BoxId::ROOT, &mut breaks);
+        (Painter::new(&self.tree, &s, doc, styles, res, &self.fonts, size, self.scale, opts, &self.ink).paint(), (size.0, d.scroll_h), breaks)
+    }
+
+    /// Collect what `break-*` ask for below a box. Returns where a page has to start before its
+    /// first child and whether one ends after its last, which is up to the box around it.
+    fn page_breaks(&self, s: &Scene, id: BoxId, out: &mut PageBreaks) -> (Option<f32>, bool) {
+        let forced = |v| matches!(v, BreakValue::Page | BreakValue::Always | BreakValue::All | BreakValue::Left | BreakValue::Right);
+        let avoid = |v| matches!(v, BreakValue::Avoid | BreakValue::AvoidPage);
+        let place = |k: BoxId| {
+            let (g, d) = (&s.geo[k.ix()], &self.tree[k].d);
+            let r = s.to_view(g.own).map_rect(&Rect::new(g.x, g.y, d.w, d.h));
+            (r.y, r.bottom())
+        };
+        let mut before = None;
+        // The box above: its end, whether a page ends after it, and where the part to keep with
+        // the next one starts.
+        let mut last: Option<(f32, bool, Option<f32>)> = None;
+        for &k in &self.tree[id].children {
+            let b = &self.tree[k];
+            if b.is_text() {
+                continue;
+            }
+            let l = &b.style.layout;
+            let (top, bottom) = place(k);
+            if avoid(l.break_inside) && bottom > top {
+                out.whole.push((top, bottom));
+            }
+            let inside = if columns_of(b, b.d.w).is_some() { (None, false) } else { self.page_breaks(s, k, out) };
+            if !b.in_flow() || b.inline_level {
+                continue;
+            }
+            // A few lines of a neighbour are enough to be together with it.
+            let some = b.style.font.size * 2.5;
+            // Margins below a break stay, also those of a first child that stick out.
+            let edge = top - b.d.margin.top.max(0.0);
+            let start = inside.0.map(|y| y.min(edge)).or(forced(l.break_before).then_some(edge));
+            match last {
+                None => before = start,
+                Some((_, after, _)) if after || start.is_some() => out.forced.push(start.unwrap_or(edge)),
+                Some((end, _, keep)) if keep.is_some() || avoid(l.break_before) => {
+                    out.whole.push((keep.unwrap_or(end - some), bottom.min(top + some)));
+                }
+                _ => {}
+            }
+            last = Some((bottom, forced(l.break_after) || inside.1, avoid(l.break_after).then_some(top)));
+        }
+        (before, last.is_some_and(|l| l.1))
     }
 
     /// The topmost element at a viewport point, as mouse events see it.

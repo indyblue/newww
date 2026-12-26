@@ -101,6 +101,7 @@ fn rule_class(r: &Rule) -> &'static str {
         Rule::FontFace(_) => "CSSFontFaceRule",
         Rule::Keyframes(_) => "CSSKeyframesRule",
         Rule::Property(_) => "CSSPropertyRule",
+        Rule::Page(_) => "CSSPageRule",
         Rule::Other(_) => "CSSRule",
     }
 }
@@ -110,6 +111,7 @@ const RULES: &[(&str, u32)] = &[
     ("CSSImportRule", 3),
     ("CSSMediaRule", 4),
     ("CSSFontFaceRule", 5),
+    ("CSSPageRule", 6),
     ("CSSKeyframesRule", 7),
     ("CSSSupportsRule", 12),
     ("CSSContainerRule", 0),

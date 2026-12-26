@@ -7,7 +7,7 @@ use crate::shared::*;
 use nw_dom::media::MediaQueryList;
 use nw_dom::values::{Overflow, OverscrollBehavior};
 use nw_dom::{Document, MediaContext, NodeId, PseudoElement, StyleEngine};
-use nw_gfx::{DisplayList, Rect};
+use nw_gfx::{DisplayList, PageBreaks, Rect};
 use nw_layout::PaintOptions;
 use nw_js::{Args, Context, Host, Object, Value};
 use nw_node::event_loop::{EventLoop, report_uncaught};
@@ -61,8 +61,8 @@ pub trait Layout {
     fn paint(&self, _doc: &Document, _styles: &StyleEngine, _options: &PaintOptions) -> DisplayList {
         DisplayList::default()
     }
-    /// All of the page, and its size.
-    fn paint_whole(&self, _doc: &Document, _styles: &StyleEngine, _options: &PaintOptions) -> (DisplayList, (f32, f32)) {
+    /// All of the page, its size, and where it may be cut.
+    fn paint_whole(&self, _doc: &Document, _styles: &StyleEngine, _options: &PaintOptions) -> (DisplayList, (f32, f32), PageBreaks) {
         Default::default()
     }
     fn hit_test(&self, _doc: &Document, _styles: &StyleEngine, _x: f32, _y: f32) -> Option<Hit> {

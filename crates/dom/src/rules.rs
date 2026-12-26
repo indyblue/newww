@@ -250,6 +250,28 @@ impl RuleSet {
     }
 }
 
+/// Collect the `@page` rules of a sheet. Layers do not change their order here.
+pub fn pages(sheet: &StyleSheet, context: &MediaContext, out: &mut PageRule) {
+    fn walk(rules: &[Rule], context: &MediaContext, out: &mut PageRule) {
+        for rule in rules {
+            match rule {
+                Rule::Page(p) => out.add(p),
+                Rule::Media { query, rules } if query.matches(context) => walk(rules, context, out),
+                Rule::Supports { matches: true, rules, .. } | Rule::Layer { rules, .. } => walk(rules, context, out),
+                Rule::Import(i) if i.supported && i.media.matches(context) => {
+                    if let Some(s) = &i.sheet {
+                        pages(s, context, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !sheet.disabled && sheet.media.matches(context) {
+        walk(&sheet.rules, context, out);
+    }
+}
+
 impl Flattener<'_> {
     fn sheet(&mut self, sheet: &StyleSheet, layer: usize) {
         if !sheet.disabled && self.media(&sheet.media) {
@@ -329,7 +351,7 @@ impl Flattener<'_> {
                 Rule::Property(p) => {
                     self.set.properties.insert(p.name.clone(), p.clone());
                 }
-                Rule::Other(_) => {}
+                Rule::Page(_) | Rule::Other(_) => {}
             }
         }
     }
