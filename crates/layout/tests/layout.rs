@@ -96,6 +96,21 @@ fn pictures_fill_grid_tracks() {
 }
 
 #[test]
+fn cards_flip() {
+    let html = |turn: &str| {
+        format!(
+            "<style>.s div{{position:absolute;inset:0;backface-visibility:hidden}}</style><div style='perspective:500px;width:100px;height:100px'>
+             <div class=s style='position:relative;height:100px;transform-style:preserve-3d;transform:{turn}'><div id=front></div><div id=back style='transform:rotateY(180deg)'></div></div></div>"
+        )
+    };
+    assert_eq!(Page::new(&html("none")).hit(30.0, 30.0), "front");
+    assert_eq!(Page::new(&html("rotateY(180deg)")).hit(30.0, 30.0), "back");
+    assert_eq!(Page::new(&html("rotateY(60deg)")).hit(50.0, 30.0), "front");
+    let p = Page::new("<div id=a style='width:100px;height:100px;transform:perspective(200px) translateZ(100px)'></div>");
+    assert_eq!(p.rect("a"), (-50.0, -50.0, 200.0, 200.0));
+}
+
+#[test]
 fn floats_and_positioning() {
     let p = Page::new(
         "<div id=f style='float:left;width:100px;height:50px'></div><div id=g style='float:right;width:350px;height:10px'></div>
@@ -258,6 +273,10 @@ const PROPS: &[(&str, &[&str])] = &[
     ("font-size", &["0", "1px", "40px"]),
     ("letter-spacing", &["-5px", "2px"]),
     ("transform", &["rotate(30deg)", "scale(0)", "translate(50%, 1e6px)", "matrix(1,1,1,1,0,0)"]),
+    ("transform", &["rotateY(180deg)", "perspective(50px) rotateX(80deg) translateZ(30px)"]),
+    ("transform-style", &["preserve-3d"]),
+    ("perspective", &["100px"]),
+    ("backface-visibility", &["hidden"]),
     ("opacity", &["0", "0.5"]),
     ("filter", &["blur(3px)", "drop-shadow(0 0 2px red)"]),
     ("clip-path", &["circle(10px)", "inset(60%)"]),

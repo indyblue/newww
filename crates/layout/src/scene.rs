@@ -2,10 +2,11 @@
 //! transforms and clips, and which stacking context paints it.
 
 use crate::boxes::*;
-use crate::geometry;
+use crate::geometry::{self, M4};
+use crate::svgdom;
 use nw_dom::Document;
 use nw_dom::values::*;
-use nw_gfx::{Affine, ClipShape, RRect, Rect};
+use nw_gfx::{Affine, ClipShape, FontContext, RRect, Rect};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -43,6 +44,10 @@ pub(crate) struct Geo {
     pub late_bars: bool,
     /// The box whose `background-clip: text` shows through this text.
     pub text_bg: Option<BoxId>,
+    /// For `transform-style: preserve-3d`: one more than the index in `Scene::spaces`.
+    space: u32,
+    /// Distance to the viewer among the boxes of a 3D space.
+    depth: f32,
 }
 
 pub(crate) struct Scene {
@@ -53,6 +58,8 @@ pub(crate) struct Scene {
     pub top_layer: Vec<BoxId>,
     /// Scroll containers whose scrollbars go on top of this box, the last of the listed ones they contain.
     pub late_bars: rustc_hash::FxHashMap<BoxId, Vec<BoxId>>,
+    /// Transforms that children go on from without being flattened first, and the state outside.
+    spaces: Vec<(M4, u32)>,
 }
 
 /// Current scroll offset of a box, clamped to what its content allows.
@@ -86,7 +93,7 @@ fn clip_shape(r: RRect) -> ClipShape {
 
 impl Scene {
     #[inline(never)]
-    pub fn build(t: &Tree, doc: &Document, viewport: (f32, f32)) -> Scene {
+    pub fn build(t: &Tree, doc: &Document, fonts: &FontContext, viewport: (f32, f32)) -> Scene {
         let view = Rect { x: 0.0, y: 0.0, w: viewport.0, h: viewport.1 };
         let mut s = Scene {
             geo: vec![Geo::default(); t.boxes.len()],
@@ -94,6 +101,7 @@ impl Scene {
             lists: Default::default(),
             top_layer: Vec::new(),
             late_bars: Default::default(),
+            spaces: Vec::new(),
         };
         if t.boxes.is_empty() {
             return s;
@@ -133,11 +141,11 @@ impl Scene {
             }
             let mut own = if c == BoxId::ROOT && b.abspos() { 0 } else { cg.inner };
             if b.kind != Kind::Inline {
-                if b.is(Is::TRANSFORMED) {
-                    own = s.push(own, PropKind::Transform(geometry::transform_of(b, (g.x, g.y))));
+                if b.is(Is::TRANSFORMED) || b.is(Is::SPACE) || cg.space > 0 {
+                    own = s.transform(t, id, &mut g, own);
                 }
                 if b.is(Is::CLIP_PATH)
-                    && let Some(c) = clip_path(b, (g.x, g.y), viewport)
+                    && let Some(c) = clip_path(b, (g.x, g.y), viewport, doc, fonts)
                 {
                     own = s.push(own, PropKind::Clip(c));
                 }
@@ -190,6 +198,9 @@ impl Scene {
         }
         for (&sc, l) in s.lists.iter_mut() {
             l.sort_by_key(|e| e.0);
+            if s.geo[sc.ix()].space > 0 {
+                l.sort_by(|a, b| s.geo[a.1.ix()].depth.total_cmp(&s.geo[b.1.ix()].depth));
+            }
             // From the top down, so that the first box seen inside a scroll container is the last one painted.
             for &(_, id) in l.iter().rev().take_while(|e| e.0 >= 0) {
                 let mut c = t[id].container;
@@ -202,6 +213,36 @@ impl Scene {
             }
         }
         s
+    }
+
+    /// The state of a box that is transformed or takes part in a 3D space.
+    fn transform(&mut self, t: &Tree, id: BoxId, g: &mut Geo, own: u32) -> u32 {
+        let b = &t[id];
+        let e = &b.style.effects;
+        let c = b.container;
+        let (cg, ce) = (&self.geo[c.ix()], &t[c].style.effects);
+        let (mut m, base) = if cg.space > 0 { self.spaces[cg.space as usize - 1] } else { (M4::ID, own) };
+        let transformed = b.is(Is::TRANSFORMED);
+        if let Some(d) = ce.perspective.filter(|_| transformed) {
+            let (d_, o) = (&t[c].d, &ce.perspective_origin);
+            m = m.mul(&M4::perspective(d, cg.x + o.x.resolve(d_.w), cg.y + o.y.resolve(d_.h)));
+        }
+        let (x, y) = (g.x + b.d.w / 2.0, g.y + b.d.h / 2.0);
+        let mut state = own;
+        if transformed {
+            m = m.mul(&geometry::transform_of(b, (g.x, g.y)));
+            state = self.push(base, PropKind::Transform(m.flatten(x, y)));
+        }
+        // Rounded so that planes in the same place keep their order.
+        g.depth = (m.depth(x, y) * 64.0).round();
+        if e.backface_visibility == BackfaceVisibility::Hidden && m.shows_back() {
+            state = self.push(state, PropKind::Clip(ClipShape::Rect(Rect::default())));
+        }
+        if b.is(Is::SPACE) {
+            self.spaces.push((m, base));
+            g.space = self.spaces.len() as u32;
+        }
+        state
     }
 
     fn push(&mut self, parent: u32, kind: PropKind) -> u32 {
@@ -293,7 +334,7 @@ impl Scene {
     }
 }
 
-fn clip_path(b: &LBox, at: (f32, f32), viewport: (f32, f32)) -> Option<ClipShape> {
+fn clip_path(b: &LBox, at: (f32, f32), viewport: (f32, f32), doc: &Document, fonts: &FontContext) -> Option<ClipShape> {
     let border = Rect { x: at.0, y: at.1, w: b.d.w, h: b.d.h };
     let reference = |g: GeometryBox| match g {
         GeometryBox::PaddingBox => geometry::inset(border, &b.d.border),
@@ -306,7 +347,14 @@ fn clip_path(b: &LBox, at: (f32, f32), viewport: (f32, f32)) -> Option<ClipShape
         _ => border,
     };
     match &b.style.effects.clip_path {
-        ClipPath::None | ClipPath::Url(_) => None,
+        ClipPath::None => None,
+        ClipPath::Url(u) => {
+            let id = doc.get_element_by_id(u.trim_start_matches('#')).filter(|&n| doc.element(n).is_some_and(|e| e.is_svg() && e.local_name() == "clipPath"))?;
+            let svg = nw_gfx::Svg { root: svgdom::plain(doc, id), ..Default::default() };
+            let (p, rule) = svg.clip_path((border.w, border.h), fonts)?;
+            let p = (*p).clone().transform(nw_gfx::PathTransform::from_translate(border.x, border.y))?;
+            Some(ClipShape::Path(Arc::new(p), rule))
+        }
         ClipPath::Box(g) => Some(clip_shape(geometry::rounded(&b.style, reference(*g)))),
         ClipPath::Shape(s, g) => Some(shape(s, reference(if *g == GeometryBox::ViewBox { GeometryBox::BorderBox } else { *g }))),
     }

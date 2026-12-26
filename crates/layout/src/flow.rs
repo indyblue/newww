@@ -1042,7 +1042,7 @@ impl Layouter<'_> {
                 (r.y, r.h) = (0.0, b.d.h);
             }
             if b.is(Is::TRANSFORMED) {
-                r = crate::geometry::transform_of(b, (0.0, 0.0)).map_rect(&r);
+                r = crate::geometry::transform_of(b, (0.0, 0.0)).flatten(b.d.w / 2.0, b.d.h / 2.0).map_rect(&r);
             }
             let r = r.translate(b.d.x + b.d.rel.0, b.d.y + b.d.rel.1);
             let (c, flow, m) = (b.container, b.in_flow() && b.part != Part::Marker, b.d.margin);
