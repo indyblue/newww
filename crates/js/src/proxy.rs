@@ -107,6 +107,9 @@ impl Context {
         let (t, h, trap) = self.proxy_trap(p, trap_name)?;
         let Some(trap) = trap else { return self.get_own(&t, key) };
         let r = self.call_trap(trap, h, &[t.clone().into(), key.to_value()])?;
+        if !r.is_object() && !r.is_undefined() {
+            return self.proxy_err(trap_name, "trap returned neither object nor undefined");
+        }
         let cur = self.get_own(&t, key)?;
         if r.is_undefined() {
             if let Some(cur) = cur {
@@ -118,9 +121,6 @@ impl Context {
                 }
             }
             return Ok(None);
-        }
-        if !r.is_object() {
-            return self.proxy_err(trap_name, "trap returned neither object nor undefined");
         }
         let ext = self.is_extensible(&t)?;
         let d = self.to_desc(&r)?;
@@ -220,9 +220,13 @@ impl Context {
             keys.push(k);
         }
         let ext = self.is_extensible(&t)?;
-        let mut count = 0;
+        let mut target_keys = Vec::new();
         for k in self.own_keys(&t)? {
             let fixed = self.get_own(&t, &k)?.is_some_and(|p| !p.configurable());
+            target_keys.push((k, fixed));
+        }
+        let mut count = 0;
+        for (k, fixed) in target_keys {
             if seen.contains(&k) {
                 count += 1;
             } else if fixed || !ext {
