@@ -18,7 +18,8 @@ newww - desktop apps from HTML, CSS and JavaScript
   newww --test [files]        run tests written with node:test, also those that open windows;
                               more with newww --test --help
   newww add [packages]        install npm packages into ./node_modules (no scripts are run);
-                              --prod leaves out devDependencies
+                              -D adds to devDependencies, --prod leaves them out
+  newww check [folder]        check types with the project's own TypeScript
   newww package <app> [dir]   make a folder that runs without newww installed
   newww types [dir]           write the type definitions for the newww module
 
@@ -104,6 +105,7 @@ pub fn main() -> i32 {
             "-e" | "-p" | "--eval" | "--print" => return evaluate(&args[i + 1..]),
             "--test" => return test(&args[i + 2..]),
             "add" => return add(&args[i + 2..]),
+            "check" => return check(&args[i + 2..]),
             "package" => return crate::package::package(&args[i + 2..]),
             "types" => return write_types(args.get(i + 2).map_or(".", String::as_str)),
             _ if a.starts_with('-') => {
@@ -356,9 +358,9 @@ fn prelude(e: &Entry, dir: &Path, o: &Options) -> Option<String> {
     (!js.is_empty()).then(|| format!("{{ const require = process.getBuiltinModule; {js} }}"))
 }
 
-fn add(packages: &[String]) -> i32 {
-    let (flags, packages): (Vec<String>, Vec<String>) = packages.iter().cloned().partition(|p| p == "--prod");
-    let work = move || nw_node::npm::add(Path::new("."), &packages, !flags.is_empty());
+fn add(args: &[String]) -> i32 {
+    let args = args.to_vec();
+    let work = move || nw_node::npm::add(Path::new("."), &args);
     match std::thread::Builder::new().stack_size(16 << 20).spawn(work).map(std::thread::JoinHandle::join) {
         Ok(Ok(Ok(()))) => 0,
         Ok(Ok(Err(e))) => fail(e),
@@ -366,9 +368,21 @@ fn add(packages: &[String]) -> i32 {
     }
 }
 
+const TYPES: &str = include_str!("../types/newww.d.ts");
+
+/// Type checking with the TypeScript of the project.
+fn check(args: &[String]) -> i32 {
+    let mut ctx = Context::new();
+    let mut argv = vec![program()];
+    argv.extend_from_slice(args);
+    nw_node::install(&mut ctx, argv);
+    nw_node::eval(&mut ctx, &format!("const types = {TYPES:?};\n{}", include_str!("../js/check.js")));
+    nw_node::run(&mut ctx)
+}
+
 fn write_types(dir: &str) -> i32 {
     let file = Path::new(dir).join("newww.d.ts");
-    match std::fs::write(&file, include_str!("../types/newww.d.ts")) {
+    match std::fs::write(&file, TYPES) {
         Ok(()) => {
             println!("wrote {}", file.display());
             0

@@ -8,21 +8,26 @@ use std::path::Path;
 
 /// Adds packages (`name` or `name@range`) to the project in `dir`: updates its `package.json`,
 /// downloads what is missing and writes `newww-lock.json`. Without packages, installs what
-/// `package.json` lists; `prod` leaves out its `devDependencies`. Never installs `electron`,
-/// and never runs install scripts. Prints a summary to stdout.
-pub fn add(dir: &Path, packages: &[String], prod: bool) -> Result<(), String> {
+/// `package.json` lists; `--prod` leaves out its `devDependencies`, and `-D` adds to them. Never
+/// installs `electron`, and never runs install scripts. Prints a summary to stdout.
+pub fn add(dir: &Path, args: &[String]) -> Result<(), String> {
+    let (flags, packages): (Vec<&str>, Vec<&str>) = args.iter().map(String::as_str).partition(|a| a.starts_with('-'));
+    if let Some(f) = flags.iter().find(|f| !["--prod", "-D"].contains(f)) {
+        return Err(format!("unknown option {f}"));
+    }
     let mut ctx = Context::new();
     let ctx = &mut ctx;
     crate::install(ctx, vec!["npm".into()]);
     let promise = enter(ctx, |ctx| {
         let add = crate::builtin::require_member(ctx, "internal/npm", "add")?;
-        let list = packages.iter().map(|p| p.as_str().into()).collect();
+        let list = packages.iter().map(|&p| p.into()).collect();
         let options = ctx.new_object();
         ctx.method(&options, "log", 1, |ctx, _, args| {
             println!("{}", ctx.to_string(args.at(0))?);
             Ok(Value::Undefined)
         });
-        ctx.def(&options, "prod", prod, nw_js::ALL);
+        ctx.def(&options, "prod", flags.contains(&"--prod"), nw_js::ALL);
+        ctx.def(&options, "dev", flags.contains(&"-D"), nw_js::ALL);
         let args = [dir.to_string_lossy().into_owned().into(), ctx.new_array(list).into(), options.into()];
         let p = ctx.call(&add, &Value::Undefined, &args)?;
         // The outcome is read below, so a rejection counts as handled.

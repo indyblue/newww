@@ -1,6 +1,7 @@
 // Serves the list to other devices: a small page, updated live with server-sent events.
 // Off until asked for, and only reachable with the random part of the address.
 const crypto = require('crypto');
+const { once } = require('events');
 const http = require('http');
 const os = require('os');
 
@@ -73,9 +74,10 @@ exports.share = async ({ list, change, host = '0.0.0.0' }) => {
     }
     reply(404, 'text/plain', 'Not found');
   });
-  await new Promise((resolve, reject) => server.once('error', reject).listen(0, host, resolve));
+  await once(server.listen(0, host), 'listening');
+  const { port } = /** @type {import('net').AddressInfo} */ (server.address());
   return {
-    url: `http://${host === '0.0.0.0' ? address() : host}:${server.address().port}/${token}/`,
+    url: `http://${host === '0.0.0.0' ? address() : host}:${port}/${token}/`,
     update: () => streams.forEach((s) => s.write(event())),
     stop() {
       streams.forEach((s) => s.end());

@@ -30,9 +30,10 @@ app.whenReady().then(() => new BrowserWindow({ width: 800, height: 600 }).loadFi
 
 Covered are `app` (also single instances), `BrowserWindow` and `webContents` (find in page, history, context menus, PDF), `WebContentsView` and `BrowserView`, `ipcMain`/`ipcRenderer`, `contextBridge`, `Menu`, `dialog`, `protocol`, `net`, `nativeImage`, `nativeTheme`, `Notification`, `clipboard`, `shell`, `screen`, `session` (cookies, `webRequest`, downloads), `utilityProcess`, `MessageChannelMain`, `safeStorage`, `powerMonitor` and `powerSaveBlocker`. `crashReporter`, `autoUpdater`, `desktopCapturer`, `netLog` and `contentTracing` exist, but only answer that they are not supported. `crates/shell/types/newww.d.ts` has the details. The todo app in `examples/todo` uses most of it; `examples/browser` has the views, downloads and history, `examples/notebook` a process of its own for code that may never end.
 
-- `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `--prod` leaves out `devDependencies`, and `electron` is always skipped.
+- `newww add preact` downloads npm packages into `node_modules`. Install scripts are never run. `-D` adds to `devDependencies` and `--prod` leaves them out, and `electron` is always skipped.
 - `overrides` in `package.json` replace packages wherever they are needed. Vite 6 works like this, in builds with `--features wasm`: `"overrides": { "rollup": "npm:@rollup/wasm-node@4" }`. Vite 8 needs a native addon.
-- `newww types` writes `newww.d.ts` for editors. To check types, `newww add typescript @types/node` and run `newww node_modules/typescript/bin/tsc -p .`, with `"types": ["node"]` in `tsconfig.json`.
+- `newww types` writes `newww.d.ts` for editors.
+- `newww check [folder]` checks types with the TypeScript 7 of the project (`newww add -D typescript @types/node`). It knows the types of `newww` by itself and uses the `tsconfig.json`. Without one it checks the main script, what that loads, and all `.ts` and `.tsx` files. It exits like `tsc`, and passes on further options for it.
 - `newww package <app>` makes a folder that runs on machines without newww.
 - No build step is needed. Pages can import npm packages from `node_modules`, CommonJS ones too, as well as `.css`, `.json` and pictures. Import maps work as in browsers.
 - `.ts`, `.tsx` and `.jsx` files load directly in builds with `--features typescript`. Types are dropped, not checked.

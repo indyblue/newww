@@ -22,7 +22,7 @@ app.once('browser-window-created', (_event, win) => {
 
 async function run(win) {
   const page = (code) => win.webContents.executeJavaScript(code);
-  const until = async (what, f, expected = true) => {
+  const until = async (what, f, expected = /** @type {unknown} */ (true)) => {
     let value;
     for (const end = Date.now() + 10000; ; await new Promise((r) => setTimeout(r, 20))) {
       if ((value = await f()) === expected) return console.log(`ok ${what}`);
