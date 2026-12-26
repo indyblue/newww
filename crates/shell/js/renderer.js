@@ -19,8 +19,8 @@ class IpcRenderer extends EventEmitter {
       page.send(String(channel), data, id);
     });
   }
-  sendSync() {
-    throw new Error('sendSync is not supported; use invoke');
+  sendSync(channel, ...args) {
+    return page.unpack(page.sendSync(String(channel), page.pack(args)));
   }
   postMessage(channel, message) {
     this.send(channel, message);

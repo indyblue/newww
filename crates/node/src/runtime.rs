@@ -83,6 +83,22 @@ pub fn require_from(ctx: &mut Context, file: &Path) -> JsResult<Value> {
     ctx.call(&load, &Value::Undefined, &[full.to_string_lossy().into_owned().into()])
 }
 
+/// Runs the preload script of a window that has [`web_api::install`]. It can use Node's modules
+/// and globals; the page cannot. An error is reported as uncaught.
+pub fn run_preload(ctx: &mut Context, argv: Vec<String>, file: &Path) {
+    install_node(ctx, argv);
+    let run = builtin::require_member(ctx, "module", "_loadPrivate");
+    let r = run.and_then(|f| ctx.call(&f, &Value::Undefined, &[file.to_string_lossy().into_owned().into()]));
+    if let Err(e) = r {
+        event_loop::report_uncaught(ctx, &e);
+    }
+    // Libraries also take these for a sign of Node.
+    let g = ctx.global();
+    for name in ["require", "process", "Buffer", "global"] {
+        let _ = ctx.delete(&g, name);
+    }
+}
+
 /// Evaluates code as `node -e` does: a script with `require`.
 pub fn eval(ctx: &mut Context, code: &str) {
     enter(ctx, |ctx| {

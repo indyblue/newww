@@ -191,6 +191,8 @@ declare module 'newww' {
     readonly sender: WebContents;
     readonly senderId: number;
     reply(channel: string, ...args: any[]): void;
+    /** Answers `ipcRenderer.sendSync`. */
+    returnValue: any;
   }
   export interface IpcMain extends EventEmitter {
     on(channel: string, listener: (event: IpcMainEvent, ...args: any[]) => void): this;
@@ -311,6 +313,8 @@ declare module 'newww' {
 
   export const ipcRenderer: EventEmitter & {
     send(channel: string, ...args: any[]): void;
+    /** Blocks the window until the main process sets `event.returnValue`. */
+    sendSync(channel: string, ...args: any[]): any;
     invoke(channel: string, ...args: any[]): Promise<any>;
     on(channel: string, listener: (event: object, ...args: any[]) => void): EventEmitter;
     once(channel: string, listener: (event: object, ...args: any[]) => void): EventEmitter;

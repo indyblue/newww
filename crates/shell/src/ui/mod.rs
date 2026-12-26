@@ -122,7 +122,7 @@ impl UiThread {
     pub fn run(self) {
         if let Ok(Boot::Ui(main, info)) = self.boot.recv() {
             let headless = info.headless;
-            let ui = window::Windows::new(self.handle.clone(), main);
+            let ui = window::Windows::new(self.handle.clone(), main, info.packaged);
             if headless {
                 headless::run(&self.handle, ui);
             } else if let Err(e) = desktop::run(&self.handle, ui) {

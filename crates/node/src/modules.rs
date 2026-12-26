@@ -429,11 +429,16 @@ fn looks_like_esm(src: &[u8]) -> bool {
 
 /// Compiles CommonJS source to its wrapper function.
 fn compile(ctx: &mut Context, src: &[u8], name: &str) -> JsResult<Object> {
-    let params = ["exports", "require", "module", "__filename", "__dirname", "process"];
-    // Packages in pages expect a bundler to have dealt with `process`: they get a small one.
-    let g = ctx.global();
-    let params = if ctx.has_own(&g, "process")? { &params[..5] } else { &params[..] };
-    ctx.compile_function(params, &without_shebang(src), name)
+    ctx.compile_function(&PARAMS, &without_shebang(src), name)
+}
+const PARAMS: [&str; 5] = ["exports", "require", "module", "__filename", "__dirname"];
+/// Like [`compile`], inside a function with more parameters, which returns the wrapper.
+fn compile_scoped(ctx: &mut Context, src: &[u8], name: &str, scope: &[String]) -> JsResult<Object> {
+    let mut code = format!("return (function ({}) {{", PARAMS.join(", ")).into_bytes();
+    code.extend(without_shebang(src));
+    code.extend(b"\n})");
+    let scope: Vec<&str> = scope.iter().map(String::as_str).collect();
+    ctx.compile_function(&scope, &code, name)
 }
 /// Turns a `#!` line into a comment.
 pub fn without_shebang(src: &[u8]) -> Vec<u8> {
@@ -592,10 +597,17 @@ pub(crate) fn native(ctx: &mut Context) -> JsResult<Object> {
             let kind = if args.at(2).truthy() { Kind::Import } else { Kind::Require };
             resolve(ctx, &spec, &parent, kind).map(Into::into)
         }),
-        // (source, file name)
-        ("compile", 2, |ctx, _, args| {
+        // (source, file name, names in an outer scope)
+        ("compile", 3, |ctx, _, args| {
             let (src, name) = (ctx.to_string(args.at(0))?.to_wtf8(), string_arg(ctx, args.at(1))?);
-            compile(ctx, &src, &name).map(Into::into)
+            if args.at(2).is_nullish() {
+                return compile(ctx, &src, &name).map(Into::into);
+            }
+            let mut scope = Vec::new();
+            for n in ctx.list_from_array_like(args.at(2))? {
+                scope.push(string_arg(ctx, &n)?);
+            }
+            compile_scoped(ctx, &src, &name, &scope).map(Into::into)
         }),
         // Whether a file is an ES module: (file, source)
         ("isEsm", 2, |ctx, _, args| {

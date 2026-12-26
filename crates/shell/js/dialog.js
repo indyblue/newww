@@ -263,10 +263,29 @@ function fileDialog(parent, o, save) {
   );
 }
 
+/** Extensions for the types an `<input type=file>` may accept. */
+const TYPES = {
+  'image/*': ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif', 'bmp', 'ico'],
+  'audio/*': ['mp3', 'wav', 'ogg', 'flac', 'm4a'],
+  'video/*': ['mp4', 'webm', 'mkv', 'mov'],
+  'text/*': ['txt', 'md', 'csv', 'html', 'css', 'js', 'json', 'xml'],
+  'application/json': ['json'],
+  'application/pdf': ['pdf'],
+};
+
 /** Runs in a process of its own for the page functions `alert`, `confirm` and `prompt`. */
 async function answer(kind, text, value) {
   await app.whenReady();
   app.on('window-all-closed', () => {});
+  if (kind === 'files') {
+    const { multiple, directory, accept } = JSON.parse(text);
+    const properties = [directory ? 'openDirectory' : 'openFile', multiple && 'multiSelections'].filter(Boolean);
+    const extensions = accept.flatMap((a) => (a[0] === '.' ? a.slice(1) : TYPES[a] ?? TYPES[a.split('/')[0] + '/*'] ?? []));
+    const filters = extensions.length ? [{ name: extensions.map((e) => '.' + e).join(' '), extensions }, { name: 'All files', extensions: ['*'] }] : [];
+    const { canceled, filePaths } = await fileDialog(undefined, { title: 'Open', properties, filters }, false);
+    process.stdout.write(filePaths.join('\0'));
+    app.exit(canceled ? 1 : 0);
+  }
   if (kind !== 'prompt') {
     const buttons = kind === 'alert' ? ['OK'] : ['OK', 'Cancel'];
     const { response } = await showMessageBox({ message: text, buttons, cancelId: buttons.length - 1 });

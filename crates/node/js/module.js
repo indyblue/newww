@@ -4,6 +4,9 @@ const m = native('modules');
 const path = require('path');
 const { codedError, invalidArgValue, checkString } = require('internal/errors');
 
+/** Variables around a module's code that are not globals. */
+const kScope = Symbol('scope');
+
 function Module(id = '', parent) {
   this.id = id;
   this.path = path.dirname(id);
@@ -13,6 +16,7 @@ function Module(id = '', parent) {
   this.loaded = false;
   this.children = [];
   parent?.children?.push(this);
+  if (parent?.[kScope]) Object.defineProperty(this, kScope, { value: parent[kScope] });
 }
 Module.Module = Module;
 Module._cache = Object.create(null);
@@ -94,13 +98,22 @@ Module.prototype.require = function (id) {
   return Module._load(id, this, false);
 };
 // What packages in pages see as `process` when the page has none.
-const pageProcess = {
-  env: { NODE_ENV: m.nodeEnv() }, browser: true, platform: 'browser', argv: [], version: '', versions: {},
-  cwd: () => '/', nextTick: (f, ...args) => queueMicrotask(() => f(...args)),
+const pageScope = {
+  process: {
+    env: { NODE_ENV: m.nodeEnv() }, browser: true, platform: 'browser', argv: [], version: '', versions: {},
+    cwd: () => '/', nextTick: (f, ...args) => queueMicrotask(() => f(...args)),
+  },
+};
+/** Runs a script whose globals of Node, and those of what it requires, stay out of the page. */
+Module._loadPrivate = (filename) => {
+  const root = new Module(filename);
+  root[kScope] = { process, Buffer, global: globalThis };
+  return Module._load(filename, root, false);
 };
 Module.prototype._compile = function (content, filename) {
-  const f = m.compile(content, filename);
-  return Reflect.apply(f, this.exports, [this.exports, makeRequire(this), this, filename, path.dirname(filename), pageProcess]);
+  const scope = this[kScope] ?? ('process' in globalThis ? undefined : pageScope);
+  const f = scope ? m.compile(content, filename, Object.keys(scope))(...Object.values(scope)) : m.compile(content, filename);
+  return Reflect.apply(f, this.exports, [this.exports, makeRequire(this), this, filename, path.dirname(filename)]);
 };
 Module._extensions = {
   __proto__: null,
