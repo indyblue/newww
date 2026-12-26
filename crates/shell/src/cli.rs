@@ -35,6 +35,8 @@ struct Options {
 }
 
 pub fn main() -> i32 {
+    #[cfg(feature = "typescript")]
+    nw_node::modules::set_transpiler(nw_transpile::transpile);
     let args: Vec<String> = std::env::args().collect();
     if let Some(app) = packaged_app() {
         return run(&app, true, &Options::default(), &args[1..]);

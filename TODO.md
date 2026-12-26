@@ -68,7 +68,7 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] README: how to run, limits, test262 results, `unsafe` list, crate list
 
 ## Later
-- [ ] TypeScript/JSX via `oxc`, behind an off-by-default feature
+- [x] TypeScript/JSX via `oxc`, behind an off-by-default feature
 - [ ] SQLite, behind an off-by-default feature
 - [ ] Type checking (`check` command)
 - [ ] macOS and Windows testing
