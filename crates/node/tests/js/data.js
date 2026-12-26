@@ -164,6 +164,16 @@ test('readline', async () => {
   keys.write('a\x1b[A\x03\r');
   await tick();
   assert.deepStrictEqual(seen, ['a', 'up', 'C-c', 'return']);
+  // A terminal that is a plain stream, and hidden input as packages do it.
+  const typed = new PassThrough(), shown = new PassThrough(), t = readline.createInterface({ input: typed, output: shown, terminal: true });
+  t._writeToOutput = (s) => shown.write(s.replace(/x/g, '*'));
+  const secret = new Promise((r) => t.question('> ', r));
+  typed.write('xy\x1b[Dx\r');
+  assert.strictEqual(await secret, 'xxy');
+  assert.match(shown.read().toString(), /> \*\*y/);
+  t.clearLine();
+  assert.strictEqual(shown.read().toString(), '\r\n');
+  t.close();
 });
 test('glob', () => {
   fs.mkdirSync('g/sub/deep', { recursive: true });
