@@ -149,7 +149,7 @@ fn blur(ctx: &mut Context, this: &Value, _: &[Value]) -> R {
     Ok(U)
 }
 
-fn is_block(doc: &Document, id: NodeId) -> bool {
+pub fn is_block(doc: &Document, id: NodeId) -> bool {
     doc.element(id).is_some_and(|e| {
         matches!(
             &**e.local_name(),

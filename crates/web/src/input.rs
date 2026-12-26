@@ -894,7 +894,7 @@ pub fn composition(ctx: &mut Context, s: &Rc<Shared>, kind: Composition, data: &
     if kind == Composition::Start {
         s.input.composed.set(0);
     } else {
-        s.input.composed.set(crate::editing::compose(ctx, s, id, data, s.input.composed.get(), kind == Composition::End));
+        s.input.composed.set(crate::editing::compose(ctx, s, id, data, s.input.composed.get()));
     }
     if kind == Composition::End {
         s.input.composing.set(false);

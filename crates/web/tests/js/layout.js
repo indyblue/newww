@@ -110,3 +110,16 @@ test('images change layout', async () => {
   await new Promise(r => (i.onerror = r));
   eq(i.naturalWidth, 0);
 });
+test('up and down in contenteditable', async () => {
+  mount('<div id=e contenteditable style="font:20px monospace"><p>abcd</p><p>ef</p><p>ghij</p></div>');
+  e.focus();
+  const at = () => getSelection().focusNode.data + getSelection().focusOffset;
+  getSelection().collapse(e.firstChild.firstChild, 3);
+  await input.key('ArrowDown');
+  eq(at(), 'ef2');
+  await input.key('ArrowDown');
+  eq(at(), 'ghij3', 'keeps the column');
+  await input.key('ArrowUp');
+  await input.key('ArrowUp');
+  eq(at(), 'abcd3');
+});

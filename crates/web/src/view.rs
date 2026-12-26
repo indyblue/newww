@@ -142,7 +142,7 @@ pub struct State {
     scrolled: RefCell<Vec<NodeId>>,
     resized: Cell<bool>,
     /// Column to keep while moving the caret up and down: control, caret, x.
-    goal: Cell<Option<(NodeId, u32, f32)>>,
+    pub goal: Cell<Option<(NodeId, u32, f32)>>,
 }
 impl State {
     pub fn new(layout: Box<dyn Layout>, media: MediaContext) -> State {

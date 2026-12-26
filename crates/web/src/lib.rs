@@ -22,6 +22,7 @@ mod page;
 mod popover;
 mod range;
 mod reflect;
+mod rich;
 mod shared;
 mod storage;
 mod style;
