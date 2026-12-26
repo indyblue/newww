@@ -1,5 +1,5 @@
 'use strict';
-// V8's `Error.prepareStackTrace`. Loaded when a script first sets it.
+// Reading stacks, and V8's `Error.prepareStackTrace`, which is installed when a script first sets it.
 class CallSite {
   #s;
   constructor(s) { this.#s = s; }
@@ -36,6 +36,14 @@ function sites(stack) {
   return out;
 }
 exports.sites = sites;
+/** The place outside of our own modules that called us. */
+exports.location = () => {
+  for (const line of String(new Error().stack).split('\n')) {
+    const m = line.includes('node:') ? null : /\(?((?:file:\/\/)?\/[^()]*?):(\d+):(\d+)\)?$/.exec(line);
+    if (m) return { file: m[1].startsWith('file:') ? require('url').fileURLToPath(m[1]) : m[1], line: +m[2], column: +m[3] };
+  }
+  return { file: process.argv[1] ?? `${process.cwd()}/[eval]`, line: 1, column: 1 };
+};
 exports.install = (prepare) => {
   Object.defineProperty(Error, 'prepareStackTrace', { value: prepare, writable: true, configurable: true });
   const { captureStackTrace: capture } = Error, prepared = new WeakMap();

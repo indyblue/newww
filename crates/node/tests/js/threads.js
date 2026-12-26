@@ -96,6 +96,18 @@ test('vm', () => {
   assert.throws(() => new vm.Script('a b'), SyntaxError);
   assert.throws(() => vm.runInNewContext('for (;;);', {}, { timeout: 20 }), { code: 'ERR_SCRIPT_EXECUTION_TIMEOUT' });
   assert.equal(vm.compileFunction('return a + b', ['a', 'b'])(1, 2), 3);
+  const fixed = vm.createContext({});
+  vm.runInContext('Object.defineProperty(globalThis, "fixed", { value: 1 })', fixed);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(fixed, 'fixed'), { value: 1, writable: false, enumerable: false, configurable: false });
+});
+test('stdin of workers and closed ports', async () => {
+  const w = new Worker('process.stdin.pipe(process.stdout)', { eval: true, stdin: true, stdout: true });
+  w.stdin.end('through');
+  assert.equal(await text(w.stdout), 'through');
+  const { port1, port2 } = new MessageChannel();
+  const both = Promise.all([port1, port2].map((p) => new Promise((r) => { p.on('close', r); })));
+  port1.close();
+  await both;
 });
 /** Run in a process of its own, for `gc`. */
 async function freeing() {

@@ -219,3 +219,16 @@ test('WebSocket', () => {
     assert.deepEqual([e.code, e.reason, e.wasClean], [1000, 'done', true]);
   }, server);
 });
+test('answers before the request ends, and slow clients', () => {
+  const server = http.createServer({ headersTimeout: 40, requestTimeout: 60, connectionsCheckingInterval: 10 }, (req, res) => res.end('early'));
+  return serve(null, async (url) => {
+    // The answer comes although the body never ends.
+    const req = http.request(url, { method: 'POST', agent: false });
+    req.on('error', () => {});
+    req.write('x');
+    const [res] = await once(req, 'response');
+    assert.equal(await text(res), 'early');
+    req.destroy();
+    assert.match(await raw(url, 'GET / HTTP/1.1\r\nHost'), /^HTTP\/1\.1 408 Request Timeout/);
+  }, server);
+});

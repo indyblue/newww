@@ -120,6 +120,13 @@ test('keys, random and ciphers', async () => {
   const open = (t) => { const d = crypto.createDecipheriv('aes-256-gcm', key, iv.subarray(0, 12)).setAAD(Buffer.from('aad')).setAuthTag(t); return d.update(enc, null, 'utf8') + d.final('utf8'); };
   assert.strictEqual(open(tag), 'gcm!');
   assert.throws(() => open(Buffer.alloc(16)), /unable to authenticate/);
+  assert.throws(() => open(Buffer.alloc(3)), { code: 'ERR_CRYPTO_INVALID_AUTH_TAG' });
+  // Characters may be split between two pieces.
+  const text = 'ä€😀'.repeat(9), c = crypto.createCipheriv('aes-256-ctr', key, iv), d = crypto.createDecipheriv('aes-256-ctr', key, iv);
+  const bytes = Buffer.concat([c.update(text), c.final()]);
+  let back = '';
+  for (const b of bytes) back += d.update(Buffer.of(b), null, 'utf8');
+  assert.strictEqual(back + d.final('utf8'), text);
 });
 test('compression streams', async () => {
   const through = async (data, stream) => new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(stream)).arrayBuffer());
@@ -147,6 +154,9 @@ test('zlib', async () => {
   assert.strictEqual(zlib.gunzipSync(Buffer.concat([zlib.gzipSync('a'), Buffer.alloc(600)])).toString(), 'a');
   assert.throws(() => zlib.gunzipSync('not gzip at all'), { code: 'Z_DATA_ERROR', message: 'incorrect header check' });
   assert.throws(() => zlib.gunzipSync(zlib.gzipSync(data).subarray(0, 50)), { code: 'Z_BUF_ERROR', message: 'unexpected end of file' });
+  assert.strictEqual(zlib.gunzipSync(zlib.gzipSync('abc').subarray(0, -8), { finishFlush: zlib.constants.Z_SYNC_FLUSH }).toString(), 'abc');
+  assert.strictEqual(new zlib.Inflate()._processChunk(zlib.deflateSync('abc'), zlib.constants.Z_FINISH).toString(), 'abc');
+  assert.throws(() => zlib.createGzip({ level: 10 }), { code: 'ERR_OUT_OF_RANGE' });
   assert.strictEqual(zlib.crc32('hello'), 0x3610a686);
   fs.writeFileSync('big', data);
   await sp.pipeline(fs.createReadStream('big'), zlib.createGzip(), fs.createWriteStream('big.gz'));
