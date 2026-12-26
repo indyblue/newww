@@ -57,7 +57,7 @@ fn window_keeps_its_globals() {
     web_api::install(&mut ctx);
     let g = ctx.global();
     ctx.def(&g, "window", &g, nw_js::ALL);
-    nw_node::install_node(&mut ctx, vec!["app".into()], "page.html".as_ref());
+    nw_node::install_node(&mut ctx, vec!["app".into()], &dir.join("page.html"));
     let r = nw_node::require_from(&mut ctx, &dir.join("preload.js")).unwrap();
     let Value::Object(o) = r else { panic!() };
     let f = ctx.get(&o, "file").unwrap();

@@ -53,7 +53,7 @@ Main process and windows run on separate threads and talk through structured clo
 - **For your own code only.** There is no sandbox. Do not open untrusted web pages.
 - Linux is the only system tried so far.
 - No JIT: about 1.3 to 3 times slower than QuickJS, which is itself far slower than V8. The user interface is drawn by the CPU.
-- No video, WebRTC, WebGL, accessibility tree, devtools or native addons. No global shortcuts, translucent windows or `BrowserView`.
+- No video, WebRTC, WebGL, accessibility tree, devtools or native addons. Global shortcuts need X11. No translucent windows or `BrowserView`.
 - `Intl` formats like `en-US`.
 - Node modules without an implementation: `http2`, `dgram`, `cluster`, `inspector`. No WebAssembly, public-key crypto or brotli compression.
 

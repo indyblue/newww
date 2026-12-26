@@ -1,5 +1,5 @@
 // Main process: the window, the menu, and the list on disk.
-const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, clipboard, Notification, Tray } = require('newww');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, clipboard, Notification, Tray, globalShortcut } = require('newww');
 const fs = require('fs');
 const path = require('path');
 const { share } = require('./share');
@@ -193,11 +193,14 @@ ipcMain.handle('menu', (_event, todo) => {
 /** The icon in the desktop's tray, on desktops that have one. */
 let tray;
 function createTray() {
+  const newTodo = () => (win.show(), win.focus(), send('new')());
+  // From any program, where the desktop allows that.
+  globalShortcut.register('CmdOrCtrl+Alt+N', newTodo);
   tray = new Tray('icon.png');
   tray.setContextMenu(
     Menu.buildFromTemplate([
       { label: 'Show', click: () => (win.show(), win.focus()) },
-      { label: 'New Todo', click: () => (win.show(), win.focus(), send('new')()) },
+      { label: 'New Todo', accelerator: 'CmdOrCtrl+Alt+N', click: newTodo },
       { label: 'Mini Window', click: toggleMini },
       { type: 'separator' },
       { role: 'quit' },

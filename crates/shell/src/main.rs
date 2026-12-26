@@ -6,6 +6,7 @@ mod data;
 mod instance;
 mod main_process;
 mod package;
+mod shortcuts;
 mod tray;
 mod ui;
 
