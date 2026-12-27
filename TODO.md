@@ -96,6 +96,11 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] Node's own tests: a runner, and pass rates per module in the README
 - [x] web-platform-tests for CSS and the DOM: a runner, and pass rates per folder in [crates/wpt](crates/wpt/README.md)
 - [x] Elements and Network panels, and find in page, look into frames
+- [x] [fire-chicken](mail/README.md) mail prototype with offline accounts, cancellable IMAP/SMTP checks and OAuth registration helpers
+- [x] fire-chicken account trees, Local Folders and IMAP folder discovery with TypeScript, Preact and Signals
+- [x] Verify Google OAuth, IMAP LIST and STATUS, and SMTP authentication with both live Gmail accounts individually
+- [ ] Check independent operation with both Gmail accounts in the same session
+- [ ] Verify OAuth and mail connections with a live Outlook.com account
 - [ ] macOS and Windows testing
 
 ## Out of scope for the prototype
