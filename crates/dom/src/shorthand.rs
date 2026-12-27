@@ -78,6 +78,9 @@ shorthands! {
     BorderRadius "border-radius" Radius "border-top-left-radius border-top-right-radius border-bottom-right-radius border-bottom-left-radius";
     BorderImage "border-image" BorderImage "border-image-source border-image-slice border-image-width border-image-outset border-image-repeat";
     Outline "outline" Any "outline-width outline-style outline-color";
+    Size "size" Two "width height";
+    MinSize "min-size" Two "min-width min-height";
+    MaxSize "max-size" Two "max-width max-height";
     Margin "margin" Four "margin-top margin-right margin-bottom margin-left";
     MarginInline "margin-inline" Two "margin-inline-start margin-inline-end";
     MarginBlock "margin-block" Two "margin-block-start margin-block-end";
@@ -240,7 +243,7 @@ impl ShorthandId {
                     // A missing end line repeats a custom identifier, else is `auto`.
                     let from = if i >= 2 { &v[i - 2] } else { &v[0] };
                     let name = parse_all(from, |p| GridLine::parse(p, &cx())).ok();
-                    v.push(if matches!(name, Some(GridLine::Named(_, 1))) { from.clone() } else { "auto".into() });
+                    v.push(if matches!(name, Some(GridLine::Named(_, None))) { from.clone() } else { "auto".into() });
                 }
                 all(v)
             }
@@ -266,7 +269,6 @@ impl ShorthandId {
                 let name = p.try_parse(|p| -> Res<_> {
                     Ok(match &*p.expect_ident()?.to_ascii_lowercase() {
                         "normal" => ("collapse", "wrap"),
-                        "nowrap" => ("collapse", "nowrap"),
                         "pre" => ("preserve", "nowrap"),
                         "pre-wrap" => ("preserve", "wrap"),
                         "pre-line" => ("preserve-breaks", "wrap"),
@@ -274,9 +276,7 @@ impl ShorthandId {
                     })
                 });
                 match name {
-                    Ok((a, b)) if p.is_exhausted() => all(vec![a.into(), b.into()]),
-                    // `collapse nowrap` and friends.
-                    Ok((a, b)) => all(vec![take(p, ids[0]).unwrap_or(a.into()), b.into()]),
+                    Ok((a, b)) => all(vec![a.into(), b.into()]),
                     Err(_) => all(any_order(p, ids)?),
                 }
             }
@@ -347,7 +347,7 @@ impl ShorthandId {
                 while v.len() > 1 {
                     let n = v.len();
                     let from = if n > 2 { &v[n - 3] } else { &v[0] };
-                    let ident = matches!(parse_all(from, |p| GridLine::parse(p, &cx())), Ok(GridLine::Named(_, 1)));
+                    let ident = matches!(parse_all(from, |p| GridLine::parse(p, &cx())), Ok(GridLine::Named(_, None)));
                     if v[n - 1] != if ident { from.as_str() } else { "auto" } {
                         break;
                     }
@@ -372,14 +372,26 @@ impl ShorthandId {
                 } else if is_initial(2) {
                     out = format!("{} / {}", v[0], v[1]);
                 } else {
-                    let rows = split_top(&v[0], ' ');
-                    let strings: Vec<&str> = v[2].split('"').filter(|s| !s.trim().is_empty()).collect();
-                    if is_initial(0) || rows.len() != strings.len() || rows.iter().any(|r| r.starts_with('[')) {
+                    if is_initial(0) {
                         return None;
                     }
-                    let lines: Vec<String> =
-                        strings.iter().zip(&rows).map(|(s, r)| if *r == "auto" { format!("\"{s}\"") } else { format!("\"{s}\" {r}") }).collect();
-                    out = lines.join(" ");
+                    let mut areas = split_top(&v[2], ' ').into_iter();
+                    let mut parts = Vec::new();
+                    for row in split_top(&v[0], ' ') {
+                        if !row.starts_with('[') {
+                            if row.starts_with("repeat(") || row == "subgrid" {
+                                return None;
+                            }
+                            parts.push(areas.next()?);
+                        }
+                        if row != "auto" {
+                            parts.push(row);
+                        }
+                    }
+                    if areas.next().is_some() {
+                        return None;
+                    }
+                    out = parts.join(" ");
                     if !is_initial(1) {
                         out = format!("{out} / {}", v[1]);
                     }
@@ -569,7 +581,12 @@ fn grid_template(p: &mut Parser) -> Res<[String; 3]> {
     let (mut areas, mut sizes) = (Vec::new(), Vec::new());
     loop {
         let before = names(p);
-        let Ok(s) = p.try_parse(|p| p.expect_string_cloned()) else { break };
+        let Ok(s) = p.try_parse(|p| p.expect_string_cloned()) else {
+            if !before.is_empty() {
+                return bad();
+            }
+            break;
+        };
         let mut quoted = String::new();
         write_string(&mut quoted, &s);
         areas.push(quoted);
@@ -583,7 +600,15 @@ fn grid_template(p: &mut Parser) -> Res<[String; 3]> {
         p.expect_ident_matching("none")?;
         return Ok(["none".into(), "none".into(), "none".into()]);
     }
-    let columns = if slash(p) { columns(p)? } else { "none".into() };
+    let columns = if slash(p) {
+        let value = columns(p)?;
+        if value.eq_ignore_ascii_case("none") {
+            return bad();
+        }
+        value
+    } else {
+        "none".into()
+    };
     Ok([sizes.join(" ").replace("] [", " "), columns, areas.join(" ")])
 }
 

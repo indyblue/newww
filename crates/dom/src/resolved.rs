@@ -16,7 +16,7 @@ pub fn get_property_value(style: &ComputedStyle, name: &str) -> String {
 /// As `get_property_value`, resolving percentages of transforms and origins against a border box.
 pub fn get_resolved_value(style: &ComputedStyle, name: &str, border_box: Option<(f32, f32)>) -> String {
     if name.starts_with("--") {
-        return style.var(name).map(|v| v.to_string()).unwrap_or_default();
+        return style.var(name).map(|v| crate::vars::serialize(v)).unwrap_or_default();
     }
     PropertyId::from_name(name).and_then(|id| resolve(style, id, border_box)).unwrap_or_default()
 }

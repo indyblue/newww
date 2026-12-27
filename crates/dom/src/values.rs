@@ -478,9 +478,8 @@ pub enum GridLine {
     #[default]
     Auto,
     Line(i32),
-    /// The nth line with this name (`foo` is `foo 1`). Also matches area edges
-    /// (`foo-start` / `foo-end`), which the consumer resolves.
-    Named(Str, i32),
+    /// A bare name can match an area edge, unlike an explicitly numbered line.
+    Named(Str, Option<i32>),
     Span(u32),
     SpanNamed(Str, u32),
 }
@@ -509,14 +508,17 @@ keywords! {
         MatchParent = "match-parent",
         WebkitLeft = "-webkit-left", WebkitRight = "-webkit-right", WebkitCenter = "-webkit-center",
     }
-    TextAlignLast { Auto = "auto", Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify" }
-    TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize", FullWidth = "full-width" }
+    TextAlignLast { Auto = "auto", Start = "start", End = "end", Left = "left", Right = "right", Center = "center", Justify = "justify", MatchParent = "match-parent" }
+    TextTransform { None = "none", Uppercase = "uppercase", Lowercase = "lowercase", Capitalize = "capitalize", FullWidth = "full-width", FullSizeKana = "full-size-kana" }
     WhiteSpaceCollapse {
         Collapse = "collapse", Preserve = "preserve", PreserveBreaks = "preserve-breaks", PreserveSpaces = "preserve-spaces", BreakSpaces = "break-spaces",
     }
     TextWrapMode { Wrap = "wrap", NoWrap = "nowrap" }
     TextWrapStyle { Auto = "auto", Balance = "balance", Pretty = "pretty", Stable = "stable" }
-    WordBreak { Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", BreakWord = "break-word", AutoPhrase = "auto-phrase" }
+    WordBreak {
+        Normal = "normal", BreakAll = "break-all", KeepAll = "keep-all", KeepHangul = "keep-hangul",
+        BreakWord = "break-word", AutoPhrase = "auto-phrase", Manual = "manual",
+    }
     OverflowWrap { Normal = "normal", BreakWord = "break-word", Anywhere = "anywhere" }
     LineBreak { Auto = "auto", Loose = "loose", Normal = "normal", Strict = "strict", Anywhere = "anywhere" }
     Hyphens { Manual = "manual", None = "none", Auto = "auto" }
@@ -569,6 +571,58 @@ pub struct FontSetting {
 /// set of OpenType features to switch on or off.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FontVariantList(pub Vec<Str>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Casing {
+    Default,
+    Turkic,
+    Dutch,
+}
+
+impl TextTransform {
+    /// Apply the same mapping to layout, innerText and selections. Return the
+    /// number of extra UTF-16 code units consumed for two-character mappings.
+    pub fn apply(self, c: char, first: bool, casing: Casing, rest: &mut std::str::Chars<'_>, mut push: impl FnMut(char)) -> u32 {
+        match self {
+            Self::Capitalize if first && casing == Casing::Dutch && matches!(c, 'i' | 'I') && rest.as_str().starts_with(['j', 'J']) => {
+                rest.next();
+                push('I');
+                push('J');
+                return 1;
+            }
+            Self::Uppercase | Self::Capitalize if self == Self::Uppercase || first => {
+                if c == 'i' && casing == Casing::Turkic {
+                    push('İ');
+                } else {
+                    c.to_uppercase().for_each(push);
+                }
+            }
+            Self::Lowercase if casing == Casing::Turkic && c == 'I' => {
+                if rest.as_str().starts_with('\u{307}') {
+                    rest.next();
+                    push('i');
+                    return 1;
+                }
+                push('ı');
+            }
+            Self::Lowercase if casing == Casing::Turkic && c == 'İ' => push('i'),
+            Self::Lowercase => c.to_lowercase().for_each(push),
+            Self::FullWidth => push(match c {
+                '!'..='~' => char::from_u32(c as u32 + 0xfee0).unwrap_or(c),
+                ' ' => '\u{3000}',
+                _ => c,
+            }),
+            Self::FullSizeKana => {
+                // CSS Text, Small Kana Mappings, including half-width and supplementary kana.
+                const SMALL: &str = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶㇰㇱㇲㇳㇴㇵㇶㇷㇸㇹㇺㇻㇼㇽㇾㇿｧｨｩｪｫｬｭｮｯ𛄲𛅐𛅑𛅒𛅕𛅤𛅥𛅦𛅧";
+                const LARGE: &str = "あいうえおつやゆよわかけアイウエオツヤユヨワカケクシストヌハヒフヘホムラリルレロｱｲｳｴｵﾔﾕﾖﾂこゐゑをコヰヱヲン";
+                push(SMALL.chars().zip(LARGE.chars()).find_map(|(s, l)| (s == c).then_some(l)).unwrap_or(c));
+            }
+            _ => push(c),
+        }
+        0
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TabSize {

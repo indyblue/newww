@@ -296,7 +296,7 @@ fn line(g: &GridLine) -> ts::GridPlacement<Rc<str>> {
         GridLine::Auto => ts::GridPlacement::Auto,
         GridLine::Line(n) => ts::GridPlacement::Line(small(*n).into()),
         // Zero is taffy's "no integer given", which also matches area names.
-        GridLine::Named(s, n) => ts::GridPlacement::NamedLine(s.clone(), if *n == 1 { 0 } else { small(*n) }),
+        GridLine::Named(s, n) => ts::GridPlacement::NamedLine(s.clone(), n.map_or(0, small)),
         GridLine::Span(n) => ts::GridPlacement::Span((*n).clamp(1, 10_000) as u16),
         GridLine::SpanNamed(s, n) => ts::GridPlacement::NamedSpan(s.clone(), (*n).clamp(1, 10_000) as u16),
     }

@@ -324,7 +324,7 @@ fn css_supports(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let a = str_arg(ctx, args, 0)?;
     if args.len() > 1 {
         let v = string(ctx, &args[1])?;
-        return Ok((a.starts_with("--") || nw_dom::stylesheet::supports(&a, &v)).into());
+        return Ok(nw_dom::stylesheet::supports(&a, &v).into());
     }
     let matches = StyleSheet::parse(&format!("@supports {a} {{}}"), Origin::Author).rules.first().map(|r| matches!(r, Rule::Supports { matches: true, .. }));
     let plain = || {

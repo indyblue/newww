@@ -558,28 +558,38 @@ impl Css for TabSize {
 
 impl Css for TextIndent {
     fn parse(p: &mut Parser, cx: &Cx) -> Res<Self> {
-        let mut v = Self { length: LengthPercentage::parse(p, cx)?, ..Self::default() };
-        while let Ok(name) = p.try_parse(|p| p.expect_ident_cloned()) {
-            match &*name.to_ascii_lowercase() {
-                "hanging" => v.hanging = true,
-                "each-line" => v.each_line = true,
-                _ => return bad(),
+        let (mut length, mut hanging, mut each_line) = (None, false, false);
+        while !p.is_exhausted() {
+            if !hanging && ident(p, "hanging") {
+                hanging = true;
+            } else if !each_line && ident(p, "each-line") {
+                each_line = true;
+            } else if length.is_none() {
+                length = Some(LengthPercentage::parse(p, cx)?);
+            } else {
+                return bad();
             }
         }
-        Ok(v)
+        Ok(Self { length: length.ok_or_else(ParseError::unexpected_token)?, hanging, each_line })
     }
     fn write(&self, out: &mut String) {
         self.length.write(out);
+        self.write_keywords(out);
+    }
+    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
+        let same = a.hanging == b.hanging && a.each_line == b.each_line;
+        Some(Self { length: LengthPercentage::combine(&a.length, &b.length, t).filter(|_| same)?, ..b.clone() })
+    }
+}
+
+impl TextIndent {
+    pub(crate) fn write_keywords(&self, out: &mut String) {
         if self.hanging {
             out.push_str(" hanging");
         }
         if self.each_line {
             out.push_str(" each-line");
         }
-    }
-    fn combine(a: &Self, b: &Self, t: Mix) -> Option<Self> {
-        let same = a.hanging == b.hanging && a.each_line == b.each_line;
-        Some(Self { length: LengthPercentage::combine(&a.length, &b.length, t).filter(|_| same)?, ..b.clone() })
     }
 }
 
@@ -1649,6 +1659,11 @@ impl Css for TrackSize {
     }
 }
 
+fn grid_ident(p: &mut Parser) -> Res<Str> {
+    let name = custom_ident(p)?;
+    if name.eq_ignore_ascii_case("auto") || name.eq_ignore_ascii_case("span") { bad() } else { Ok(name) }
+}
+
 /// `[a b]`, possibly absent.
 fn line_names(p: &mut Parser) -> Res<Vec<Str>> {
     if p.try_parse(|p| p.expect_square_bracket_block()).is_err() {
@@ -1657,7 +1672,7 @@ fn line_names(p: &mut Parser) -> Res<Vec<Str>> {
     p.parse_nested_block(|p| {
         let mut v = Vec::new();
         while !p.is_exhausted() {
-            v.push(custom_ident(p)?);
+            v.push(grid_ident(p)?);
         }
         Ok(v)
     })
@@ -1711,7 +1726,27 @@ impl Css for TrackList {
             list.items.push(item);
             list.line_names.push(line_names(p)?);
         }
-        if list.items.is_empty() { bad() } else { Ok(list) }
+        // An auto-repeat needs a fixed breadth on every track, including
+        // tracks outside that repeat, so its repetition count can be resolved.
+        let mut auto_repeat = false;
+        let mut fixed = true;
+        for item in &list.items {
+            let tracks = match item {
+                TrackListItem::Track(t) => std::slice::from_ref(t),
+                TrackListItem::Repeat { count, tracks, .. } => {
+                    if !matches!(count, RepeatCount::Count(_)) {
+                        if auto_repeat {
+                            return bad();
+                        }
+                        auto_repeat = true;
+                    }
+                    tracks.as_slice()
+                }
+            };
+            use TrackBreadth::Length;
+            fixed &= tracks.iter().all(|t| matches!(t, TrackSize::Breadth(Length(_)) | TrackSize::MinMax(Length(_), _) | TrackSize::MinMax(_, Length(_))));
+        }
+        if list.items.is_empty() || auto_repeat && !fixed { bad() } else { Ok(list) }
     }
     fn write(&self, out: &mut String) {
         if self.items.is_empty() && !self.subgrid {
@@ -1776,9 +1811,27 @@ impl Css for TrackList {
 impl GridAreas {
     /// Build from one string per row. `None` if rows differ in length or areas are not rectangles.
     pub(crate) fn from_rows(rows: &[&str]) -> Option<Self> {
-        let is_empty = |cell: &str| cell.bytes().all(|b| b == b'.');
-        let cells: Vec<Vec<&str>> =
-            rows.iter().map(|r| r.split_ascii_whitespace().map(|cell| if is_empty(cell) { "." } else { cell }).collect()).collect();
+        // A run of dots is one empty cell, even when adjacent to a named cell.
+        let mut cells = Vec::new();
+        for row in rows {
+            let mut names = Vec::new();
+            for mut word in row.split_ascii_whitespace() {
+                while !word.is_empty() {
+                    if word.starts_with('.') {
+                        names.push(".");
+                        word = word.trim_start_matches('.');
+                    } else {
+                        let (name, rest) = word.split_at(word.find('.').unwrap_or(word.len()));
+                        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | 128..)) {
+                            return None;
+                        }
+                        names.push(name);
+                        word = rest;
+                    }
+                }
+            }
+            cells.push(names);
+        }
         let columns = cells.first()?.len();
         if columns == 0 || cells.iter().any(|r| r.len() != columns) {
             return None;
@@ -1830,35 +1883,34 @@ impl Css for GridLine {
         if ident(p, "auto") {
             return Ok(Self::Auto);
         }
-        let (mut span, mut number, mut name) = (false, None, None);
+        let span = ident(p, "span");
+        let (mut number, mut name) = (None, None);
         loop {
-            if !span && ident(p, "span") {
-                span = true;
-            } else if number.is_none()
+            if number.is_none()
                 && let Ok(n) = p.try_parse(|p| integer(p, cx))
             {
                 number = Some(n);
             } else if name.is_none()
-                && let Ok(n) = p.try_parse(|p| custom_ident(p).and_then(|n| if n.eq_ignore_ascii_case("auto") { bad() } else { Ok(n) }))
+                && let Ok(n) = p.try_parse(grid_ident)
             {
                 name = Some(n);
             } else {
                 break;
             }
         }
-        match (span, number, name) {
+        match (span || ident(p, "span"), number, name) {
             (_, Some(0), _) => bad(),
             (true, Some(n), _) if n < 0 => bad(),
             (true, None, None) | (false, None, None) => bad(),
             (true, n, None) => Ok(Self::Span(n.unwrap_or(1) as u32)),
             (true, n, Some(s)) => Ok(Self::SpanNamed(s, n.unwrap_or(1) as u32)),
             (false, Some(n), None) => Ok(Self::Line(n)),
-            (false, n, Some(s)) => Ok(Self::Named(s, n.unwrap_or(1))),
+            (false, n, Some(s)) => Ok(Self::Named(s, n)),
         }
     }
     fn write(&self, out: &mut String) {
-        let named = |out: &mut String, s: &str, n: i32| {
-            if n != 1 {
+        let named = |out: &mut String, s: &str, n: Option<i32>| {
+            if let Some(n) = n {
                 n.write(out);
                 out.push(' ');
             }
@@ -1874,7 +1926,7 @@ impl Css for GridLine {
             }
             Self::SpanNamed(s, n) => {
                 out.push_str("span ");
-                named(out, s, *n as i32);
+                named(out, s, (*n != 1).then_some(*n as i32));
             }
         }
     }

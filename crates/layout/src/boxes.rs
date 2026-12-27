@@ -1357,7 +1357,9 @@ pub(crate) fn same_layout(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> bool 
         let (x, y) = (&a.text, &b.text);
         if x.align != y.align
             || x.align_last != y.align_last
+            || x.matched_align_last != y.matched_align_last
             || x.transform != y.transform
+            || x.casing != y.casing
             || x.indent != y.indent
             || x.white_space_collapse != y.white_space_collapse
             || x.wrap_mode != y.wrap_mode

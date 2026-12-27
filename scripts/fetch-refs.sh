@@ -33,6 +33,7 @@ git -C $wpt sparse-checkout set --no-cone --stdin <<'E'
 /resources/*.js
 /resources/*.css
 /resources/testdriver*.js
+/resources/webidl2/lib/webidl2.js
 /css/support/
 /css/reference/
 /css/css-flexbox/
@@ -115,6 +116,7 @@ git -C $wpt sparse-checkout set --no-cone --stdin <<'E'
 /LICENSE.md
 !**/tentative/
 !*.tentative.*
+/interfaces/*.idl
 !**/WEB_FEATURES.yml
 E
 fetch wpt origin 632168c802cb34916c0400998424dbe0e4f65a9e

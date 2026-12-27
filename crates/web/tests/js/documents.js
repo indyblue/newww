@@ -28,6 +28,15 @@ test('writing XML', () => {
   svg.setAttribute('xmlns', SVG);
   eq(write(svg), `<svg xmlns="${SVG}"/>`);
 });
+test('parseHTMLUnsafe creates an inert document with declarative shadow roots', () => {
+  const html = '<div><template shadowrootmode=open>shadow</template></div><script>document.ran = true</script>';
+  const d = Document.parseHTMLUnsafe(html);
+  eq([d.URL, d.defaultView, d.compatMode, d.contentType], ['about:blank', null, 'BackCompat', 'text/html']);
+  eq(d.body.firstChild.shadowRoot.textContent, 'shadow');
+  eq(parse(html, 'text/html').body.firstChild.shadowRoot, null);
+  ok(!d.ran && !document.ran);
+  throws(() => Document.parseHTMLUnsafe(html, { sanitizer: {} }), 'NotSupportedError');
+});
 test('other documents', () => {
   const d = document.implementation.createHTMLDocument('A  b');
   eq([d.URL, d.title, d.location, d.defaultView, d.compatMode, d.contentType], ['about:blank', 'A b', null, null, 'CSS1Compat', 'text/html']);

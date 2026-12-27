@@ -380,7 +380,12 @@ impl Document {
 
     /// Parse a page into an empty document node, such as one from `create_document`.
     pub fn parse_into(&mut self, document: NodeId, html: &str, scripting: bool) -> QuirksMode {
-        let parser = html5ever::parse_document(Sink::new(document, document == self.root), options(scripting));
+        self.parse_into_with(document, html, scripting, document == self.root)
+    }
+
+    /// Like `parse_fragment_with`, allow the caller to opt into declarative shadow roots.
+    pub fn parse_into_with(&mut self, document: NodeId, html: &str, scripting: bool, shadows: bool) -> QuirksMode {
+        let parser = html5ever::parse_document(Sink::new(document, shadows), options(scripting));
         self.parse_all(parser, html)
     }
     fn parse_all(&mut self, mut parser: Html5ever<Sink>, html: &str) -> QuirksMode {

@@ -2,7 +2,7 @@
 
 use crate::range::Point;
 use crate::shared::Shared;
-use nw_dom::values::{Display, TextTransform, Visibility, WhiteSpaceCollapse};
+use nw_dom::values::{Display, Visibility, WhiteSpaceCollapse};
 use nw_dom::{ComputedStyle, Document, NodeId, NodeKind, StyleEngine};
 use std::rc::Rc;
 
@@ -65,7 +65,8 @@ impl Writer<'_> {
         }
         let (mode, transform) = (style.text.white_space_collapse, style.text.transform);
         let collapses = matches!(mode, W::Collapse | W::PreserveBreaks);
-        for c in text.chars() {
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
             match c {
                 '\n' | '\r' if mode != W::Collapse => {
                     if collapses {
@@ -81,13 +82,8 @@ impl Writer<'_> {
                     }
                 }
                 _ => {
-                    let starts_word = !self.out.ends_with(|b: char| b.is_alphanumeric() || b == '\'') || self.breaks > 0;
-                    match transform {
-                        TextTransform::Uppercase => c.to_uppercase().for_each(|c| self.push(c)),
-                        TextTransform::Lowercase => c.to_lowercase().for_each(|c| self.push(c)),
-                        TextTransform::Capitalize if starts_word => c.to_uppercase().for_each(|c| self.push(c)),
-                        _ => self.push(c),
-                    }
+                    let starts_word = !self.out.ends_with(|b: char| b.is_alphanumeric() || matches!(b, '\'' | '’' | '_')) || self.breaks > 0;
+                    transform.apply(c, starts_word, style.text.casing, &mut chars, |c| self.push(c));
                 }
             }
         }

@@ -218,6 +218,9 @@ impl Element {
     pub fn has_attr(&self, name: &str) -> bool {
         self.attr(name).is_some()
     }
+    pub(crate) fn language(&self) -> Option<&str> {
+        self.attrs.iter().find(|a| &*a.name.local == "lang" && a.name.ns == ns!(xml)).map(|a| a.value.as_str()).or_else(|| self.attr("lang"))
+    }
     pub fn id(&self) -> Option<&Atom> {
         self.id.as_ref()
     }

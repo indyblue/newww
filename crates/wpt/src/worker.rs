@@ -39,6 +39,8 @@ fn read(root: &Path, path: &str) -> Result<Vec<u8>, String> {
     if path == "/resources/testharnessreport.js" {
         return Ok(REPORT.into());
     }
+    // WPT serves the bundled WebIDL parser under its historical name.
+    let path = if path == "/resources/WebIDLParser.js" { "/resources/webidl2/lib/webidl2.js" } else { path };
     let file = root.join(path.trim_start_matches('/'));
     if !file.exists() && let Some(script) = path.strip_suffix(".html").map(|p| format!("{p}.js")) {
         return page_for(root, &script);
@@ -149,11 +151,11 @@ impl Browser {
         let mut page = Page::new(Options { shell: self.server.clone(), fonts: self.fonts.separate(), media, ..Options::default() });
         page.load(url);
         let (start, mut errors) = (Instant::now(), String::new());
-        let mut busy = start;
+        let mut idle = Duration::ZERO;
         loop {
             let next = page.turn();
             if next.is_some() || page.wants_frame() {
-                busy = Instant::now();
+                idle = Duration::ZERO;
             }
             if page.wants_frame() {
                 page.run_frame();
@@ -165,12 +167,15 @@ impl Browser {
                 }
             }
             let finished = done(&mut page);
-            if finished || start.elapsed() > PATIENCE || busy.elapsed() > QUIET {
+            if finished || start.elapsed() > PATIENCE || idle > QUIET {
                 return (page, finished, errors);
             }
             if !page.wants_frame() {
                 let wait = next.map_or(Duration::from_millis(1), |n| n.saturating_duration_since(Instant::now()));
+                // Parsing a large IDL file can take a whole turn. Only waiting is idle.
+                let before = Instant::now();
                 std::thread::sleep(wait.min(Duration::from_millis(1)));
+                idle += before.elapsed();
             }
         }
     }

@@ -23,14 +23,18 @@ use std::rc::Rc;
 
 /// The text of a value as browsers give it back: numbers in their shortest form, and colors
 /// that depend on nothing in the notation of computed ones.
-fn canonical(css: &str) -> String {
+fn canonical(css: &str, value: &Value) -> String {
     let mut out = String::new();
-    canonical_part(&mut Parser::new(css), &mut out);
+    canonical_part(&mut Parser::new(css), &mut out, Some(value.id()));
     out.truncate(out.trim_end().len());
+    if let Value::TextIndent(indent) = value {
+        indent.write_keywords(&mut out);
+    }
     out
 }
-fn canonical_part(p: &mut Parser, out: &mut String) {
+fn canonical_part(p: &mut Parser, out: &mut String, property: Option<LonghandId>) {
     const COLORS: [&str; 10] = ["rgb", "rgba", "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color"];
+    let grid_tracks = matches!(property, Some(LonghandId::GridTemplateRows | LonghandId::GridTemplateColumns));
     p.skip_whitespace();
     loop {
         let start = p.position();
@@ -38,13 +42,15 @@ fn canonical_part(p: &mut Parser, out: &mut String) {
         let block = |p: &mut Parser| {
             let mut inner = String::new();
             let _ = p.parse_nested_block(|p| {
-                canonical_part(p, &mut inner);
+                canonical_part(p, &mut inner, property.filter(|_| grid_tracks));
                 Res::Ok(())
             });
             inner.truncate(inner.trim_end().len());
             inner
         };
         match token {
+            // The indent length keeps its units. Append its keywords in canonical order afterwards.
+            Token::Ident(_) if property == Some(LonghandId::TextIndent) => p.skip_whitespace(),
             Token::Function(name) => {
                 let name = name.to_ascii_lowercase();
                 let inner = block(p);
@@ -68,7 +74,11 @@ fn canonical_part(p: &mut Parser, out: &mut String) {
             }
             Token::SquareBracketBlock => {
                 let inner = block(p);
-                let _ = write!(out, "[{inner}]");
+                if grid_tracks && inner.is_empty() {
+                    p.skip_whitespace();
+                } else {
+                    let _ = write!(out, "[{inner}]");
+                }
             }
             Token::Number { value, .. } => write_num(out, value),
             Token::Percentage { unit_value, .. } => write_unit(out, unit_value * 100.0, "%"),
@@ -136,8 +146,8 @@ impl Typed {
         let value = parse_all(css, |p| prototype(id).parse(p, &cx))?;
         let deps = cx.deps();
         let word = css.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-');
-        let keep = !deps.is_empty() || css.contains('(') || word && value.to_css() != css;
-        let css = keep.then(|| if word { css.to_ascii_lowercase().as_str().into() } else { canonical(css).as_str().into() });
+        let keep = !deps.is_empty() || cx.physical_units.get() || css.contains('(') || word && value.to_css() != css;
+        let css = keep.then(|| if word { css.to_ascii_lowercase().as_str().into() } else { canonical(css, &value).as_str().into() });
         Ok(Self { css, value, deps, cache: RefCell::new(None) })
     }
 
@@ -224,7 +234,7 @@ impl Declaration {
         match &self.value {
             DeclaredValue::Wide(w) => w.name().to_owned(),
             DeclaredValue::Typed(t) => t.css(),
-            DeclaredValue::Custom(s) => s.to_string(),
+            DeclaredValue::Custom(s) => crate::vars::serialize(s),
             DeclaredValue::Pending(p) if p.shorthand.is_none() => p.css.to_string(),
             DeclaredValue::Pending(_) => String::new(),
         }
@@ -236,10 +246,43 @@ pub(crate) fn has_substitution(css: &str) -> bool {
     b.windows(4).any(|w| w[3] == b'(' && (w[..3].eq_ignore_ascii_case(b"var") || w[..3].eq_ignore_ascii_case(b"env")))
 }
 
+/// Deferred declarations still need valid tokens before the cascade picks a winner.
+/// A var() fallback has the same restrictions as the outer declaration value.
+fn variable_tokens(p: &mut Parser, declaration: bool, depth: u8) -> Res<()> {
+    if depth == 0 {
+        return bad();
+    }
+    while let Ok(token) = p.next() {
+        let var = match token {
+            Token::Delim('!') | Token::Semicolon if declaration => return bad(),
+            Token::Function(name) => name.eq_ignore_ascii_case("var"),
+            Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => false,
+            t if t.is_parse_error() => return bad(),
+            _ => continue,
+        };
+        p.parse_nested_block(|p| {
+            if !var {
+                return variable_tokens(p, false, depth - 1);
+            }
+            let (name, fallback) = crate::vars::arguments(p)?;
+            variable_tokens(&mut Parser::new(name), true, depth - 1)?;
+            if let Some(value) = fallback {
+                variable_tokens(&mut Parser::new(value), true, depth - 1)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// Parse one declaration into longhand declarations. `None` if unknown or invalid.
 pub(crate) fn declare(name: &str, css: &str, important: bool) -> Option<Vec<Declaration>> {
     let css = css.trim();
     if name.starts_with("--") {
+        if name == "--" {
+            return None;
+        }
+        variable_tokens(&mut Parser::new(css), true, 64).ok()?;
         let value = match CssWide::from_name(css) {
             Some(w) => DeclaredValue::Wide(w),
             None => DeclaredValue::Custom(css.into()),
@@ -256,6 +299,7 @@ pub(crate) fn declare(name: &str, css: &str, important: bool) -> Option<Vec<Decl
         return Some(ids.iter().map(|id| make(*id, DeclaredValue::Wide(w))).collect());
     }
     if has_substitution(css) {
+        variable_tokens(&mut Parser::new(css), true, 64).ok()?;
         let shorthand = if let PropertyId::Shorthand(s) = id { Some(s) } else { None };
         let pending = Rc::new(Pending { shorthand, css: css.into() });
         return Some(ids.iter().map(|id| make(*id, DeclaredValue::Pending(pending.clone()))).collect());
@@ -273,7 +317,7 @@ pub(crate) fn expand(s: ShorthandId, css: &str) -> Option<crate::shorthand::Expa
 
 /// Whether `property: value` would be accepted (`CSS.supports()`).
 pub fn supports(name: &str, value: &str) -> bool {
-    !value.trim().is_empty() && declare(name, value, false).is_some()
+    (name.starts_with("--") || !value.trim().is_empty()) && declare(name, value, false).is_some()
 }
 
 /// An ordered list of property declarations.
@@ -371,7 +415,10 @@ impl DeclarationBlock {
     /// `style.setProperty(name, value, priority)`. An empty value removes the property.
     /// Returns whether the block changed; invalid values leave it alone.
     pub fn set(&mut self, name: &str, value: &str, important: bool) -> bool {
-        if value.trim().is_empty() {
+        if name.starts_with("--") && (name.trim() != name || parse_all(name, |p| Ok(p.expect_ident_cloned()?)).is_err()) {
+            return false;
+        }
+        if value.is_empty() || !name.starts_with("--") && value.trim().is_empty() {
             return self.remove(name);
         }
         let Some(new) = declare(name, value, important) else { return false };
@@ -1461,6 +1508,16 @@ mod tests {
 
     fn block(css: &str) -> DeclarationBlock {
         DeclarationBlock::parse(css)
+    }
+
+    #[test]
+    fn variable_fallback_syntax() {
+        for name in ["--a", "color"] {
+            assert!(!supports(name, "var(--x, !)"));
+            assert!(!supports(name, "var(--x, var(--y, ;))"));
+            assert!(supports(name, "var(--x, [;])"));
+            assert!(supports(name, "var(--x,)"));
+        }
     }
 
     #[test]

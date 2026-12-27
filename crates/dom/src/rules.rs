@@ -673,9 +673,9 @@ impl Invalidation {
                     PseudoClass::Defined => return self.note(Feature::State(ElementState::DEFINED), effect()),
                     PseudoClass::Enabled | PseudoClass::Disabled => &["disabled"],
                     PseudoClass::Default => &["checked", "selected"],
-                    PseudoClass::Required | PseudoClass::Optional => &["required"],
+                    PseudoClass::Required | PseudoClass::Optional => &["required", "type"],
                     PseudoClass::ReadOnly | PseudoClass::ReadWrite => &["readonly", "disabled", "contenteditable", "type"],
-                    PseudoClass::PlaceholderShown => &["placeholder", "value"],
+                    PseudoClass::PlaceholderShown => &["placeholder", "value", "type"],
                     PseudoClass::Link | PseudoClass::AnyLink => &["href"],
                     PseudoClass::InRange | PseudoClass::OutOfRange => &["value", "min", "max", "type", "readonly", "disabled"],
                     PseudoClass::Indeterminate => {

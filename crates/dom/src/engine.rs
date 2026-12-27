@@ -1101,7 +1101,7 @@ impl StyleEngine {
         };
         let env = self.env(s);
         let attrs = s.pseudo.is_some() && matched.iter().any(|&r| rules.rules[r as usize].has_content);
-        let shareable = !s.root && inline.is_none() && hints.is_none() && animated.is_none() && !attrs;
+        let shareable = !s.root && inline.is_none() && hints.is_none() && animated.is_none() && !attrs && element.language().is_none();
         let p = s.parent;
         let at = |p: *const ()| p as usize;
         let groups = [
@@ -1546,7 +1546,7 @@ fn diff(a: &Rc<ComputedStyle>, b: &Rc<ComputedStyle>) -> Damage {
     }
     if a.text != b.text {
         let (x, y) = (&a.text, &b.text);
-        raise(if (x.white_space_collapse, x.transform) != (y.white_space_collapse, y.transform) {
+        raise(if (x.white_space_collapse, x.transform, x.casing) != (y.white_space_collapse, y.transform, y.casing) {
             Damage::Rebuild
         } else if differs_beyond!(x, y; color, shadow, underline_offset, underline_position, skip_ink, fill_color, stroke_width, stroke_color) {
             Damage::Relayout

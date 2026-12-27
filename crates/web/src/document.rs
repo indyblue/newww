@@ -303,10 +303,10 @@ fn query_command(ctx: &mut Context, this: &Value, args: &[Value], value: bool) -
 }
 
 /// Parses a whole page into a new document node.
-fn parse_document(ctx: &mut Context, s: &Rc<Shared>, text: &str, mime: &str, url: Option<&str>) -> NodeId {
+fn parse_document(ctx: &mut Context, s: &Rc<Shared>, text: &str, mime: &str, url: Option<&str>, shadows: bool) -> NodeId {
     let id = s.doc_mut().create_document();
     let quirks = if mime == "text/html" {
-        s.doc_mut().parse_into(id, text, false) == nw_dom::QuirksMode::Quirks
+        s.doc_mut().parse_into_with(id, text, false, shadows) == nw_dom::QuirksMode::Quirks
     } else {
         s.doc_mut().parse_xml_into(id, text);
         false
@@ -338,7 +338,7 @@ fn create_html_document(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let s = shared(ctx);
     let title = if args.at(0).is_undefined() { None } else { Some(string(ctx, &args[0])?) };
     let html = format!("<!DOCTYPE html><html><head>{}</head><body></body></html>", if title.is_some() { "<title></title>" } else { "" });
-    let id = parse_document(ctx, &s, &html, "text/html", Some("about:blank"));
+    let id = parse_document(ctx, &s, &html, "text/html", Some("about:blank"), false);
     if let Some(title) = title {
         let mut doc = s.doc_mut();
         let text = doc.create_text(&title);
@@ -390,7 +390,7 @@ fn parse_from_string(ctx: &mut Context, _: &Value, args: &[Value]) -> R {
     let (text, ty) = (str_arg(ctx, args, 0)?, str_arg(ctx, args, 1)?);
     match ty.as_str() {
         "text/html" | "text/xml" | "application/xml" | "application/xhtml+xml" | "image/svg+xml" => {
-            let id = parse_document(ctx, &s, &text, &ty, None);
+            let id = parse_document(ctx, &s, &text, &ty, None, false);
             let class = if ty == "text/html" { "Document" } else { "XMLDocument" };
             Ok(s.wrap_with(id, s.proto(class), false).into())
         }
@@ -411,6 +411,15 @@ pub fn setup(ctx: &mut Context, s: &Rc<Shared>, node: (&Object, &Object)) {
         s.infos.borrow_mut().insert(id, DocInfo { mime: "application/xml".into(), url: Some("about:blank".into()), quirks: false });
         Ok(s.wrap_with(id, proto, false).into())
     });
+    methods(ctx, &document.0, &[("parseHTMLUnsafe", 1, |ctx, _, args| {
+        let s = shared(ctx);
+        let html = str_arg(ctx, args, 0)?;
+        if !opt(ctx, args.at(1), "sanitizer")?.is_undefined() {
+            return Err(exception(ctx, "NotSupportedError", "HTML sanitization is not supported."));
+        }
+        let id = parse_document(ctx, &s, &html, "text/html", Some("about:blank"), true);
+        Ok(s.wrap(id).into())
+    })]);
     let p = &document.1;
     crate::script::members(ctx, p, "platform", "", "lastModified");
     parent_node_mixin(ctx, p);

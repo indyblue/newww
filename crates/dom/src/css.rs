@@ -115,13 +115,15 @@ pub(crate) struct Channels {
 pub struct Cx<'a> {
     pub env: Env,
     deps: Cell<Deps>,
+    /// Physical lengths compute to px but keep their unit in specified values.
+    pub(crate) physical_units: Cell<bool>,
     metrics: Option<&'a dyn Fn() -> FontMetrics>,
     pub(crate) channels: Cell<Option<Channels>>,
 }
 
 impl<'a> Cx<'a> {
     pub fn new(env: Env) -> Self {
-        Self { env, deps: Cell::default(), metrics: None, channels: Cell::new(None) }
+        Self { env, deps: Cell::default(), physical_units: Cell::new(false), metrics: None, channels: Cell::new(None) }
     }
     pub fn with_metrics(env: Env, metrics: &'a dyn Fn() -> FontMetrics) -> Self {
         Self { metrics: Some(metrics), ..Self::new(env) }
@@ -305,6 +307,10 @@ fn unify(a: Kind, b: Kind) -> Res<Kind> {
 fn dimension(v: f32, unit: &str, cx: &Cx) -> Option<Num> {
     use Kind::*;
     let len = |px: f32| Some(Num::new(Length, px));
+    let physical = |px| {
+        cx.physical_units.set(true);
+        len(px)
+    };
     let mut buf = [0u8; 8];
     let unit = {
         let b = buf.get_mut(..unit.len())?;
@@ -337,12 +343,12 @@ fn dimension(v: f32, unit: &str, cx: &Cx) -> Option<Num> {
         "rex" | "rch" => len(v * cx.uses(Deps::ROOT_FONT).rem * 0.5),
         "ric" => len(v * cx.uses(Deps::ROOT_FONT).rem),
         "rcap" => len(v * cx.uses(Deps::ROOT_FONT).rem * 0.7),
-        "in" => len(v * 96.0),
-        "cm" => len(v * 96.0 / 2.54),
-        "mm" => len(v * 96.0 / 25.4),
-        "q" => len(v * 96.0 / 101.6),
-        "pt" => len(v * 96.0 / 72.0),
-        "pc" => len(v * 16.0),
+        "in" => physical(v * 96.0),
+        "cm" => physical(v * 96.0 / 2.54),
+        "mm" => physical(v * 96.0 / 25.4),
+        "q" => physical(v * 96.0 / 101.6),
+        "pt" => physical(v * 96.0 / 72.0),
+        "pc" => physical(v * 16.0),
         "cqw" | "cqi" => len(v / 100.0 * cx.uses(Deps::CONTAINER).cqw),
         "cqh" | "cqb" => len(v / 100.0 * cx.uses(Deps::CONTAINER).cqh),
         "cqmin" => len(v / 100.0 * cx.uses(Deps::CONTAINER).cqw.min(cx.env.cqh)),

@@ -4,9 +4,8 @@ use crate::color::Color;
 use crate::css::{Mix, combine, Css, Cx, Res, angle, bad, custom_ident, integer, length, number, parse_all, percent, time, to_css};
 use crate::effects::Transform;
 use crate::grammar::Grammar;
-use crate::shorthand::split_top;
 use crate::values::{Image, LengthPercentage, Str, TransformOp};
-use cssparser::Parser;
+use cssparser::{Delimiter, Parser, Token};
 use std::rc::Rc;
 
 /// End of the block opened just before `from`: the index of its `)`, or the end of input.
@@ -33,6 +32,39 @@ fn closing(css: &str, from: usize) -> usize {
 
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_') || b >= 0x80
+}
+
+/// Braces can wrap an entire argument, including commas. Only the fallback may be empty.
+pub(crate) fn arguments<'i>(p: &mut Parser<'i>) -> Res<(&'i str, Option<&'i str>)> {
+    fn argument<'i>(p: &mut Parser<'i>) -> Res<&'i str> {
+        p.skip_whitespace();
+        let start = p.position();
+        if p.try_parse(|p| p.expect_curly_bracket_block()).is_ok() {
+            let inner = p.parse_nested_block(|p| {
+                let start = p.position();
+                while p.next().is_ok() {}
+                Res::Ok(p.slice_from(start).trim())
+            })?;
+            p.expect_exhausted()?;
+            return Ok(inner);
+        }
+        while let Ok(token) = p.next() {
+            if matches!(token, Token::CurlyBracketBlock) {
+                return bad();
+            }
+        }
+        Ok(p.slice_from(start).trim())
+    }
+    let name = p.parse_until_before(Delimiter::Comma, argument)?;
+    if Parser::new(name).is_exhausted() {
+        return bad();
+    }
+    let fallback = if p.expect_comma().is_ok() { Some(argument(p)?) } else { None };
+    Ok((name, fallback))
+}
+
+pub(crate) fn serialize(value: &str) -> String {
+    if value.is_empty() { " ".into() } else { value.into() }
 }
 
 /// Replace every `var()` and `env()`. `lookup` gets a custom property name or `env:name`.
@@ -77,12 +109,23 @@ pub(crate) fn substitute(css: &str, lookup: &mut dyn FnMut(&str) -> Option<Str>)
                 }
                 let end = closing(css, i + 1);
                 let args = &css[i + 1..end];
-                let (name, fallback) = match split_top(args, ',')[..] {
-                    [name] => (name, None),
-                    [name, ..] => (name, Some(args[args.find(',').unwrap() + 1..].trim())),
-                    [] => return None,
+                let (name, fallback) = arguments(&mut Parser::new(args)).ok()?;
+                let found = if env {
+                    let name = Parser::new(name).expect_ident_cloned().ok()?;
+                    lookup(&format!("env:{name}"))
+                } else {
+                    // A nested var() can supply the name. Parse after substitution to decode escapes.
+                    let resolved;
+                    let name = if crate::stylesheet::has_substitution(name) {
+                        resolved = substitute(name, lookup);
+                        resolved.as_deref()
+                    } else {
+                        Some(name)
+                    };
+                    name.and_then(|s| parse_all(s, |p| Ok(p.expect_ident_cloned()?)).ok())
+                        .filter(|s| s.starts_with("--") && s.len() > 2)
+                        .and_then(|s| lookup(&s))
                 };
-                let found = if env { lookup(&format!("env:{}", name.split_whitespace().next()?)) } else { lookup(name) };
                 let text = match (found, fallback) {
                     (Some(v), _) => v,
                     (None, Some(f)) => substitute(f, lookup)?.as_str().into(),
@@ -251,6 +294,8 @@ mod tests {
         assert_eq!(sub("calc(var(--a) + VAR( --a ))").as_deref(), Some("calc(1px + 1px)"));
         assert_eq!(sub("var(--x, var(--y, rgb(1, 2, 3))) x").as_deref(), Some("rgb(1, 2, 3) x"));
         assert_eq!(sub("var(--n)px").as_deref(), Some("10/**/px"));
+        assert_eq!(sub(r"var(--\61, red)").as_deref(), Some("1px"));
+        assert_eq!(sub(r"var(--x\,y, red)").as_deref(), Some("red"));
         assert_eq!(sub("a var(--empty) b").as_deref(), Some("a  b"));
         assert_eq!(sub("var(--x,)").as_deref(), Some(""));
         assert_eq!(sub("var(--x)"), None);

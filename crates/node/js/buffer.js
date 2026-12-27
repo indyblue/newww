@@ -24,7 +24,18 @@ function checkSize(size) {
   if (typeof size !== 'number') throw invalidArgType('size', 'number', size);
   if (!(size >= 0 && size <= MAX)) throw outOfRange('size', `>= 0 && <= ${MAX}`, size);
 }
+let warned = false;
 function Buffer(v, enc, length) {
+  if (!warned) {
+    const process = require('process');
+    // Use the caller of Buffer, even when Error.prepareStackTrace itself uses Buffer.
+    if (!process.noDeprecation && (process.pendingDeprecation || process.env.NODE_PENDING_DEPRECATION === '1' ||
+        !/[\\/]node_modules[\\/]/.test(native('console').stack().split('\n', 2)[1]))) {
+      warned = true;
+      process.emitWarning('Buffer() is deprecated due to security and usability issues. Please use the Buffer.alloc(), Buffer.allocUnsafe(), or Buffer.from() methods instead.',
+        'DeprecationWarning', 'DEP0005', Buffer);
+    }
+  }
   if (typeof v === 'number') {
     if (typeof enc === 'string') throw invalidArgType('string', 'string', v);
     return Buffer.alloc(v);

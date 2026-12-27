@@ -442,6 +442,19 @@ impl<'a> El<'a> {
         self.data().attr("type").unwrap_or("text").to_ascii_lowercase()
     }
 
+    fn supports_required(&self) -> bool {
+        let e = self.data();
+        e.is("select") || e.is("textarea")
+            || e.is("input") && !matches!(self.input_type().as_str(), "hidden" | "range" | "color" | "button" | "submit" | "reset" | "image")
+    }
+
+    fn supports_placeholder(&self) -> bool {
+        let e = self.data();
+        e.is("textarea")
+            || e.is("input") && self.supports_required()
+                && !matches!(self.input_type().as_str(), "checkbox" | "radio" | "file" | "date" | "time" | "month" | "week" | "datetime-local")
+    }
+
     /// Constraint validation that only needs attributes and the value.
     fn is_valid(&self) -> Option<bool> {
         let e = self.data();
@@ -457,7 +470,7 @@ impl<'a> El<'a> {
         }
         let kind = self.input_type();
         let value = self.doc.value(self.id);
-        if e.has_attr("required") {
+        if e.has_attr("required") && self.supports_required() {
             let missing = match kind.as_str() {
                 "checkbox" if e.is("input") => !e.state.contains(ElementState::CHECKED),
                 "radio" if e.is("input") => {
@@ -607,17 +620,16 @@ impl selectors::Element for El<'_> {
             e.is_html() && matches!(&*e.name.local, "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset")
                 || e.state.contains(ElementState::FORM_CONTROL)
         };
-        let input = || e.is("input") || e.is("select") || e.is("textarea");
         match pc {
             PseudoClass::State(_, s) => e.state.intersects(*s),
             PseudoClass::Enabled => form_control() && !self.doc.is_disabled(self.id),
             PseudoClass::Disabled => form_control() && self.doc.is_disabled(self.id),
             PseudoClass::Default => (e.is("input") && e.has_attr("checked")) || (e.is("option") && e.has_attr("selected")),
-            PseudoClass::Required => input() && e.has_attr("required"),
-            PseudoClass::Optional => input() && !e.has_attr("required"),
+            PseudoClass::Required => e.has_attr("required") && self.supports_required(),
+            PseudoClass::Optional => !e.has_attr("required") && self.supports_required(),
             PseudoClass::ReadOnly => !self.is_mutable_text(),
             PseudoClass::ReadWrite => self.is_mutable_text(),
-            PseudoClass::PlaceholderShown => (e.is("input") || e.is("textarea")) && e.has_attr("placeholder") && self.doc.value(self.id).is_empty(),
+            PseudoClass::PlaceholderShown => e.has_attr("placeholder") && self.supports_placeholder() && self.doc.value(self.id).is_empty(),
             PseudoClass::Link | PseudoClass::AnyLink => selectors::Element::is_link(self),
             PseudoClass::Valid => self.is_valid() == Some(true),
             PseudoClass::Invalid => self.is_valid() == Some(false),

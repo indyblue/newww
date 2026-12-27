@@ -567,7 +567,18 @@ fn adjust(i: &Inputs, style: &mut ComputedStyle, winners: &[Winner]) {
     }
 
     let parent = &i.parent.text;
+    if let Some(lang) = i.element.and_then(Element::language) {
+        let primary = lang.split('-').next().unwrap_or_default();
+        Rc::make_mut(&mut style.text).casing = if primary.eq_ignore_ascii_case("tr") || primary.eq_ignore_ascii_case("az") {
+            Casing::Turkic
+        } else if primary.eq_ignore_ascii_case("nl") {
+            Casing::Dutch
+        } else {
+            Casing::Default
+        };
+    }
     let align = match style.text.align {
+        TextAlign::MatchParent if i.root => TextAlign::Start,
         TextAlign::MatchParent => match parent.align {
             TextAlign::Start if parent.direction == Direction::Rtl => TextAlign::Right,
             TextAlign::End if parent.direction == Direction::Rtl => TextAlign::Left,
@@ -581,6 +592,16 @@ fn adjust(i: &Inputs, style: &mut ComputedStyle, winners: &[Winner]) {
     };
     if align != style.text.align {
         Rc::make_mut(&mut style.text).align = align;
+    }
+    if style.text.align_last == TextAlignLast::MatchParent {
+        use TextAlignLast as Last;
+        let last = match parent.align_last {
+            Last::MatchParent => parent.matched_align_last,
+            Last::Start | Last::End if (parent.align_last == Last::Start) == (parent.direction == Direction::Ltr) => Last::Left,
+            Last::Start | Last::End => Last::Right,
+            a => a,
+        };
+        Rc::make_mut(&mut style.text).matched_align_last = last;
     }
 
     if let (Content::Items(items), Some(e)) = (&style.misc.content, i.element)

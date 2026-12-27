@@ -280,10 +280,18 @@ impl Collector<'_> {
         let mut start = self.text.len();
         // The white space before this character has a newline.
         let mut newline = false;
-        for c in t.chars() {
+        let mut chars = t.chars();
+        while let Some(c) = chars.next() {
             let at = dom;
             dom += c.len_utf16() as u32;
-            let is_ws = matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}');
+            // CRs left after parsing act as spaces. Other controls need a visible glyph.
+            let c = match c {
+                '\r' => ' ',
+                '\t' | '\n' => c,
+                _ if c.is_control() => char::REPLACEMENT_CHARACTER,
+                _ => c,
+            };
+            let is_ws = matches!(c, ' ' | '\t' | '\n');
             if is_ws && !keep {
                 if c == '\n' && collapse == WhiteSpaceCollapse::PreserveBreaks {
                     if self.text.len() > start {
@@ -342,29 +350,13 @@ impl Collector<'_> {
             expect = dom;
             self.after_space = false;
             let was_word = self.word;
-            self.word = c.is_alphanumeric() || (was_word && matches!(c, '\'' | '\u{2019}'));
-            let mut multi = |s: &mut String, it: &mut dyn Iterator<Item = char>| {
-                let from = s.len();
-                s.extend(it);
-                if s[from..].encode_utf16().count() != c.len_utf16() {
-                    expect = u32::MAX;
-                }
-            };
-            match transform {
-                TextTransform::Uppercase => multi(&mut self.text, &mut c.to_uppercase()),
-                TextTransform::Lowercase => multi(&mut self.text, &mut c.to_lowercase()),
-                TextTransform::Capitalize if !was_word => multi(&mut self.text, &mut c.to_uppercase()),
-                TextTransform::FullWidth => {
-                    let f = match c {
-                        '!'..='~' => char::from_u32(c as u32 + 0xfee0).unwrap_or(c),
-                        ' ' => '\u{3000}',
-                        c => c,
-                    };
-                    self.text.push(f);
-                }
-                // Control characters would show up as missing glyphs.
-                _ if c.is_control() => self.text.push('\u{200b}'),
-                _ => self.text.push(c),
+            self.word = c.is_alphanumeric() || (was_word && matches!(c, '\'' | '\u{2019}' | '_'));
+            if transform == TextTransform::None {
+                self.text.push(c);
+            } else {
+                let before = self.text.len();
+                dom += transform.apply(c, !was_word, style.text.casing, &mut chars, |c| self.text.push(c));
+                expect = if self.text[before..].encode_utf16().count() == (dom - at) as usize { dom } else { u32::MAX };
             }
         }
         if self.text.len() > start {
@@ -432,6 +424,18 @@ fn may_be_rtl(t: &str) -> bool {
 
 fn is_cjk(c: char) -> bool {
     matches!(c as u32, 0x2e80..=0x9fff | 0xac00..=0xd7ff | 0xf900..=0xfaff | 0xff00..=0xffef | 0x20000..=0x3ffff)
+}
+
+fn keep_word(mode: WordBreak, a: char, b: char) -> bool {
+    let hangul = |c: char| matches!(c as u32, 0x1100..=0x11ff | 0x3130..=0x318f | 0xa960..=0xa97f | 0xac00..=0xd7ff | 0xffa0..=0xffdc);
+    match mode {
+        WordBreak::KeepAll => is_cjk(a) && is_cjk(b) && a.is_alphanumeric() && b.is_alphanumeric(),
+        WordBreak::KeepHangul => {
+            let word = |c| hangul(c) || matches!(unicode_linebreak::break_property(c as u32), unicode_linebreak::BreakClass::Alphabetic | unicode_linebreak::BreakClass::Numeric);
+            (hangul(a) || hangul(b)) && word(a) && word(b)
+        }
+        _ => false,
+    }
 }
 
 impl Layouter<'_> {
@@ -608,13 +612,26 @@ impl Layouter<'_> {
                     let style = &self.t[boxes[bx as usize]].style;
                     let tx = &style.text;
                     let wrap = !no_wrap(style);
+                    let break_spaces = wrap && tx.white_space_collapse == WhiteSpaceCollapse::BreakSpaces;
                     let break_all = tx.word_break == WordBreak::BreakAll || tx.line_break == LineBreak::Anywhere;
                     let emergency = wrap
                         && (tx.overflow_wrap != OverflowWrap::Normal || tx.word_break == WordBreak::BreakWord || break_all);
                     let hang = hangs(style);
                     let before_box = text[end as usize..].starts_with('\u{fffc}') && !text[..end as usize].ends_with(is_glue);
-                    let mut cut = |s: u32, e: u32, brk: Brk| {
+                    let mut cut = |mut s: u32, e: u32, brk: Brk| {
                         let t = &text[s as usize..e as usize];
+                        // Unicode line breaking groups spaces. break-spaces allows a
+                        // break after each preserved separator, including inside a run.
+                        if break_spaces {
+                            let from = s;
+                            for (offset, space) in t.match_indices(is_space) {
+                                let end = from + (offset + space.len()) as u32;
+                                if end < e {
+                                    out.push(Piece { start: s, end, ws: end, brk: Brk::Allow, emergency, ..plain });
+                                    s = end;
+                                }
+                            }
+                        }
                         let ws = if hang { s + t.trim_end_matches(is_space).len() as u32 } else { e };
                         out.push(Piece { start: s, end: e, ws, brk, emergency, ..plain });
                     };
@@ -623,16 +640,22 @@ impl Layouter<'_> {
                         while breaks.next_if(|b| b.0 as u32 <= end).is_some() {}
                         for (i, g) in text[start as usize..end as usize].grapheme_indices(true) {
                             let e = start + (i + g.len()) as u32;
-                            let next_space = text[e as usize..].starts_with(' ');
+                            let next_space = tx.line_break != LineBreak::Anywhere && !g.ends_with(is_space) && text[e as usize..].starts_with(is_space);
                             cut(s, e, if next_space { Brk::No } else { Brk::Allow });
                             s = e;
                         }
                         continue;
                     }
-                    let mut last = before_box;
+                    let mut last = before_box || break_spaces && (it.kind == ItemKind::Tab || text[..end as usize].ends_with(is_space));
                     while let Some(b) = breaks.next_if(|b| b.0 as u32 <= end) {
                         let e = b.0 as u32;
                         if tx.hyphens == Hyphens::None && text[..e as usize].ends_with('\u{ad}') {
+                            continue;
+                        }
+                        if matches!(tx.word_break, WordBreak::KeepAll | WordBreak::KeepHangul)
+                            && let Some((a, b)) = text[..e as usize].chars().next_back().zip(text[e as usize..].chars().next())
+                            && keep_word(tx.word_break, a, b)
+                        {
                             continue;
                         }
                         if e == end {
@@ -641,13 +664,6 @@ impl Layouter<'_> {
                         }
                         if !wrap || e <= s {
                             continue;
-                        }
-                        if tx.word_break == WordBreak::KeepAll {
-                            let before = text[..e as usize].chars().next_back();
-                            let after = text[e as usize..].chars().next();
-                            if before.is_some_and(|c| is_cjk(c) && c.is_alphanumeric()) && after.is_some_and(|c| is_cjk(c) && c.is_alphanumeric()) {
-                                continue;
-                            }
                         }
                         cut(s, e, Brk::Allow);
                         s = e;
@@ -1103,7 +1119,7 @@ impl Layouter<'_> {
                 ItemKind::Text => (c.width(start, p.end), c.width(start, p.ws.max(start)) + tail()),
                 ItemKind::Tab => {
                     let a = self.tab_advance(c, p.bx, l.boxes, w);
-                    (a, 0.0)
+                    (a, if hangs(&self.t[l.boxes[p.bx as usize]].style) { 0.0 } else { a })
                 }
                 ItemKind::Newline => (0.0, 0.0),
                 ItemKind::Open | ItemKind::Close => {
@@ -1667,8 +1683,15 @@ impl Layouter<'_> {
                         q.extra = space / n as f32;
                         q.w += q.extra * counts(q) as f32;
                     }
+                    0.0
+                } else if lb.hard && !cells.iter().any(|q| q.kind == ItemKind::Text) {
+                    // With only inline boxes there is no text to justify.
+                    space / 2.0
+                } else if rtl {
+                    space
+                } else {
+                    0.0
                 }
-                if rtl && n == 0 { space } else { 0.0 }
             }
             Align::Justify if rtl => space,
             Align::Justify | Align::Left => 0.0,
@@ -1925,9 +1948,10 @@ fn line_align(s: &ComputedStyle, hard: bool, rtl: bool) -> Align {
     if !hard {
         return a;
     }
-    match s.text.align_last {
+    let last = if s.text.align_last == TextAlignLast::MatchParent { s.text.matched_align_last } else { s.text.align_last };
+    match last {
         TextAlignLast::Auto if s.text.align == TextAlign::Justify => start,
-        TextAlignLast::Auto => a,
+        TextAlignLast::Auto | TextAlignLast::MatchParent => a,
         TextAlignLast::Start => start,
         TextAlignLast::End => end,
         TextAlignLast::Left => Align::Left,
