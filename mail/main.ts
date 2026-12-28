@@ -218,6 +218,26 @@ ipcMain.handle('action', (_, request: Action) => {
       folder: search ? undefined : request.source.path });
 });
 
+const headerDir = clients.privateDir + '/headers';
+
+function indexFolder(account: Identity, folder: RemoteFolder, background: boolean) {
+  const file = fake ? undefined : indexFile(headerDir, account, folder.wire);
+  return jobs.add(account.email, 'HEADERS', async step => {
+    const index = new HeaderIndex(file, page => publish({ ...account, path: folder.path, ...page }));
+    await index.restore(step);
+    const { token, transport } = await authorize(account, step);
+    const result = await check(account, 'IMAP', token, step, transport, {
+      reads, folder: folder.wire, cached: index.cached, point: index.point,
+      headers: (headers, counts) => index.page(headers, counts),
+    });
+    await index.commit(step);
+    return result;
+  }, {
+    index: true, background, key: account.provider + 'HEADERS', folder: folder.path,
+    onCancel() { if (win && file) HeaderIndex.pause(file); },
+  });
+}
+
 ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
   const [provider, address, protocol, reset, path, uid, validity, background] = args;
   if (!['gmail', 'outlook'].includes(provider) || !valid(address) ||
@@ -232,21 +252,10 @@ ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
   }
   if (protocol === 'BODY' && (!uid || !validity || !Number.isSafeInteger(uid) || !Number.isSafeInteger(validity) ||
       uid < 1 || validity < 1)) throw new Error('Invalid message identifier.');
+  if (protocol === 'HEADERS') return indexFolder(account, folder!, background === true);
   const list = protocol === 'LIST' || protocol === 'RESTORE';
   return jobs.add(address, protocol, async step => {
-    if (protocol !== 'HEADERS' && protocol !== 'BODY') reads?.drop(key);
-    if (protocol === 'HEADERS') {
-      const file = fake ? undefined : indexFile(clients.privateDir + '/headers', account, folder!.wire);
-      const index = new HeaderIndex(file, page => publish({ ...account, path: path!, ...page }));
-      await index.restore(step);
-      const { token, transport } = await authorize(account, step);
-      const result = await check(account, 'IMAP', token, step, transport, {
-        reads, folder: folder!.wire, cached: index.cached, point: index.point,
-        headers: (headers, counts) => index.page(headers, counts),
-      });
-      await index.commit(step);
-      return result;
-    }
+    if (protocol !== 'BODY') reads?.drop(key);
     const { token, store, transport, work } = await authorize(account, step, reset, protocol === 'RESTORE');
     if (list) {
       const result = await check(account, 'IMAP', token, step, transport, { reads, list(folders) {
@@ -258,6 +267,13 @@ ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
         clients.remember(account);
       }
       watchAccount(account);
+      if (!fake && protocol === 'RESTORE') {
+        const hidden = local.data.folders?.[key]?.hidden ?? [];
+        for (const f of listings.get(key) ?? []) {
+          if (!f.selectable || hidden.some(p => p === f.path || f.path.startsWith(p + '/'))) continue;
+          if (HeaderIndex.pending(indexFile(headerDir, account, f.wire))) indexFolder(account, f, true);
+        }
+      }
       return result;
     }
     if (protocol === 'BODY') {
@@ -268,8 +284,7 @@ ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
     return check(account, protocol, token, step, transport, {
       work, folder: folder?.wire, counts: counts => publish({ ...account, path: path ?? 'Inbox', counts }),
     });
-  }, { index: protocol === 'HEADERS', background: protocol === 'HEADERS' && background === true,
-    key: provider + protocol + (uid ? ':' + validity + ':' + uid : ''), folder: path ?? (protocol === 'IMAP' ? 'Inbox' : undefined) });
+  }, { key: provider + protocol + (uid ? ':' + validity + ':' + uid : ''), folder: path ?? (protocol === 'IMAP' ? 'Inbox' : undefined) });
 });
 
 app.whenReady().then(() => {

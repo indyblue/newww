@@ -2,7 +2,7 @@ import type { JobInfo, StepInfo } from './types';
 
 export type Step = <T>(command: string, action: (signal: AbortSignal) => Promise<T>, timeout?: number) => Promise<T>;
 type Task = (step: Step) => Promise<string>;
-type Options = { watch?: boolean; finished?: (job: JobInfo) => void; search?: boolean; index?: boolean; key?: string; background?: boolean; folder?: string };
+type Options = { onCancel?: () => void; watch?: boolean; finished?: (job: JobInfo) => void; search?: boolean; index?: boolean; key?: string; background?: boolean; folder?: string };
 
 class Operation {
   private control = new AbortController();
@@ -169,7 +169,9 @@ export class Jobs {
 
   cancel(id: number | 'all') {
     for (const job of [...this.queue, ...this.active.values()]) {
-      if (id === 'all' || id === job.id) this.stop(job, 'Cancelled', 'Stopped by user');
+      if (id !== 'all' && id !== job.id) continue;
+      this.stop(job, 'Cancelled', 'Stopped by user');
+      job.options.onCancel?.();
     }
   }
 }

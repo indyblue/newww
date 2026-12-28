@@ -29,6 +29,11 @@ function parsePage(line: string): RecordPage {
 }
 
 export class HeaderIndex {
+  static pending(file: string) { return fs.existsSync(file + '.partial'); }
+  static pause(file: string) {
+    if (HeaderIndex.pending(file)) fs.unlinkSync(file + '.partial');
+  }
+
   readonly cached = new Map<number, Header>();
   readonly point: SyncPoint = {};
   private fresh: Header[] = [];
@@ -121,7 +126,10 @@ export class HeaderIndex {
     this.records += updates.length + 1;
     this.saved = page;
     this.changed = true;
-    if (!start) this.preview();
+    if (!start) {
+      this.preview();
+      if (headers.length < counts.total) fs.writeFileSync(file + '.partial', '', { mode: 0o600 });
+    }
   }
 
   private preview() {
@@ -138,7 +146,7 @@ export class HeaderIndex {
     if (this.fresh.length !== counts.total) throw new Error('Incomplete header index');
     const old = this.saved?.point;
     if (!this.changed && old && old.total === counts.total && old.uidNext === this.point.uidNext &&
-        this.saved?.counts.unseen === counts.unseen && (old.audited ?? 0) > Date.now() - 86400000) return;
+        this.saved?.counts.unseen === counts.unseen && (old.audited ?? 0) > Date.now() - 86400000) return HeaderIndex.pause(file);
     await step('Cache ' + this.fresh.length + ' headers', async signal => {
       const removed: number[] = [];
       for (const h of this.fresh) this.cached.delete(h.id);
@@ -169,5 +177,6 @@ export class HeaderIndex {
         throw e;
       }
     }, 60000);
+    HeaderIndex.pause(file);
   }
 }

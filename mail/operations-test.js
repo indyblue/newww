@@ -62,6 +62,7 @@ async function headerIndex() {
   const partialFile = indexFile(dir, account, 'Partial');
   const interrupted = new HeaderIndex(partialFile, () => {});
   interrupted.page(first.slice(0, 50), { total: first.length, unseen: first.length });
+  assert(HeaderIndex.pending(partialFile));
   const resumed = new HeaderIndex(partialFile, () => {});
   // A torn tail and a changed flag in the saved prefix must not prevent
   // subsequent pages surviving another interruption.
@@ -88,6 +89,7 @@ async function headerIndex() {
   const ranges = commands.filter(c => c.includes('BODY.PEEK')).map(c => c.split(' ')[2]);
   assert.equal(ranges.length, 5);
   assert.equal(ranges[0], first.slice(50, 150).map(h => h.id).join(','));
+  assert(!HeaderIndex.pending(partialFile));
   const complete = new HeaderIndex(partialFile, () => {});
   await complete.restore(step);
   assert.deepStrictEqual([...complete.cached.keys()], first.map(h => h.id));
