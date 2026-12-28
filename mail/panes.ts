@@ -8,7 +8,7 @@ export function Inbox({ mail }: { mail: Mail }) {
   const { list } = mail;
   const folder = list.folder.value;
   const remote = !!folder.account.remote;
-  const messages = list.visible.value;
+  const messages = list.visible.value.rows;
   const results = list.results.value;
   const paged = remote && !results;
   const [offset, setOffset] = useState(0);
@@ -58,7 +58,7 @@ export function Inbox({ mail }: { mail: Mail }) {
         onInput: (e: TargetedInputEvent<HTMLInputElement>) => {
           const selected = list.current.value;
           list.search(e.currentTarget.value);
-          if (selected?.validity && !list.visible.value.slice(0, paged ? 50 : undefined).includes(selected)) mail.clearSelection();
+          if (selected?.validity && !list.visible.value.rows.slice(0, paged ? 50 : undefined).includes(selected)) mail.clearSelection();
         },
         onKeyDown: (e: KeyboardEvent) => { if (e.key === 'Escape') toggleFilter(); } }),
       tool('x', 'Close filter', toggleFilter)),

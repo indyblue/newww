@@ -24,9 +24,37 @@ function withBody(m: Message, content: Content) {
     htmlText: both && plain && rich ? rich + note : undefined };
 }
 
+// Remote header pages are in descending UID order, including filtered views.
+function remoteIndex(rows: readonly Message[], uid: number) {
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (rows[mid].id > uid) lo = mid + 1;
+    else hi = mid;
+  }
+  return rows[lo]?.id === uid ? lo : -1;
+}
+
 export class Folder {
   readonly children: Folder[] = [];
-  private readonly items = signal<readonly Message[]>([]);
+  private readonly items = signal<Message[]>([]);
+  // Remote pages mutate only their own range. Publish a version alongside
+  // the array so a page append does not copy all the preceding messages.
+  readonly pageVersion = signal(0);
+  private filtered?: { query: string; scanned: number; rows: Message[] };
+
+  matching(query: string) {
+    const items = this.messages.value;
+    if (!this.account.remote) return items.filter(m => matches(m, query));
+    // A new page only needs to filter the newly appended rows.
+    if (this.filtered?.query !== query) this.filtered = { query, scanned: 0, rows: [] };
+    const result = this.filtered;
+    for (; result.scanned < items.length; result.scanned++) {
+      const m = items[result.scanned];
+      if (matches(m, query)) result.rows.push(m);
+    }
+    return result.rows;
+  }
   readonly messages: ReadonlySignal<readonly Message[]>;
   private readonly counts = signal<Counts | undefined>(undefined);
   readonly total = computed(() => this.account.remote ? this.counts.value?.total : this.messages.value.length);
@@ -65,12 +93,25 @@ export class Folder {
     let end = start;
     if (!last || old[start]?.validity !== last.validity || start + headers.length >= counts.total) end = old.length;
     else while (end < old.length && old[end].id >= last.id) end++;
+    if (end - start === headers.length && headers.every((h, i) => {
+      const m = old[start + i];
+      return m?.id === h.id && m.validity === h.validity && m.star === h.star && m.unread === h.unread;
+    })) {
+      this.cached.value = cached || end < old.length;
+      this.setCounts(counts);
+      return;
+    }
+    if (start < old.length) this.filtered = undefined;
     const loaded = new Map(old.slice(start, end).filter(m => m.loaded).map(m => [m.id, m]));
     const page = headers.map(h => this.message(h, loaded.get(h.id)));
     batch(() => {
       this.cached.value = cached || (!cached && end < old.length);
       this.setCounts(counts);
-      this.items.value = old.slice(0, start).concat(page, old.slice(end));
+      if (start === old.length) old.push(...page);
+      else if (end - start === page.length) {
+        for (let i = 0; i < page.length; i++) old[start + i] = page[i];
+      } else old.splice(start, end - start, ...page);
+      this.pageVersion.value++;
     });
   }
 
@@ -86,13 +127,23 @@ export class Folder {
   }
 
   setContent(content: Content) {
-    this.items.value = this.items.value.map(m => withBody(m, content));
+    const rows = this.items.value;
+    if (!this.account.remote) {
+      this.items.value = rows.map(m => withBody(m, content));
+      return;
+    }
+    const i = remoteIndex(rows, content.id);
+    if (i < 0 || rows[i].validity !== content.validity) return;
+    rows[i] = withBody(rows[i], content);
+    this.filtered = undefined;
+    this.pageVersion.value++;
   }
 
   invalidate() { this.counts.value = undefined; }
 
   changed(source: Ref, unread: boolean | undefined, original?: Message) {
     const matches = (m: Message) => m.id === source.id && m.validity === source.validity;
+    this.filtered = undefined;
     const row = this.items.value.find(matches) ?? original;
     this.items.value = unread === undefined ? this.items.value.filter(m => !matches(m)) :
       this.items.value.map(m => matches(m) ? { ...m, unread } : m);
@@ -176,18 +227,26 @@ function matches(m: Message, query: string) {
 export class MessageList {
   private readonly location: Signal<Folder>;
   private readonly query = signal('');
-  private readonly selectedId = signal<string | undefined>(undefined);
+  private readonly selected = signal<Message | undefined>(undefined);
   readonly results = signal<readonly Message[] | undefined>(undefined);
   get folder(): ReadonlySignal<Folder> { return this.location; }
   readonly filter: ReadonlySignal<string> = this.query;
   readonly visible = computed(() => {
     const q = this.query.value.trim().toLowerCase();
-    const items = this.results.value ?? this.location.value.messages.value;
-    return q ? items.filter(m => matches(m, q)) : items;
+    const folder = this.location.value;
+    const hits = this.results.value;
+    const rows = q ? (hits ? hits.filter(m => matches(m, q)) : folder.matching(q)) : (hits ?? folder.messages.value);
+    return { rows, version: folder.pageVersion.value };
   });
   readonly current = computed(() => {
-    const id = this.selectedId.value, messages = this.visible.value;
-    if (this.results.value || this.location.value.account.remote || messages[0]?.validity) return id === undefined ? undefined : messages.find(m => keyOf(m) === id);
+    const selected = this.selected.value, messages = this.visible.value.rows;
+    if (this.location.value.account.remote && !this.results.value) {
+      if (!selected) return undefined;
+      const row = messages[remoteIndex(messages, selected.id)];
+      return row?.validity === selected.validity ? row : undefined;
+    }
+    const id = selected && keyOf(selected);
+    if (this.results.value || messages[0]?.validity) return id === undefined ? undefined : messages.find(m => keyOf(m) === id);
     return id === undefined ? messages[0] : messages.find(m => keyOf(m) === id) ?? messages[0];
   });
 
@@ -198,15 +257,15 @@ export class MessageList {
       this.location.value = folder;
       this.results.value = undefined;
       this.query.value = '';
-      this.selectedId.value = undefined;
+      this.selected.value = undefined;
     });
   }
 
-  clearSelection() { this.selectedId.value = undefined; }
+  clearSelection() { this.selected.value = undefined; }
 
   select(message: Message) {
     batch(() => {
-      this.selectedId.value = keyOf(message);
+      this.selected.value = message;
       if (message.unread && !message.validity) this.location.value.update(message, { unread: false });
     });
   }
