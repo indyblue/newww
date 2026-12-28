@@ -1,4 +1,5 @@
 import { h } from 'preact';
+import { useComputed } from '@preact/signals';
 import { useState } from 'preact/hooks';
 import type { Account, Folder, Mail } from './model';
 import { icon, tool, type Icon } from './icons.ts';
@@ -17,9 +18,9 @@ function Branch({ mail, account, folder }: BranchProps) {
   const children = (folder ? folder.children : account.roots).filter(child => !hidden.includes(child.path));
   const name = folder?.name ?? account.name;
   const glyph = folder ? icons.get(folder.path) ?? 'folder' : account.mailbox ? 'mail' : 'folder';
-  const selected = mail.list.folder.value;
-  const active = folder === selected;
-  const current = selected.account === account;
+  const current = useComputed(() => folder ? mail.list.folder.value === folder :
+    mail.list.folder.value.account === account).value;
+  const active = current && !!folder;
   const busy = folder ? folder.syncing.value : !open && account.pending.value.some(j => j.label !== 'Watch');
   const unread = folder?.unread.value ?? 0;
   const toggle = () => setOpen(!open);
@@ -41,6 +42,7 @@ function Branch({ mail, account, folder }: BranchProps) {
 
 export function Sidebar({ mail, compose, setup, archive, folders }: { mail: Mail; compose(): void; setup(): void; archive(): void; folders(): void }) {
   const demo = mail.accounts.length > 0;
+  const remote = useComputed(() => !!mail.list.folder.value.account.remote).value;
   return h('aside', null,
     h('header', null, tool('download', 'Refresh all inboxes', () => mail.refreshAll(), 'refreshAll',
       !demo && !mail.live.value.length),
@@ -49,5 +51,5 @@ export function Sidebar({ mail, compose, setup, archive, folders }: { mail: Mail
       demo ? tool('settings', 'Account setup', setup, 'setup') : tool('settings', 'Archive options', archive, 'archiveOptions')),
     h('nav', { id: 'folders', class: 'scroll', 'aria-label': 'Mail folders' },
       [...mail.live.value, ...mail.accounts, mail.local].map(account => h(Branch, { key: account.index, account, mail }))),
-    h('footer', null, demo ? 'fire-chicken' : h('button', { id: 'manageFolders', onClick: folders }, icon('folder'), 'Folders'), h('span', null, mail.list.folder.value.account.remote ? mail.fake ? 'Fixture' : 'IMAP' : demo ? 'Demo' : 'Local')));
+    h('footer', null, demo ? 'fire-chicken' : h('button', { id: 'manageFolders', onClick: folders }, icon('folder'), 'Folders'), h('span', null, remote ? mail.fake ? 'Fixture' : 'IMAP' : demo ? 'Demo' : 'Local')));
 }

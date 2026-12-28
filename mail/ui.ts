@@ -16,13 +16,17 @@ function Notice({ mail }: { mail: Mail }) {
   return mail.notice.value ? h('div', { id: 'notice', role: 'status' }, mail.notice.value) : null;
 }
 
+function FolderSearch({ mail }: { mail: Mail }) {
+  const folder = mail.list.folder.value;
+  return mail.live.value.length ? h(ServerSearch, { mail, key: folder.account.index + ':' + folder.path }) : null;
+}
+
 function App({ mail }: { mail: Mail }) {
   const [modal, setModal] = useState<Modal | null>(mail.protection.value === 'locked' ? { type: 'password' } : null);
   const close = () => setModal(null);
   const compose = (message?: Message) => setModal({ type: 'compose', message });
   const copy = (message: Message) => setModal({ type: 'copy', message });
   useShortcuts(mail, copy);
-  const folder = mail.list.folder.value;
   const password = () => setModal({ type: 'password' });
   async function setup() {
     if (mail.protection.value === 'locked') return password();
@@ -32,7 +36,7 @@ function App({ mail }: { mail: Mail }) {
   return h(Fragment, null,
     h(Sidebar, { mail, folders: () => setModal({ type: 'folders' }), compose: () => compose(), setup, archive: () => setModal({ type: 'archive' }) }),
     h('main', null,
-      mail.live.value.length > 0 && h(ServerSearch, { mail, key: folder.account.index + ':' + folder.path }),
+      h(FolderSearch, { mail }),
       h('div', { class: 'workspace' }, h(Inbox, { mail }), h(Reader, { mail, reply: compose, copy })),
       h(Activity, { mail })),
     modal?.type === 'folders' && h(FolderDialog, { mail, close }),

@@ -43,7 +43,6 @@ export function Activity({ mail }: { mail: Mail }) {
   const watching = mail.jobs.value.filter(j => !j.end && j.label === 'Watch').length;
   const active = count - watching;
   const folded = mail.collapsed.value;
-  const folder = mail.list.folder.value;
   const interval = folded || !count ? 0 : active || mail.detail.value !== undefined ? 250 : 1000;
   useEffect(() => {
     if (!interval) return;
@@ -58,8 +57,8 @@ export function Activity({ mail }: { mail: Mail }) {
       h('span', { id: 'running', class: active ? 'busy' : '' },
         [active ? active + ' active' : '', watching ? watching + ' watching' : '', idle ? idle + ' idle' : ''].filter(Boolean).join(' · ') || 'Idle'),
       h('span', { class: 'fill' }),
-      mail.accounts.length > 0 && h('button', { id: 'stall', disabled: folder.account.index < 0,
-        onClick: () => mail.check(folder, 'stall') }, 'Simulate stall'),
+      mail.accounts.length > 0 && h('button', { id: 'stall', disabled: mail.list.folder.value.account.index < 0,
+        onClick: () => mail.check(mail.list.folder.value, 'stall') }, 'Simulate stall'),
       h('button', { id: 'cancelAll', disabled: !count && !idle, title: 'Stop operations and close idle connections', onClick: () => mail.bridge.cancel('all') }, icon('stop'), 'Cancel all'),
       tool(folded ? 'up' : 'down', 'Toggle activity', toggle, 'fold')),
     !folded && h('div', { id: 'log', class: 'scroll' }, mail.jobs.value.map(job => h(Row, { key: job.id, job, mail }))));
