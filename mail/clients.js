@@ -15,20 +15,55 @@ function google(json) {
   return { client_id, client_secret };
 }
 
+const guid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 function outlook(id) {
-  if (!/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id)) {
+  if (!guid.test(id)) {
     throw new Error('Expected a Microsoft application (client) ID.');
   }
   return { client_id: id };
 }
 
-/** @returns {Partial<Record<import('./types').Provider, { client_id: string, client_secret?: string }>>} */
+/** @typedef {{ gmail?: ReturnType<typeof google>, outlook?: ReturnType<typeof outlook>, personal?: Record<string, ReturnType<typeof google>>, work?: Record<string, {client_id: string, tenant: string}> }} Clients */
+
+/** @param {Clients} clients */
+function addWork(clients, address, id, tenant) {
+  if (!guid.test(tenant)) throw new Error('Expected a Microsoft directory (tenant) ID.');
+  const email = personalAddress(address);
+  clients.work = { ...clients.work, [email]: { ...outlook(id), tenant } };
+}
+
+/** @param {Clients} clients @param {import('./types').Identity} account */
+function forAccount(clients, account) {
+  if (account.provider === 'outlook') return clients.work?.[account.email.toLowerCase()] ?? clients.outlook;
+  return clients.personal?.[account.email.toLowerCase()] ?? clients.gmail;
+}
+
+function personalAddress(email) {
+  if (typeof email !== 'string' || email.length > 254 || !/^[^\s@<>\x00-\x1f]+@[^\s@<>\x00-\x1f]+\.[^\s@<>\x00-\x1f]+$/.test(email)) {
+    throw new Error('Enter the primary mailbox address for this client.');
+  }
+  return email.toLowerCase();
+}
+
+/** @param {Clients} clients @param {string} address @param {ReturnType<typeof google>} client */
+function addPersonal(clients, address, client) {
+  const email = personalAddress(address);
+  if (Object.entries(clients.personal ?? {}).some(([a, c]) => a !== email && c.client_id === client.client_id)) {
+    throw new Error('This Personal client is already assigned to another address.');
+  }
+  clients.personal = { ...clients.personal, [email]: client };
+}
+
+/** @returns {Clients} */
 function load() {
   if (!fs.existsSync(file)) return {};
-  const { gmail, outlook: ms } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const { gmail, outlook: ms, personal, work } = JSON.parse(fs.readFileSync(file, 'utf8'));
+  /** @type {Clients} */
   const clients = {};
   if (gmail) clients.gmail = google({ installed: gmail });
+  for (const [address, installed] of Object.entries(personal ?? {})) addPersonal(clients, address, google({ installed }));
   if (ms) clients.outlook = outlook(ms.client_id);
+  for (const [address, client] of Object.entries(work ?? {})) addWork(clients, address, client.client_id, client.tenant);
   return clients;
 }
 
@@ -52,4 +87,4 @@ function remember(account) {
   }
 }
 
-module.exports = { google, outlook, load, save: clients => writePrivate(file, clients), redirect, saved, remember };
+module.exports = { privateDir, forAccount, addPersonal, addWork, personalAddress, google, outlook, load, save: clients => writePrivate(file, clients), redirect, saved, remember };

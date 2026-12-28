@@ -2,24 +2,26 @@ const http = require('http');
 const crypto = require('crypto');
 const { redirect } = require('./clients');
 
-const microsoft = 'https://login.microsoftonline.com/consumers/oauth2/v2.0/';
-const providers = {
-  gmail: {
-    auth: 'https://accounts.google.com/o/oauth2/v2/auth',
-    token: 'https://oauth2.googleapis.com/token',
-    scope: 'https://mail.google.com/',
-    extra: { access_type: 'offline', prompt: 'consent select_account' },
-  },
-  outlook: {
-    auth: microsoft + 'authorize', token: microsoft + 'token',
-    scope: 'offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send',
-  },
-};
+function settings(provider, client) {
+  const microsoft = 'https://login.microsoftonline.com/' + (client.tenant ?? 'consumers') + '/oauth2/v2.0/';
+  return {
+    gmail: {
+      auth: 'https://accounts.google.com/o/oauth2/v2/auth',
+      token: 'https://oauth2.googleapis.com/token',
+      scope: 'https://mail.google.com/',
+      extra: { access_type: 'offline', prompt: 'consent select_account' },
+    },
+    outlook: {
+      auth: microsoft + 'authorize', token: microsoft + 'token',
+      scope: 'offline_access https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send',
+    },
+  }[provider];
+}
 
 const nonce = () => crypto.randomBytes(32).toString('base64url');
 
 function authorize(account, client, signal, open) {
-  const { auth, scope, extra } = providers[account.provider];
+  const { auth, scope, extra } = settings(account.provider, client);
   const state = nonce(), code_verifier = nonce();
   const code_challenge = crypto.createHash('sha256').update(code_verifier).digest('base64url');
   return new Promise((resolve, reject) => {
@@ -73,10 +75,10 @@ function authorize(account, client, signal, open) {
 }
 
 async function exchange(provider, client, grant, signal) {
-  const response = await fetch(providers[provider].token, {
+  const response = await fetch(settings(provider, client).token, {
     signal, method: 'POST', redirect: 'error',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ ...client, ...grant }).toString(),
+    body: new URLSearchParams({ client_id: client.client_id, ...(provider === 'gmail' ? { client_secret: client.client_secret } : {}), ...grant }).toString(),
   });
   if (!response.ok) throw new Error('OAuth returned HTTP ' + response.status + '. Sign in again or check registration.');
   const data = await response.json();
@@ -87,10 +89,10 @@ async function exchange(provider, client, grant, signal) {
   };
 }
 
-// Session only. Never put a grant, a token, or a full authorization URL in activity history.
+// Never put a grant, a token, or a full authorization URL in activity history.
 async function access(account, client, session, step, open) {
   if (session.token && session.expires > Date.now() + 60000) return session.token;
-  const { auth, token } = providers[account.provider];
+  const { auth, token } = settings(account.provider, client);
   const grant = session.refresh ? { refresh_token: session.refresh, grant_type: 'refresh_token' }
     : await step('Sign in · ' + new URL(auth).host, signal => authorize(account, client, signal, open), 180000);
   const next = await step('POST ' + token, signal => exchange(account.provider, client, grant, signal));

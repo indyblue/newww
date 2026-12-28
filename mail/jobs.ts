@@ -2,7 +2,7 @@ import type { JobInfo, StepInfo } from './types';
 
 export type Step = <T>(command: string, action: (signal: AbortSignal) => Promise<T>, timeout?: number) => Promise<T>;
 type Task = (step: Step) => Promise<string>;
-type Options = { key?: string; background?: boolean; folder?: string };
+type Options = { watch?: boolean; finished?: (job: JobInfo) => void; search?: boolean; index?: boolean; key?: string; background?: boolean; folder?: string };
 
 class Operation {
   private control = new AbortController();
@@ -15,6 +15,8 @@ class Operation {
 
   constructor(readonly id: number, readonly account: string, readonly label: string,
     readonly options: Options, private run: Task, private changed: () => void) {}
+
+  get lane() { return this.options.watch ? this.options.key! : (this.options.search ? 'search:' : this.options.index ? 'index:' : 'mail:') + this.account; }
 
   snapshot(): JobInfo {
     const { id, account, label, state, start, end, detail, steps, options: { key, folder } } = this;
@@ -83,41 +85,46 @@ export class Jobs {
   constructor(private changed: () => void, private timeout = 12000) {}
 
   snapshot(): JobInfo[] {
-    return [...this.active.values(), ...this.queue].map(job => job.snapshot()).concat(this.history);
+    return [...this.active.values(), ...this.queue]
+      .sort((a, b) => Number(!!a.options.watch) - Number(!!b.options.watch))
+      .map(job => job.snapshot()).concat(this.history);
   }
 
   add(account: string, label: string, run: Task, options: Options = {}) {
     const pending = [...this.active.values(), ...this.queue].filter(j => j.account === account);
-    const duplicate = options.key && pending.find(j => j.options.key === options.key && j.options.folder === options.folder);
+    const duplicate = options.key && pending.find(j => (j.state === 'Queued' || j.state === 'Running') && j.options.key === options.key && j.options.folder === options.folder);
     if (duplicate) return duplicate.id;
-    if (pending.length >= 12) throw new Error('Account queue full');
+    if (!options.watch && pending.filter(j => !j.options.watch).length >= 12) throw new Error('Account queue full');
     const job = new Operation(++this.serial, account, label, options, run, this.changed);
     const insert = options.background ? -1 : this.queue.findIndex(j => j.options.background);
     this.queue.splice(insert < 0 ? this.queue.length : insert, 0, job);
     job.queued(() => this.stop(job, 'Timed out', 'Queue deadline reached'));
-    const active = this.active.get(account);
+    const active = this.active.get(job.lane);
+    if (options.index && active) this.stop(active, 'Cancelled', 'Indexing a different folder');
     if (!options.background && active?.options.background) this.stop(active, 'Cancelled', 'Interactive request took priority');
-    void this.next(account);
+    void this.next(job.lane);
     this.changed();
     return job.id;
   }
 
-  private async next(account: string) {
-    if (this.active.has(account)) return;
-    const i = this.queue.findIndex(j => j.account === account);
+  private async next(lane: string) {
+    if (this.active.has(lane)) return;
+    const i = this.queue.findIndex(j => j.lane === lane);
     if (i < 0) return;
     const [job] = this.queue.splice(i, 1);
-    this.active.set(account, job);
+    this.active.set(lane, job);
     await job.execute(this.timeout);
-    this.active.delete(account);
+    this.active.delete(lane);
     this.remember(job);
-    void this.next(account);
+    void this.next(lane);
     this.changed();
   }
 
   private remember(job: Operation) {
-    this.history.unshift(job.finish());
+    const result = job.finish();
+    this.history.unshift(result);
     if (this.history.length > 80) this.history.pop();
+    job.options.finished?.(result);
   }
 
   private stop(job: Operation, state: 'Cancelled' | 'Timed out', detail: string) {
@@ -128,6 +135,11 @@ export class Jobs {
       this.remember(job);
     }
     this.changed();
+  }
+
+  invalidateIndex(account: string, folder: string) {
+    const job = this.active.get('index:' + account);
+    if (job?.options.folder === folder) this.stop(job, 'Cancelled', 'Folder changed during indexing');
   }
 
   cancel(id: number | 'all') {

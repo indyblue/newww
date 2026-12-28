@@ -99,6 +99,14 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] [fire-chicken](mail/README.md) mail prototype with offline accounts, cancellable IMAP/SMTP checks and OAuth registration helpers
 - [x] fire-chicken account trees, Local Folders and IMAP folder discovery with TypeScript, Preact and Signals
 - [x] Verify Google OAuth, IMAP LIST and STATUS, and SMTP authentication with both live Gmail accounts individually
+- [x] fire-chicken server search, read flags, persistent local copies and configurable archiving with offline IMAP tests
+- [x] fire-chicken encrypted profile sign-ins, optional primary password and offline refresh rotation tests
+- [x] fire-chicken Google Personal mode clients per address and saved sign-in restore on live Gmail
+- [x] fire-chicken background header indexing, paged folder views and cached UID/flag reconciliation
+- [x] fire-chicken Microsoft 365 delegated sign-in and live IMAP restore alongside two Gmail accounts
+- [x] fire-chicken folder visibility, configurable connection limits, cancellable IDLE and shared minute checks
+- [x] fire-chicken selective IMAP body section reads and a remembered plain text or HTML-derived text preference
+- [ ] Verify fire-chicken search, copies and archive behavior in disposable live Gmail and Outlook folders
 - [ ] Check independent operation with both Gmail accounts in the same session
 - [ ] Verify OAuth and mail connections with a live Outlook.com account
 - [ ] macOS and Windows testing

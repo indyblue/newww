@@ -1,7 +1,7 @@
 // Run with newww. No arguments only reports local readiness.
 const { spawnSync } = require('child_process');
 const fs = require('fs');
-const { google, outlook, load, save, redirect } = require('./clients');
+const { google, addPersonal, addWork, outlook, load, save, redirect } = require('./clients');
 
 function run(cli, args) {
   console.log('Running', cli, ...args);
@@ -16,7 +16,7 @@ function register(args) {
   const options = new Map();
   while (args.length) {
     const name = args.shift();
-    if (options.has(name) || !['--gmail', '--outlook', '--create-outlook', '--google-project'].includes(name)) {
+    if (options.has(name) || !['--gmail', '--account', '--tenant', '--outlook', '--create-outlook', '--google-project'].includes(name)) {
       throw new Error('Unknown or repeated option ' + name);
     }
     const value = name === '--create-outlook' || args.shift();
@@ -24,8 +24,19 @@ function register(args) {
     options.set(name, value);
   }
   if (options.has('--create-outlook') && options.has('--outlook')) throw new Error('Choose import or creation for Outlook.');
-  if (options.has('--gmail')) clients.gmail = google(JSON.parse(fs.readFileSync(options.get('--gmail'), 'utf8')));
-  if (options.has('--outlook')) clients.outlook = outlook(options.get('--outlook'));
+  if (options.has('--tenant') && (!options.has('--account') || !options.has('--outlook') || options.has('--gmail'))) {
+    throw new Error('For a work mailbox use --outlook CLIENT_ID --tenant TENANT_ID --account ADDRESS.');
+  }
+  if (options.has('--account') && !options.has('--gmail') && !options.has('--tenant')) {
+    throw new Error('--account needs --gmail DESKTOP_JSON or --outlook CLIENT_ID --tenant TENANT_ID');
+  }
+  if (options.has('--gmail')) {
+    const client = google(JSON.parse(fs.readFileSync(options.get('--gmail'), 'utf8')));
+    if (options.has('--account')) addPersonal(clients, options.get('--account'), client);
+    else clients.gmail = client;
+  }
+  if (options.has('--tenant')) addWork(clients, options.get('--account'), options.get('--outlook'), options.get('--tenant'));
+  else if (options.has('--outlook')) clients.outlook = outlook(options.get('--outlook'));
   if (options.has('--gmail') || options.has('--outlook')) save(clients);
 
   const id = options.get('--google-project');
@@ -54,14 +65,19 @@ function register(args) {
     clients.outlook = outlook(app.appId);
     save(clients);
   }
-  console.log('Gmail:', clients.gmail ? 'registered locally' : 'needs a Desktop app JSON file');
+  const addresses = Object.keys(clients.personal ?? {});
+  console.log('Gmail Personal:', addresses.join(', ') || 'no clients');
+  console.log('Personal setup: https://console.cloud.google.com/auth/overview/personal');
+  if (clients.gmail) console.log('Shared Gmail client registered locally');
+  console.log('Microsoft 365:', Object.keys(clients.work ?? {}).join(', ') || 'no clients');
   console.log('Outlook.com:', clients.outlook ? 'registered locally' : 'needs a public client with ' + redirect);
-  if (!clients.gmail) {
-    const query = id ? '?project=' + id : '';
+  const query = id ? '?project=' + encodeURIComponent(id) : '';
+  if (!clients.gmail && (id || !addresses.length)) {
     console.log('Google Auth Platform: https://console.cloud.google.com/auth/overview' + query);
     console.log('Create Desktop app: https://console.cloud.google.com/auth/clients/create' + query);
   }
-  console.log('Options: [--google-project PROJECT_ID] [--gmail DESKTOP_JSON] [--create-outlook | --outlook CLIENT_ID]');
+  if (clients.gmail || id) console.log('Google Audience (External production requires completed Branding): https://console.cloud.google.com/auth/audience' + query);
+  console.log('Options: [--google-project PROJECT_ID] [--gmail DESKTOP_JSON [--account ADDRESS]] [--create-outlook | --outlook CLIENT_ID [--tenant TENANT_ID --account ADDRESS]]');
 }
 
 try { register(process.argv.slice(2)); }

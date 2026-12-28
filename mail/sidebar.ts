@@ -12,13 +12,15 @@ type BranchProps = { mail: Mail; account: Account; folder?: Folder };
 
 function Branch({ mail, account, folder }: BranchProps) {
   const [open, setOpen] = useState(folder?.path !== 'Archives/Old');
-  const children = folder ? folder.children : account.roots;
+  account.revision.value;
+  const hidden = mail.folderSettings(account).hidden;
+  const children = (folder ? folder.children : account.roots).filter(child => !hidden.includes(child.path));
   const name = folder?.name ?? account.name;
   const glyph = folder ? icons.get(folder.path) ?? 'folder' : account.mailbox ? 'mail' : 'folder';
   const selected = mail.list.folder.value;
   const active = folder === selected;
   const current = selected.account === account;
-  const busy = folder ? folder.syncing.value : !open && account.pending.value.length > 0;
+  const busy = folder ? folder.syncing.value : !open && account.pending.value.some(j => j.label !== 'Watch');
   const unread = folder?.unread.value ?? 0;
   const toggle = () => setOpen(!open);
   return h('div', { class: 'branch', 'data-index': account.index, 'data-path': folder?.path ?? '' },
@@ -37,15 +39,15 @@ function Branch({ mail, account, folder }: BranchProps) {
       children.map(child => h(Branch, { key: child.path, mail, account, folder: child }))));
 }
 
-export function Sidebar({ mail, compose, setup }: { mail: Mail; compose(): void; setup(): void }) {
+export function Sidebar({ mail, compose, setup, archive, folders }: { mail: Mail; compose(): void; setup(): void; archive(): void; folders(): void }) {
   const demo = mail.accounts.length > 0;
   return h('aside', null,
     h('header', null, tool('download', 'Refresh all inboxes', () => mail.refreshAll(), 'refreshAll',
       !demo && !mail.live.value.length),
       demo ? h('button', { id: 'compose', class: 'primary', onClick: compose }, icon('plus'), 'New Message') :
-        h('button', { id: 'setup', class: 'primary', onClick: setup }, icon('plus'), 'Add account'),
-      demo && tool('settings', 'Account setup', setup, 'setup')),
+        mail.fake ? h('span', { class: 'fill' }, 'Offline IMAP') : h('button', { id: 'setup', class: 'primary', onClick: setup }, icon('plus'), mail.protection.value === 'locked' ? 'Unlock accounts' : 'Add account'),
+      demo ? tool('settings', 'Account setup', setup, 'setup') : tool('settings', 'Archive options', archive, 'archiveOptions')),
     h('nav', { id: 'folders', class: 'scroll', 'aria-label': 'Mail folders' },
       [...mail.live.value, ...mail.accounts, mail.local].map(account => h(Branch, { key: account.index, account, mail }))),
-    h('footer', null, 'fire-chicken', h('span', null, mail.list.folder.value.account.remote ? 'Read only' : demo ? 'Demo' : 'Local')));
+    h('footer', null, demo ? 'fire-chicken' : h('button', { id: 'manageFolders', onClick: folders }, icon('folder'), 'Folders'), h('span', null, mail.list.folder.value.account.remote ? mail.fake ? 'Fixture' : 'IMAP' : demo ? 'Demo' : 'Local')));
 }

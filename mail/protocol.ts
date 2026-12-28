@@ -2,7 +2,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import type { Step } from './jobs';
 import type { Content, Counts, Header, Protocol, Provider, RemoteFolder } from './types';
-import { readMail } from './read.ts';
+import { readMail, readHeaders } from './read.ts';
 
 const servers: Record<Provider, Record<Protocol, [string, number]>> = {
   gmail: { IMAP: ['imap.gmail.com', 993], SMTP: ['smtp.gmail.com', 465] },
@@ -13,10 +13,11 @@ export function xoauth(email: string, token: string) {
   return Buffer.from('user=' + email + '\x01auth=Bearer ' + token + '\x01\x01').toString('base64');
 }
 
-interface Peer {
+export interface Peer {
   connect(signal: AbortSignal): Promise<string[]>;
-  request(command: string, signal: AbortSignal): Promise<string[]>;
+  request(command: string, signal: AbortSignal, literal?: Buffer): Promise<string[]>;
   upgrade(signal: AbortSignal): Promise<void>;
+  idle?(step: Step, duration: number): Promise<boolean>;
   close(): void;
   simulateDelivery?(step: Step): Promise<void>;
 }
@@ -31,7 +32,8 @@ class Connection implements Peer {
   private lines: string[] = [];
   private start = 0;
   private pending?: {
-    tag?: string; logout?: boolean; fetch?: boolean;
+    tag?: string; logout?: boolean; limit: number; literal?: Buffer;
+    idle?: { ready(): void; changed(): void };
     resolve(lines: string[]): void; reject(error: Error): void;
   };
 
@@ -46,8 +48,7 @@ class Connection implements Peer {
   private receive = (data: Buffer) => {
     this.buffer += data.toString('latin1');
     const { buffer, pending, protocol, fail } = this;
-    const limit = pending?.fetch ? 1024 * 1024 : 65536;
-    if (buffer.length > limit || !pending) return fail(new Error('Unexpected mail server response'));
+    if (!pending || buffer.length > pending.limit) return fail(new Error('Unexpected or oversized mail server response'));
     while (this.offset < buffer.length) {
       const end = buffer.indexOf('\r\n', this.offset);
       if (end < 0) return;
@@ -58,14 +59,24 @@ class Connection implements Peer {
       this.offset = end + 2;
       if (literal) {
         this.offset += Number(literal[1]);
-        if (this.offset > limit) return fail(new Error('IMAP message exceeds the read limit'));
+        if (this.offset > pending.limit) return fail(new Error('IMAP message exceeds the read limit'));
         continue;
       }
       const last = buffer.slice(this.start, end);
       this.start = this.offset;
       this.lines.push(last);
       if (protocol === 'IMAP' && pending.tag) {
-        if (/^\+/.test(last)) return fail(new Error('IMAP authentication rejected'));
+        if (pending.idle && last.startsWith('+')) {
+          pending.idle.ready();
+          continue;
+        }
+        if (pending.idle && /^\* \d+ (?:EXISTS|EXPUNGE|FETCH)\b/i.test(last)) pending.idle.changed();
+        if (last.startsWith('+')) {
+          if (!pending.literal) return fail(new Error('Unexpected IMAP continuation or authentication rejected'));
+          this.socket!.write(Buffer.concat([pending.literal, Buffer.from('\r\n')]));
+          pending.literal = undefined;
+          continue;
+        }
         if (/^\* BYE/i.test(last) && !pending.logout) return fail(new Error('IMAP server closed the session'));
         if (!last.startsWith(pending.tag + ' ')) continue;
       } else if (protocol === 'SMTP' && !/^\d{3} /.test(last)) continue;
@@ -86,11 +97,12 @@ class Connection implements Peer {
     stream.on('close', () => this.fail(new Error('Mail server disconnected')));
   }
 
-  request(command?: string): Promise<string[]> {
+  request(command?: string, _signal?: AbortSignal, literal?: Buffer): Promise<string[]> {
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
-      this.pending = { resolve, reject, tag: command?.split(' ')[0], logout: command?.endsWith(' LOGOUT'),
-        fetch: !!command && /^A\d+ (?:UID )?FETCH /.test(command) };
+      const limit = command?.includes('RFC822.SIZE BODY.PEEK[]') ? 17 * 1024 * 1024 :
+        /^A\d+ (?:UID )?(?:FETCH|SEARCH) /.test(command ?? '') ? 1024 * 1024 : 65536;
+      this.pending = { resolve, reject, tag: command?.split(' ')[0], logout: command?.endsWith(' LOGOUT'), limit, literal };
       if (command) this.socket!.write(command + '\r\n');
     });
   }
@@ -101,6 +113,31 @@ class Connection implements Peer {
     this.watch(port === 587 ? net.connect({ host, port }) :
       tls.connect({ host, port, servername: host, rejectUnauthorized: true }));
     return this.request();
+  }
+
+  async idle(step: Step, duration: number) {
+    let ready!: () => void, changed!: () => void;
+    const started = new Promise<void>(resolve => { ready = resolve; });
+    const update = new Promise<boolean>(resolve => { changed = () => resolve(true); });
+    let complete!: Promise<string[]>;
+    let ended!: Promise<never>;
+    await step('W1 IDLE', async signal => {
+      complete = this.request('W1 IDLE', signal);
+      if (this.pending) this.pending.idle = { ready, changed };
+      ended = complete.then(() => { throw new Error('Server ended IDLE early'); });
+      return Promise.race([started, ended]);
+    });
+    const received = await step('Listening for folder changes', async () => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const renew = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), duration); });
+      try { return await Promise.race([update, ended, renew]); }
+      finally { clearTimeout(timer); }
+    }, duration + 5000);
+    await step('DONE', async () => {
+      this.socket!.write('DONE\r\n');
+      expect(await complete, /^W1 OK\b/i, 'IDLE');
+    });
+    return received;
   }
 
   upgrade(): Promise<void> {
@@ -145,31 +182,68 @@ export function parseList(lines: string[]): RemoteFolder[] {
     if (parts.length > 100) throw new Error('Folder hierarchy too deep');
     const path = parts.map((part, i) => i === 0 && /^inbox$/i.test(part) ? 'Inbox' :
       decode(part).replaceAll('/', '∕')).join('/');
-    folders.push({ path, wire, selectable: !/\\Noselect\b/i.test(flags) });
+    folders.push({ path, wire, delimiter: delimiter?.replace(/\\(.)/g, '$1'), selectable: !/\\Noselect\b/i.test(flags) });
   }
   return folders;
 }
 
+export type Command = (line: string, literal?: Buffer) => Promise<string[]>;
 type ImapOptions = {
+  work?: boolean;
+  run?: (command: Command, wire: Peer) => Promise<string>;
   folder?: string;
   list?: (folders: RemoteFolder[]) => void;
   counts?: (counts: Counts) => void;
+  cached?: Map<number, Header>;
   headers?: (headers: Header[], counts: Counts) => void;
   body?: { uid: number; validity: number; publish(content: Content): void };
 };
 
 export async function check(account: { provider: Provider; email: string }, protocol: Protocol, token: string,
   step: Step, transport = connection, options: ImapOptions = {}) {
-  const [host, port] = servers[account.provider][protocol];
-  const wire = transport(host, port, protocol);
+  const [defaultHost, port] = servers[account.provider][protocol];
+  const host = options.work && protocol === 'SMTP' && account.provider === 'outlook' ? 'smtp.office365.com' : defaultHost;
+  let wire = transport(host, port, protocol);
   const auth = xoauth(account.email, token);
+  const endpoint = (port === 587 ? 'TCP ' : 'TLS ') + host + ':' + port;
   const send = (command: string, pattern: RegExp, secret = '') => step(command, async signal =>
     expect(await wire.request(command + secret, signal), pattern, command));
   try {
-    const greeting = await step((port === 587 ? 'TCP ' : 'TLS ') + host + ':' + port, signal => wire.connect(signal));
+    const greeting = await step(endpoint, signal => wire.connect(signal));
     if (protocol === 'IMAP') {
       expect(greeting, /^\* OK\b/i, 'Greeting');
-      await send('A1 AUTHENTICATE XOAUTH2', /^A1 OK\b/i, ' ' + auth);
+      const login = 'A1 AUTHENTICATE XOAUTH2';
+      // A second Gmail connection can greet us and then go silent at AUTH.
+      // Only silence is retryable, and only before any mailbox command.
+      const authenticated = await step(login, async signal => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const stalled = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 3000); });
+        try {
+          const lines = await Promise.race([wire.request(login + ' ' + auth, signal), stalled]);
+          if (!lines) return false;
+          expect(lines, /^A1 OK\b/i, login);
+          return true;
+        } finally { clearTimeout(timer); }
+      });
+      if (!authenticated) {
+        wire.close();
+        wire = transport(host, port, protocol);
+        expect(await step('AUTH stalled · reconnect ' + endpoint, signal => wire.connect(signal)), /^\* OK\b/i, 'Greeting');
+        await send(login, /^A1 OK\b/i, ' ' + auth);
+      }
+      if (options.run) {
+        let serial = 1;
+        const command: Command = (line, literal) => {
+          if (/[\r\n\0]/.test(line)) throw new Error('Invalid IMAP command');
+          const tag = 'A' + ++serial;
+          const request = tag + ' ' + line;
+          return step(request, async signal => expect(await wire.request(request, signal, literal),
+            new RegExp('^' + tag + ' OK\\b', 'i'), line.split(' ').slice(0, 2).join(' ')));
+        };
+        // Closing the socket cannot turn an acknowledged write into a failed
+        // copy, and unlike CLOSE it never expunges unrelated deleted messages.
+        return await options.run(command, wire);
+      }
       if (options.list) {
         const folders = parseList(await send('A2 LIST "" "*"', /^A2 OK\b/i));
         await send('A3 LOGOUT', /^A3 OK\b/i);
@@ -184,11 +258,7 @@ export async function check(account: { provider: Provider; email: string }, prot
       const counts = status.find(line => /^\* STATUS /i.test(line)) || '';
       const total = /MESSAGES (\d+)/i.exec(counts)?.[1], unseen = /UNSEEN (\d+)/i.exec(counts)?.[1];
       if (!total || !unseen) throw new Error('Missing mailbox counts');
-      if (options.headers) {
-        const headers = await readMail(send, mailbox);
-        options.headers(headers, { total: Number(total), unseen: Number(unseen) });
-        return headers.length + ' headers · ' + unseen + ' unread';
-      }
+      if (options.headers) return await readHeaders(send, mailbox, Number(unseen), options.headers, options.cached);
       await send('A3 LOGOUT', /^A3 OK\b/i);
       options.counts?.({ total: Number(total), unseen: Number(unseen) });
       return total + ' messages · ' + unseen + ' unread';

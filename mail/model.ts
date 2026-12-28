@@ -1,5 +1,7 @@
 import { batch, computed, signal, type ReadonlySignal, type Signal } from '@preact/signals';
-import type { Check, Content, Counts, Draft, Header, JobInfo, Mailbox, MailBridge, MailUpdate, Message, RemoteFolder } from './types';
+import { defaults as folderDefaults } from './watch.ts';
+import { accountKey, defaults } from './archive.ts';
+import type { Action, Archive, Identity, FolderSettings, LocalData, Protection, Query, Ref, Search, Check, Content, Counts, Draft, Header, HeaderPage, JobInfo, Mailbox, MailBridge, MailUpdate, Message, RemoteFolder } from './types';
 
 // Parse in a detached document. Only text is ever inserted into the reader.
 function plainText(html: string) {
@@ -7,6 +9,19 @@ function plainText(html: string) {
   for (const node of doc.querySelectorAll('script, style, template, iframe, object, svg, noscript')) node.remove();
   for (const node of doc.querySelectorAll('br, p, div, li, tr, h1, h2, h3')) node.append('\n');
   return doc.body.textContent.replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n\n').trim();
+}
+
+export const keyOf = (m: Message) => JSON.stringify([m.account, m.folder, m.validity, m.id]);
+function withBody(m: Message, content: Content) {
+  if (m.id !== content.id || m.validity !== content.validity) return m;
+  const parts = content.parts.map(p => ({ version: p.version, value: p.text || (p.html && plainText(p.html)) }));
+  const render = (omit: string) => parts.filter(p => p.version !== omit).map(p => p.value).filter(Boolean).join('\n\n').trim();
+  const plain = render('html');
+  const rich = render('plain');
+  const both = parts.some(p => p.version === 'plain' && p.value) && parts.some(p => p.version === 'html' && p.value);
+  const note = content.partial ? '\n\n[Showing part of this message.]' : '';
+  return { ...m, loaded: true, body: (plain || rich || 'No readable text in this message.') + note,
+    htmlText: both && plain && rich ? rich + note : undefined };
 }
 
 export class Folder {
@@ -20,17 +35,17 @@ export class Folder {
   readonly starredUnread = computed(() => this.items.value.reduce((n, m) => n + Number(m.unread && m.star), 0));
   readonly unread: ReadonlySignal<number> = computed(() => {
     if (this.account.remote) return this.counts.value?.unseen ?? 0;
-    if (this.path === 'All Mail' || this.path === 'Starred') {
+    if (this.account.mailbox && (this.path === 'All Mail' || this.path === 'Starred')) {
       const field = this.path === 'Starred' ? 'starredUnread' : 'unread';
       return this.account.sources.reduce((n, folder) => n + folder[field].value, 0);
     }
     return this.items.value.reduce((n, m) => n + Number(m.unread), 0);
   });
-  readonly syncing = computed(() => this.account.pending.value.some(job => job.folder === this.path));
+  readonly syncing = computed(() => this.account.pending.value.some(job => job.label !== 'Watch' && job.folder === this.path));
 
   constructor(readonly account: Account, readonly path: string, readonly parent?: Folder) {
-    if (!account.remote && path === 'All Mail') this.messages = account.allMail;
-    else if (!account.remote && path === 'Starred') this.messages = computed(() => account.allMail.value.filter(m => m.star));
+    if (account.mailbox && !account.remote && path === 'All Mail') this.messages = account.allMail;
+    else if (account.mailbox && !account.remote && path === 'Starred') this.messages = computed(() => account.allMail.value.filter(m => m.star));
     else this.messages = this.items;
   }
 
@@ -38,20 +53,53 @@ export class Folder {
   get selectable() { return !this.account.remote || !!this.account.remote.find(f => f.path === this.path)?.selectable; }
   setCounts(counts: Counts) { this.counts.value = counts; }
 
-  setHeaders(headers: readonly Header[]) {
-    const old = new Map(this.items.value.map(m => [m.id, m]));
-    this.items.value = headers.map(h => {
-      const cached = old.get(h.id);
-      const loaded = cached?.validity === h.validity && cached.loaded;
-      return { ...h, account: this.account.index, folder: this.path, sent: false, loaded, body: loaded ? cached.body : '' };
+  readonly cached = signal(false);
+  private showingLive = false;
+
+  receivePage({ headers, counts, start = 0, cached = false }: HeaderPage) {
+    // Never replace a newer in-memory read/flag change with an older disk snapshot.
+    if (cached && this.showingLive) return;
+    if (!cached) this.showingLive = true;
+    const old = this.items.value;
+    const last = headers.at(-1);
+    let end = start;
+    if (!last || old[start]?.validity !== last.validity || start + headers.length >= counts.total) end = old.length;
+    else while (end < old.length && old[end].id >= last.id) end++;
+    const loaded = new Map(old.slice(start, end).filter(m => m.loaded).map(m => [m.id, m]));
+    const page = headers.map(h => this.message(h, loaded.get(h.id)));
+    batch(() => {
+      this.cached.value = cached || (!cached && end < old.length);
+      this.setCounts(counts);
+      this.items.value = old.slice(0, start).concat(page, old.slice(end));
     });
   }
 
+  private message(h: Header, cached?: Message): Message {
+    const loaded = cached?.validity === h.validity && cached.loaded;
+    return { ...h, account: this.account.index, folder: this.path, sent: false, loaded, body: loaded ? cached.body : '',
+      htmlText: loaded ? cached.htmlText : undefined };
+  }
+
+  setHeaders(headers: readonly Header[]) {
+    const old = new Map(this.items.value.map(m => [m.id, m]));
+    this.items.value = headers.map(h => this.message(h, old.get(h.id)));
+  }
+
   setContent(content: Content) {
-    this.items.value = this.items.value.map(m => {
-      if (m.id !== content.id || m.validity !== content.validity) return m;
-      const text = content.text || (content.html && plainText(content.html)) || 'No readable text in this message.';
-      return { ...m, loaded: true, body: text + (content.partial ? '\n\n[Showing the first 512 KiB of the message.]' : '') };
+    this.items.value = this.items.value.map(m => withBody(m, content));
+  }
+
+  invalidate() { this.counts.value = undefined; }
+
+  changed(source: Ref, unread: boolean | undefined, original?: Message) {
+    const matches = (m: Message) => m.id === source.id && m.validity === source.validity;
+    const row = this.items.value.find(matches) ?? original;
+    this.items.value = unread === undefined ? this.items.value.filter(m => !matches(m)) :
+      this.items.value.map(m => matches(m) ? { ...m, unread } : m);
+    const counts = this.counts.value;
+    if (counts && row) this.setCounts({
+      total: Math.max(0, counts.total - Number(unread === undefined)),
+      unseen: Math.max(0, counts.unseen + Number(!!unread) - Number(row.unread)),
     });
   }
 
@@ -76,13 +124,24 @@ export class Folder {
 
 export class Account {
   readonly roots: Folder[] = [];
+  readonly revision = signal(0);
+  get identity(): Identity | undefined {
+    return this.mailbox && this.remote ? { email: this.mailbox.email, provider: this.mailbox.provider } : undefined;
+  }
+  allPaths() { return Array.from(this.folders.keys()); }
+  paths() { return Array.from(this.folders.values()).filter(f => f.selectable).map(f => f.path); }
+  extend(paths: string[], remote?: RemoteFolder[]) {
+    if (remote && this.remote) this.remote = [...this.remote, ...remote];
+    for (const path of paths) this.addPath(path);
+    this.revision.value++;
+  }
   private readonly folders = new Map<string, Folder>();
   readonly sources: readonly Folder[];
   readonly allMail = computed(() => this.sources.flatMap(f => f.messages.value));
   readonly pending: ReadonlySignal<readonly JobInfo[]>;
 
   constructor(readonly index: number, readonly name: string, paths: readonly string[],
-    jobs: ReadonlySignal<readonly JobInfo[]>, readonly mailbox?: Mailbox, readonly remote?: readonly RemoteFolder[]) {
+    jobs: ReadonlySignal<readonly JobInfo[]>, readonly mailbox?: Mailbox, public remote?: readonly RemoteFolder[]) {
     this.pending = computed(() => jobs.value.filter(j => !j.end && j.account === name));
     for (const path of paths) this.addPath(path);
     this.sources = Array.from(this.folders.values())
@@ -117,18 +176,19 @@ function matches(m: Message, query: string) {
 export class MessageList {
   private readonly location: Signal<Folder>;
   private readonly query = signal('');
-  private readonly selectedId = signal<number | undefined>(undefined);
+  private readonly selectedId = signal<string | undefined>(undefined);
+  readonly results = signal<readonly Message[] | undefined>(undefined);
   get folder(): ReadonlySignal<Folder> { return this.location; }
   readonly filter: ReadonlySignal<string> = this.query;
   readonly visible = computed(() => {
     const q = this.query.value.trim().toLowerCase();
-    const items = this.location.value.messages.value;
+    const items = this.results.value ?? this.location.value.messages.value;
     return q ? items.filter(m => matches(m, q)) : items;
   });
   readonly current = computed(() => {
     const id = this.selectedId.value, messages = this.visible.value;
-    if (this.location.value.account.remote) return messages.find(m => m.id === id);
-    return id === undefined ? messages[0] : messages.find(m => m.id === id) ?? messages[0];
+    if (this.results.value || this.location.value.account.remote || messages[0]?.validity) return id === undefined ? undefined : messages.find(m => keyOf(m) === id);
+    return id === undefined ? messages[0] : messages.find(m => keyOf(m) === id) ?? messages[0];
   });
 
   constructor(initial: Folder) { this.location = signal(initial); }
@@ -136,6 +196,7 @@ export class MessageList {
   open(folder: Folder) {
     batch(() => {
       this.location.value = folder;
+      this.results.value = undefined;
       this.query.value = '';
       this.selectedId.value = undefined;
     });
@@ -143,8 +204,8 @@ export class MessageList {
 
   select(message: Message) {
     batch(() => {
-      this.selectedId.value = message.id;
-      if (message.unread && !this.location.value.account.remote) this.location.value.update(message, { unread: false });
+      this.selectedId.value = keyOf(message);
+      if (message.unread && !message.validity) this.location.value.update(message, { unread: false });
     });
   }
 
@@ -156,6 +217,26 @@ export class Mail {
   private readonly connected = signal<readonly Account[]>([]);
   readonly live: ReadonlySignal<readonly Account[]> = this.connected;
   readonly local: Account;
+  readonly fake: boolean;
+  readonly protection: Signal<Protection>;
+  readonly saved: Identity[];
+  readonly preferHtml = signal(false);
+  chooseBody(html: boolean) {
+    this.preferHtml.value = html;
+    void this.bridge.preferHtml(html).catch(e => this.notify(String(e)));
+  }
+
+  readonly preferences = signal<Record<string, FolderSettings>>({});
+  folderSettings(account: Account) {
+    return this.preferences.value[accountKey(account.identity)] ?? folderDefaults(!this.fake && !!account.remote && !!account.find('Inbox')?.selectable);
+  }
+
+  readonly rules = signal<Record<string, Archive>>({});
+  private serial = 0;
+  private searchJobs: number[] = [];
+  readonly more = signal<Search[]>([]);
+  query?: Query;
+  readonly searching = computed(() => this.jobs.value.some(j => !j.end && j.label === 'Search'));
   readonly list: MessageList;
   private readonly operations = signal<readonly JobInfo[]>([]);
   readonly jobs: ReadonlySignal<readonly JobInfo[]> = this.operations;
@@ -174,26 +255,87 @@ export class Mail {
     this.accounts = data.accounts.map((a, i) => new Account(i, a.name, a.paths, this.jobs, a));
     this.local = new Account(-1, 'Local Folders', ['Drafts', 'Outbox',
       ...this.accounts.map(a => a.name), 'Trash'], this.jobs);
+    this.fake = data.fake;
+    this.preferHtml.value = !!data.local.preferHtml;
+    this.protection = signal(data.protection);
+    this.saved = data.saved;
+    if (!this.accounts.length) this.loadLocal(data.local);
     this.nextId = data.messages.length;
     for (const m of data.messages.toReversed()) this.accounts[m.account].folder(m.folder).insert(m);
     this.list = new MessageList(this.accounts[0]?.folder('Inbox') ?? this.local.folder('Drafts'));
     this.operations.value = data.jobs;
     bridge.activity(jobs => this.receive(jobs));
     bridge.onMail(update => this.receiveMail(update));
-    for (const { provider, email } of data.saved) {
-      void bridge.connect(provider, email, 'RESTORE', false).catch(e => this.notify(String(e)));
+    if (data.protection !== 'locked') this.restore();
+  }
+
+  restore() {
+    for (const { provider, email } of this.saved) {
+      void this.bridge.connect(provider, email, 'RESTORE', false).catch(e => this.notify(String(e)));
     }
   }
 
+  private loadLocal(data: LocalData) {
+    this.preferences.value = data.folders ?? {};
+    this.rules.value = data.archives;
+    this.local.extend(data.paths);
+    for (const path of this.local.paths()) this.local.folder(path).setHeaders(data.messages.filter(m => m.folder === path));
+  }
+
   private receiveMail(update: MailUpdate) {
+    if ('local' in update) return this.loadLocal(update.local);
+    if ('localPath' in update) return this.local.find(update.localPath)?.setContent(update.content);
+    if ('changed' in update) {
+      const { changed, unread } = update;
+      const acc = this.live.value.find(a => accountKey(a.identity) === accountKey(changed.account));
+      if (!acc) return;
+      const matches = (m: Message) => m.account === acc.index && m.folder === changed.path &&
+        m.id === changed.id && m.validity === changed.validity;
+      const hits = this.list.results.value;
+      acc.find(changed.path)?.changed(changed, unread, hits?.find(matches));
+      if (hits) this.list.results.value = unread === undefined ? hits.filter(m => !matches(m)) :
+        hits.map(m => matches(m) ? { ...m, unread } : m);
+      return;
+    }
     const { email, provider } = update;
     const accounts = this.connected.value;
     const previous = accounts.find(a => a.name === email && a.mailbox?.provider === provider);
+    if ('added' in update) return previous?.extend(update.added.map(f => f.path), update.added);
+    if ('invalidate' in update) {
+      const changed = previous?.find(update.invalidate);
+      changed?.invalidate();
+      if (changed && changed === this.list.folder.value && !this.list.results.value) void this.check(changed);
+      return;
+    }
+    if ('hits' in update) {
+      if (!previous || update.serial !== this.serial || !this.list.results.value) return;
+      const rows = update.hits.map(h => ({ ...h, account: previous.index, folder: update.path, sent: false, body: '' }));
+      const all = [...this.list.results.value, ...rows];
+      const stamp = (m: Message) => Date.parse(m.date ?? '') || 0;
+      this.list.results.value = all.sort((a, b) => stamp(b) - stamp(a));
+      const last = rows.at(-1);
+      this.more.value = this.more.value.filter(p => p.account.email !== email || p.account.provider !== provider || p.path !== update.path);
+      if (last && update.more) this.more.value = [...this.more.value, { op: 'search', serial: this.serial,
+        account: { email, provider }, path: update.path, query: this.query!, older: { uid: last.id, validity: last.validity } }];
+      return;
+    }
     if ('path' in update) {
       const folder = previous?.find(update.path);
-      if ('counts' in update) folder?.setCounts(update.counts);
-      if ('headers' in update) folder?.setHeaders(update.headers);
-      if ('content' in update) folder?.setContent(update.content);
+      if ('headers' in update) folder?.receivePage(update);
+      else if ('counts' in update && folder) {
+        const changed = update.refresh || (folder.total.value !== undefined &&
+          (folder.total.value !== update.counts.total || folder.unread.value !== update.counts.unseen));
+        folder.setCounts(update.counts);
+        if (changed && 'refresh' in update && this.list.folder.value === folder && !this.list.results.value) {
+          void this.check(folder, 'background');
+        }
+      }
+      if ('content' in update) {
+        folder?.setContent(update.content);
+        const results = this.list.results.value;
+        if (results) this.list.results.value = results.map(m => m.account === previous?.index && m.folder === update.path ?
+          withBody(m, update.content) : m);
+      }
       return;
     }
     const paths = update.folders.map(folder => folder.path);
@@ -201,9 +343,13 @@ export class Mail {
       { name: email, email, provider, paths }, update.folders);
     this.connected.value = previous ? accounts.map(a => a === previous ? account : a) : [...accounts, account];
     const selected = this.list.folder.value;
-    if ((!previous && selected.account === this.local) || selected.account === previous) {
+    if ((!previous && selected.account === this.local && !this.list.results.value && !this.list.current.value) || selected.account === previous) {
       const target = previous && account.find(selected.path);
-      this.open(target?.selectable ? target : account.find('Inbox') ?? account.roots[0] ?? this.local.folder('Drafts'));
+      const visible = (path: string) => !this.folderSettings(account).hidden.includes(path);
+      const fallback = account.paths().find(visible);
+      const initial = target?.selectable && visible(target.path) ? target :
+        visible('Inbox') && account.find('Inbox')?.selectable ? account.folder('Inbox') : fallback && account.folder(fallback);
+      if (initial) this.open(initial);
     }
     this.notify('Loaded ' + paths.length + ' folders for ' + email);
   }
@@ -240,14 +386,70 @@ export class Mail {
     this.expanded.value = id;
   }
 
+  source(message: Message) {
+    return (this.live.value.find(a => a.index === message.account) ?? this.local).folder(message.folder);
+  }
+
+  ref(message: Message): Ref {
+    return { account: this.source(message).account.identity, path: message.folder, id: message.id, validity: message.validity! };
+  }
+
+  rule(account: Account) { return this.rules.value[accountKey(account.identity)] ?? defaults(account.identity); }
+
+  change(message: Message, op: 'mark' | 'archive') {
+    if (!message.validity) {
+      const current = this.list.folder.value;
+      if (op === 'mark') current.update(message, { unread: !message.unread });
+      else if (current.account.find('Archives')) current.move(message, 'Archives');
+      return;
+    }
+    const source = this.ref(message);
+    if (op === 'mark') void this.act({ op, source, unread: !message.unread });
+    else if (this.rule(this.source(message).account).mode === 'off') this.notify('Archiving disabled in Archive options');
+    else void this.act({ op, source, date: message.date });
+  }
+
+  async act(request: Action) {
+    try {
+      const id = await this.bridge.action(request);
+      if (request.op === 'search') {
+        if (request.serial !== this.serial) return this.bridge.cancel(id);
+        this.searchJobs.push(id);
+      }
+      this.show(id);
+    } catch (error) { this.notify(String(error)); }
+  }
+
+  cancelSearch() {
+    this.serial++;
+    for (const id of this.searchJobs) this.bridge.cancel(id);
+    this.searchJobs = [];
+    this.more.value = [];
+  }
+
+  search(query: Query, scope: readonly Account[], path?: string) {
+    this.cancelSearch();
+    this.query = query;
+    this.list.open(this.list.folder.value);
+    this.list.results.value = [];
+    for (const account of scope) void this.act({ op: 'search', serial: this.serial, account: account.identity!, path, query });
+  }
+
+  nextPage(page: Search) {
+    void this.act(page);
+  }
+
   open(folder: Folder) {
+    this.cancelSearch();
     this.list.open(folder);
-    if (folder.account.remote && folder.total.value === undefined) void this.check(folder);
+    if (folder.account.remote) void this.check(folder);
   }
 
   async select(message: Message) {
     this.list.select(message);
-    const folder = this.list.folder.value;
+    if (!message.validity || message.loaded) return;
+    const folder = this.source(message);
+    if (folder.account === this.local) return this.act({ op: 'localBody', source: this.ref(message) });
     const { mailbox, remote } = folder.account;
     if (!remote || !mailbox || message.loaded) return;
     try {
@@ -261,7 +463,10 @@ export class Mail {
     if (!mailbox || !folder.selectable) return;
     try {
       if (remote) {
-        if (op === 'sync') this.show(await this.bridge.connect(mailbox.provider, mailbox.email, 'HEADERS', false, folder.path));
+        if (op === 'sync' || op === 'background') {
+          const id = await this.bridge.connect(mailbox.provider, mailbox.email, 'HEADERS', false, folder.path);
+          if (op === 'sync') this.show(id);
+        }
         return;
       }
       const id = await this.bridge.demo(folder.account.index, {
