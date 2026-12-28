@@ -299,7 +299,7 @@ async function run(win) {
     assert.equal(await count('#activity.folded'), 1);
     await click('#fold');
     assert.deepStrictEqual(calls.map(a => a.slice(2)), [
-      ['HEADERS', false, 'Inbox'], ['BODY', false, 'Inbox', 321, 123],
+      ['HEADERS', false, 'Inbox', undefined, undefined, false], ['BODY', false, 'Inbox', 321, 123],
     ]);
     await send({ path: 'Inbox', content: { id: 321, validity: 123,
       parts: [{ html: '<style>bad</style><script>bad</script><p>Only text</p><img src="cid:sample">' }], partial: false } });

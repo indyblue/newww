@@ -328,10 +328,10 @@ export class Mail {
       const folder = previous?.find(update.path);
       if ('headers' in update) folder?.receivePage(update);
       else if ('counts' in update && folder) {
-        const changed = update.refresh || (folder.total.value !== undefined &&
-          (folder.total.value !== update.counts.total || folder.unread.value !== update.counts.unseen));
-        folder.setCounts(update.counts);
-        if (changed && 'refresh' in update && this.list.folder.value === folder && !this.list.results.value) {
+        // Watch signatures are compared with prior STATUS replies. A selected
+        // mailbox can have a different (and authoritative) visible count.
+        if (!('refresh' in update) || folder.total.value === undefined || update.refresh) folder.setCounts(update.counts);
+        if (update.refresh && this.list.folder.value === folder && !this.list.results.value) {
           void this.check(folder, 'background');
         }
       }
@@ -498,7 +498,7 @@ export class Mail {
     try {
       if (remote) {
         if (op === 'sync' || op === 'background') {
-          await this.bridge.connect(mailbox.provider, mailbox.email, 'HEADERS', false, folder.path);
+          await this.bridge.connect(mailbox.provider, mailbox.email, 'HEADERS', false, folder.path, undefined, undefined, op === 'background');
         }
         return;
       }

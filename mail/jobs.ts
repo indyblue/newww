@@ -8,13 +8,14 @@ class Operation {
   private control = new AbortController();
   private timer?: ReturnType<typeof setTimeout>;
   private steps: StepInfo[] = [];
+  rerun = false;
   private start = Date.now();
   private detail?: string;
   private end?: number;
   state: JobInfo['state'] = 'Queued';
 
   constructor(readonly id: number, readonly account: string, readonly label: string,
-    readonly options: Options, private run: Task, private changed: () => void) {}
+    readonly options: Options, readonly run: Task, private changed: () => void) {}
 
   get lane() { return this.options.watch ? this.options.key! : (this.options.search ? 'search:' : this.options.index ? 'index:' : 'mail:') + this.account; }
 
@@ -48,6 +49,7 @@ class Operation {
     const step: Step = async (command, action, limit = timeout) => {
       signal.throwIfAborted();
       const row: StepInfo = { command, start: Date.now(), timeout: limit };
+      if (this.steps.length >= 40) this.steps.shift();
       this.steps.push(row);
       this.changed();
       const timer = setTimeout(() => this.stop('Timed out', command), limit);
@@ -93,15 +95,26 @@ export class Jobs {
   add(account: string, label: string, run: Task, options: Options = {}) {
     const pending = [...this.active.values(), ...this.queue].filter(j => j.account === account);
     const duplicate = options.key && pending.find(j => (j.state === 'Queued' || j.state === 'Running') && j.options.key === options.key && j.options.folder === options.folder);
-    if (duplicate) return duplicate.id;
-    if (!options.watch && pending.filter(j => !j.options.watch).length >= 12) throw new Error('Account queue full');
+    if (duplicate) {
+      if (options.index && duplicate.state === 'Running') duplicate.rerun = true;
+      if (options.index && !options.background && duplicate.state === 'Queued') {
+        this.queue.splice(this.queue.indexOf(duplicate), 1);
+        duplicate.options.background = false;
+        this.queue.unshift(duplicate);
+        this.preemptIndex(duplicate.lane, 'Indexing a different folder');
+      }
+      return duplicate.id;
+    }
+    if (!options.watch && !options.index && pending.filter(j => !j.options.watch && !j.options.index).length >= 12) throw new Error('Account queue full');
     const job = new Operation(++this.serial, account, label, options, run, this.changed);
-    const insert = options.background ? -1 : this.queue.findIndex(j => j.options.background);
+    const insert = options.background ? -1 : this.queue.findIndex(j => j.options.background || (options.index && j.lane === job.lane));
     this.queue.splice(insert < 0 ? this.queue.length : insert, 0, job);
-    job.queued(() => this.stop(job, 'Timed out', 'Queue deadline reached'));
+    // An interrupted archive can wait behind another large folder. Its
+    // network commands still have individual deadlines once dispatched.
+    if (!options.index || !options.background) job.queued(() => this.stop(job, 'Timed out', 'Queue deadline reached'));
     const active = this.active.get(job.lane);
-    if (options.index && active) this.stop(active, 'Cancelled', 'Indexing a different folder');
-    if (!options.background && active?.options.background) this.stop(active, 'Cancelled', 'Interactive request took priority');
+    if (options.index && !options.background) this.preemptIndex(job.lane, 'Indexing a different folder');
+    else if (!options.background && active?.options.background) this.stop(active, 'Cancelled', 'Interactive request took priority');
     void this.next(job.lane);
     this.changed();
     return job.id;
@@ -116,6 +129,7 @@ export class Jobs {
     await job.execute(this.timeout);
     this.active.delete(lane);
     this.remember(job);
+    if (job.rerun && job.state === 'Done') this.resume(job);
     void this.next(lane);
     this.changed();
   }
@@ -137,9 +151,20 @@ export class Jobs {
     this.changed();
   }
 
+  private resume(job: Operation) {
+    this.add(job.account, job.label, job.run, { ...job.options, background: true });
+  }
+
+  private preemptIndex(lane: string, reason: string) {
+    const job = this.active.get(lane);
+    if (!job || job.state !== 'Running') return;
+    this.stop(job, 'Cancelled', reason);
+    this.resume(job);
+  }
+
   invalidateIndex(account: string, folder: string) {
     const job = this.active.get('index:' + account);
-    if (job?.options.folder === folder) this.stop(job, 'Cancelled', 'Folder changed during indexing');
+    if (job?.options.folder === folder) this.preemptIndex(job.lane, 'Folder changed during indexing');
   }
 
   cancel(id: number | 'all') {

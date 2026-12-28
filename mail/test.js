@@ -64,6 +64,27 @@ async function scheduler() {
   jobs.invalidateIndex('a', 'Inbox');
   await wait(5);
   assert.equal(jobs.snapshot().find(job => job.id === indexing).state, 'Cancelled');
+  jobs.cancel('all');
+  await wait(5);
+  const archive = { index: true, folder: 'Archive', key: 'index' };
+  let runs = 0;
+  jobs.add('a', 'Archive', async step => {
+    if (++runs === 1) return stuck(step);
+    order.push('resumed');
+  }, archive);
+  jobs.add('a', 'Inbox', record('newest'), { ...archive, folder: 'Inbox' });
+  await wait(10);
+  assert.deepStrictEqual(order.slice(-2), ['newest', 'resumed']);
+  const again = jobs.add('a', 'Archive', async () => { runs++; await wait(3); }, archive);
+  for (let i = 0; i < 3; i++) assert.equal(jobs.add('a', 'Archive', stuck, archive), again);
+  await wait(15);
+  assert.equal(runs, 4);
+  assert.equal(jobs.active.size, 0);
+  jobs.add('a', 'Archive', stuck, archive);
+  jobs.add('a', 'Inbox', stuck, { ...archive, folder: 'Inbox' });
+  jobs.cancel('all');
+  await wait(5);
+  assert.equal(jobs.queue.length + jobs.active.size, 0);
 }
 
 async function credentials() {

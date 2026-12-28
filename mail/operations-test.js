@@ -249,7 +249,7 @@ async function test() {
     requests.push(line);
     if (line === 'CAPABILITY') return ['* CAPABILITY IMAP4rev1 IDLE UNSELECT'];
     if (line.startsWith('STATUS')) return ['* STATUS INBOX (MESSAGES 1 UNSEEN 1 UIDNEXT 4 UIDVALIDITY 7)'];
-    if (line.startsWith('EXAMINE')) return ['* 1 EXISTS'];
+    if (line.startsWith('EXAMINE')) return ['* 0 EXISTS']; // Persistent STATUS discrepancy still enters IDLE.
     assert.equal(line, 'UNSELECT');
   };
   const peer = { idle: async () => {

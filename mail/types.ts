@@ -70,7 +70,7 @@ export interface MailBridge {
   registration(): Promise<Registration>;
   importClient(provider: Provider, id: string): Promise<void>;
   connect(provider: Provider, email: string, protocol: Protocol | 'LIST' | 'RESTORE' | 'HEADERS' | 'BODY',
-    reset: boolean, path?: string, uid?: number, validity?: number): Promise<number>;
+    reset: boolean, path?: string, uid?: number, validity?: number, background?: boolean): Promise<number>;
   onMail(fn: (update: MailUpdate) => void): void;
 }
 

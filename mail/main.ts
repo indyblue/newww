@@ -219,7 +219,7 @@ ipcMain.handle('action', (_, request: Action) => {
 });
 
 ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
-  const [provider, address, protocol, reset, path, uid, validity] = args;
+  const [provider, address, protocol, reset, path, uid, validity, background] = args;
   if (!['gmail', 'outlook'].includes(provider) || !valid(address) ||
       !['IMAP', 'SMTP', 'LIST', 'RESTORE', 'HEADERS', 'BODY'].includes(protocol)) {
     throw new Error('Check the provider and email address.');
@@ -267,7 +267,8 @@ ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
     return check(account, protocol, token, step, transport, {
       work, folder: folder?.wire, counts: counts => publish({ ...account, path: path ?? 'Inbox', counts }),
     });
-  }, { index: protocol === 'HEADERS', key: provider + protocol + (uid ? ':' + validity + ':' + uid : ''), folder: path ?? (protocol === 'IMAP' ? 'Inbox' : undefined) });
+  }, { index: protocol === 'HEADERS', background: protocol === 'HEADERS' && background === true,
+    key: provider + protocol + (uid ? ':' + validity + ':' + uid : ''), folder: path ?? (protocol === 'IMAP' ? 'Inbox' : undefined) });
 });
 
 app.whenReady().then(() => {

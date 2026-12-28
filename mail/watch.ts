@@ -31,7 +31,7 @@ export async function watchFolders(command: Command, wire: Peer, step: Step, sta
   state.polling = !/\bIDLE\b/i.test(capabilities);
   const until = Date.now() + 20 * 60000;
   for (let pass = 0; pass < 20; pass++) {
-    const messages = await counts(command, state, folders, report);
+    await counts(command, state, folders, report);
     if (Date.now() >= until || pass === 19) break;
     if (state.polling) {
       await waitForCheck(step, 60000, live ? 'No IDLE · checking every minute' : 'Checking every minute');
@@ -40,7 +40,9 @@ export async function watchFolders(command: Command, wire: Peer, step: Step, sta
     const selected = await command('EXAMINE ' + quote(folders[0]));
     const exists = Number(/^\* (\d+) EXISTS\b/im.exec(selected.join('\n'))?.[1]);
     if (!Number.isSafeInteger(exists)) throw new Error('Missing EXISTS during watch');
-    if (exists !== messages || await wire.idle!(step, 300000)) state.wake = live;
+    // Gmail STATUS can permanently include messages missing from EXAMINE.
+    // Always enter IDLE instead of continuously reselecting the same folder.
+    if (await wire.idle!(step, 300000)) state.wake = live;
     // STATUS is for unselected mailboxes. Never use CLOSE to deselect.
     if (!/\bUNSELECT\b/i.test(capabilities)) break;
     await command('UNSELECT');
@@ -54,7 +56,6 @@ function quote(folder: RemoteFolder) {
 }
 
 async function counts(command: Command, state: CheckState, folders: readonly RemoteFolder[], report: Report) {
-  let messages = 0;
   for (const f of folders) {
     const reply = await command('STATUS ' + quote(f) + ' (MESSAGES UNSEEN UIDNEXT UIDVALIDITY)');
     const status = reply.find(l => /^\* STATUS /i.test(l))?.split(' (').at(-1) ?? '';
@@ -65,8 +66,6 @@ async function counts(command: Command, state: CheckState, folders: readonly Rem
     const previous = state.previous.get(f.path);
     state.previous.set(f.path, signature);
     report(f.path, { total, unseen }, state.wake === f.path || (previous !== undefined && previous !== signature));
-    messages = total;
   }
   state.wake = undefined;
-  return messages;
 }
