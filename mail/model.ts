@@ -202,6 +202,8 @@ export class MessageList {
     });
   }
 
+  clearSelection() { this.selectedId.value = undefined; }
+
   select(message: Message) {
     batch(() => {
       this.selectedId.value = keyOf(message);
@@ -233,6 +235,7 @@ export class Mail {
 
   readonly rules = signal<Record<string, Archive>>({});
   private serial = 0;
+  private preview?: { key: string; id?: number };
   private searchJobs: number[] = [];
   readonly more = signal<Search[]>([]);
   query?: Query;
@@ -428,6 +431,7 @@ export class Mail {
   }
 
   search(query: Query, scope: readonly Account[], path?: string) {
+    this.cancelPreview();
     this.cancelSearch();
     this.query = query;
     this.list.open(this.list.folder.value);
@@ -439,23 +443,50 @@ export class Mail {
     void this.act(page);
   }
 
+  private cancelPreview() {
+    const id = this.preview?.id;
+    this.preview = undefined;
+    if (id !== undefined && this.jobs.value.some(j => j.id === id && !j.end)) this.bridge.cancel(id);
+  }
+
+  clearSelection() {
+    this.cancelPreview();
+    this.list.clearSelection();
+  }
+
   open(folder: Folder) {
+    this.cancelPreview();
     this.cancelSearch();
     this.list.open(folder);
     if (folder.account.remote) void this.check(folder);
   }
 
   async select(message: Message) {
+    const key = keyOf(message);
+    const current = this.preview;
+    if (current?.key === key && (current.id === undefined ||
+        this.jobs.value.some(j => j.id === current.id && !j.end))) return;
+    this.cancelPreview();
     this.list.select(message);
     if (!message.validity || message.loaded) return;
     const folder = this.source(message);
     if (folder.account === this.local) return this.act({ op: 'localBody', source: this.ref(message) });
     const { mailbox, remote } = folder.account;
-    if (!remote || !mailbox || message.loaded) return;
+    if (!remote || !mailbox) return;
+    const preview: { key: string; id?: number } = { key };
+    this.preview = preview;
     try {
-      this.show(await this.bridge.connect(mailbox.provider, mailbox.email, 'BODY', false, folder.path,
-        message.id, message.validity));
-    } catch (e) { this.notify(String(e)); }
+      const id = await this.bridge.connect(mailbox.provider, mailbox.email, 'BODY', false, folder.path,
+        message.id, message.validity);
+      // Navigation may precede the acknowledgement from the main process.
+      if (this.preview !== preview) return this.bridge.cancel(id);
+      preview.id = id;
+      this.show(id);
+    } catch (e) {
+      if (this.preview !== preview) return;
+      this.preview = undefined;
+      this.notify(String(e));
+    }
   }
 
   async check(folder: Folder, op: Check = 'sync') {

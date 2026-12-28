@@ -14,6 +14,10 @@ export function Inbox({ mail }: { mail: Mail }) {
   const [offset, setOffset] = useState(0);
   const start = paged ? Math.min(offset, Math.max(0, Math.ceil(messages.length / 50) - 1) * 50) : 0;
   const page = paged ? messages.slice(start, start + 50) : messages;
+  function changePage(next: number) {
+    mail.clearSelection();
+    setOffset(next);
+  }
   const filter = list.filter.value;
   useEffect(() => { setOffset(0); }, [folder, filter, paged]);
   const indexed = folder.messages.value.length;
@@ -71,9 +75,9 @@ export function Inbox({ mail }: { mail: Mail }) {
       folder.syncing.value ? (folder.cached.value ? 'Checking cached headers…' : 'Loading older headers…') :
         (folder.cached.value ? 'Cached headers' : 'Partial index') + ' · Refresh to update'),
     paged && messages.length > 50 && h('footer', { id: 'pages' },
-      h('button', { id: 'newer', disabled: !start, onClick: () => setOffset(start - 50) }, '‹ Newer'),
+      h('button', { id: 'newer', disabled: !start, onClick: () => changePage(start - 50) }, '‹ Newer'),
       h('span', null, (start + 1) + '–' + (start + page.length) + ' of ' + messages.length),
-      h('button', { id: 'older', disabled: start + 50 >= messages.length, onClick: () => setOffset(start + 50) }, 'Older ›')));
+      h('button', { id: 'older', disabled: start + 50 >= messages.length, onClick: () => changePage(start + 50) }, 'Older ›')));
 }
 
 function MessageBody({ mail, message }: { mail: Mail; message: Message }) {

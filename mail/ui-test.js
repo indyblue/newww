@@ -126,7 +126,16 @@ async function run(win) {
     await idle();
     assert((await text('.copy')).includes('INBOX / work@example.org / 1'));
     await click('#newer');
+    assert.equal(await count('#reader .copy, #reader #mark, .message.chosen'), 0);
     assert.equal(await count('.message'), 50);
+    await js('document.querySelectorAll(".message")[1].click(); document.querySelectorAll(".message")[2].click()');
+    await idle();
+    assert((await text('#reader .copy')).includes('INBOX / work@example.org / 61'));
+    assert((await text('#log')).includes('Cancelled'));
+    await js('document.querySelectorAll(".message")[3].click(); document.querySelector("#older").click()');
+    await idle();
+    assert.equal(await count('#reader .copy, #reader #mark, .message.chosen'), 0);
+    await click('#newer');
     assert.equal(await count('.tree-row.root'), 3);
     await set('#scope', 'all');
     await set('#terms', 'lighthouse');
