@@ -125,11 +125,11 @@ export class HeaderIndex {
     fs.writeFileSync(file, JSON.stringify(page) + '\n', { mode: 0o600, flag: this.saved ? 'a' : 'w' });
     this.records += updates.length + 1;
     this.saved = page;
-    this.changed = true;
-    if (!start) {
+    if (!this.changed && this.fresh.length < counts.total) {
       this.preview();
-      if (headers.length < counts.total) fs.writeFileSync(file + '.partial', '', { mode: 0o600 });
+      fs.writeFileSync(file + '.partial', '', { mode: 0o600 });
     }
+    this.changed = true;
   }
 
   private preview() {

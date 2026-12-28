@@ -6,6 +6,7 @@ import { perform } from './operations.ts';
 import { accountKey } from './archive.ts';
 import { defaults as folderDefaults, limits, liveSlots, watchFolders, waitForCheck, type CheckState } from './watch.ts';
 import { Jobs, type Step } from './jobs.ts';
+import { MailboxChanged } from './read.ts';
 import { HeaderIndex, indexFile } from './header-index.ts';
 import { check, ReadConnections } from './protocol.ts';
 import { Credentials } from './credentials.ts';
@@ -222,7 +223,7 @@ const headerDir = clients.privateDir + '/headers';
 
 function indexFolder(account: Identity, folder: RemoteFolder, background: boolean) {
   const file = fake ? undefined : indexFile(headerDir, account, folder.wire);
-  return jobs.add(account.email, 'HEADERS', async step => {
+  async function sync(step: Step) {
     const index = new HeaderIndex(file, page => publish({ ...account, path: folder.path, ...page }));
     await index.restore(step);
     const { token, transport } = await authorize(account, step);
@@ -232,6 +233,14 @@ function indexFolder(account: Identity, folder: RemoteFolder, background: boolea
     });
     await index.commit(step);
     return result;
+  }
+  return jobs.add(account.email, 'HEADERS', async step => {
+    try { return await sync(step); }
+    catch (error) {
+      if (!(error instanceof MailboxChanged)) throw error;
+      await waitForCheck(step, 250, 'Mailbox changed · rechecking saved pages');
+      return sync(step);
+    }
   }, {
     index: true, background, key: account.provider + 'HEADERS', folder: folder.path,
     onCancel() { if (win && file) HeaderIndex.pause(file); },

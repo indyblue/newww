@@ -117,6 +117,27 @@ async function run(win) {
       if (failure && !allowFailures) throw new Error('Activity failure: ' + (await text('#log')).slice(0, 450));
     };
     await idle();
+    // A concurrent append or expunge invalidates the current selection.
+    // Reopen once, then finish against the stable fixture.
+    const imap = require('./fake');
+    const original = imap.transport;
+    for (const change of ['* 64 EXISTS', '* 3 EXPUNGE']) {
+      let attempts = 0;
+      imap.transport = email => () => {
+        const peer = original(email)();
+        const request = peer.request.bind(peer);
+        peer.request = async (cmd, ...args) => {
+          const lines = await request(cmd, ...args);
+          if (cmd.includes(' FETCH 1:13 ') && ++attempts === 1) lines.unshift(change);
+          return lines;
+        };
+        return peer;
+      };
+      await click('#refresh');
+      await idle();
+      assert.equal(attempts, 2);
+    }
+    imap.transport = original;
     await shot('fake');
     assert.equal(await count('.message'), 50);
     assert((await text('#pages')).includes('1–50 of 63'));

@@ -142,7 +142,9 @@ type Page = (rows: Header[], counts: Counts) => void;
 // particular, saved partial pages must never imply that older mail is gone.
 export type SyncPoint = { uidNext?: number; audited?: number; total?: number };
 type Command = (request: string) => Promise<string[]>;
-const unstable = 'Mailbox changed while indexing. Refresh to continue.';
+export class MailboxChanged extends Error {
+  constructor() { super('Mailbox changed while indexing. Refresh to continue.'); }
+}
 const batchSize = 100; // Bound UID command lengths even with 10-digit IDs.
 const day = 24 * 60 * 60 * 1000;
 
@@ -157,7 +159,7 @@ async function search(command: Command, total: number, criterion: string) {
     for (const word of line.slice(8).trim().split(/\s+/)) {
       if (!word) continue;
       const uid = Number(word);
-      if (!Number.isSafeInteger(uid) || uid <= 0 || uid > 0xffffffff || ids.has(uid)) throw new Error(unstable);
+      if (!Number.isSafeInteger(uid) || uid <= 0 || uid > 0xffffffff || ids.has(uid)) throw new MailboxChanged();
       ids.add(uid);
     }
   }
@@ -178,7 +180,7 @@ async function scanFlags(command: Command, total: number) {
       if (/\\Flagged\b/i.test(flags)) stars.add(id);
     }
   }
-  if (ids.size !== total) throw new Error(unstable);
+  if (ids.size !== total) throw new MailboxChanged();
   return { ids, unread, stars, audited: Date.now() };
 }
 
@@ -212,11 +214,15 @@ async function changes(command: Command, total: number, cached: Map<number, Head
 
 export async function readHeaders(send: Send, mailbox: string, unseen: number, page: Page,
   cached = new Map<number, Header>(), finish?: (tag: string) => Promise<void>, point: SyncPoint = {}) {
-  let tag = 2;
+  let tag = 2, expected: number | undefined;
   const command = async (line: string) => {
     const id = 'A' + ++tag;
     const lines = await send(id + ' ' + line, new RegExp('^' + id + ' OK\\b', 'i'));
-    if (lines.some(l => /^\* \d+ EXPUNGE\b/i.test(l))) throw new Error(unstable);
+    for (const l of lines) {
+      const change = /^\* (\d+) (EXPUNGE|EXISTS)\b/i.exec(l);
+      if (change && (change[2].toUpperCase() === 'EXPUNGE' ||
+          (expected !== undefined && Number(change[1]) !== expected))) throw new MailboxChanged();
+    }
     return lines;
   };
   const selected = await command('EXAMINE ' + mailbox);
@@ -225,6 +231,7 @@ export async function readHeaders(send: Send, mailbox: string, unseen: number, p
   const total = Number(/^\* (\d+) EXISTS\b/im.exec(info)?.[1]);
   const uidNext = Number(/\[UIDNEXT (\d+)\]/i.exec(info)?.[1]) || undefined;
   if (!Number.isSafeInteger(total)) throw new Error('Missing IMAP mailbox metadata');
+  expected = total;
   if (cached.values().next().value?.validity !== validity) cached.clear();
   let unread = 0, audited = Date.now();
   if (!total) page([], { total, unseen: 0 });
@@ -240,9 +247,9 @@ export async function readHeaders(send: Send, mailbox: string, unseen: number, p
       const elapsed = Date.now() - start;
       batch = elapsed < 500 ? Math.min(250, batch * 2) : elapsed > 2000 ? Math.max(50, Math.floor(batch / 2)) : 100;
       const rows = await decodeHeaders(lines, validity);
-      if (rows.length !== high - low + 1) throw new Error(unstable);
+      if (rows.length !== high - low + 1) throw new MailboxChanged();
       for (const h of rows) {
-        if (h.id >= previous) throw new Error(unstable);
+        if (h.id >= previous) throw new MailboxChanged();
         previous = h.id;
         if (h.unread) unread++;
       }
@@ -265,7 +272,7 @@ export async function readHeaders(send: Send, mailbox: string, unseen: number, p
       const added = new Map<number, Header>();
       if (missing.length) {
         const rows = await decodeHeaders(await command('UID FETCH ' + missing.join(',') + ' ' + headerFields), validity);
-        if (rows.length !== missing.length || rows.some((h, i) => h.id !== missing[i])) throw new Error(unstable);
+        if (rows.length !== missing.length || rows.some((h, i) => h.id !== missing[i])) throw new MailboxChanged();
         for (const h of rows) added.set(h.id, h);
       }
       const rows = ids.slice(start, end).map(id => {
