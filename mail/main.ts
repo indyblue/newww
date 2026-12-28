@@ -241,7 +241,8 @@ ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
       await index.restore(step);
       const { token, transport } = await authorize(account, step);
       const result = await check(account, 'IMAP', token, step, transport, {
-        reads, folder: folder!.wire, cached: index.cached, headers: (headers, counts) => index.page(headers, counts),
+        reads, folder: folder!.wire, cached: index.cached, point: index.point,
+        headers: (headers, counts) => index.page(headers, counts),
       });
       await index.commit(step);
       return result;

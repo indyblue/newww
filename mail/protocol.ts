@@ -3,7 +3,7 @@ import tls from 'node:tls';
 import type { Step } from './jobs';
 import type { Content, Counts, Header, Protocol, Provider, RemoteFolder } from './types';
 import { accountKey } from './archive.ts';
-import { readMail, readHeaders } from './read.ts';
+import { readMail, readHeaders, type SyncPoint } from './read.ts';
 
 const servers: Record<Provider, Record<Protocol, [string, number]>> = {
   gmail: { IMAP: ['imap.gmail.com', 993], SMTP: ['smtp.gmail.com', 465] },
@@ -105,6 +105,8 @@ class Connection implements Peer {
     if (this.failure) return Promise.reject(this.failure);
     return new Promise((resolve, reject) => {
       const limit = command?.includes('RFC822.SIZE BODY.PEEK[]') ? 17 * 1024 * 1024 :
+        // Up to 250 bounded 8 KiB header literals, plus IMAP framing.
+        command?.includes('BODY.PEEK[HEADER.FIELDS') ? 3 * 1024 * 1024 :
         /^A\d+ (?:UID )?(?:FETCH|SEARCH) /.test(command ?? '') ? 1024 * 1024 : 65536;
       this.pending = { resolve, reject, tag: command?.split(' ')[0], logout: command?.endsWith(' LOGOUT'), limit, literal };
       if (command) this.socket!.write(command + '\r\n');
@@ -241,6 +243,7 @@ type ImapOptions = {
   list?: (folders: RemoteFolder[]) => void;
   counts?: (counts: Counts) => void;
   cached?: Map<number, Header>;
+  point?: SyncPoint;
   headers?: (headers: Header[], counts: Counts) => void;
   body?: { uid: number; validity: number; publish(content: Content): void };
 };
@@ -340,11 +343,14 @@ export async function check(account: { provider: Provider; email: string }, prot
       if (/[\r\n\0]/.test(folder)) throw new Error('Invalid mailbox name');
       const mailbox = folder === 'Inbox' ? 'INBOX' : '"' + folder.replace(/["\\]/g, '\\$&') + '"';
       if (options.body) return await readMail(send, mailbox, options.body, finish);
+      if (options.headers && options.cached?.size) {
+        return await readHeaders(send, mailbox, 0, options.headers, options.cached, finish, options.point);
+      }
       const status = await send('A2 STATUS ' + mailbox + ' (MESSAGES UNSEEN)', /^A2 OK\b/i);
       const counts = status.find(line => /^\* STATUS /i.test(line)) || '';
       const total = /MESSAGES (\d+)/i.exec(counts)?.[1], unseen = /UNSEEN (\d+)/i.exec(counts)?.[1];
       if (!total || !unseen) throw new Error('Missing mailbox counts');
-      if (options.headers) return await readHeaders(send, mailbox, Number(unseen), options.headers, options.cached, finish);
+      if (options.headers) return await readHeaders(send, mailbox, Number(unseen), options.headers, options.cached, finish, options.point);
       await send('A3 LOGOUT', /^A3 OK\b/i);
       options.counts?.({ total: Number(total), unseen: Number(unseen) });
       return total + ' messages · ' + unseen + ' unread';

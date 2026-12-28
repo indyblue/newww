@@ -1,3 +1,4 @@
+import type { SyncPoint } from './read';
 import fs from 'node:fs';
 import { dirname } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
@@ -11,109 +12,162 @@ export function indexFile(dir: string, account: Identity, wire: string) {
 }
 
 function valid(h: Header) {
-  return Number.isSafeInteger(h.id) && h.id > 0 && Number.isSafeInteger(h.validity) && h.validity > 0 &&
+  return Number.isSafeInteger(h.id) && h.id > 0 && h.id <= 0xffffffff && Number.isSafeInteger(h.validity) && h.validity > 0 &&
     typeof h.star === 'boolean' && typeof h.unread === 'boolean' &&
     [h.subject, h.name, h.email, h.to, h.time].every(s => typeof s === 'string');
 }
 
+// Headers are keyed by UID within one UIDVALIDITY. Append changes and completed
+// batches immediately; only a final checkpoint can certify a complete UID set.
+type RecordPage = { headers: Header[]; counts: Counts; removed?: number[]; point?: SyncPoint };
+
+function parsePage(line: string): RecordPage {
+  const page: RecordPage = JSON.parse(line);
+  if (!Number.isSafeInteger(page.counts.total) || !Number.isSafeInteger(page.counts.unseen) ||
+      !Array.isArray(page.headers) || !page.headers.every(valid)) throw new Error('Invalid header cache');
+  return page;
+}
+
 export class HeaderIndex {
   readonly cached = new Map<number, Header>();
+  readonly point: SyncPoint = {};
   private fresh: Header[] = [];
   private counts?: Counts;
-  private dirty = false;
-  private appending = false;
-  private restored?: Counts;
+  private saved?: RecordPage;
+  private records = 0;
+  private reset = false;
+  private validity?: number;
+  private changed = false;
+  private signal?: AbortSignal;
 
   constructor(private file: string | undefined, private publish: (page: HeaderPage) => void) {}
 
   async restore(step: Step) {
     const file = this.file;
-    if (!file || !fs.existsSync(file)) return;
     await step('Read cached headers', async signal => {
+      this.signal = signal;
+      if (!file || !fs.existsSync(file)) return;
+      // The first page is small even when replaying the log takes seconds.
+      const head = file + '.head';
+      if (fs.existsSync(head)) {
+        try {
+          const { counts, headers } = parsePage(fs.readFileSync(head, 'utf8'));
+          this.publish({ counts, headers, start: 0, cached: true });
+        } catch { /* The log can restore a missing or outdated preview. */ }
+      }
       try {
-        let pending = '';
+        let pending = '', bytes = 0;
         for await (const chunk of fs.createReadStream(file, { encoding: 'utf8' })) {
           signal.throwIfAborted();
           const lines = (pending + chunk).split('\n');
           pending = lines.pop()!;
           for (const line of lines) {
-            const { headers, counts }: HeaderPage = JSON.parse(line);
-            if (!Number.isSafeInteger(counts.total) || !Number.isSafeInteger(counts.unseen) ||
-                !Array.isArray(headers) || !headers.every(valid)) throw new Error('Invalid header cache');
-            const start = this.cached.size;
-            this.restored = counts;
-            for (const h of headers) {
-              if (this.cached.has(h.id)) throw new Error('Duplicate cached UID');
+            const page = parsePage(line);
+            for (const h of page.headers) {
+              this.validity ??= h.validity;
+              if (this.validity !== h.validity) throw new Error('Mixed mailbox generations');
               this.cached.set(h.id, h);
             }
-            this.publish({ counts, headers, start, cached: true });
+            for (const id of page.removed ?? []) this.cached.delete(id);
+            this.records += page.headers.length + 1;
+            this.saved = page;
+            bytes += Buffer.byteLength(line) + 1;
           }
         }
-        if (pending) throw new Error('Truncated header cache');
+        signal.throwIfAborted();
+        if (pending) fs.truncateSync(file, bytes);
+        if (!this.saved) return;
+        const { counts, point } = this.saved;
+        if (point?.total === this.cached.size && point.total === counts.total &&
+            Number.isSafeInteger(point.uidNext) && Number.isSafeInteger(point.audited)) {
+          this.point.uidNext = point.uidNext;
+          this.point.audited = point.audited;
+          this.point.total = point.total;
+        }
+        const rows = [...this.cached.values()].sort((a, b) => b.id - a.id);
+        if (this.point.uidNext && rows.length && this.point.uidNext <= rows[0].id) this.point.uidNext = undefined;
+        for (let i = 0; i < rows.length; i += 500) {
+          signal.throwIfAborted();
+          this.publish({ counts, headers: rows.slice(i, i + 500), start: i, cached: true });
+          if (i + 500 < rows.length) await new Promise(resolve => setTimeout(resolve, 0));
+        }
       } catch {
         signal.throwIfAborted();
-        // Treat an unreadable snapshot as a miss. Replace it only after a successful sync.
         this.cached.clear();
-        this.restored = undefined;
-        this.dirty = true;
+        this.saved = undefined;
+        this.reset = true;
       }
-    });
+    }, 60000);
   }
 
   page(headers: Header[], counts: Counts) {
+    this.signal?.throwIfAborted();
     const start = this.fresh.length;
     this.counts = counts;
-    // Append only after revalidating the entire unchanged prefix. Any change
-    // to flags, membership or validity still needs a fresh atomic snapshot.
-    if (start && start === this.cached.size && !this.dirty &&
-        this.restored?.total === counts.total && this.restored.unseen === counts.unseen) {
-      this.appending = true;
-    }
-    for (const h of headers) {
-      if (this.cached.get(h.id) !== h) this.dirty = true;
-      this.fresh.push(h);
-    }
+    this.fresh.push(...headers);
     this.publish({ counts, headers, start });
-    // A cold, multi-page download can be interrupted by navigation or logout.
-    // Keep completed pages, without overwriting a previous good snapshot.
-    if (!this.file || !headers.length) return;
-    if (!start && headers.length < counts.total && !fs.existsSync(this.file)) {
-      fs.mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-      fs.writeFileSync(this.file, this.line(headers), { flag: 'wx', mode: 0o600 });
-      this.appending = true;
-    } else if (this.appending) {
-      fs.appendFileSync(this.file, this.line(headers), { mode: 0o600 });
+    const file = this.file;
+    if (!file) return;
+    if (!start && (this.reset || (this.validity && headers[0]?.validity !== this.validity))) {
+      this.saved = undefined;
+      this.records = 0;
+      this.cached.clear();
     }
+    const updates = headers.filter(h => this.cached.get(h.id) !== h);
+    if (!updates.length && this.saved) return;
+    if (!this.saved) fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const page = { headers: updates, counts };
+    fs.writeFileSync(file, JSON.stringify(page) + '\n', { mode: 0o600, flag: this.saved ? 'a' : 'w' });
+    this.records += updates.length + 1;
+    this.saved = page;
+    this.changed = true;
+    if (!start) this.preview();
   }
 
-  private line(headers: Header[]) {
-    return JSON.stringify({ counts: this.counts, headers }) + '\n';
+  private preview() {
+    const path = this.file + '.head';
+    const tmp = path + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ headers: this.fresh.slice(0, 50), counts: this.counts }), { mode: 0o600 });
+    fs.renameSync(tmp, path);
   }
 
   async commit(step: Step) {
     const file = this.file;
-    if (this.appending || !file || !this.counts) return;
-    if (!this.dirty && this.cached.size === this.fresh.length &&
-        (!this.restored || (this.restored.total === this.counts.total && this.restored.unseen === this.counts.unseen))) return;
+    if (!file || !this.counts) return;
+    const counts = this.counts;
+    if (this.fresh.length !== counts.total) throw new Error('Incomplete header index');
+    const old = this.saved?.point;
+    if (!this.changed && old && old.total === counts.total && old.uidNext === this.point.uidNext &&
+        this.saved?.counts.unseen === counts.unseen && (old.audited ?? 0) > Date.now() - 86400000) return;
     await step('Cache ' + this.fresh.length + ' headers', async signal => {
-      fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+      const removed: number[] = [];
+      for (const h of this.fresh) this.cached.delete(h.id);
+      for (const id of this.cached.keys()) removed.push(id);
+      this.preview();
+      const footer = { counts, headers: [], point: this.point };
+      if (this.records + removed.length <= Math.max(500, this.fresh.length * 1.5)) {
+        fs.appendFileSync(file, JSON.stringify({ ...footer, removed }) + '\n');
+        return;
+      }
+      // Compact a churned log without blocking the event loop or replacing
+      // the old file before the new one is complete.
       const tmp = file + '.' + randomBytes(8).toString('hex');
       const fd = fs.openSync(tmp, 'wx', 0o600);
       try {
         try {
-          // Yield between batches so a large folder does not monopolize the main process.
           for (let i = 0; i < this.fresh.length; i += 250) {
             signal.throwIfAborted();
-            fs.writeFileSync(fd, this.line(this.fresh.slice(i, i + 250)));
-            if (i + 250 < this.fresh.length) await new Promise(resolve => setTimeout(resolve, 0));
+            fs.writeFileSync(fd, JSON.stringify({ counts, headers: this.fresh.slice(i, i + 250) }) + '\n');
+            await new Promise(resolve => setTimeout(resolve, 0));
           }
+          signal.throwIfAborted();
+          fs.writeFileSync(fd, JSON.stringify(footer) + '\n');
         } finally { fs.closeSync(fd); }
-        signal.throwIfAborted();
         fs.renameSync(tmp, file);
       } catch (e) {
         fs.unlinkSync(tmp);
         throw e;
       }
-    });
+    }, 60000);
   }
 }

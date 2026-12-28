@@ -23,15 +23,21 @@ async function headerIndex() {
   const file = indexFile(dir, account, 'INBOX');
   assert.notEqual(file, indexFile(dir, fake.accounts[1], 'INBOX'));
   assert.notEqual(file, indexFile(dir, account, 'Projects'));
-  let validity = 7, fail = false;
+  let validity = 7, fail = false, rejectSearch = false;
   const uids = Array.from({ length: 503 }, (_, i) => 2 * i + 1);
   const pages = [], commands = [], seen = new Set();
   const send = async line => {
     const cmd = line.slice(line.indexOf(' ') + 1);
     commands.push(cmd);
-    if (cmd.startsWith('EXAMINE')) return ['* ' + uids.length + ' EXISTS', '* OK [UIDVALIDITY ' + validity + ']'];
+    if (cmd.startsWith('EXAMINE')) return ['* ' + uids.length + ' EXISTS', '* OK [UIDVALIDITY ' + validity + ']', '* OK [UIDNEXT ' + (uids.at(-1) + 1) + ']'];
     if (cmd === 'LOGOUT') return [];
     if (fail) return ['* 1 EXPUNGE'];
+    if (cmd.startsWith('UID SEARCH ')) {
+      if (rejectSearch) throw new Error(cmd + ' rejected (A4 NO)');
+      const low = Number(/UID (\d+):/.exec(cmd)?.[1] ?? 1);
+      return ['* SEARCH ' + uids.filter(id => id >= low && (cmd.endsWith('UNSEEN') ? !seen.has(id) :
+        !cmd.endsWith('FLAGGED') || seen.has(id))).reverse().join(' ')];
+    }
     const [, uid, ids] = /^(UID )?FETCH ([\d,:]+)/.exec(cmd);
     const [first, last] = ids.split(':').map(Number);
     const selected = uid ? ids.split(',').map(Number) : uids.slice(first - 1, last);
@@ -47,7 +53,7 @@ async function headerIndex() {
     pages.length = commands.length = 0;
     const index = new HeaderIndex(file, page => pages.push(page));
     await index.restore(step);
-    await readHeaders(send, 'INBOX', uids.length - seen.size, (rows, counts) => index.page(rows, counts), index.cached);
+    await readHeaders(send, 'INBOX', uids.length - seen.size, (rows, counts) => index.page(rows, counts), index.cached, undefined, index.point);
     await index.commit(step);
     return pages.filter(p => !p.cached).flatMap(p => p.headers);
   }
@@ -57,6 +63,10 @@ async function headerIndex() {
   const interrupted = new HeaderIndex(partialFile, () => {});
   interrupted.page(first.slice(0, 50), { total: first.length, unseen: first.length });
   const resumed = new HeaderIndex(partialFile, () => {});
+  // A torn tail and a changed flag in the saved prefix must not prevent
+  // subsequent pages surviving another interruption.
+  fs.appendFileSync(partialFile, '{"headers":[');
+  seen.add(first[0].id);
   await resumed.restore(step);
   assert.equal(resumed.cached.size, 50);
   commands.length = 0;
@@ -67,24 +77,26 @@ async function headerIndex() {
     restored += rows.length;
     if (restored > 50) throw Error('Navigate');
   }, resumed.cached), /Navigate/);
-  assert.equal(restored, 100);
+  assert.equal(restored, 150);
   const again = new HeaderIndex(partialFile, () => {});
   await again.restore(step);
-  assert.equal(again.cached.size, 100);
+  assert.equal(again.cached.size, 150);
+  assert(again.cached.get(first[0].id).star);
+  seen.clear();
   await readHeaders(send, 'INBOX', uids.length, (rows, counts) => again.page(rows, counts), again.cached);
   await again.commit(step);
-  const ranges = commands.filter(c => c.includes('BODY.PEEK')).map(c => c.split(' ')[1]);
-  assert.equal(ranges.length, 10);
-  assert.deepStrictEqual(ranges.slice(0, 2), ['404:453', '354:403']);
+  const ranges = commands.filter(c => c.includes('BODY.PEEK')).map(c => c.split(' ')[2]);
+  assert.equal(ranges.length, 5);
+  assert.equal(ranges[0], first.slice(50, 150).map(h => h.id).join(','));
   const complete = new HeaderIndex(partialFile, () => {});
   await complete.restore(step);
   assert.deepStrictEqual([...complete.cached.keys()], first.map(h => h.id));
   assert.equal(pages[0].headers.length, 50);
-  assert.equal(pages.at(-1).start, 500);
+  assert.equal(pages.at(-1).start + pages.at(-1).headers.length, first.length);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.deepStrictEqual(await sync(), JSON.parse(JSON.stringify(first)));
   assert(pages[0].cached);
-  assert.equal(commands.filter(c => c.includes('UID FLAGS')).length, 2);
+  assert.deepStrictEqual(commands.slice(1), ['UID SEARCH UNSEEN', 'UID SEARCH FLAGGED']);
   assert(!commands.some(c => c.includes('BODY.PEEK')));
   uids.splice(5, 1);
   uids.push(2011);
@@ -93,6 +105,20 @@ async function headerIndex() {
   assert.deepStrictEqual(changed.map(h => h.id), [...uids].reverse());
   assert(changed.at(-1).star && !changed.at(-1).unread);
   assert.deepStrictEqual(commands.filter(c => c.includes('BODY.PEEK')).map(c => c.split(' ')[2]), ['2011']);
+  assert(commands.includes('UID SEARCH ALL')); // Arrival obscured a removal.
+  const unchanged = fs.readFileSync(file, 'utf8');
+  assert.deepStrictEqual(await sync(), JSON.parse(JSON.stringify(changed)));
+  assert.equal(fs.readFileSync(file, 'utf8'), unchanged);
+  seen.add(3);
+  await sync();
+  const updated = fs.readFileSync(file, 'utf8');
+  assert(updated.startsWith(unchanged) && updated.length - unchanged.length < 1024);
+  assert(!commands.some(c => c.includes('BODY.PEEK')));
+  rejectSearch = true;
+  const fallback = await sync();
+  assert(fallback.at(-2).star);
+  assert.equal(commands.filter(c => c.endsWith('(UID FLAGS)')).length, 2);
+  rejectSearch = false;
   fail = true;
   const saved = fs.readFileSync(file, 'utf8');
   await assert.rejects(sync(), /Mailbox changed/);
@@ -102,6 +128,8 @@ async function headerIndex() {
   uids.length = 2;
   assert.equal((await sync())[0].validity, validity);
   assert(commands.some(c => c.startsWith('FETCH 1:2 ') && c.includes('BODY.PEEK')));
+  await sync();
+  assert.deepStrictEqual(commands.slice(1), ['FETCH 1:2 (UID FLAGS)']);
   fs.writeFileSync(file, 'broken\n');
   assert.equal((await sync()).length, 2);
   uids.length = 0;

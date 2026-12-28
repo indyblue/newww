@@ -55,7 +55,14 @@ export async function decodeHeader({ id, flags, raw }: ReturnType<typeof fetchDa
 
 export async function decodeHeaders(lines: string[], validity: number) {
   const headers: Header[] = [];
-  for (const part of fetchData(lines)) headers.push(await decodeHeader(part, validity));
+  let until = Date.now() + 16;
+  for (const part of fetchData(lines)) {
+    headers.push(await decodeHeader(part, validity));
+    if (Date.now() >= until) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      until = Date.now() + 16;
+    }
+  }
   return headers.sort((a, b) => b.id - a.id);
 }
 
@@ -131,12 +138,80 @@ export async function readMail(send: Send, mailbox: string, body: Body, finish?:
 }
 
 type Page = (rows: Header[], counts: Counts) => void;
+// A checkpoint is valid only for a completely reconciled UID set. In
+// particular, saved partial pages must never imply that older mail is gone.
+export type SyncPoint = { uidNext?: number; audited?: number; total?: number };
+type Command = (request: string) => Promise<string[]>;
 const unstable = 'Mailbox changed while indexing. Refresh to continue.';
+const batchSize = 100; // Bound UID command lengths even with 10-digit IDs.
+const day = 24 * 60 * 60 * 1000;
 
-// Walk a single read-only selection backwards. Sequence numbers are only
-// page boundaries here. Only UIDs scoped by UIDVALIDITY leave this function.
+async function search(command: Command, total: number, criterion: string) {
+  const ids = new Set<number>();
+  // A UID can take ten digits. Bound even a completely unread 100k folder.
+  for (let low = 1; low <= total; low += 40000) {
+    const scope = total > 40000 ? low + ':' + Math.min(total, low + 39999) + ' ' : '';
+    const reply = await command('UID SEARCH ' + scope + criterion);
+    const line = reply.find(s => /^\* SEARCH(?: |$)/i.test(s));
+    if (!line) throw new Error('Missing IMAP SEARCH result');
+    for (const word of line.slice(8).trim().split(/\s+/)) {
+      if (!word) continue;
+      const uid = Number(word);
+      if (!Number.isSafeInteger(uid) || uid <= 0 || uid > 0xffffffff || ids.has(uid)) throw new Error(unstable);
+      ids.add(uid);
+    }
+  }
+  return ids;
+}
+
+async function scanFlags(command: Command, total: number) {
+  const ids = new Set<number>(), unread = new Set<number>(), stars = new Set<number>();
+  for (let low = 1; low <= total; low += 500) {
+    const high = Math.min(total, low + 499);
+    for (const line of await command('FETCH ' + low + ':' + high + ' (UID FLAGS)')) {
+      const seq = Number(/^\* (\d+) FETCH /i.exec(line)?.[1]);
+      const id = Number(/\bUID (\d+)/i.exec(line)?.[1]);
+      const flags = /FLAGS \(([^)]*)\)/i.exec(line)?.[1];
+      if (!(seq >= low && seq <= high && id > 0) || flags === undefined) continue;
+      ids.add(id);
+      if (!/\\Seen\b/i.test(flags)) unread.add(id);
+      if (/\\Flagged\b/i.test(flags)) stars.add(id);
+    }
+  }
+  if (ids.size !== total) throw new Error(unstable);
+  return { ids, unread, stars, audited: Date.now() };
+}
+
+async function changes(command: Command, total: number, cached: Map<number, Header>, point: SyncPoint, next?: number) {
+  if (total <= 500) return scanFlags(command, total);
+  try {
+    // Membership cannot change without a removal or UIDNEXT advancing.
+    // Check new UIDs independently of the count (arrival + removal can cancel).
+    let ids: Set<number> | undefined;
+    let audited = point.audited ?? 0;
+    if (point.total === cached.size && point.uidNext && next && next >= point.uidNext &&
+        audited <= Date.now() && Date.now() - audited < day) {
+      ids = new Set(cached.keys());
+      if (next > point.uidNext) {
+        for (const id of await search(command, total, 'UID ' + point.uidNext + ':' + (next - 1))) ids.add(id);
+      }
+    }
+    if (ids?.size !== total) {
+      ids = await search(command, total, 'ALL');
+      audited = Date.now();
+    }
+    const unread = await search(command, total, 'UNSEEN');
+    const stars = await search(command, total, 'FLAGGED');
+    if (ids.size !== total || [...unread, ...stars].some(id => !ids.has(id))) return scanFlags(command, total);
+    return { ids, unread, stars, audited };
+  } catch (error) {
+    if (!(error instanceof Error) || !/SEARCH .* rejected|Missing IMAP SEARCH/.test(error.message)) throw error;
+    return scanFlags(command, total);
+  }
+}
+
 export async function readHeaders(send: Send, mailbox: string, unseen: number, page: Page,
-  cached = new Map<number, Header>(), finish?: (tag: string) => Promise<void>) {
+  cached = new Map<number, Header>(), finish?: (tag: string) => Promise<void>, point: SyncPoint = {}) {
   let tag = 2;
   const command = async (line: string) => {
     const id = 'A' + ++tag;
@@ -146,62 +221,66 @@ export async function readHeaders(send: Send, mailbox: string, unseen: number, p
   };
   const selected = await command('EXAMINE ' + mailbox);
   const validity = mailboxVersion(selected);
-  const total = Number(/^\* (\d+) EXISTS\b/im.exec(selected.join('\n'))?.[1]);
+  const info = selected.join('\n');
+  const total = Number(/^\* (\d+) EXISTS\b/im.exec(info)?.[1]);
+  const uidNext = Number(/\[UIDNEXT (\d+)\]/i.exec(info)?.[1]) || undefined;
   if (!Number.isSafeInteger(total)) throw new Error('Missing IMAP mailbox metadata');
   if (cached.values().next().value?.validity !== validity) cached.clear();
+  let unread = 0, audited = Date.now();
   if (!total) page([], { total, unseen: 0 });
-  let oldest = Infinity;
-  for (const id of cached.keys()) oldest = Math.min(oldest, id);
-  let high = total, previous = Infinity, unread = 0;
-  while (high) {
-    // Stop a flags batch at the cached prefix. Beyond it, publish every 50
-    // messages instead of waiting for up to ten missing-header round trips.
-    const left = cached.size - (total - high);
-    const batch = left > 0 ? Math.min(left, 500) : 50;
-    const low = Math.max(1, high - batch + 1);
-    const range = low + ':' + high;
-    let rows: Header[];
-    if (previous <= oldest) {
-      rows = await decodeHeaders(await command('FETCH ' + range + ' ' + headerFields), validity);
-    } else {
-      // Reuse immutable fields. A compact UID/flags pass also detects
-      // removals, even when arrivals happen to leave EXISTS unchanged.
-      const flags = new Map<number, string>();
-      for (const line of await command('FETCH ' + range + ' (UID FLAGS)')) {
-        const seq = Number(/^\* (\d+) FETCH /i.exec(line)?.[1]);
-        const uid = Number(/\bUID (\d+)/i.exec(line)?.[1]);
-        const value = /FLAGS \(([^)]*)\)/i.exec(line)?.[1];
-        if (seq >= low && seq <= high && uid && value !== undefined) flags.set(uid, value);
+  else if (!cached.size) {
+    // First paint does not wait for searches. Sequence ranges are safe within
+    // this one read-only selection as long as no EXPUNGE has been received.
+    let previous = Infinity, batch = 50;
+    for (let high = total; high > 0;) {
+      const low = Math.max(1, high - batch + 1);
+      const start = Date.now();
+      const lines = await command('FETCH ' + low + ':' + high + ' ' + headerFields);
+      // Amortize fast round trips but keep slow servers far below the deadline.
+      const elapsed = Date.now() - start;
+      batch = elapsed < 500 ? Math.min(250, batch * 2) : elapsed > 2000 ? Math.max(50, Math.floor(batch / 2)) : 100;
+      const rows = await decodeHeaders(lines, validity);
+      if (rows.length !== high - low + 1) throw new Error(unstable);
+      for (const h of rows) {
+        if (h.id >= previous) throw new Error(unstable);
+        previous = h.id;
+        if (h.unread) unread++;
       }
-      const ids = [...flags.keys()].sort((a, b) => b - a);
-      if (ids.length !== high - low + 1) throw new Error(unstable);
-      const missing = ids.filter(uid => !cached.has(uid));
+      high = low - 1;
+      page(rows, { total, unseen: high ? unseen : unread });
+    }
+  } else {
+    const flags = await changes(command, total, cached, point, uidNext);
+    audited = flags.audited;
+    const ids = [...flags.ids].sort((a, b) => b - a);
+    for (let start = 0; start < ids.length;) {
+      // Batch sparse holes too. A partially populated cache can alternate
+      // between present and missing UIDs throughout the folder.
+      const missing: number[] = [];
+      let end = start;
+      while (end < ids.length && end < start + 500 && missing.length < batchSize) {
+        const id = ids[end++];
+        if (!cached.has(id)) missing.push(id);
+      }
       const added = new Map<number, Header>();
-      for (let i = 0; i < missing.length; i += 50) {
-        const set = missing.slice(i, i + 50).join(',');
-        for (const h of await decodeHeaders(await command('UID FETCH ' + set + ' ' + headerFields), validity)) added.set(h.id, h);
+      if (missing.length) {
+        const rows = await decodeHeaders(await command('UID FETCH ' + missing.join(',') + ' ' + headerFields), validity);
+        if (rows.length !== missing.length || rows.some((h, i) => h.id !== missing[i])) throw new Error(unstable);
+        for (const h of rows) added.set(h.id, h);
       }
-      rows = ids.map(id => {
+      const rows = ids.slice(start, end).map(id => {
         const h = cached.get(id);
-        if (!h) {
-          const fresh = added.get(id);
-          if (!fresh) throw new Error(unstable);
-          return fresh;
-        }
-        const unread = !/\\Seen\b/i.test(flags.get(id)!);
-        const star = /\\Flagged\b/i.test(flags.get(id)!);
+        if (!h) return added.get(id)!;
+        const unread = flags.unread.has(id), star = flags.stars.has(id);
         return h.unread === unread && h.star === star ? h : { ...h, unread, star };
       });
+      for (const h of rows) if (h.unread) unread++;
+      start = end;
+      page(rows, { total, unseen: end === total ? unread : flags.unread.size });
+      if (!missing.length && end < total) await new Promise(resolve => setTimeout(resolve, 0));
     }
-    if (rows.length !== high - low + 1) throw new Error(unstable);
-    for (const h of rows) {
-      if (h.id >= previous) throw new Error(unstable);
-      previous = h.id;
-      if (h.unread) unread++;
-    }
-    high = low - 1;
-    page(rows, { total, unseen: high ? unseen : unread });
   }
   await finish?.('A' + ++tag);
+  Object.assign(point, { uidNext, total, audited });
   return total + ' headers · ' + unread + ' unread';
 }
