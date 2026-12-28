@@ -360,6 +360,8 @@ export class Mail {
   private receive(jobs: readonly JobInfo[]) {
     batch(() => {
       this.operations.value = jobs;
+      const expanded = this.expanded.value;
+      if (expanded !== undefined && !jobs.some(j => j.id === expanded)) this.expanded.value = undefined;
       for (const job of jobs) {
         const message = this.sending.get(job.id);
         if (!message || !job.end) continue;
@@ -419,7 +421,7 @@ export class Mail {
         if (request.serial !== this.serial) return this.bridge.cancel(id);
         this.searchJobs.push(id);
       }
-      this.show(id);
+      if (request.op !== 'localBody') this.show(id);
     } catch (error) { this.notify(String(error)); }
   }
 
@@ -481,7 +483,6 @@ export class Mail {
       // Navigation may precede the acknowledgement from the main process.
       if (this.preview !== preview) return this.bridge.cancel(id);
       preview.id = id;
-      this.show(id);
     } catch (e) {
       if (this.preview !== preview) return;
       this.preview = undefined;
@@ -495,8 +496,7 @@ export class Mail {
     try {
       if (remote) {
         if (op === 'sync' || op === 'background') {
-          const id = await this.bridge.connect(mailbox.provider, mailbox.email, 'HEADERS', false, folder.path);
-          if (op === 'sync') this.show(id);
+          await this.bridge.connect(mailbox.provider, mailbox.email, 'HEADERS', false, folder.path);
         }
         return;
       }

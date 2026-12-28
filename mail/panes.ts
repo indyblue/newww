@@ -1,5 +1,5 @@
 import { h, type TargetedInputEvent } from 'preact';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { Message } from './types';
 import { keyOf, type Mail } from './model.ts';
 import { icon, tool, type Icon } from './icons.ts';
@@ -19,7 +19,11 @@ export function Inbox({ mail }: { mail: Mail }) {
     setOffset(next);
   }
   const filter = list.filter.value;
-  useEffect(() => { setOffset(0); }, [folder, filter, paged]);
+  const rows = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    setOffset(0);
+    if (rows.current) rows.current.scrollTop = 0;
+  }, [folder, filter, paged]);
   const indexed = folder.messages.value.length;
   const total = folder.total.value;
   const partial = paged && total !== undefined && indexed < total;
@@ -44,17 +48,21 @@ export function Inbox({ mail }: { mail: Mail }) {
   return h('section', { class: 'inbox' },
     h('header', null,
       h('h1', { id: 'title', title: folder.path }, results ? 'Results' : folder.name),
-      h('span', { id: 'count' }, results ? results.length + (mail.searching.value ? ' · searching…' : ' found') : remote ? (total === undefined ? 'Live' : partial && indexed > 0 ? indexed + ' / ' + total : total + ' messages') :
+      h('span', { id: 'count' }, results ? results.length + (mail.searching.value ? ' · searching…' : ' found') : remote ? (total === undefined ? '' : partial && indexed > 0 ? indexed + ' / ' + total : total + ' messages') :
         messages.length + (messages.length === 1 ? ' Message' : ' Messages')),
       h('span', { class: 'fill' }),
       h('button', { id: 'quick', onClick: toggleFilter, 'aria-pressed': filtering }, icon('filter'), 'Quick Filter'),
       !results && tool('refresh', 'Refresh folder', () => void mail.check(folder), 'refresh', !folder.account.mailbox)),
     filtering && h('div', { class: 'search' }, icon('search'),
       h('input', { id: 'search', ref: search, placeholder: 'Filter this folder', value: list.filter.value,
-        onInput: (e: TargetedInputEvent<HTMLInputElement>) => list.search(e.currentTarget.value),
+        onInput: (e: TargetedInputEvent<HTMLInputElement>) => {
+          const selected = list.current.value;
+          list.search(e.currentTarget.value);
+          if (selected?.validity && !list.visible.value.slice(0, paged ? 50 : undefined).includes(selected)) mail.clearSelection();
+        },
         onKeyDown: (e: KeyboardEvent) => { if (e.key === 'Escape') toggleFilter(); } }),
       tool('x', 'Close filter', toggleFilter)),
-    h('div', { class: 'scroll', id: 'messages', key: folder.account.index + ':' + folder.path + ':' + start },
+    h('div', { class: 'scroll', id: 'messages', ref: rows, key: folder.account.index + ':' + folder.path + ':' + start },
       page.length ? page.map(m => h('button', {
         class: 'message' + (list.current.value === m ? ' chosen' : '') + (m.unread ? ' unread' : ''),
         key: keyOf(m), 'data-id': m.id, onClick: () => void mail.select(m),
@@ -66,12 +74,12 @@ export function Inbox({ mail }: { mail: Mail }) {
         h('span', { class: m.star ? 'gold' : '' }, icon('star', m.star))))) :
         h('p', { class: 'empty' }, list.filter.value ? 'No matching messages' :
           results ? (mail.searching.value ? 'Searching servers…' : 'No results. See Activity for details.') :
-          remote && folder.total.value === undefined ? (folder.syncing.value ? 'Loading messages…' : 'Refresh to load messages') :
+          remote && total !== 0 ? (folder.syncing.value ? 'Loading messages…' : 'Refresh to load messages') :
             'This folder is empty'),
       results && mail.more.value.map(page => h('button', { class: 'more', disabled: mail.searching.value,
         onClick: () => mail.nextPage(page) }, 'More · ' + page.account.email + ' / ' + page.path)),
     ),
-    paged && (folder.cached.value || partial) && h('div', { id: 'indexStatus' },
+    paged && indexed > 0 && (folder.cached.value || partial) && h('div', { id: 'indexStatus' },
       folder.syncing.value ? (folder.cached.value ? 'Checking cached headers…' : 'Loading older headers…') :
         (folder.cached.value ? 'Cached headers' : 'Partial index') + ' · Refresh to update'),
     paged && messages.length > 50 && h('footer', { id: 'pages' },

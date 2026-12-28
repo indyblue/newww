@@ -120,6 +120,11 @@ async function run(win) {
     await shot('fake');
     assert.equal(await count('.message'), 50);
     assert((await text('#pages')).includes('1–50 of 63'));
+    await click('#quick');
+    await js('document.querySelector("#messages").scrollTop = 920; document.querySelector("#search").value = "report"; document.querySelector("#search").dispatchEvent(new Event("input"))');
+    await wait(80);
+    assert.equal(await js('document.querySelector("#messages").scrollTop'), 0);
+    await click('#quick');
     await click('#older');
     assert.equal(await count('.message'), 13);
     await click('.message[data-id="1"]');
@@ -274,8 +279,12 @@ async function run(win) {
     assert.equal(await text('#setup'), 'Add account');
     const live = { email: 'test@example.org', provider: 'gmail' };
     const send = async data => { win.webContents.send('mail', { ...live, ...data }); await wait(100); };
+    await click('#fold');
     await send({ folders: [{ path: 'Inbox', wire: 'INBOX', selectable: true }] });
     assert.equal(await text('#title'), 'Inbox');
+    await send({ path: 'Inbox', counts: { total: 2, unseen: 1 } });
+    assert.equal(await text('#messages .empty'), 'Refresh to load messages');
+    assert.equal(await count('#indexStatus'), 0);
     const header = { id: 321, validity: 123, name: 'Alice', email: 'alice@example.org',
       to: live.email, subject: 'New message', time: 'Now', unread: true, star: false };
     await send({ path: 'Inbox', counts: { total: 2, unseen: 1 }, start: 0, cached: true,
@@ -287,6 +296,8 @@ async function run(win) {
     assert.equal(await count('.message'), 1);
     assert.equal(await count('.copy'), 0);
     await click('.message');
+    assert.equal(await count('#activity.folded'), 1);
+    await click('#fold');
     assert.deepStrictEqual(calls.map(a => a.slice(2)), [
       ['HEADERS', false, 'Inbox'], ['BODY', false, 'Inbox', 321, 123],
     ]);
