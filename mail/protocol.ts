@@ -2,6 +2,7 @@ import net from 'node:net';
 import tls from 'node:tls';
 import type { Step } from './jobs';
 import type { Content, Counts, Header, Protocol, Provider, RemoteFolder } from './types';
+import { accountKey } from './archive.ts';
 import { readMail, readHeaders } from './read.ts';
 
 const servers: Record<Provider, Record<Protocol, [string, number]>> = {
@@ -19,12 +20,14 @@ export interface Peer {
   upgrade(signal: AbortSignal): Promise<void>;
   idle?(step: Step, duration: number): Promise<boolean>;
   close(): void;
+  onDisconnect?: () => void;
   simulateDelivery?(step: Step): Promise<void>;
 }
 
 // One outstanding command per connection. Keep split lines across reads,
 // and consume multiline replies before issuing the next command.
 class Connection implements Peer {
+  onDisconnect?: () => void;
   private socket?: net.Socket;
   private failure?: Error;
   private buffer = '';
@@ -41,6 +44,7 @@ class Connection implements Peer {
 
   private fail = (error: Error) => {
     this.failure = error;
+    this.onDisconnect?.();
     this.pending?.reject(error);
     this.pending = undefined;
   };
@@ -109,7 +113,7 @@ class Connection implements Peer {
 
   connect(signal: AbortSignal) {
     const { host, port } = this;
-    signal.addEventListener('abort', () => this.close(), { once: true });
+    signal.throwIfAborted();
     this.watch(port === 587 ? net.connect({ host, port }) :
       tls.connect({ host, port, servername: host, rejectUnauthorized: true }));
     return this.request();
@@ -188,7 +192,49 @@ export function parseList(lines: string[]): RemoteFolder[] {
 }
 
 export type Command = (line: string, literal?: Buffer) => Promise<string[]>;
+// Keep at most one idle connection per account. No watches,
+// search commands or writes ever borrow a read socket.
+export class ReadConnections {
+  private idle = new Map<string, { wire: Peer; token: string; timer: ReturnType<typeof setTimeout> }>();
+
+  constructor(private changed: (count: number) => void, private lifetime = 30000) {}
+
+  private remove(key: string) {
+    const saved = this.idle.get(key);
+    if (!saved) return;
+    this.idle.delete(key);
+    clearTimeout(saved.timer);
+    saved.wire.onDisconnect = undefined;
+    this.changed(this.idle.size);
+    return saved;
+  }
+
+  take(key: string, token: string) {
+    const saved = this.remove(key);
+    if (!saved) return;
+    if (saved.token === token) return saved.wire;
+    saved.wire.close();
+  }
+
+  save(key: string, token: string, wire: Peer) {
+    this.drop(key);
+    const expire = () => this.drop(key);
+    wire.onDisconnect = expire;
+    this.idle.set(key, { wire, token, timer: setTimeout(expire, this.lifetime) });
+    this.changed(this.idle.size);
+  }
+
+  drop(key: string) {
+    this.remove(key)?.wire.close();
+  }
+
+  clear() {
+    for (const key of this.idle.keys()) this.drop(key);
+  }
+}
+
 type ImapOptions = {
+  reads?: ReadConnections;
   work?: boolean;
   run?: (command: Command, wire: Peer) => Promise<string>;
   folder?: string;
@@ -203,34 +249,58 @@ export async function check(account: { provider: Provider; email: string }, prot
   step: Step, transport = connection, options: ImapOptions = {}) {
   const [defaultHost, port] = servers[account.provider][protocol];
   const host = options.work && protocol === 'SMTP' && account.provider === 'outlook' ? 'smtp.office365.com' : defaultHost;
-  let wire = transport(host, port, protocol);
+  const reads = protocol === 'IMAP' && (options.body || options.headers || options.list) ? options.reads : undefined;
+  const key = accountKey(account);
+  const saved = options.list ? undefined : reads?.take(key, token);
+  let wire = saved ?? transport(host, port, protocol);
+  let parked = false;
   const auth = xoauth(account.email, token);
   const endpoint = (port === 587 ? 'TCP ' : 'TLS ') + host + ':' + port;
-  const send = (command: string, pattern: RegExp, secret = '') => step(command, async signal =>
-    expect(await wire.request(command + secret, signal), pattern, command));
+  let reuse: AbortSignal | undefined;
+  const send = async (command: string, pattern: RegExp, secret = '') => {
+    const attempt = () => step(command, signal => wire.request(command + secret, signal));
+    // An idle connection can disappear between checkout and the first read.
+    // Never replay a rejection, a partial download, or a write.
+    const first = reuse;
+    reuse = undefined;
+    let reply;
+    try { reply = await attempt(); }
+    catch (error) {
+      if (!first || first.aborted || !/^A\d+ (STATUS|EXAMINE) /.test(command)) throw error;
+      wire.close();
+      wire = transport(host, port, protocol);
+      await authenticate('Reconnect ');
+      reply = await attempt();
+    }
+    return expect(reply, pattern, command);
+  };
+  async function authenticate(prefix = '') {
+    const greeting = await step(prefix + endpoint, signal => wire.connect(signal));
+    expect(greeting, /^\* OK\b/i, 'Greeting');
+    const login = 'A1 AUTHENTICATE XOAUTH2';
+    // A second Gmail connection can greet us and then go silent at AUTH.
+    // Only silence is retryable, and only before any mailbox command.
+    const authenticated = await step(login, async signal => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const stalled = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 3000); });
+      try {
+        const lines = await Promise.race([wire.request(login + ' ' + auth, signal), stalled]);
+        if (!lines) return false;
+        expect(lines, /^A1 OK\b/i, login);
+        return true;
+      } finally { clearTimeout(timer); }
+    });
+    if (!authenticated) {
+      wire.close();
+      wire = transport(host, port, protocol);
+      expect(await step('AUTH stalled · reconnect ' + endpoint, signal => wire.connect(signal)), /^\* OK\b/i, 'Greeting');
+      await send(login, /^A1 OK\b/i, ' ' + auth);
+    }
+  }
   try {
-    const greeting = await step(endpoint, signal => wire.connect(signal));
     if (protocol === 'IMAP') {
-      expect(greeting, /^\* OK\b/i, 'Greeting');
-      const login = 'A1 AUTHENTICATE XOAUTH2';
-      // A second Gmail connection can greet us and then go silent at AUTH.
-      // Only silence is retryable, and only before any mailbox command.
-      const authenticated = await step(login, async signal => {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const stalled = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 3000); });
-        try {
-          const lines = await Promise.race([wire.request(login + ' ' + auth, signal), stalled]);
-          if (!lines) return false;
-          expect(lines, /^A1 OK\b/i, login);
-          return true;
-        } finally { clearTimeout(timer); }
-      });
-      if (!authenticated) {
-        wire.close();
-        wire = transport(host, port, protocol);
-        expect(await step('AUTH stalled · reconnect ' + endpoint, signal => wire.connect(signal)), /^\* OK\b/i, 'Greeting');
-        await send(login, /^A1 OK\b/i, ' ' + auth);
-      }
+      if (saved) reuse = await step('Reuse ' + endpoint, async signal => signal);
+      else await authenticate();
       if (options.run) {
         let serial = 1;
         const command: Command = (line, literal) => {
@@ -244,25 +314,42 @@ export async function check(account: { provider: Provider; email: string }, prot
         // copy, and unlike CLOSE it never expunges unrelated deleted messages.
         return await options.run(command, wire);
       }
+      async function finish(tag: string) {
+        const ok = new RegExp('^' + tag + ' OK\\b', 'i');
+        if (!reads) { await send(tag + ' LOGOUT', ok); return; }
+        if (!options.list) {
+          // The read already succeeded. If the server cannot deselect safely,
+          // discard the socket without invalidating the message or index.
+          const command = tag + ' UNSELECT';
+          const released = await step(command, async signal => {
+            const reply = await wire.request(command, signal).catch(() => []);
+            return ok.test(reply.at(-1) ?? '');
+          });
+          if (!released) return;
+        }
+        reads.save(key, token, wire);
+        parked = true;
+      }
       if (options.list) {
         const folders = parseList(await send('A2 LIST "" "*"', /^A2 OK\b/i));
-        await send('A3 LOGOUT', /^A3 OK\b/i);
+        await finish('A3');
         options.list(folders);
         return folders.length + ' folders';
       }
       const folder = options.folder ?? 'Inbox';
       if (/[\r\n\0]/.test(folder)) throw new Error('Invalid mailbox name');
       const mailbox = folder === 'Inbox' ? 'INBOX' : '"' + folder.replace(/["\\]/g, '\\$&') + '"';
-      if (options.body) return await readMail(send, mailbox, options.body);
+      if (options.body) return await readMail(send, mailbox, options.body, finish);
       const status = await send('A2 STATUS ' + mailbox + ' (MESSAGES UNSEEN)', /^A2 OK\b/i);
       const counts = status.find(line => /^\* STATUS /i.test(line)) || '';
       const total = /MESSAGES (\d+)/i.exec(counts)?.[1], unseen = /UNSEEN (\d+)/i.exec(counts)?.[1];
       if (!total || !unseen) throw new Error('Missing mailbox counts');
-      if (options.headers) return await readHeaders(send, mailbox, Number(unseen), options.headers, options.cached);
+      if (options.headers) return await readHeaders(send, mailbox, Number(unseen), options.headers, options.cached, finish);
       await send('A3 LOGOUT', /^A3 OK\b/i);
       options.counts?.({ total: Number(total), unseen: Number(unseen) });
       return total + ' messages · ' + unseen + ' unread';
     }
+    const greeting = await step(endpoint, signal => wire.connect(signal));
     expect(greeting, /^220 /, 'Greeting');
     const hello = () => send('EHLO [127.0.0.1]', /^250 /);
     let features = await hello();
@@ -280,5 +367,9 @@ export async function check(account: { provider: Provider; email: string }, prot
     else await send('NOOP', /^250 /);
     await send('QUIT', /^221 /);
     return wire.simulateDelivery ? 'Simulated delivery · no mail sent' : 'Authenticated · no mail sent';
-  } finally { wire.close(); }
+  } finally {
+    // Step rejects on abort. A previous job must never close a socket after
+    // handing it off, even if its subsequent disk-cache commit is cancelled.
+    if (!parked) wire.close();
+  }
 }

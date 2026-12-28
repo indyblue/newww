@@ -259,6 +259,66 @@ async function protocol() {
 
 const pem = name => fs.readFileSync(path.join(__dirname, '../crates/node/tests/js/fixtures/tls', name + '.pem'));
 const keys = { key: pem('key'), cert: pem('cert') };
+async function readConnections() {
+  const { ReadConnections } = require('./protocol.ts');
+  const sizes = [], steps = [], commands = [];
+  const reads = new ReadConnections(n => sizes.push(n));
+  let connections = 0, closed = 0, fail = '', latest;
+  function peer() {
+    const id = ++connections;
+    return latest = {
+      async connect() { return ['* OK ready']; },
+      async request(line) {
+        const [tag, op] = line.split(' ');
+        commands.push([id, op]);
+        if (fail === op) { fail = ''; throw Error('Disconnected'); }
+        if (op === 'LIST') return ['* LIST () "/" INBOX', tag + ' OK'];
+        if (op === 'STATUS') return ['* STATUS INBOX (MESSAGES 0 UNSEEN 0)', tag + ' OK'];
+        if (op === 'EXAMINE') return ['* 0 EXISTS', '* OK [UIDVALIDITY 1]', tag + ' OK'];
+        if (op === 'UID') return ['* 1 FETCH (UID 1 BODYSTRUCTURE ("IMAGE" "PNG" NIL NIL NIL "BASE64" 25))', tag + ' OK'];
+        assert(['AUTHENTICATE', 'UNSELECT'].includes(op));
+        return [tag + ' OK'];
+      },
+      close() { closed++; },
+    };
+  }
+  const read = (options, a = accounts[0], token = 'first') => check(a, 'IMAP', token,
+    (name, fn) => { steps.push(name); return step(name, fn); }, peer, { reads, ...options });
+  const headers = { headers() {} };
+  const body = { body: { uid: 1, validity: 1, publish() {} } };
+  await read({ list() {} });
+  await read(headers);
+  await read(body);
+  assert.equal(connections, 1);
+  assert.equal(commands.filter(c => c[1] === 'UNSELECT').length, 2);
+  await read(body, accounts[1]);
+  assert.equal(sizes.at(-1), 2);
+  await read(body, accounts[0], 'rotated');
+  assert.equal(connections, 3);
+  assert.equal(closed, 1);
+  latest.onDisconnect();
+  assert.equal(sizes.at(-1), 1);
+  fail = 'EXAMINE';
+  await read(body, accounts[1]);
+  assert.equal(connections, 4);
+  assert(steps.some(s => s.startsWith('Reconnect')));
+  fail = 'UID';
+  await assert.rejects(read(body, accounts[1]), /Disconnected/);
+  assert.equal(connections, 4);
+  assert.equal(sizes.at(-1), 0);
+  fail = 'UNSELECT';
+  await read(headers);
+  assert.equal(sizes.at(-1), 0);
+  await read(headers);
+  reads.clear();
+  assert.equal(closed, connections);
+  const short = new ReadConnections(n => sizes.push(n), 15);
+  await read({ ...headers, reads: short });
+  await wait(40);
+  assert.equal(sizes.at(-1), 0);
+  assert.equal(closed, connections);
+}
+
 async function sections() {
   const { fields, bodyParts } = require('./sections.ts');
   const { readMail } = require('./read.ts');
@@ -433,7 +493,7 @@ async function localSmtp() {
 }
 
 async function run() {
-  for (const test of [scheduler, oauth, protocol, sections, localImap, localSmtp, credentials]) {
+  for (const test of [scheduler, oauth, protocol, readConnections, sections, localImap, localSmtp, credentials]) {
     await test();
     console.log('ok', test.name);
   }

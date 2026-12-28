@@ -66,7 +66,7 @@ export function mailboxVersion(lines: string[], expected?: number) {
   return validity;
 }
 
-export async function readMail(send: Send, mailbox: string, body: Body) {
+export async function readMail(send: Send, mailbox: string, body: Body, finish?: (tag: string) => Promise<void>) {
   const selected = await send('A3 EXAMINE ' + mailbox, /^A3 OK\b/i);
   const validity = mailboxVersion(selected, body.validity);
   const fetch = 'UID FETCH ' + body.uid + ' (UID ';
@@ -98,7 +98,7 @@ export async function readMail(send: Send, mailbox: string, body: Body) {
       decoded.push({ text, html: text ? undefined : html, version: part.version });
     }
   }
-  await send('A6 LOGOUT', /^A6 OK\b/i);
+  await finish?.('A6');
   body.publish({ id: body.uid, validity, parts: decoded, partial });
   return 'Message opened';
 }
@@ -109,7 +109,7 @@ const unstable = 'Mailbox changed while indexing. Refresh to continue.';
 // Walk a single read-only selection backwards. Sequence numbers are only
 // page boundaries here. Only UIDs scoped by UIDVALIDITY leave this function.
 export async function readHeaders(send: Send, mailbox: string, unseen: number, page: Page,
-  cached = new Map<number, Header>()) {
+  cached = new Map<number, Header>(), finish?: (tag: string) => Promise<void>) {
   let tag = 2;
   const command = async (line: string) => {
     const id = 'A' + ++tag;
@@ -169,6 +169,6 @@ export async function readHeaders(send: Send, mailbox: string, unseen: number, p
     high = low - 1;
     page(rows, { total, unseen: high ? unseen : unread });
   }
-  await command('LOGOUT');
+  await finish?.('A' + ++tag);
   return total + ' headers · ' + unread + ' unread';
 }

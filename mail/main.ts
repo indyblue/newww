@@ -7,7 +7,7 @@ import { accountKey } from './archive.ts';
 import { defaults as folderDefaults, limits, liveSlots, watchFolders, waitForCheck, type CheckState } from './watch.ts';
 import { Jobs, type Step } from './jobs.ts';
 import { HeaderIndex, indexFile } from './header-index.ts';
-import { check } from './protocol.ts';
+import { check, ReadConnections } from './protocol.ts';
 import { Credentials } from './credentials.ts';
 import { legacySignIn } from './keyring.ts';
 import type { Action, Archive, FolderSettings, Identity, DemoRequest, MailBridge, MailUpdate, Provider, RemoteFolder } from './types';
@@ -21,6 +21,7 @@ const local = new LocalStore(path.join(clients.privateDir, fake ? 'fake-local' :
 const credentials = new Credentials(clients.privateDir);
 let win: BrowserWindow | null;
 const jobs: Jobs = new Jobs(() => win?.webContents.send('activity', jobs.snapshot()));
+const reads = fake || demo ? undefined : new ReadConnections(idle => publish({ idle }));
 const sessions = new Map<string, { refresh?: string }>();
 const listings = new Map<string, readonly RemoteFolder[]>();
 const email = /^[^\s@<>\x00-\x1f]+@[^\s@<>\x00-\x1f]+\.[^\s@<>\x00-\x1f]+$/;
@@ -35,7 +36,10 @@ ipcMain.handle('password', (_, { current, next }: { current: string; next?: stri
   if (fake || demo) throw new Error('Sign-in settings are unavailable in fixture mode.');
   return credentials.password(current, next);
 });
-ipcMain.on('cancel', (_, id) => jobs.cancel(id));
+ipcMain.on('cancel', (_, id) => {
+  jobs.cancel(id);
+  if (id === 'all') reads?.clear();
+});
 if (demo) ipcMain.handle('demo', (_, index: number, request: DemoRequest) => {
   const { accounts, simulate, delivery } = demo;
   if (!Number.isInteger(index) || !accounts[index]) throw new Error('Unknown account');
@@ -205,6 +209,7 @@ ipcMain.handle('action', (_, request: Action) => {
   const label = { search: 'Search', mark: 'Mark', archive: 'Archive', copy: 'Copy', localBody: 'Read' }[request.op];
   return jobs.add(account?.email ?? 'Local Folders', label, step =>
     perform(request, local, step, async (identity, run) => {
+      if (!search) reads?.drop(accountKey(identity));
       const folders = listings.get(accountKey(identity));
       if (!folders) throw new Error('Account unavailable. Reconnect first.');
       const { token, transport } = await authorize(identity, step);
@@ -229,20 +234,21 @@ ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
       uid < 1 || validity < 1)) throw new Error('Invalid message identifier.');
   const list = protocol === 'LIST' || protocol === 'RESTORE';
   return jobs.add(address, protocol, async step => {
+    if (protocol !== 'HEADERS' && protocol !== 'BODY') reads?.drop(key);
     if (protocol === 'HEADERS') {
       const file = fake ? undefined : indexFile(clients.privateDir + '/headers', account, folder!.wire);
       const index = new HeaderIndex(file, page => publish({ ...account, path: path!, ...page }));
       await index.restore(step);
       const { token, transport } = await authorize(account, step);
       const result = await check(account, 'IMAP', token, step, transport, {
-        folder: folder!.wire, cached: index.cached, headers: (headers, counts) => index.page(headers, counts),
+        reads, folder: folder!.wire, cached: index.cached, headers: (headers, counts) => index.page(headers, counts),
       });
       await index.commit(step);
       return result;
     }
     const { token, store, transport, work } = await authorize(account, step, reset, protocol === 'RESTORE');
     if (list) {
-      const result = await check(account, 'IMAP', token, step, transport, { list(folders) {
+      const result = await check(account, 'IMAP', token, step, transport, { reads, list(folders) {
         listings.set(key, folders);
         publish({ ...account, folders });
       } });
@@ -255,7 +261,7 @@ ipcMain.handle('connect', (_, ...args: Parameters<MailBridge['connect']>) => {
     }
     if (protocol === 'BODY') {
       return check(account, 'IMAP', token, step, transport, {
-        folder: folder!.wire, body: { uid: uid!, validity: validity!, publish: content => publish({ ...account, path: path!, content }) },
+        reads, folder: folder!.wire, body: { uid: uid!, validity: validity!, publish: content => publish({ ...account, path: path!, content }) },
       });
     }
     return check(account, protocol, token, step, transport, {
@@ -275,6 +281,7 @@ app.whenReady().then(() => {
   win.on('closed', () => {
     win = null;
     jobs.cancel('all');
+    reads?.clear();
     app.quit();
   });
   win.loadFile('index.html');

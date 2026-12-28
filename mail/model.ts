@@ -243,6 +243,7 @@ export class Mail {
   readonly list: MessageList;
   private readonly operations = signal<readonly JobInfo[]>([]);
   readonly jobs: ReadonlySignal<readonly JobInfo[]> = this.operations;
+  readonly idleConnections = signal(0);
   readonly running = computed(() => this.jobs.value.filter(j => !j.end).length);
   private readonly expanded = signal<number | undefined>(undefined);
   readonly detail: ReadonlySignal<number | undefined> = this.expanded;
@@ -286,6 +287,7 @@ export class Mail {
   }
 
   private receiveMail(update: MailUpdate) {
+    if ('idle' in update) { this.idleConnections.value = update.idle; return; }
     if ('local' in update) return this.loadLocal(update.local);
     if ('localPath' in update) return this.local.find(update.localPath)?.setContent(update.content);
     if ('changed' in update) {

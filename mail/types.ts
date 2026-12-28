@@ -25,7 +25,7 @@ export type Action = Search | { op: 'localBody'; source: Ref }
   | { op: 'mark'; source: Ref; unread: boolean }
   | { op: 'copy'; source: Ref; target: Location }
   | { op: 'archive'; source: Ref; date?: string };
-export type MailUpdate = (Identity & (
+export type MailUpdate = { idle: number } | (Identity & (
   | { folders: readonly RemoteFolder[] }
   | { path: string; counts: Counts; refresh?: boolean }
   | ({ path: string } & HeaderPage)

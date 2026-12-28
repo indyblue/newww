@@ -39,6 +39,7 @@ function Row({ mail, job }: { mail: Mail; job: JobInfo }) {
 
 export function Activity({ mail }: { mail: Mail }) {
   const count = mail.running.value;
+  const idle = mail.idleConnections.value;
   const watching = mail.jobs.value.filter(j => !j.end && j.label === 'Watch').length;
   const active = count - watching;
   const folded = mail.collapsed.value;
@@ -55,11 +56,11 @@ export function Activity({ mail }: { mail: Mail }) {
     h('header', null,
       h('button', { id: 'toggle', onClick: toggle }, icon('activity'), 'Activity'),
       h('span', { id: 'running', class: active ? 'busy' : '' },
-        [active ? active + ' active' : '', watching ? watching + ' watching' : ''].filter(Boolean).join(' · ') || 'Idle'),
+        [active ? active + ' active' : '', watching ? watching + ' watching' : '', idle ? idle + ' idle' : ''].filter(Boolean).join(' · ') || 'Idle'),
       h('span', { class: 'fill' }),
       mail.accounts.length > 0 && h('button', { id: 'stall', disabled: folder.account.index < 0,
         onClick: () => mail.check(folder, 'stall') }, 'Simulate stall'),
-      h('button', { id: 'cancelAll', disabled: !count, onClick: () => mail.bridge.cancel('all') }, icon('stop'), 'Cancel all'),
+      h('button', { id: 'cancelAll', disabled: !count && !idle, title: 'Stop operations and close idle connections', onClick: () => mail.bridge.cancel('all') }, icon('stop'), 'Cancel all'),
       tool(folded ? 'up' : 'down', 'Toggle activity', toggle, 'fold')),
     !folded && h('div', { id: 'log', class: 'scroll' }, mail.jobs.value.map(job => h(Row, { key: job.id, job, mail }))));
 }
