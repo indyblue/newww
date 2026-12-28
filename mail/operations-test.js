@@ -60,10 +60,25 @@ async function headerIndex() {
   await resumed.restore(step);
   assert.equal(resumed.cached.size, 50);
   commands.length = 0;
-  await readHeaders(send, 'INBOX', uids.length, (rows, counts) => resumed.page(rows, counts), resumed.cached);
-  await resumed.commit(step);
-  const fetched = commands.filter(c => c.includes('BODY.PEEK')).flatMap(c => c.split(' ')[2].split(',').map(Number));
-  assert.deepStrictEqual(fetched, first.slice(50).map(h => h.id));
+  // A second interruption must not strand the reader at the original 50 rows.
+  let restored = 0;
+  await assert.rejects(readHeaders(send, 'INBOX', uids.length, (rows, counts) => {
+    resumed.page(rows, counts);
+    restored += rows.length;
+    if (restored > 50) throw Error('Navigate');
+  }, resumed.cached), /Navigate/);
+  assert.equal(restored, 100);
+  const again = new HeaderIndex(partialFile, () => {});
+  await again.restore(step);
+  assert.equal(again.cached.size, 100);
+  await readHeaders(send, 'INBOX', uids.length, (rows, counts) => again.page(rows, counts), again.cached);
+  await again.commit(step);
+  const ranges = commands.filter(c => c.includes('BODY.PEEK')).map(c => c.split(' ')[1]);
+  assert.equal(ranges.length, 10);
+  assert.deepStrictEqual(ranges.slice(0, 2), ['404:453', '354:403']);
+  const complete = new HeaderIndex(partialFile, () => {});
+  await complete.restore(step);
+  assert.deepStrictEqual([...complete.cached.keys()], first.map(h => h.id));
   assert.equal(pages[0].headers.length, 50);
   assert.equal(pages.at(-1).start, 500);
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
@@ -90,8 +105,12 @@ async function headerIndex() {
   fs.writeFileSync(file, 'broken\n');
   assert.equal((await sync()).length, 2);
   uids.length = 0;
+  validity++;
   assert.deepStrictEqual(await sync(), []);
   assert.equal(pages.at(-1).counts.total, 0);
+  const empty = new HeaderIndex(file, () => {});
+  await empty.restore(step);
+  assert.equal(empty.cached.size, 0);
   console.log('ok 503 headers, cached restart, UID and flags refresh, expunge, UIDVALIDITY, corrupt cache and empty folder');
 }
 async function test() {

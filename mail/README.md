@@ -28,7 +28,7 @@ Live watches use read-only EXAMINE, renew IDLE after five minutes, and reuse the
 
 **Folder index.** Each account uses a separate IMAP connection for indexing, so reading a message can proceed in parallel. Activity shows each request and lets you stop it. The first load saves each completed page as private, unencrypted header data under `mail/.private/headers/`. It contains sender and recipient details, subjects, dates, UIDs and flags. Message bodies and attachments are excluded. This directory is disposable with the app closed.
 
-Reopening a folder shows cached messages while fire-chicken checks the server. It compares UIDs and flags in batches of 500 and downloads only missing headers. A changed UIDVALIDITY triggers a rebuild. Switching to another folder in the same account gives the new folder priority. Reopen or refresh the previous folder to resume from saved headers. A cancelled refresh leaves the previous snapshot in place. Only visited folders are indexed. Server search works independently of the index.
+Reopening a folder shows cached messages while fire-chicken checks the server. It compares UIDs and flags in batches of 500 and downloads only missing headers. A changed UIDVALIDITY triggers a rebuild. Switching to another folder in the same account gives the new folder priority. Reopen the previous folder to resume from saved headers. An interrupted first load keeps new pages of 50 headers as they arrive, including after resuming an unchanged partial list. When the cached portion has changed, a refresh replaces the snapshot only after it completes. Only visited folders are indexed. Server search works independently of the index.
 
 | Shortcut | Action |
 | --- | --- |

@@ -123,12 +123,18 @@ export async function readHeaders(send: Send, mailbox: string, unseen: number, p
   if (!Number.isSafeInteger(total)) throw new Error('Missing IMAP mailbox metadata');
   if (cached.values().next().value?.validity !== validity) cached.clear();
   if (!total) page([], { total, unseen: 0 });
+  let oldest = Infinity;
+  for (const id of cached.keys()) oldest = Math.min(oldest, id);
   let high = total, previous = Infinity, unread = 0;
   while (high) {
-    const low = Math.max(1, high - (cached.size ? 499 : 49));
+    // Stop a flags batch at the cached prefix. Beyond it, publish every 50
+    // messages instead of waiting for up to ten missing-header round trips.
+    const left = cached.size - (total - high);
+    const batch = left > 0 ? Math.min(left, 500) : 50;
+    const low = Math.max(1, high - batch + 1);
     const range = low + ':' + high;
     let rows: Header[];
-    if (!cached.size) {
+    if (previous <= oldest) {
       rows = await decodeHeaders(await command('FETCH ' + range + ' ' + headerFields), validity);
     } else {
       // Reuse immutable fields. A compact UID/flags pass also detects

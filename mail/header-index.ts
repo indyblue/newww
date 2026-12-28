@@ -21,7 +21,8 @@ export class HeaderIndex {
   private fresh: Header[] = [];
   private counts?: Counts;
   private dirty = false;
-  private initial = false;
+  private appending = false;
+  private restored?: Counts;
 
   constructor(private file: string | undefined, private publish: (page: HeaderPage) => void) {}
 
@@ -40,7 +41,11 @@ export class HeaderIndex {
             if (!Number.isSafeInteger(counts.total) || !Number.isSafeInteger(counts.unseen) ||
                 !Array.isArray(headers) || !headers.every(valid)) throw new Error('Invalid header cache');
             const start = this.cached.size;
-            for (const h of headers) this.cached.set(h.id, h);
+            this.restored = counts;
+            for (const h of headers) {
+              if (this.cached.has(h.id)) throw new Error('Duplicate cached UID');
+              this.cached.set(h.id, h);
+            }
             this.publish({ counts, headers, start, cached: true });
           }
         }
@@ -49,6 +54,8 @@ export class HeaderIndex {
         signal.throwIfAborted();
         // Treat an unreadable snapshot as a miss. Replace it only after a successful sync.
         this.cached.clear();
+        this.restored = undefined;
+        this.dirty = true;
       }
     });
   }
@@ -56,6 +63,12 @@ export class HeaderIndex {
   page(headers: Header[], counts: Counts) {
     const start = this.fresh.length;
     this.counts = counts;
+    // Append only after revalidating the entire unchanged prefix. Any change
+    // to flags, membership or validity still needs a fresh atomic snapshot.
+    if (start && start === this.cached.size && !this.dirty &&
+        this.restored?.total === counts.total && this.restored.unseen === counts.unseen) {
+      this.appending = true;
+    }
     for (const h of headers) {
       if (this.cached.get(h.id) !== h) this.dirty = true;
       this.fresh.push(h);
@@ -67,8 +80,8 @@ export class HeaderIndex {
     if (!start && headers.length < counts.total && !fs.existsSync(this.file)) {
       fs.mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
       fs.writeFileSync(this.file, this.line(headers), { flag: 'wx', mode: 0o600 });
-      this.initial = true;
-    } else if (this.initial) {
+      this.appending = true;
+    } else if (this.appending) {
       fs.appendFileSync(this.file, this.line(headers), { mode: 0o600 });
     }
   }
@@ -79,7 +92,9 @@ export class HeaderIndex {
 
   async commit(step: Step) {
     const file = this.file;
-    if (this.initial || !file || !this.counts || (!this.dirty && this.cached.size === this.fresh.length)) return;
+    if (this.appending || !file || !this.counts) return;
+    if (!this.dirty && this.cached.size === this.fresh.length &&
+        (!this.restored || (this.restored.total === this.counts.total && this.restored.unseen === this.counts.unseen))) return;
     await step('Cache ' + this.fresh.length + ' headers', async signal => {
       fs.mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
       const tmp = file + '.' + randomBytes(8).toString('hex');
