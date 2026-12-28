@@ -77,7 +77,7 @@ function attachment(disposition: Value, params: Value) {
     !!parameter(disposition[1], 'filename'))) || !!parameter(params, 'name');
 }
 
-type Part = { section: string; size: number; html: boolean; headers: string; version?: 'plain' | 'html' };
+type Part = { section: string; size: number; kind: 'plain' | 'html' | 'calendar'; headers: string; version?: 'plain' | 'html' };
 export function bodyParts(tree: Value | undefined, path = ''): Part[] {
   if (!Array.isArray(tree) || !tree.length) throw invalid();
   if (Array.isArray(tree[0])) {
@@ -93,9 +93,9 @@ export function bodyParts(tree: Value | undefined, path = ''): Part[] {
     }
     const groups = Array.from({ length: n }, (_, i) => child(i));
     if (subtype === 'alternative') {
-      const plain = groups.find(g => g.some(p => !p.html));
-      const html = groups.find(g => g.some(p => p.html));
-      if (!plain || !html || plain === html) return plain ?? html ?? [];
+      const plain = groups.find(g => g.some(p => p.kind === 'plain'));
+      const html = groups.find(g => g.some(p => p.kind === 'html'));
+      if (!plain || !html || plain === html) return plain ?? html ?? groups.find(g => g.length) ?? [];
       for (const part of plain) part.version = 'plain';
       for (const part of html) part.version = 'html';
       return [...plain, ...html];
@@ -103,18 +103,19 @@ export function bodyParts(tree: Value | undefined, path = ''): Part[] {
     return groups.flat();
   }
   const kind = lower(tree[1]), params = tree[2];
-  if (lower(tree[0]) !== 'text' || (kind !== 'plain' && kind !== 'html') || attachment(tree[9], params)) return [];
+  if (lower(tree[0]) !== 'text' || (kind !== 'plain' && kind !== 'html' && kind !== 'calendar') || attachment(tree[9], params)) return [];
   const size = Number(tree[6]);
   if (typeof tree[6] !== 'string' || !Number.isSafeInteger(size) || size < 0) throw invalid();
   if (!size) return [];
   // Supply only the decoding fields PostalMime needs. Never interpolate arbitrary
   // server strings into a header or use a server-provided IMAP section number.
-  let headers = 'Content-Type: text/' + kind;
+  // Decode inline calendar fallbacks as text. Never pass them to a calendar app.
+  let headers = 'Content-Type: text/' + (kind === 'calendar' ? 'plain' : kind);
   for (const name of ['charset', 'format', 'delsp']) {
     const value = parameter(params, name);
     if (/^[a-z0-9._:-]{1,64}$/i.test(value)) headers += '; ' + name + '=' + value;
   }
   const encoding = lower(tree[5]);
   if (encoding === 'base64' || encoding === 'quoted-printable') headers += '\r\nContent-Transfer-Encoding: ' + encoding;
-  return [{ section: path || '1', html: kind === 'html', size, headers: headers + '\r\n\r\n' }];
+  return [{ section: path || '1', kind, size, headers: headers + '\r\n\r\n' }];
 }

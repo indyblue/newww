@@ -340,6 +340,24 @@ async function sections() {
   assert(content.partial && content.parts[0].text.includes('café'));
   await read('("APPLICATION" "PDF" NIL NIL NIL "BASE64" 10000000)');
   assert.equal(content.parts.length, 0);
+
+  const calendar = ['TEXT', 'CALENDAR', null, null, null, 'BASE64', '20', '2'];
+  assert.deepStrictEqual(bodyParts([...calendar, null, ['ATTACHMENT', null]]), []);
+  assert.deepStrictEqual(bodyParts([['TEXT', 'HTML', ...text.slice(2)], calendar, 'ALTERNATIVE']).map(p => p.kind), ['html']);
+  const encoded = Buffer.from(['BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'SUMMARY:Standup',
+    'DTSTART;TZID="Eastern Standard Time":20261229T100000', 'DTEND:20261229T154500Z',
+    'LOCATION:One\\, two', 'DESCRIPTION:Folded', ' text\\nMore', 'ATTACH:ignored',
+    'BEGIN:VALARM', 'DESCRIPTION:alarm', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n')).toString('base64');
+  const invitation = '(("text" "html" NIL NIL NIL "base64" 0 0)' +
+    '("text" "calendar" ("charset" "utf-8" "method" "REQUEST") NIL NIL "base64" ' + encoded.length + ' 10) "alternative")';
+  await readMail(async command => {
+    if (command === 'A3 EXAMINE INBOX') return ['* OK [UIDVALIDITY 9] ready'];
+    if (command === 'A4 UID FETCH 41 (UID BODYSTRUCTURE)') return ['* 1 FETCH (UID 41 BODYSTRUCTURE ' + invitation + ')'];
+    assert.equal(command, 'A5 UID FETCH 41 (UID BODY.PEEK[2]<0.' + encoded.length + '>)');
+    return ['* 1 FETCH (UID 41 BODY[2]<0> {' + encoded.length + '}\r\n' + encoded + ')'];
+  }, 'INBOX', { uid: 41, validity: 9, publish: c => { content = c; } });
+  assert.equal(content.parts[0].text, 'Standup\nStarts  2026-12-29 10:00:00 Eastern Standard Time\n' +
+    'Ends  2026-12-29 15:45:00Z\nLocation  One, two\n\nFoldedtext\nMore');
 }
 
 async function localImap() {

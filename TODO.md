@@ -106,8 +106,9 @@ Order: get the demo working end to end, then widen test262 and CSS coverage.
 - [x] fire-chicken Microsoft 365 delegated sign-in and live IMAP restore alongside two Gmail accounts
 - [x] fire-chicken folder visibility, configurable connection limits, cancellable IDLE and shared minute checks
 - [x] fire-chicken selective IMAP body section reads and a remembered plain text or HTML-derived text preference
-- [ ] Verify fire-chicken search, copies and archive behavior in disposable live Gmail and Outlook folders
-- [ ] Check independent operation with both Gmail accounts in the same session
+- [x] Verify fire-chicken remote search and opening results on live Gmail and Outlook accounts
+- [ ] Verify copies and archive behavior in disposable live Gmail and Outlook folders
+- [x] Check independent operation with both Gmail accounts in the same session
 - [ ] Verify OAuth and mail connections with a live Outlook.com account
 - [ ] macOS and Windows testing
 

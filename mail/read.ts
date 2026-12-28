@@ -66,12 +66,38 @@ export function mailboxVersion(lines: string[], expected?: number) {
   return validity;
 }
 
+// A small read-only preview of the first event. Preserve the sender's time
+// zone and ignore alarms, attendee lists, links to attachments and other data.
+function calendarText(raw: string) {
+  const values = new Map<string, string>();
+  let event = false;
+  for (const line of raw.replace(/\r?\n[ \t]/g, '').split(/\r?\n/)) {
+    if (!event) { event = /^BEGIN:VEVENT$/i.test(line); continue; }
+    if (/^(BEGIN|END):/i.test(line)) break;
+    const field = /^(SUMMARY|LOCATION|DESCRIPTION|DTSTART|DTEND)((?:;(?:[^:"]|"[^"]*")*)?):(.*)$/i.exec(line);
+    if (!field) continue;
+    const key = field[1].toUpperCase();
+    let value = field[3].replace(/\\([nN,;\\])/g, (_, c) => c === 'n' || c === 'N' ? '\n' : c);
+    if (key === 'DTSTART' || key === 'DTEND') {
+      const zone = /;TZID=(?:"([^"]+)"|([^;]+))/i.exec(field[2]);
+      value = value.replace(/^(\d{4})(\d\d)(\d\d)/, '$1-$2-$3').replace(/T(\d\d)(\d\d)(\d\d)/, ' $1:$2:$3');
+      if (zone) value += ' ' + (zone[1] || zone[2]);
+    }
+    values.set(key, value);
+  }
+  const field = (key: string, name: string) => values.has(key) ? name + '  ' + values.get(key) : '';
+  return [values.get('SUMMARY') || 'Calendar event', field('DTSTART', 'Starts'), field('DTEND', 'Ends'),
+    field('LOCATION', 'Location'), values.get('DESCRIPTION') && '\n' + values.get('DESCRIPTION')].filter(Boolean).join('\n');
+}
+
 export async function readMail(send: Send, mailbox: string, body: Body, finish?: (tag: string) => Promise<void>) {
   const selected = await send('A3 EXAMINE ' + mailbox, /^A3 OK\b/i);
   const validity = mailboxVersion(selected, body.validity);
   const fetch = 'UID FETCH ' + body.uid + ' (UID ';
   const structure = await send('A4 ' + fetch + 'BODYSTRUCTURE)', /^A4 OK\b/i);
-  const parts = bodyParts(fields(structure, body.uid).get('BODYSTRUCTURE'));
+  const available = bodyParts(fields(structure, body.uid).get('BODYSTRUCTURE'));
+  const textParts = available.filter(p => p.kind !== 'calendar');
+  const parts = textParts.length ? textParts : available.slice(0, 1);
   const requests = [];
   let remaining = bodyLimit;
   // Reserve space for both alternatives even when the first is oversized.
@@ -95,7 +121,8 @@ export async function readMail(send: Send, mailbox: string, body: Body, finish?:
       if (typeof bytes !== 'string' || bytes.length > part.length) throw new Error('Invalid or missing IMAP body section');
       partial ||= bytes.length < part.size;
       const { text, html } = await parse(Buffer.from(part.headers + bytes, 'latin1'));
-      decoded.push({ text, html: text ? undefined : html, version: part.version });
+      decoded.push(part.kind === 'calendar' ? { text: calendarText(text ?? '') } :
+        { text, html: text ? undefined : html, version: part.version });
     }
   }
   await finish?.('A6');
